@@ -113,9 +113,13 @@ def test_rules_bump_invalidates_stale_acceptance(client):
     participant = TestClient(client.app)
     participant.headers.update({"Authorization": f"Bearer {token}"})
     with app_session() as session:
-        row = session.execute(
-            text("SELECT id, tenant_id FROM app.users WHERE email = :email"), {"email": "p1.team1@example.com"}
-        ).mappings().one()
+        row = (
+            session.execute(
+                text("SELECT id, tenant_id FROM app.users WHERE email = :email"), {"email": "p1.team1@example.com"}
+            )
+            .mappings()
+            .one()
+        )
     principal = SimpleNamespace(id=str(row["id"]), tenant_id=str(row["tenant_id"]), role="participant")
     assert participant.post("/v1/me/acceptances", json={}).status_code == 200
     deps.require_rules_accepted(principal)
