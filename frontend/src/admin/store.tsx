@@ -73,7 +73,6 @@ interface AdminCtx {
   setCurrentRound: (roundId: string | null) => void
   addParticipant: (p: Omit<Participant, 'id'> & { id?: string }) => Participant
   updateParticipant: (id: string, patch: Partial<Participant>) => void
-  setParticipantStatus: (id: string, status: ParticipationStatus) => void
   setRegistrationStatus: (id: string, status: RegistrationStatus) => void
   assignTeam: (participantId: string, teamId: string | null) => void
   removeParticipant: (id: string) => void
@@ -217,7 +216,6 @@ export function AdminProvider({ children }: { children: ReactNode }) {
       return participant
     },
     updateParticipant: (id, patch) => mutate((s) => ({ ...s, participants: s.participants.map((p) => (p.id === id ? { ...p, ...patch } : p)) })),
-    setParticipantStatus: (id, status) => mutate((s) => ({ ...s, participants: s.participants.map((p) => (p.id === id ? { ...p, participationStatus: status } : p)) })),
     setRegistrationStatus: (id, status) => mutate((s) => ({ ...s, participants: s.participants.map((p) => (p.id === id ? { ...p, registrationStatus: status } : p)) })),
     assignTeam: (participantId, teamId) => mutate((s) => ({ ...s, participants: s.participants.map((p) => (p.id === participantId ? { ...p, teamId } : p)) })),
     removeParticipant: (id) => mutate((s) => ({ ...s, participants: s.participants.map((p) => (p.id === id ? { ...p, participationStatus: 'removed', teamId: null } : p)) })),

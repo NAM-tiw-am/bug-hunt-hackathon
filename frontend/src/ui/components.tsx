@@ -67,7 +67,6 @@ const STATUS_TONES: Record<string, Tone> = {
   down: 'danger',
   ok: 'ok',
   failed: 'danger',
-  disabled: 'muted',
   enabled: 'ok',
   upheld: 'ok',
   rejected: 'danger',
@@ -77,7 +76,6 @@ const STATUS_TONES: Record<string, Tone> = {
   in_review: 'info',
   needs_review: 'warn',
   matched_auto: 'ok',
-  disqualified: 'danger',
 }
 
 export function StatusChip({ value, size = 'sm' }: { value: string | null | undefined; size?: 'sm' | 'lg' }) {

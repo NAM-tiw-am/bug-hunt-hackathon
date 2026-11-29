@@ -78,7 +78,7 @@ Implemented in `backend/app/main.py`:
 
 1. Request ID: taken from the incoming `X-Request-Id` header or generated as a 16-hex-char id; stored on `request.state` and echoed on every response.
 2. Body size limit: if `Content-Length` exceeds `max_body_bytes` (512 KiB), a 413 with the standard error envelope is returned immediately.
-3. CORS: exact-origin allow-list from `settings.frontend_origin`, credentials allowed, no wildcards (NET-05). Allowed headers: `Authorization`, `Content-Type`, `Idempotency-Key`, `X-BHCTF-Client`, `X-Step-Up`.
+3. CORS: exact-origin allow-list from `settings.frontend_origin`, credentials allowed, no wildcards (NET-05). Allowed headers: `Authorization`, `Content-Type`, `Idempotency-Key`, `X-BHCTF-Client`.
 4. Authentication: `get_principal` (`deps.py`) decodes the pinned-algorithm JWT (HS256, iss `bughunt-api`, aud `bughunt-participant` or `bughunt-admin`), then re-reads the user and session rows from the database so revocation, disqualification and `token_version` changes take effect immediately (AUTH-01).
 5. Authorization: `require_role`, `require_staff` (reviewer/organizer/admin), `require_organizer`, `require_admin`, and `step_up_verified` for sensitive routes (AUTH-09).
 6. Validation: Pydantic models per endpoint; participant-visible config values come from the stage row, never from the client.
@@ -148,7 +148,7 @@ The outbox table (`app.outbox_events`) is written in the submission transaction 
 
 React 19.3 + Vite 8 + TypeScript, Tailwind 4 via `@tailwindcss/vite`, TanStack Query 5 for server state, react-router-dom 7. 29 source files under `frontend/src/`. Art direction: the "Case File" system in `docs/FRONTEND_DESIGN_DIRECTION.md` (ink/paper palette, hairline borders, bespoke SVG icons in `ui/icons.tsx`, no shadow/gradient decoration).
 
-Routes (`App.tsx`): `/`, `/rules`, `/privacy`, `/terms` (public layout), `/login`, `/activate`, `/app` (participant shell: index lobby, `workspace`, `submissions`, `submissions/:submissionId`, `results`, `leaderboard`), `/review` (reviewer: queue index, `items/:itemId`), `/admin` (organizer/admin: dashboard, `challenges`). There is no `/app/account` route in the current build; account/session management lives in the lobby and `GET /v1/me/sessions`.
+Routes (`App.tsx`): `/`, `/event`, `/rules`, `/privacy`, `/terms` (public layout), `/login`, `/dashboard`, `/level/:levelNo/run` (workspace, own chrome), `/level/:levelNo` (`explain`, `rules`, `guide`, `repo/:optionKey`), `/app` (participant shell: index and `workspace` redirect to `/dashboard`; also `submissions`, `submissions/:submissionId`, `results`, `leaderboard`, `account`), `/review` (reviewer: queue index, `items/:itemId`), `/admin/login`, `/admin/admins/reset` (no session required), `/admin` (organizer/admin console: index overview, `participants`, `evaluations`, `scoreboard`, `malpractice`, `infrastructure`, `event-config`, `admins`, `notifications`, `operations`, `challenges`). The `operations` and `challenges` screens call the live API; the other console screens run on the local in-browser demo store (`admin/store.tsx`, seeded and persisted to `localStorage`). Account and session management live at `/app/account` (profile via `GET /v1/me`, device sessions via `GET /v1/me/sessions` with per-session revoke).
 
 Auth handling (`lib/api.ts`, `lib/auth.tsx`): the access token lives in a module variable (memory only, AUTH-02); the refresh token is an HttpOnly cookie the browser holds. On boot the SPA calls `POST /v1/auth/refresh` with `Origin` + `X-BHCTF-Client` headers; a 401 `AUTH_TOKEN_EXPIRED` triggers one silent refresh and one retry. All failures normalize to `ApiRequestError` carrying the server envelope.
 
@@ -164,7 +164,7 @@ Safety: no `dangerouslySetInnerHTML` anywhere in `frontend/src` (verified by gre
 | AI-assisted scoring | `config.py` `ai_assessment_enabled=False` (DEC-13); `docs/AI_TOOLING_RESEARCH_AND_DECISION.md` | Provider evaluation gate R5 must pass first |
 | Redis / shared cache / SSE | PostgreSQL holds everything (DAT-11); polling at 5-30 s is adequate for 50 users (d1guide 5.5) | Add SSE only if measurements justify it; polling stays as fallback |
 | MFA for admins | Step-up is password re-entry valid 5 min (`deps.py::step_up_verified`, AUTH-09) | Cloudflare Access + WebAuthn is the documented production path (ADR-008) |
-| Email delivery | Invite/reset tokens surface in the organizer console response and dev logs (`routers/auth.py`, `routers/admin.py`) | SMTP or transactional provider wiring before a public event |
+| Email delivery | No mail is sent: account creation returns `password_setup_required` to the console and password reset is admin-only (`routers/admin.py`) | SMTP or transactional provider wiring before a public event |
 | PgBouncer / multi-replica scaling | Single API process; pool 8 + overflow 4 per engine (DAT-09) | Add pgbouncer and per-process connection budgets if replicating |
 | Object storage | Challenge files are text rows in `app.challenge_files` (max 512 KiB per file) | Move blobs to a private bucket when repositories grow |
 

@@ -13,7 +13,7 @@ Aligned with the D1 profile rules from the master docs:
 Everything that matters lives in PostgreSQL 17 (single database, e.g. `bughunt`):
 
 - Schema `app`:
-  - users, sessions, refresh tokens, events, stages, time adjustments, teams, invites.
+  - users, sessions, refresh tokens, events, stages, time adjustments, teams.
   - challenge files and line index, assignments, drafts, submissions.
   - review items, reviews, disputes, award claims, the append-only score ledger, leaderboard snapshots.
   - announcements, jobs, outbox events, config revisions, rules documents, readiness items, exports (table present; the export endpoint currently returns CSV without persisting).

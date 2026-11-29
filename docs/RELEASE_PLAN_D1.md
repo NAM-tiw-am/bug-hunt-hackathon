@@ -5,12 +5,12 @@ Status: CURRENT plan, execution UNRUN. Path from this repo to the Oracle Cloud A
 ## 1. Pre-requisites checklist (all must be checked before deploy)
 
 1. Secrets rotation: set production `JWT_SECRET` (32+ random bytes), non-dev DB passwords for `app_api`, `gt_admin`, and the admin user; no default from `backend/app/config.py` may remain. (L-19)
-2. Demo account removal or hardening: verify no seed accounts exist in the production database; invite real accounts through the admin flow instead. (L-20)
+2. Demo account removal or hardening: verify no seed accounts exist in the production database; create real accounts through the admin flow instead. (L-20)
 3. Rules/privacy/terms legal review and publication: advisor sign-off on COMPETITION_RULES.md, PRIVACY_NOTICE.md, TERMS_OF_USE.md, then confirm the frontend pages render them. (L-17)
 4. Load test rehearsal passing at the approved cap: execute LOAD_TEST_REPORT.md; only then confirm `max_participants`. (L-14, ADR-011)
 5. Backup/restore rehearsal: run the BACKUP_AND_RECOVERY.md procedure once into a scratch database and record timings. (L-16)
 6. CI green on GitHub: first Actions run green on main; record run URL in CI_CD_PIPELINE.md. (L-15)
-7. Invite flow smoke on the target VM: invite, activate, login, one submission, one release cycle in a throwaway event.
+7. Account flow smoke on the target VM: create a participant through the admin flow, claim the initial password at first sign-in, login, one submission, one release cycle in a throwaway event.
 
 ## 2. Environment configuration
 
@@ -52,7 +52,7 @@ Note: `config.py` shows `refresh_reuse_grace_s`, `access_token_ttl_s` (600), `re
 1. Health endpoint returns real DB-checked status (not a static 200).
 2. `scripts/migrate.sh` reports zero pending migrations against production.
 3. Seed absence: no `backend/seed.py` accounts exist; no demo teams/events in the database.
-4. Invite flow smoke: invite one organizer, activate, login, step-up works.
+4. Account flow smoke: register one organizer with an administrator-assigned password, login, step-up works.
 5. Kill switches confirmed: `runner_enabled` and `ai_assessment_enabled` read false from the environment.
 6. Audit chain verify endpoint returns valid for a fresh event.
 7. Frontend loads over HTTPS, login sets cookies with correct domain attributes.

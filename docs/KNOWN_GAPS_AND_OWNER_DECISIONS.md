@@ -59,8 +59,9 @@ enforce the blocking ones).
 12. IndexDB/local persistence and Monaco workspace behavior for Levels 3-4
     live in the frontend concepts; the server draft API they need
     (`GET/PUT /v1/levels/{n}/draft`, artifacts, computed diff) is shipped.
-13. Email/invite delivery stays manual (organizer console), unchanged from
-    v1.
+13. Credential delivery stays manual: the platform sends no email and has no
+    invite or reset tokens; administrators hand initial and reset passwords
+    to account holders directly. Unchanged from v1.
 
 ## What was deliberately NOT built in this branch
 

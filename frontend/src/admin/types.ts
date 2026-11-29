@@ -1,7 +1,9 @@
 export type EventStatus = 'Upcoming' | 'Registration Open' | 'Live' | 'Paused' | 'Completed'
 
 export type RegistrationStatus = 'registered' | 'pending' | 'invited' | 'waitlisted'
-export type ParticipationStatus = 'active' | 'inactive' | 'disabled' | 'removed'
+// No 'disabled' lifecycle state: accounts are admin-managed and access ends when
+// team membership is removed ('removed'), matching the backend account model.
+export type ParticipationStatus = 'active' | 'inactive' | 'removed'
 
 export interface Participant {
   id: string
