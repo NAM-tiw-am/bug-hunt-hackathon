@@ -1,7 +1,7 @@
 # Marina - Campus Notes (challenge edition, Option B)
 
 Development-only challenge fixture for the Bug Hunt CTF four-level flow.
-Same product concept as the Option A fixture (Papyrus): a campus notes app
+Same product concept as the Option A fixture (Marina): a campus notes app
 with notes, comments, sessions and an admin overview. The stack here is
 nginx + FastAPI + SQLite (served behind the platform as inert text; the
 platform never executes challenge code).

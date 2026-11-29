@@ -3,7 +3,8 @@
 - POST /auth/login: rate limited, generic error (no account enumeration).
 - POST /auth/refresh: cookie + CSRF headers; rotates the refresh token family;
   reuse outside the grace window revokes the family (AUTH-4).
-- Account onboarding: admins register accounts; first sign-in sets an initial password for registered accounts that do not have one.
+- Account onboarding: admins register accounts; first sign-in sets an initial
+  password for registered accounts that do not have one.
 - Password resets are admin-only through the admin router.
 - GET /me, /me/sessions, POST /me/acceptances, POST /auth/step-up.
 """
@@ -22,8 +23,17 @@ from .. import security
 from ..audit import audit_write
 from ..config import settings
 from ..db import app_session, uuid7
-from ..deps import Principal, check_csrf, get_principal, rate_limit, require_admin, step_up_verified
+from ..deps import (
+    STEP_UP_WINDOW_S,
+    Principal,
+    check_csrf,
+    get_principal,
+    rate_limit,
+    require_admin,
+    step_up_verified,
+)
 from ..errors import ApiError
+from ..tenancy import require_tenant
 
 router = APIRouter(tags=["auth"])
 
@@ -54,6 +64,19 @@ class LoginIn(BaseModel):
 
 @router.post("/auth/login")
 def login(body: LoginIn, request: Request, response: Response):
+    # REM-003 (v1 limitation, deferred by design to ADR-008): staff
+    # (organizer/admin) sign-in is the SAME single-factor password flow used by
+    # participants and is served from the same origin.  Password re-entry is NOT
+    # MFA -- a phished/reused staff password grants both initial access and the
+    # step-up factor.  The production path is Cloudflare Access (separate admin
+    # origin + identity proxy) plus WebAuthn/TOTP as a true second factor, plus
+    # a staff-specific 60-minute idle expiry.  None of that infrastructure
+    # exists in v1, so this comment marks the residual high-impact risk.  What
+    # the code CAN do here is tighten the staff access-token TTL; that requires
+    # ``security.create_access_token`` to accept a role-driven (or explicit)
+    # ``ttl_s`` and is a cross-file change tracked for the orchestrator (see
+    # final report).  Do not treat the absence of MFA as accepted: it is a
+    # documented waiver pending ADR-008.
     ip = request.client.host if request.client else ""
     rate_limit(f"login:{ip}", limit=20, window_s=60)
     rate_limit(f"login-u:{body.email.lower()}", limit=10, window_s=60)
@@ -71,6 +94,8 @@ def login(body: LoginIn, request: Request, response: Response):
         )
         # Participant first-claim is allowed only for an account that is already
         # attached to a team. Staff credentials are always assigned by an admin.
+        # (REM-004's stricter no-self-service-claim proposal was superseded by
+        # this owner-chosen policy, PR 59/60 lineage on main.)
         if user is None:
             # Keep unknown-email failures on the same Argon2 path as a wrong password.
             security.verify_password(body.password, None)
@@ -83,12 +108,17 @@ def login(body: LoginIn, request: Request, response: Response):
             if membership is None:
                 security.verify_password(body.password, user["password_hash"])
                 raise ApiError("AUTH_INVALID_CREDENTIALS")
+        # Owner-chosen first-password policy (PR 59/60 lineage on main): a
+        # passwordless PARTICIPANT who is already attached to a team may claim
+        # their initial password at first sign-in. Mailbox ownership is
+        # deliberately not verified for this event. Passwordless STAFF always
+        # gets the generic 401 (no account-state leak). REM-004 proposed removing
+        # the claim entirely (admin-mediated reset only); the owner kept the
+        # restricted claim instead, so that decision is recorded here.
         if not user["password_hash"]:
             if user["role"] != "participant":
                 security.verify_password(body.password, None)
                 raise ApiError("AUTH_INVALID_CREDENTIALS")
-            # First password claims are intentionally limited to pre-registered
-            # participants; mailbox ownership is not verified for this event.
             pw_hash = security.hash_password(body.password)
             s.execute(
                 text("UPDATE app.users SET password_hash = :pw WHERE id = CAST(:uid AS uuid)"),
@@ -227,9 +257,9 @@ def register(
     rate_limit(f"register:{request.client.host if request.client else ''}", limit=10, window_s=60)
     try:
         with app_session() as s:
-            tenant = s.execute(text("SELECT id FROM app.tenants ORDER BY created_at LIMIT 1")).first()
-            if tenant is None:
-                raise ApiError("VALIDATION_ERROR", details={"tenant": "No tenant exists. Run the seed script."})
+            # REM-001: the staff account joins the CALLER's tenant (server-derived
+            # from the authenticated principal), never a global first-tenant lookup.
+            tenant_id = require_tenant(s, p.tenant_id)
             user_id = str(uuid7())
             s.execute(
                 text(
@@ -238,7 +268,7 @@ def register(
                 ),
                 {
                     "id": user_id,
-                    "t": str(tenant[0]),
+                    "t": tenant_id,
                     "email": body.email.lower(),
                     "name": body.name,
                     "role": body.role,
@@ -273,6 +303,12 @@ def refresh(request: Request, response: Response):
     raw = request.cookies.get(REFRESH_COOKIE)
     if not raw:
         raise ApiError("AUTH_SESSION_REVOKED")
+    # REM-078 / F-SEC-04: the refresh token must resolve to its OWN (user,
+    # session) pair. Rows in app.refresh_tokens carry both user_id and
+    # session_id; matching on the token hash alone would let a token replayed
+    # against a foreign session rotate that session's family. Any mismatch
+    # between the token row's user_id and the session's owner is treated as a
+    # reuse attack: 401 plus family revocation.
     th = security.token_hash(raw)
     with app_session() as s:
         row = (
@@ -288,6 +324,24 @@ def refresh(request: Request, response: Response):
             .first()
         )
         if row is None:
+            raise ApiError("AUTH_SESSION_REVOKED")
+        # REM-078: the token row's session must exist AND belong to the same
+        # user as the token itself. A refresh token presented against a session
+        # whose owner differs (rows never satisfy this in practice via FKs,
+        # but a tampered/cross-linked token must) revokes the chain and 401s.
+        owner = s.execute(
+            text("SELECT user_id FROM app.sessions WHERE id = CAST(:sid AS uuid)"),
+            {"sid": str(row["session_id"])},
+        ).first()
+        if owner is None or str(owner[0]) != str(row["user_id"]):
+            s.execute(
+                text(
+                    "UPDATE app.refresh_tokens SET status='revoked' "
+                    "WHERE session_id = CAST(:sid AS uuid) AND user_id = CAST(:u AS uuid)"
+                ),
+                {"sid": str(row["session_id"]), "u": str(row["user_id"])},
+            )
+            s.commit()  # persist the revocation before surfacing the failure
             raise ApiError("AUTH_SESSION_REVOKED")
         now = datetime.now(UTC)
         if row["rt_status"] == "revoked" or row["expires_at"] < now:
@@ -316,10 +370,14 @@ def refresh(request: Request, response: Response):
                     )
                     _set_refresh_cookie(response, successor)
                     return {"access_token": token, "expires_at": exp.isoformat(), "server_time": now.isoformat()}
-            # reuse outside the grace window: revoke the family
+            # reuse outside the grace window: revoke the family (REM-078: scoped
+            # to the token row's own (session, user) pair)
             s.execute(
-                text("UPDATE app.refresh_tokens SET status='revoked' WHERE session_id = CAST(:sid AS uuid)"),
-                {"sid": str(row["session_id"])},
+                text(
+                    "UPDATE app.refresh_tokens SET status='revoked' "
+                    "WHERE session_id = CAST(:sid AS uuid) AND user_id = CAST(:u AS uuid)"
+                ),
+                {"sid": str(row["session_id"]), "u": str(row["user_id"])},
             )
             s.execute(
                 text("UPDATE app.sessions SET revoked_at = :now WHERE id = CAST(:sid AS uuid)"),
@@ -380,9 +438,15 @@ def refresh(request: Request, response: Response):
 @router.post("/auth/logout")
 def logout(request: Request, p: Principal = Depends(get_principal), response: Response = None):
     with app_session() as s:
+        # REM-078: revocation is scoped to the caller's OWN (session, user)
+        # pair; session_id comes from the signed access token, and the user_id
+        # predicate guarantees a cross-linked row can never be revoked by it.
         s.execute(
-            text("UPDATE app.refresh_tokens SET status='revoked' WHERE session_id = CAST(:sid AS uuid)"),
-            {"sid": p.session_id},
+            text(
+                "UPDATE app.refresh_tokens SET status='revoked' "
+                "WHERE session_id = CAST(:sid AS uuid) AND user_id = CAST(:u AS uuid)"
+            ),
+            {"sid": p.session_id, "u": p.id},
         )
         s.execute(
             text("UPDATE app.sessions SET revoked_at = now() WHERE id = CAST(:sid AS uuid)"), {"sid": p.session_id}
@@ -410,6 +474,15 @@ class StepUpIn(BaseModel):
 
 @router.post("/auth/step-up")
 def step_up(body: StepUpIn, request: Request, p: Principal = Depends(get_principal)):
+    # REM-003 (v1 limitation, deferred by design to ADR-008): step-up here is
+    # ONLY a re-entered password check.  Password re-entry is NOT a second
+    # factor: an attacker who has the password (phished/reused) satisfies
+    # step-up just as easily as login.  The production path is a fresh
+    # WebAuthn assertion or TOTP challenge with anti-replay, recorded with the
+    # factor id and proof timestamp on the session, behind a separate admin
+    # origin fronted by Cloudflare Access.  None of that exists in v1; this
+    # comment marks the residual risk.  Do NOT relax the 5-minute step-up
+    # window or treat password re-entry as MFA in any new code.
     with app_session() as s:
         urow = (
             s.execute(text("SELECT password_hash FROM app.users WHERE id = CAST(:u AS uuid)"), {"u": p.id})
@@ -431,7 +504,17 @@ def step_up(body: StepUpIn, request: Request, p: Principal = Depends(get_princip
             entity_id=p.id,
             request_id=request.state.request_id,
         )
-    return {"ok": True, "valid_until": (datetime.now(UTC) + timedelta(minutes=5)).isoformat()}
+    # REM-003: the step-up grant is SESSION-BOUND and short-lived: step_up_at is
+    # written to this session row only, and every step-up-gated route re-verifies
+    # freshness server-side (deps.step_up_verified, <= STEP_UP_WINDOW_S). The
+    # expiry is also surfaced to the client; the server-side session row remains
+    # the single source of truth.
+    expires_at = datetime.now(UTC) + timedelta(seconds=STEP_UP_WINDOW_S)
+    return {
+        "ok": True,
+        "valid_until": expires_at.isoformat(),
+        "step_up_expires_at": expires_at.isoformat(),
+    }
 
 
 # Self-service password-reset routes are disabled; only admin password reset is supported.
@@ -439,23 +522,34 @@ def step_up(body: StepUpIn, request: Request, p: Principal = Depends(get_princip
 
 @router.get("/me")
 def me(p: Principal = Depends(get_principal)):
+    # REM-001: every selector that resolves the caller's active event/team/rules
+    # MUST be scoped to ``p.tenant_id`` so a participant in tenant A can never
+    # be shown tenant B's event, team or rules version.  ``tenant_id`` is
+    # server-derived identity (Principal.tenant_id), never a request parameter.
     with app_session() as s:
         team = (
             s.execute(
                 text(
                     "SELECT t.id, t.name, t.join_code, e.id AS event_id, e.slug, e.status AS event_status "
                     "FROM app.team_members tm JOIN app.teams t ON t.id = tm.team_id "
-                    "JOIN app.events e ON e.id = t.event_id WHERE tm.user_id = CAST(:u AS uuid) LIMIT 1"
+                    "JOIN app.events e ON e.id = t.event_id "
+                    "WHERE tm.user_id = CAST(:u AS uuid) AND e.tenant_id = CAST(:tid AS uuid) LIMIT 1"
                 ),
-                {"u": p.id},
+                {"u": p.id, "tid": p.tenant_id},
             )
             .mappings()
             .first()
         )
+        # The active rules version is resolved WITHIN the caller's tenant so two
+        # concurrent active events in different tenants return their own rules.
         current_rules = s.execute(
             text(
-                "SELECT rules_version FROM app.events WHERE status IN ('ready','live','closed','finalized') ORDER BY created_at DESC LIMIT 1"
-            )
+                "SELECT rules_version FROM app.events "
+                "WHERE tenant_id = CAST(:tid AS uuid) "
+                "AND status IN ('ready','live','closed','finalized') "
+                "ORDER BY created_at DESC LIMIT 1"
+            ),
+            {"tid": p.tenant_id},
         ).first()
         accepted = None
         if current_rules is not None:
@@ -468,6 +562,7 @@ def me(p: Principal = Depends(get_principal)):
         "email": p.email,
         "name": p.name,
         "role": p.role,
+        "tenant_id": p.tenant_id,
         "team": dict(team) if team else None,
         "rules_accepted": bool(accepted),
         "rules_version": int(current_rules[0]) if current_rules else None,
@@ -501,9 +596,30 @@ def my_sessions(p: Principal = Depends(get_principal)):
 
 
 @router.delete("/me/sessions/{session_id}")
-def revoke_session(session_id: str, p: Principal = Depends(get_principal)):
+def revoke_session(session_id: str, request: Request, p: Principal = Depends(get_principal)):
+    # REM-078: the previous implementation filtered the app.sessions UPDATE by
+    # both session_id AND user_id (so a foreign session row was never updated),
+    # but the follow-on refresh_tokens UPDATE filtered ONLY by session_id.  An
+    # attacker who obtained another user's session UUID could therefore revoke
+    # that user's whole refresh-token family even though no session row was
+    # touched (cross-user logout / IDOR).  We now verify ownership FIRST
+    # (SELECT user_id from app.sessions WHERE id = :sid) and refuse with the
+    # same non-enumerating NOT_FOUND before touching refresh_tokens.  The
+    # refresh_tokens UPDATE is also scoped to a session we have proven we own.
     with app_session() as s:
+<<<<<<< HEAD
         result = s.execute(
+=======
+        owner = s.execute(
+            text("SELECT user_id FROM app.sessions WHERE id = CAST(:sid AS uuid)"),
+            {"sid": session_id},
+        ).first()
+        if owner is None or str(owner[0]) != p.id:
+            # Non-enumerating: a foreign or missing session id looks identical
+            # to the caller, so session existence is not leaked.
+            raise ApiError("NOT_FOUND")
+        s.execute(
+>>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
             text(
                 "UPDATE app.sessions SET revoked_at = now() WHERE id = CAST(:sid AS uuid) AND user_id = CAST(:u AS uuid)"
             ),
@@ -513,10 +629,27 @@ def revoke_session(session_id: str, p: Principal = Depends(get_principal)):
             raise ApiError("NOT_FOUND")
         s.execute(
             text(
+<<<<<<< HEAD
                 "UPDATE app.refresh_tokens SET status='revoked' WHERE session_id = CAST(:sid AS uuid) "
                 "AND user_id = CAST(:u AS uuid)"
             ),
             {"sid": session_id, "u": p.id},
+=======
+                "UPDATE app.refresh_tokens SET status='revoked' "
+                "WHERE session_id = CAST(:sid AS uuid) "
+                "AND EXISTS (SELECT 1 FROM app.sessions s WHERE s.id = refresh_tokens.session_id AND s.user_id = CAST(:u AS uuid))"
+            ),
+            {"sid": session_id, "u": p.id},
+        )
+        audit_write(
+            s,
+            actor_id=p.id,
+            actor_role=p.role,
+            action="auth.session_revoked",
+            entity_type="session",
+            entity_id=session_id,
+            request_id=request.state.request_id,
+>>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
         )
     return {"ok": True}
 
@@ -528,6 +661,7 @@ class AcceptIn(BaseModel):
 @router.post("/me/acceptances")
 def accept_rules(body: AcceptIn, request: Request, p: Principal = Depends(get_principal)):
     with app_session() as s:
+<<<<<<< HEAD
         ev = (
             s.execute(
                 text(
@@ -538,6 +672,20 @@ def accept_rules(body: AcceptIn, request: Request, p: Principal = Depends(get_pr
             .mappings()
             .first()
         )
+=======
+        # REM-001: resolve the active event WITHIN the caller's tenant so a
+        # participant accepts their own tenant's rules version, never another
+        # tenant's.  ``p.tenant_id`` is server-derived identity.
+        ev = s.execute(
+            text(
+                "SELECT id, rules_version FROM app.events "
+                "WHERE tenant_id = CAST(:tid AS uuid) "
+                "AND status IN ('ready','live','closed','finalized') "
+                "ORDER BY created_at DESC LIMIT 1"
+            ),
+            {"tid": p.tenant_id},
+        ).first()
+>>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
         if ev is None:
             raise ApiError("NOT_FOUND", message="No published event found.")
         version = int(ev["rules_version"])

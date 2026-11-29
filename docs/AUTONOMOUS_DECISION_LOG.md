@@ -127,7 +127,7 @@ Follow-up: document rotation in DEPLOYMENT_RUNBOOK checks.
 ## ADR-017 Purpose-built challenge app instead of a fork
 
 Context: options were forking Juice Shop/DVWA or building a small app.
-Decision: purpose-built "Papyrus" Node/Express app with `node:sqlite`, 10 planted bugs (275 pts) and 2 flags (60 pts), with `challenge-app/ORGANIZER_ANSWER_KEY.md` restricted to organizers.
+Decision: purpose-built "Marina" Node/Express app with `node:sqlite`, 10 planted bugs (275 pts) and 2 flags (60 pts), with `challenge-app/ORGANIZER_ANSWER_KEY.md` restricted to organizers.
 Rationale: runnable end-to-end inside 180 minutes by students; small readable codebase so bugs are findable; ground truth fully controlled and documented.
 Consequences: less community polish than a fork; answer key must never ship to participants (AGENTS.md trust rules).
 Follow-up: keep answer key out of any participant bundle.
@@ -154,3 +154,12 @@ Context: icon libraries and Monaco violated the design direction (no drop shadow
 Decision: hand-drawn inline SVG icons and a Fraunces / Archivo / Plex Mono type identity; custom accessible code viewer instead of Monaco.
 Rationale: full control over rendering, keyboard use, and offline build size.
 Consequences: every new icon is hand work; viewer lacks editor features (acceptable, read-only by design).
+
+## ADR-021 Evaluation separated from publication by a fail-closed barrier
+
+Context: the old single-step release could expose partial results while scoring and review work was still queued, running or retried, and worker activity could change the ledger after publication. Extends ADR-009 (hidden feedback until release), which remains in force and is sharpened here.
+Decision: stage evaluation and result publication are separate step-up-protected organizer actions. Publication requires the additive `app.stages.results_published_at` marker (migration 0011, forward-only, no backfill); the marker, per-submission feedback flags, release defaults and penalties, and the public leaderboard enqueue commit in one transaction. A fail-closed barrier (queued/running/dead scoring jobs, unresolved needs_review/in_review submissions, required open review items) is checked by the API and repeated by the worker under the stage row lock; score-affecting write paths serialize on the same stage row. The publication marker, not bare stage status, is the single authority for closed work: a legacy released stage with a null marker stays workable (review, test results) so its blockers can clear, while every participant read fails closed until the marker commits. Dead jobs block release until requeued through the audited step-up endpoint `POST /v1/admin/jobs/{job_id}/requeue`.
+Alternatives considered: keep the single-step release with the per-submission flag only (rejected: the flag could be set while work remained); backfill released stages at migration time (rejected: would publish unverified partial results); key participant reads on stage status alone (rejected: `released` is a transition, not a completion proof).
+Rationale: publication must be a completion proof, not a status label; at-least-once delivery makes job-row accounting plus row locking the only airtight serialization.
+Consequences: legacy released stages are hidden until an organizer re-runs the explicit release after clearing blockers; a dead job wedges publication until recovered (by design, with a supported recovery path); the participant `leaderboard_mode` no longer controls pre-publication visibility.
+Status: accepted 2026-11-29.

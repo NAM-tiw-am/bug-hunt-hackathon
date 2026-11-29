@@ -82,7 +82,7 @@ def _report_body(challenge_id: str) -> dict:
     return {
         "kind": "bug_report",
         "challenge_id": challenge_id,
-        "file_path": "db.js",
+        "file_path": "config/env.js",
         "line_start": 1,
         "line_end": 3,
         "category": "logic",
@@ -139,7 +139,7 @@ def _insert_submission(
                 "status": status,
                 "receipt": receipt,
                 "title": title,
-                "file_path": None if kind == "ctf_flag" else "db.js",
+                "file_path": None if kind == "ctf_flag" else "config/env.js",
                 "line_start": None if kind == "ctf_flag" else 1,
                 "line_end": None if kind == "ctf_flag" else 3,
                 "category": None if kind == "ctf_flag" else "logic",
@@ -233,7 +233,7 @@ def test_create_submission_uses_server_identity_and_commits_all_response_effects
     assert stored["matched_bug_code"] is None
     assert float(stored["points_visible"]) == 0.0
     assert stored["payload"]["challenge_id"] == assignment["challenge_id"]
-    assert stored["payload"]["file_path"] == "db.js"
+    assert stored["payload"]["file_path"] == "config/env.js"
     assert "author_id" not in stored["payload"]
     assert "team_id" not in stored["payload"]
     assert "status" not in stored["payload"]
@@ -347,7 +347,7 @@ def test_submission_list_masks_currently_coarse_statuses_and_verdict_fields(clie
             "id": fixture["id"],
             "kind": "bug_report",
             "title": fixture["title"],
-            "file_path": "db.js",
+            "file_path": "config/env.js",
             "line_start": 1,
             "line_end": 3,
             "category": "logic",
@@ -371,7 +371,7 @@ def test_submission_list_masks_currently_coarse_statuses_and_verdict_fields(clie
             "id": fixture["id"],
             "kind": "bug_report",
             "title": fixture["title"],
-            "file_path": "db.js",
+            "file_path": "config/env.js",
             "line_start": 1,
             "line_end": 3,
             "category": "logic",
@@ -439,6 +439,11 @@ def test_released_submission_list_and_detail_expose_only_released_fields(client)
         kind="ctf_flag",
         flag_code="FLAG{participant-owned-submission}",
     )
+    with app_session() as s:
+        s.execute(
+            text("UPDATE app.stages SET status='released', results_published_at=now() WHERE id = CAST(:stage AS uuid)"),
+            {"stage": context["stage_id"]},
+        )
 
     response = pc.get("/v1/submissions")
     assert response.status_code == 200
@@ -503,6 +508,11 @@ def test_dispute_requires_release_then_persists_team_scoped_effect(client):
         received_at=datetime(2026, 1, 1, tzinfo=UTC),
     )
     statement = "The released decision does not match the reproduced behavior."
+    with app_session() as s:
+        s.execute(
+            text("UPDATE app.stages SET status='released', results_published_at=now() WHERE id = CAST(:stage AS uuid)"),
+            {"stage": context["stage_id"]},
+        )
     blocked = pc.post(f"/v1/submissions/{fixture['id']}/dispute", json={"statement": statement})
     assert blocked.status_code == 422
     assert blocked.json()["error"]["code"] == "VALIDATION_ERROR"

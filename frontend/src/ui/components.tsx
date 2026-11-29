@@ -127,6 +127,18 @@ export function Panel({
 
 /* ---------------- buttons ---------------- */
 
+/**
+ * Buttons require an accessible name. When the visible content is icon-only
+ * (or the visible label is ambiguous), pass `ariaLabel`; it falls back to
+ * `title` so icon-only controls are never nameless for screen readers.
+ */
+function accessibleName(ariaLabel: string | undefined, title: string | undefined, children: ReactNode): string | undefined {
+  if (ariaLabel) return ariaLabel
+  if (title) return title
+  if (typeof children === 'string' && children.trim()) return undefined // visible text is the name
+  return undefined
+}
+
 export function Button({
   variant = 'ghost',
   size = 'md',
@@ -136,6 +148,7 @@ export function Button({
   children,
   title,
   ariaLabel,
+  ariaPressed,
   style,
 }: {
   variant?: 'primary' | 'ghost' | 'danger'
@@ -146,15 +159,19 @@ export function Button({
   children: ReactNode
   title?: string
   ariaLabel?: string
+  /** Present for toggle buttons; mirrors the visual pressed state. */
+  ariaPressed?: boolean
   style?: React.CSSProperties
 }) {
+  const label = accessibleName(ariaLabel, title, children)
   return (
     <button
       type={type}
       disabled={disabled}
       onClick={onClick}
       title={title}
-      aria-label={ariaLabel}
+      aria-label={label}
+      aria-pressed={ariaPressed}
       style={style}
       className={`btn ${variant === 'primary' ? 'btn-primary' : ''} ${variant === 'danger' ? 'btn-danger' : ''} ${size === 'sm' ? 'btn-sm' : ''}`}
     >
@@ -238,7 +255,7 @@ export function Field({
 export function EmptyState({ title, note, action }: { title: string; note?: ReactNode; action?: ReactNode }) {
   return (
     <div className="empty-state">
-      <MagnifierIcon size={22} strokeWidth={1.25} />
+      <MagnifierIcon size={22} strokeWidth={1.25} aria-hidden="true" />
       <div className="mono">{title}</div>
       {note && <div className="small" style={{ maxWidth: '52ch' }}>{note}</div>}
       {action}
@@ -248,7 +265,7 @@ export function EmptyState({ title, note, action }: { title: string; note?: Reac
 
 export function LoadingShell({ label = 'Loading' }: { label?: string }) {
   return (
-    <div className="loading-shell" role="status">
+    <div className="loading-shell" role="status" aria-live="polite">
       <span>{label}</span>
     </div>
   )
@@ -256,9 +273,56 @@ export function LoadingShell({ label = 'Loading' }: { label?: string }) {
 
 export function LoadingLine({ label = 'Loading' }: { label?: string }) {
   return (
-    <span className="loading-inline" role="status">
+    <span className="loading-inline" role="status" aria-live="polite">
       {label}
     </span>
+  )
+}
+
+/** Skeleton placeholder for content areas still awaiting their first payload. */
+export function Skeleton({
+  lines = 3,
+  label = 'Loading content',
+  className = '',
+}: {
+  lines?: number
+  label?: string
+  className?: string
+}) {
+  return (
+    <div className={`skeleton ${className}`} role="status" aria-live="polite" aria-label={label}>
+      {Array.from({ length: Math.max(1, lines) }, (_, i) => (
+        <span key={i} className="skeleton-line" aria-hidden="true" style={{ width: `${88 - i * 18}%` }} />
+      ))}
+    </div>
+  )
+}
+
+/**
+ * Inline error state for content areas (REM-054). Complements ErrorBanner
+ * (full banner) with the same aria semantics but a lighter footprint for
+ * small regions; falls back to a generic message for unknown shapes.
+ */
+export function ErrorState({
+  error,
+  note,
+  onRetry,
+}: {
+  error: unknown
+  note?: string
+  onRetry?: () => void
+}) {
+  const isErr = error instanceof ApiRequestError
+  const message = isErr ? error.serverMessage : 'Something went wrong while loading this view.'
+  const code = isErr ? error.code : 'UNKNOWN'
+  return (
+    <div className="empty-state" role="alert">
+      <CrossIcon size={22} strokeWidth={1.25} style={{ color: 'var(--danger)' }} />
+      <div className="mono">{note ?? 'Could not load this section'}</div>
+      <div className="small" style={{ maxWidth: '52ch' }}>{message}</div>
+      <div className="mono small muted">code: {code}</div>
+      {onRetry && <Button size="sm" onClick={onRetry}>Retry</Button>}
+    </div>
   )
 }
 
@@ -345,7 +409,12 @@ export function CountdownTimer({
   return (
     <div style={{ display: 'grid', gap: 4 }}>
       {label && <span className="overline">{label}</span>}
-      <span className={`countdown ${cls}`} style={{ fontSize: 'clamp(1.6rem, 4vw, 2.4rem)' }}>
+      <span
+        className={`countdown ${cls}`}
+        style={{ fontSize: 'clamp(1.6rem, 4vw, 2.4rem)' }}
+        role="timer"
+        aria-label={`${prefix ?? ''}${text} remaining`.trim()}
+      >
         {prefix}
         {text}
       </span>

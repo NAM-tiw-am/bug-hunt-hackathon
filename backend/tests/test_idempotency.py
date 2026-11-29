@@ -17,7 +17,7 @@ def _report(challenge_id: str, **over):
     body = {
         "kind": "bug_report",
         "challenge_id": challenge_id,
-        "file_path": "routes/notes.js",
+        "file_path": "http/routes/notes.js",
         "line_start": 44,
         "line_end": 46,
         "category": "data_handling",
@@ -96,6 +96,7 @@ def test_committed_key_replays_original_receipt_after_deadline(client):
 
     oc = TestClient(client.app)
     oc.headers.update({"Authorization": f"Bearer {org['access_token']}"})
+    oc.post("/v1/auth/step-up", json={"password": STAFF_PW}).raise_for_status()
     oc.post(
         f"/v1/admin/stages/{stage_id}/control", json={"action": "end", "reason": "deadline test"}
     ).raise_for_status()
@@ -103,7 +104,9 @@ def test_committed_key_replays_original_receipt_after_deadline(client):
     # a NEW submission must now be rejected
     r_new = pc.post(
         "/v1/submissions",
-        json=_report(asg["challenge_id"], file_path="db.js", line_start=55, line_end=58, title="Late new report"),
+        json=_report(
+            asg["challenge_id"], file_path="http/routes/notes.js", line_start=55, line_end=58, title="Late new report"
+        ),
         headers={"Idempotency-Key": str(uuid.uuid4())},
     )
     assert r_new.status_code == 409

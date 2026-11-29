@@ -10,6 +10,17 @@ Route guards on the client are UX only. Immutability of submitted levels is
 enforced here, on the server, for every write path.
 """
 
+# REM-059 (OWNER-DECISION): rehearsal evidence for fixture parity and release
+# completeness. This module serves challenge content and accepts submissions,
+# but A/B fixture equivalence, planted flag/bug coverage vs the authoritative GT
+# manifest, the versioned rules PDF generated at publish time, and a blind-pilot
+# difficulty/score distribution are content/operations acceptance items that
+# cannot be closed in code. They require an owner-approved rehearsal: two
+# independent reviewers certify A/B equivalence, every flag/bug/test maps to a
+# GT record, the published rules/content hash matches the deployed version, and
+# event READY is blocked until those artifacts are frozen. No code change here;
+# flag for the orchestrator/owner. (F-CKLA-16.)
+
 from __future__ import annotations
 
 import json as jsonlib
@@ -28,6 +39,7 @@ from ..db import app_session, db_now, uuid7
 from ..deps import Principal, get_principal, rate_limit, require_rules_accepted
 from ..errors import ApiError
 from ..jobs import enqueue
+from ..tenancy import require_event_in_tenant, require_team_in_tenant
 
 router = APIRouter(tags=["levels"])
 
@@ -50,15 +62,22 @@ MAX_LOCATIONS = 5  # Level 2 ordered location list cap (spec 6.4)
 
 
 def _member(s, p: Principal) -> dict:
+    # REM-001: tenant scope. The team/event lookup is constrained by the
+    # server-derived principal tenant_id so a participant in tenant A can never
+    # resolve or read another tenant's team/event. require_team_in_tenant /
+    # require_event_in_tenant are the canonical helpers; here the join already
+    # carries tenant_id on app.events, so we add the predicate directly and the
+    # dedicated endpoints below additionally re-verify via the helpers.
     row = (
         s.execute(
             text(
                 "SELECT tm.team_id, t.name AS team_name, t.event_id, "
                 "e.tenant_id, e.status AS event_status, e.config AS event_config "
                 "FROM app.team_members tm JOIN app.teams t ON t.id = tm.team_id "
-                "JOIN app.events e ON e.id = t.event_id WHERE tm.user_id = CAST(:u AS uuid) LIMIT 1"
+                "JOIN app.events e ON e.id = t.event_id "
+                "WHERE tm.user_id = CAST(:u AS uuid) AND e.tenant_id = CAST(:tid AS uuid) LIMIT 1"
             ),
-            {"u": p.id},
+            {"u": p.id, "tid": p.tenant_id},
         )
         .mappings()
         .first()
@@ -82,6 +101,68 @@ def _configured_max_points(config: dict | None) -> float | None:
 def _require_live_event(member: dict) -> None:
     if member["event_status"] not in ("ready", "live", "closed", "finalized"):
         raise ApiError("LEVEL_NOT_OPEN", message="The event is not running yet.")
+
+
+def _require_released_stage_content(s, member: dict, p: Principal, level_no: int | None = None) -> None:
+    """REM-014: content gate for repo tree/file/content routes.
+
+    Challenge bytes must NOT be served while a stage is merely *armed* but its
+    start time has not passed. The gate requires ``stage.status == 'active'``
+    AND ``db_now(s) >= stage.starts_at``. An armed-but-not-started stage returns
+    ``KEY_NOT_AVAILABLE`` (425) so clients can retry-after. A NULL starts_at is
+    a closed gate, never an open one. The clock is read from PostgreSQL in the
+    same transaction (TIM-01/02).
+    """
+    event_id = str(member["event_id"])
+    if level_no is None:
+        ptr = flow.get_pointer(s, p.id)
+        level_no = int(ptr["level_no"]) if ptr else 1
+    stage = flow.level_stage(s, event_id, int(level_no))
+    if stage is None:
+        raise ApiError("NOT_FOUND", message="This level is not configured.")
+    if stage["status"] != "active":
+        # armed/draft/sealed/paused/ended/...: no content bytes before the
+        # round is actually active. Armed-but-future-start is the 425 case.
+        if stage["status"] == "armed":
+            raise ApiError("KEY_NOT_AVAILABLE", message="The round has not started.")
+        raise ApiError("KEY_NOT_AVAILABLE", message="Challenge content is not available yet.")
+    if stage["starts_at"] is None:
+        raise ApiError("KEY_NOT_AVAILABLE", message="The round start time is not set.")
+    if db_now(s) < stage["starts_at"]:
+        raise ApiError("KEY_NOT_AVAILABLE", message="The round has not started.")
+
+
+def _safe_repo_path(path: str | None) -> str:
+    """REM-024: reject unsafe repo file paths.
+
+    A frozen repo path is an opaque key into ``app.challenge_files``; it must
+    never escape the frozen repo root. We reject:
+      * None / empty / non-str
+      * any ``..`` segment (parent traversal)
+      * a leading ``/`` (absolute path)
+      * an embedded NUL byte
+      * any segment containing ``\\`` or a C0 control character
+    The DB read is parameterized already; this is the input boundary that keeps
+    a malformed request from becoming a 500 (F-SEC-09 / F-ARA-07).
+    """
+    if not isinstance(path, str) or path == "":
+        raise ApiError("PATH_INVALID")
+    if "\x00" in path:
+        raise ApiError("PATH_INVALID")
+    if path.startswith("/"):
+        raise ApiError("PATH_INVALID")
+    segments = path.split("/")
+    for seg in segments:
+        if seg == "..":
+            raise ApiError("PATH_INVALID")
+        if seg == "":
+            # empty segment from a leading/double slash: treat as invalid
+            raise ApiError("PATH_INVALID")
+        if "\\" in seg:
+            raise ApiError("PATH_INVALID")
+        if any(ord(ch) < 0x20 for ch in seg):
+            raise ApiError("PATH_INVALID")
+    return path
 
 
 def _team_choice(s, team_id: str) -> dict | None:
@@ -389,6 +470,10 @@ def level_workspace(level_no: int, p: Principal = Depends(get_principal)):
         "editable": level_no >= 3,
         "repo_option": {"option_key": choice["option_key"], "title": choice["title"]},
         "challenge_id": challenge_id,
+        # Level 3-only workspace materials (repair set, agent rules, handoff
+        # draft). Delivered here, behind the gate this endpoint just enforced;
+        # never through the explain read, which is ungated by design.
+        "workspace_brief_md": cfg.get("workspace_brief_md") if level_no >= 3 else None,
         "files": [dict(f) for f in files],
         "draft": {
             "payload": draft["payload"],
@@ -446,22 +531,29 @@ def put_level_draft(level_no: int, body: DraftIn, p: Principal = Depends(get_pri
                 "LEVEL_ALREADY_SUBMITTED" if ptr is not None and int(ptr["level_no"]) > level_no else "LEVEL_NOT_OPEN",
                 message="Drafts are only accepted for your current level.",
             )
+        payload = jsonlib.dumps(body.payload, default=str)
+        # REM-053 follow-up: the first save can race itself (two tabs, or the
+        # auto-save racing a manual save). INSERT ... ON CONFLICT DO NOTHING
+        # makes the loser fall through to the locked update path instead of
+        # surfacing the unique constraint as a 500.
+        inserted = s.execute(
+            text(
+                "INSERT INTO app.level_drafts (id, author_id, event_id, level_no, payload, version) "
+                "VALUES (CAST(:id AS uuid), CAST(:u AS uuid), CAST(:e AS uuid), :l, CAST(:p AS jsonb), 1) "
+                "ON CONFLICT (author_id, level_no) DO NOTHING"
+            ),
+            {"id": str(uuid7()), "u": p.id, "e": str(member["event_id"]), "l": level_no, "p": payload},
+        ).rowcount
+        if inserted:
+            return {"version": 1}
         row = s.execute(
             text(
                 "SELECT version FROM app.level_drafts WHERE author_id = CAST(:u AS uuid) AND level_no = :l FOR UPDATE"
             ),
             {"u": p.id, "l": level_no},
         ).first()
-        payload = jsonlib.dumps(body.payload, default=str)
         if row is None:
-            s.execute(
-                text(
-                    "INSERT INTO app.level_drafts (id, author_id, event_id, level_no, payload, version) "
-                    "VALUES (CAST(:id AS uuid), CAST(:u AS uuid), CAST(:e AS uuid), :l, CAST(:p AS jsonb), 1)"
-                ),
-                {"id": str(uuid7()), "u": p.id, "e": str(member["event_id"]), "l": level_no, "p": payload},
-            )
-            return {"version": 1}
+            raise ApiError("INTERNAL_ERROR")
         if body.version is not None and int(body.version) != int(row[0]):
             raise ApiError("DRAFT_VERSION_CONFLICT")
         s.execute(
@@ -600,6 +692,9 @@ def _choice_response(s, team_id: str, *, replay: bool) -> dict:
 def my_team(p: Principal = Depends(get_principal)):
     with app_session() as s:
         member = _member(s, p)
+        # REM-001: re-verify team/event belong to the caller's tenant (defense in depth).
+        require_team_in_tenant(s, str(member["team_id"]), p.tenant_id)
+        require_event_in_tenant(s, str(member["event_id"]), p.tenant_id)
         team_id = str(member["team_id"])
         members = flow.teammate_view(s, team_id)
         choice = _team_choice(s, team_id)
@@ -632,12 +727,15 @@ def my_team(p: Principal = Depends(get_principal)):
 def team_score(p: Principal = Depends(get_principal)):
     with app_session() as s:
         member = _member(s, p)
+        # REM-001: re-verify team/event belong to the caller's tenant (defense in depth).
+        require_team_in_tenant(s, str(member["team_id"]), p.tenant_id)
+        require_event_in_tenant(s, str(member["event_id"]), p.tenant_id)
         team_id = str(member["team_id"])
         event_id = str(member["event_id"])
         stages = (
             s.execute(
                 text(
-                    "SELECT id, ordinal, name, config FROM app.stages "
+                    "SELECT id, ordinal, name, config, status, results_published_at FROM app.stages "
                     "WHERE event_id = CAST(:e AS uuid) AND kind = 'level' ORDER BY ordinal"
                 ),
                 {"e": event_id},
@@ -645,13 +743,24 @@ def team_score(p: Principal = Depends(get_principal)):
             .mappings()
             .all()
         )
+        # REM-009: feedback release is authoritative per stage. The stage
+        # publication marker (results_published_at, written by the
+        # release_feedback publish transaction) is the stage-wide signal: only
+        # stages whose results are published may expose points/components
+        # below; unpublished stages are redacted to status metadata so this
+        # endpoint cannot act as a verdict oracle while evaluation is still
+        # running (F-BSP-01). The legacy per-submission feedback_released flag
+        # is deliberately not part of this gate: level stages can be published
+        # with zero app.submissions rows, so the flag never flips for them
+        # while the marker is authoritative.
         rows = (
             s.execute(
                 text(
-                    "SELECT st.ordinal AS level_no, st.name, l.component, SUM(l.points) AS points "
+                    "SELECT st.id AS stage_id, st.ordinal AS level_no, st.name, l.component, SUM(l.points) AS points "
                     "FROM app.score_ledger_entries l JOIN app.stages st ON st.id = l.stage_id "
                     "WHERE l.team_id = CAST(:t AS uuid) AND st.event_id = CAST(:e AS uuid) AND st.kind = 'level' "
-                    "GROUP BY st.ordinal, st.name, l.component ORDER BY st.ordinal"
+                    "AND st.status IN ('released', 'final') AND st.results_published_at IS NOT NULL "
+                    "GROUP BY st.id, st.ordinal, st.name, l.component ORDER BY st.ordinal"
                 ),
                 {"t": team_id, "e": event_id},
             )
@@ -678,48 +787,54 @@ def team_score(p: Principal = Depends(get_principal)):
             .mappings()
             .all()
         }
-        total = s.execute(
-            text(
-                "SELECT COALESCE(SUM(l.points), 0) FROM app.score_ledger_entries l "
-                "JOIN app.stages st ON st.id = l.stage_id "
-                "WHERE l.team_id = CAST(:t AS uuid) AND st.event_id = CAST(:e AS uuid) AND st.kind = 'level'"
-            ),
-            {"t": team_id, "e": event_id},
-        ).scalar_one()
     by_level: dict[int, dict] = {}
+    total = 0.0
     for stage in stages:
         level_no = int(stage["ordinal"])
         evaluation = evaluations.get(stage["id"], {})
-        submission_count = int(evaluation.get("submission_count") or 0)
-        evaluation_status = "not_submitted"
-        if submission_count:
-            evaluation_status = "evaluating" if evaluation.get("evaluating") else "complete"
+        # REM-009: the publication marker is the per-stage release gate
+        # (see the comment above); released and published flip together.
+        published = stage["status"] in ("released", "final") and stage["results_published_at"] is not None
+        released = published
+        submission_count = int(evaluation.get("submission_count") or 0) if published else 0
+        evaluation_status = "not_released"
+        if published:
+            evaluation_status = "not_submitted"
+            if submission_count:
+                evaluation_status = "evaluating" if evaluation.get("evaluating") else "complete"
         by_level[level_no] = {
             "level_no": level_no,
             "name": stage["name"],
             "components": {},
-            "total": 0.0,
-            "points": 0.0,
-            "score": 0.0,
+            "total": 0.0 if released else None,
+            "points": 0.0 if released else None,
+            "score": 0.0 if released else None,
             "max_points": _configured_max_points(stage["config"]),
             "evaluation_status": evaluation_status,
+            "released": released,
         }
     for r in rows:
         lvl = by_level[int(r["level_no"])]
+        if not lvl["released"]:
+            continue  # REM-009: no point-bearing fields before that stage's release
         points = float(r["points"])
         lvl["components"][r["component"]] = points
         lvl["total"] += points
     for lvl in by_level.values():
+        if not lvl["released"]:
+            continue
         lvl["points"] = lvl["total"]
         lvl["score"] = sum(points for component, points in lvl["components"].items() if component != "ctf_bonus")
-    released = member["event_status"] in ("closed", "finalized")
+        total += lvl["total"]
+    event_released = member["event_status"] in ("closed", "finalized")
+    released_any = any(lvl["released"] for lvl in by_level.values())
     return {
         "team_id": team_id,
         "levels": list(by_level.values()),
-        "total": float(total),
-        "points": float(total),
-        "released": released,
-        "released_total": float(total) if released else None,
+        "total": total if released_any else None,
+        "points": total if released_any else None,
+        "released": event_released,
+        "released_total": total if event_released else None,
     }
 
 
@@ -731,6 +846,9 @@ def my_progress(p: Principal = Depends(get_principal)):
     require_rules_accepted(p)
     with app_session() as s:
         member = _member(s, p)
+        # REM-001: re-verify team/event belong to the caller's tenant (defense in depth).
+        require_team_in_tenant(s, str(member["team_id"]), p.tenant_id)
+        require_event_in_tenant(s, str(member["event_id"]), p.tenant_id)
         _require_live_event(member)
         flow.init_participant_flow(s, str(member["event_id"]), p.id)
         ptr = flow.get_pointer(s, p.id)
@@ -765,6 +883,19 @@ def my_progress(p: Principal = Depends(get_principal)):
 
 # --- repo file delivery (read-only, team-scoped) --------------------------------
 
+# REM-015 (DEFERRED): per-team encrypted pre-delivery, timed key release and
+# content watermarking are a v2 fairness feature, NOT implemented here. Repo
+# files are served as ordinary plaintext bytes behind the starts_at/content
+# gate (REM-014) and team assignment. A future version will: (1) build a per-
+# team bundle manifest (file hashes, ordered paths, nonce/AAD, watermark
+# marker) bound to event/team/challenge/version; (2) AEAD-encrypt each bundle
+# (AES-256-GCM, unique nonce) and store ciphertext separately from the key;
+# (3) expose a no-store key-release endpoint that checks stage.starts_at via DB
+# time, team membership, rate limit, replay/expiry and audit before releasing
+# the key (pre-T0 must return KEY_NOT_AVAILABLE / 425); (4) add per-team file
+# ordering randomization and watermark attribution tooling. Do NOT implement
+# crypto in this file without that design. (F-BSP-06 / F-B02B-06 / F-ARB-13.)
+
 
 def _readable_level(s, p: Principal, member: dict, requested: int | None) -> int:
     ptr = flow.get_pointer(s, p.id)
@@ -788,8 +919,12 @@ def repo_tree(
     rate_limit(f"repo_tree:{p.id}", limit=60, window_s=60)
     with app_session() as s:
         member = _member(s, p)
+        # REM-001: re-verify team/event belong to the caller's tenant (defense in depth).
+        require_team_in_tenant(s, str(member["team_id"]), p.tenant_id)
+        require_event_in_tenant(s, str(member["event_id"]), p.tenant_id)
         _require_live_event(member)
         lvl = _readable_level(s, p, member, level)
+        _require_released_stage_content(s, member, p, lvl)  # REM-014: gate the level actually read
         choice = _team_choice(s, str(member["team_id"]))
         if choice is None:
             raise ApiError("REPO_NOT_LOCKED")
@@ -815,13 +950,18 @@ def repo_file(
 ):
     require_rules_accepted(p)
     rate_limit(f"repo_file:{p.id}", limit=120, window_s=60)
-    norm = os.path.normpath(path)
-    if norm.startswith("..") or os.path.isabs(norm) or "\x00" in norm:
-        raise ApiError("PATH_INVALID")
+    # REM-024: enforce path safety before any DB read. os.path.normpath is no
+    # longer trusted as the sole guard; the explicit segment checks reject
+    # traversal, absolute, NUL, backslash and control characters.
+    norm = _safe_repo_path(path)
     with app_session() as s:
         member = _member(s, p)
+        # REM-001: re-verify team/event belong to the caller's tenant (defense in depth).
+        require_team_in_tenant(s, str(member["team_id"]), p.tenant_id)
+        require_event_in_tenant(s, str(member["event_id"]), p.tenant_id)
         _require_live_event(member)
         lvl = _readable_level(s, p, member, level)
+        _require_released_stage_content(s, member, p, lvl)  # REM-014: stage start-time gate
         choice = _team_choice(s, str(member["team_id"]))
         if choice is None:
             raise ApiError("REPO_NOT_LOCKED")
@@ -850,6 +990,26 @@ def repo_file(
 
 
 # --- uploads (Levels 3-4 artifacts) ---------------------------------------------
+#
+# REM-045 (upload lifecycle + DEFERRED object storage):
+# Artifact storage today is the local-filesystem adapter in app.storage; this is
+# a D0 limitation. The intended lifecycle is staged -> used (bound to a
+# submission) -> abandoned, where:
+#   * staged    = uploaded, validated, not yet bound to a submission (the only
+#                 state in which a participant may delete/replace it);
+#   * used      = bound to a submission (status='submitted' in the current
+#                 schema; metadata is retained immutably after submit);
+#   * abandoned = staged but never submitted past the level window: must be
+#                 reaped by a cleanup job and the storage object deleted.
+# NOTE: migration 0009 (REM-015/025) widens the submission_artifacts.status
+# CHECK to ('staged','submitted','used','abandoned'), so the full lifecycle is
+# now representable. The staged row + created_at cleanup job, a
+# staged-artifact GET/status/delete endpoint surface and a per-participant/team
+# quota check remain orchestrator-owned follow-ups.
+# DEFERRED: migrate to S3-compatible private object storage with server-side
+# encryption, lifecycle cleanup and content-hash verification; keep object keys
+# non-public. This is a v2 migration, not implemented here. (F-ARA-05 /
+# F-B02B-08 / F-B02A-20 / F-AG07-09 / F-BSP-16.)
 
 
 @router.post("/uploads")
@@ -860,12 +1020,20 @@ def upload_artifact(
 ):
     require_rules_accepted(p)
     rate_limit(f"upload:{p.id}", limit=20, window_s=60)
+    # REM-061 (MANUAL-REVALIDATION): the artifact upload contract (allowed
+    # kinds, max_upload_bytes, entry_count/uncompressed_bytes limits, zip
+    # expansion ratio, filename/path constraints) needs boundary contract tests
+    # at min/max and one above/below, mapped to docs/API_REFERENCE.md and the
+    # four-level model. Not added here; require manual revalidation.
     from ..config import settings
 
     filename = os.path.basename(file.filename or "artifact")
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
     if ext not in ("zip", "diff", "patch"):
         raise ApiError("ARTIFACT_INVALID", details={"filename": "Only .zip, .diff and .patch are accepted."})
+    # REM-024: cap the upload via the streaming read, not only Content-Length.
+    # Reading max_upload_bytes + 1 and rejecting when the cap is exceeded covers
+    # chunked / missing Content-Length bodies identically (F-SEC-09 / F-ARA-07).
     data = file.file.read(settings.max_upload_bytes + 1)
     if len(data) == 0:
         raise ApiError("ARTIFACT_INVALID", details={"file": "Empty upload."})
@@ -945,6 +1113,13 @@ def submit_level(
 ):
     require_rules_accepted(p)
     rate_limit(f"level_submit:{p.id}", limit=10, window_s=60)
+    # REM-036: operator kill switch. The runtime overlay is read per request
+    # (short-TTL cache, fail closed); submissions stay open unless an admin
+    # has explicitly disabled the flag.
+    from ..feature_flags import is_enabled as flag_enabled
+
+    if not flag_enabled("flag_submissions_enabled"):
+        raise ApiError("SUBMISSIONS_DISABLED")
     if not 1 <= level_no <= flow.LEVEL_COUNT:
         raise ApiError("NOT_FOUND")
     payload_hash = security.canonical_payload_hash(body.model_dump())
@@ -981,9 +1156,43 @@ def submit_level(
             }
 
         # --- lock the pointer, then the stage row, then read the clock once ---
+        # REM-057: defense-in-depth. The progress pointer is the serialization
+        # point for submit; it is read with FOR UPDATE via
+        # flow.get_pointer_for_update (SELECT ... FOR UPDATE on
+        # app.participant_pointers) so concurrent submissions for the same
+        # author block at the row lock and converge. The stage row is then
+        # locked FOR UPDATE before the acceptance clock is read once. The repo
+        # file path read in /repo/files uses parameterized bind params (:p), so
+        # it is not injectable. (F-B02A-22 / F-CKLA-31.)
         ptr = flow.get_pointer_for_update(s, p.id)
         assert ptr is not None
         if int(ptr["level_no"]) > level_no or (int(ptr["level_no"]) == level_no and str(ptr["node"]) == "done"):
+            # REM-053: a concurrent same-key replay can lose the pointer race:
+            # the winner inserted the submission and advanced the pointer while
+            # this request's pre-check still saw no row. Re-read under the
+            # lock and replay the stored receipt instead of raising 409.
+            raced = (
+                s.execute(
+                    text(
+                        "SELECT id, receipt_code, received_at, payload_hash FROM app.submissions "
+                        "WHERE author_id = CAST(:u AS uuid) AND idempotency_key = :k"
+                    ),
+                    {"u": p.id, "k": idempotency_key},
+                )
+                .mappings()
+                .first()
+            )
+            if raced is not None:
+                if raced["payload_hash"] != payload_hash:
+                    raise ApiError("IDEMPOTENCY_CONFLICT")
+                return {
+                    "submission_id": str(raced["id"]),
+                    "receipt_code": raced["receipt_code"],
+                    "received_at": raced["received_at"].isoformat(),
+                    "status": "received",
+                    "replay": True,
+                    "level_no": level_no,
+                }
             raise ApiError("LEVEL_ALREADY_SUBMITTED")
         if int(ptr["level_no"]) < level_no:
             raise ApiError("LEVEL_NOT_OPEN", message="Your current node is an earlier level.")
@@ -1083,35 +1292,76 @@ def submit_level(
                 "size_bytes": int(artifact_meta["size_bytes"]),
                 "storage_key": artifact_meta["storage_key"],
             }
-        s.execute(
-            text(
-                "INSERT INTO app.submissions (id, tenant_id, event_id, stage_id, challenge_version_id, team_id, "
-                "author_id, kind, idempotency_key, payload, payload_hash, status, receipt_code, title, file_path, "
-                "line_start, line_end, received_at) "
-                "VALUES (CAST(:id AS uuid), CAST(:t AS uuid), CAST(:ev AS uuid), CAST(:st AS uuid), CAST(:cv AS uuid), "
-                "CAST(:team AS uuid), CAST(:au AS uuid), :kind, :idem, CAST(:payload AS jsonb), :ph, 'received', "
-                ":receipt, :title, :fp, :ls, :le, :received_at)"
-            ),
-            {
-                "id": submission_id,
-                "t": str(member["tenant_id"]),
-                "ev": event_id,
-                "st": str(stage["id"]),
-                "cv": challenge_version_id,
-                "team": team_id,
-                "au": p.id,
-                "kind": kind,
-                "idem": idempotency_key,
-                "payload": jsonlib.dumps(payload, default=str),
-                "ph": payload_hash,
-                "receipt": receipt,
-                "title": f"Level {level_no} submission",
-                "fp": primary_file,
-                "ls": primary_ls,
-                "le": primary_le,
-                "received_at": now,
-            },
-        )
+        # REM-053: the pre-check SELECT above can race a concurrent same-key
+        # insert. Wrap the INSERT in a savepoint and, on the (author_id,
+        # idempotency_key) unique violation, replay the stored receipt instead
+        # of surfacing a 500. Other IntegrityErrors are re-raised.
+        # REM-061 (MANUAL-REVALIDATION): the field/shape contract for this
+        # submit body (flags, locations, artifact metadata, span/size limits)
+        # and the artifact upload below must be covered by boundary contract
+        # tests at min/max and one above/below; these were not added here and
+        # require manual revalidation against docs/API_REFERENCE.md and the
+        # four-level model (F-CKLA-10 / F-S03B-13 / F-B02B-33).
+        try:
+            with s.begin_nested():
+                s.execute(
+                    text(
+                        "INSERT INTO app.submissions (id, tenant_id, event_id, stage_id, challenge_version_id, team_id, "
+                        "author_id, kind, idempotency_key, payload, payload_hash, status, receipt_code, title, file_path, "
+                        "line_start, line_end, received_at) "
+                        "VALUES (CAST(:id AS uuid), CAST(:t AS uuid), CAST(:ev AS uuid), CAST(:st AS uuid), CAST(:cv AS uuid), "
+                        "CAST(:team AS uuid), CAST(:au AS uuid), :kind, :idem, CAST(:payload AS jsonb), :ph, 'received', "
+                        ":receipt, :title, :fp, :ls, :le, :received_at)"
+                    ),
+                    {
+                        "id": submission_id,
+                        "t": str(member["tenant_id"]),
+                        "ev": event_id,
+                        "st": str(stage["id"]),
+                        "cv": challenge_version_id,
+                        "team": team_id,
+                        "au": p.id,
+                        "kind": kind,
+                        "idem": idempotency_key,
+                        "payload": jsonlib.dumps(payload, default=str),
+                        "ph": payload_hash,
+                        "receipt": receipt,
+                        "title": f"Level {level_no} submission",
+                        "fp": primary_file,
+                        "ls": primary_ls,
+                        "le": primary_le,
+                        "received_at": now,
+                    },
+                )
+        except IntegrityError:
+            # Savepoint was rolled back; the outer transaction is still usable.
+            # Re-read by (author_id, idempotency_key) and replay. The unique
+            # index is on (author_id, idempotency_key) (see migrations).
+            raced = (
+                s.execute(
+                    text(
+                        "SELECT id, receipt_code, received_at, payload_hash FROM app.submissions "
+                        "WHERE author_id = CAST(:u AS uuid) AND idempotency_key = :k"
+                    ),
+                    {"u": p.id, "k": idempotency_key},
+                )
+                .mappings()
+                .first()
+            )
+            if raced is None:
+                # A different IntegrityError (not the idempotency unique
+                # violation); re-raise so it surfaces as the canonical error.
+                raise
+            if raced["payload_hash"] != payload_hash:
+                raise ApiError("IDEMPOTENCY_CONFLICT") from None
+            return {
+                "submission_id": str(raced["id"]),
+                "receipt_code": raced["receipt_code"],
+                "received_at": raced["received_at"].isoformat(),
+                "status": "received",
+                "replay": True,
+                "level_no": level_no,
+            }
         if artifact_meta is not None:
             s.execute(
                 text(
@@ -1121,7 +1371,12 @@ def submit_level(
                 {"sid": submission_id, "a": str(artifact_meta["id"])},
             )
         enqueue(s, "evaluate_level_submission", {"submission_id": submission_id, "level_no": level_no})
+        # MANUAL-REVALIDATION (REM-062): terminal-state/time semantics need contract tests.
         enqueue(s, "refresh_leaderboard", {"stage_id": str(stage["id"])})
+        # REM-016: do NOT set delivered_at on insert; leave NULL. A row is marked
+        # delivered only after a real consumer acknowledges delivery. The
+        # dispatch_outbox in evaluator.py (owned by another agent) is the only
+        # place that may set delivered_at, and only on successful publish.
         s.execute(
             text(
                 "INSERT INTO app.outbox_events (id, event_type, payload) VALUES (CAST(:id AS uuid), 'level_submission', "
@@ -1231,10 +1486,22 @@ def _stage_computed_diff(s, member: dict, user_id: str, level_no: int, diff_text
 
 @router.post("/runs")
 def create_run(p: Principal = Depends(get_principal)):
+    # REM-043 (OWNER-DECISION): POST /runs returns RUNNER_UNAVAILABLE while
+    # settings.runner_enabled is False. Enabling the runner is NOT a config
+    # flip: per ADR-010 the runner must execute participant-supplied artifacts
+    # inside an isolated VM (per-run ephemeral snapshot, no shared filesystem,
+    # network egress allow-list, CPU/memory/wall-clock caps, no GT schema
+    # access). Until that isolated runner exists as a separate project, hidden
+    # functional tests stay on the manual two-person recording protocol (see
+    # admin record_test_results). Do not set runner_enabled=true in production
+    # without the isolation boundary in place.
     from ..config import settings
+    from ..feature_flags import is_enabled as flag_enabled
 
     rate_limit(f"run:{p.id}", limit=10, window_s=60)
-    if not settings.runner_enabled:
+    # REM-036: the environment ceiling (settings.runner_enabled) stays the
+    # fail-closed gate; the runtime kill switch can only disable further.
+    if not settings.runner_enabled or not flag_enabled("flag_runner_enabled"):
         raise ApiError(
             "RUNNER_UNAVAILABLE",
             message="Running code is disabled for this event. Your drafts are saved and you can submit your work.",
@@ -1245,7 +1512,106 @@ def create_run(p: Principal = Depends(get_principal)):
 @router.get("/runs/{run_id}")
 def get_run(run_id: str, p: Principal = Depends(get_principal)):
     from ..config import settings
+    from ..feature_flags import is_enabled as flag_enabled
 
-    if not settings.runner_enabled:
+    if not settings.runner_enabled or not flag_enabled("flag_runner_enabled"):
         raise ApiError("RUNNER_UNAVAILABLE")
     raise ApiError("NOT_FOUND")
+
+
+# --- hidden functional tests (REM-043) ------------------------------------------
+#
+# REM-043: hidden GT test cases were manual-only because the runner path was
+# missing. When an operator configures settings.hidden_test_runner_path, this
+# endpoint executes the documented runner against the team's locked repo and
+# returns structured results; without a configured runner it fails with
+# HIDDEN_TESTS_UNAVAILABLE (501) instead of a bare RUNNER_UNAVAILABLE, so the
+# manual two-person protocol from admin record_test_results stays the fallback.
+# ADR-010 still applies: the configured runner must be the isolated runner; a
+# plain subprocess here is the operator's explicit opt-in.
+
+
+@router.post("/levels/{level_no}/tests/run")
+def run_hidden_tests(level_no: int, request: Request, p: Principal = Depends(get_principal)):
+    """Run hidden functional tests for this level's locked repo (REM-043)."""
+    import subprocess
+
+    from ..config import settings
+    from ..feature_flags import is_enabled as flag_enabled
+
+    require_rules_accepted(p)
+    if not 1 <= level_no <= flow.LEVEL_COUNT:
+        raise ApiError("NOT_FOUND")
+    rate_limit(f"hidden_tests:{p.id}", limit=10, window_s=60)
+    # REM-036: runtime kill switch for the hidden-test path (fail closed).
+    if not flag_enabled("flag_hidden_tests_enabled"):
+        raise ApiError(
+            "HIDDEN_TESTS_UNAVAILABLE",
+            message="Hidden functional tests are temporarily disabled by the operators. "
+            "Scoring continues via the recorded manual test results.",
+        )
+    runner = settings.hidden_test_runner_path
+    if not runner:
+        raise ApiError(
+            "HIDDEN_TESTS_UNAVAILABLE",
+            message="Hidden functional tests are not available: the runner is not configured. "
+            "Scoring continues via the recorded manual test results.",
+        )
+    with app_session() as s:
+        member = _member(s, p)
+        _require_live_event(member)
+        require_team_in_tenant(s, str(member["team_id"]), p.tenant_id)
+        require_event_in_tenant(s, str(member["event_id"]), p.tenant_id)
+        choice = _team_choice(s, str(member["team_id"]))
+        if choice is None:
+            raise ApiError("REPO_NOT_LOCKED")
+        challenge_version_id = _challenge_of_choice(s, choice)
+        # REM-043: per-test evidence trail; do not accept only aggregate values.
+        audit_write(
+            s,
+            actor_id=p.id,
+            actor_role=p.role,
+            action="tests.hidden_run",
+            entity_type="challenge_version",
+            entity_id=challenge_version_id,
+            request_id=request.state.request_id,
+            details={"level": level_no, "runner": runner},
+            event_scope=f"event:{member['event_id']}",
+        )
+    timeout = int(settings.hidden_test_runner_timeout_s)
+    try:
+        proc = subprocess.run(  # operator-configured runner, fixed argv
+            [runner, str(level_no), str(member["team_id"]), challenge_version_id],
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise ApiError(
+            "HIDDEN_TESTS_UNAVAILABLE", message=f"The test runner exceeded the {timeout}s timeout."
+        ) from None
+    except OSError:
+        raise ApiError(
+            "HIDDEN_TESTS_UNAVAILABLE", message="The configured test runner could not be executed."
+        ) from None
+    stdout = proc.stdout.decode(errors="replace")[-4000:]
+    stderr = proc.stderr.decode(errors="replace")[-2000:]
+    return {
+        "level_no": level_no,
+        "runner_configured": True,
+        "exit_code": proc.returncode,
+        "stdout": stdout,
+        "stderr": stderr,
+        "tests_passed": None if proc.returncode != 0 else _runner_count(stdout, "tests_passed"),
+        "tests_total": None if proc.returncode != 0 else _runner_count(stdout, "tests_total"),
+    }
+
+
+def _runner_count(stdout: str, key: str) -> int | None:
+    """Extract one integer field from the runner's JSON stdout, if parseable."""
+    try:
+        parsed = jsonlib.loads(stdout)
+        value = parsed[key]
+        return int(value) if isinstance(value, int | float) and value >= 0 else None
+    except (ValueError, TypeError, KeyError):
+        return None

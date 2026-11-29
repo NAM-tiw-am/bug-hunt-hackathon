@@ -1,4 +1,4 @@
-Status: describes the implementation as of 2026-11-22
+Status: describes the implementation as of 2026-11-29
 
 # Event Operations Playbook (Fall Back, 6 December 2026)
 
@@ -47,6 +47,32 @@ T-0 morning additions (not platform gated, do them anyway): confirm the worker
 process is running (`python worker.py`), confirm `/health` returns status ok
 with both databases up, confirm the venue LAN serves the platform and blocks
 the AI services per the participant AI policy, and print the join codes.
+
+## 1a. Pre-event system check on participant devices (REM-073)
+
+The participant side already ships a PreFlightCheck card
+(`frontend/src/pages/participant/PreFlightCheck.tsx`, implemented): it probes
+connectivity (browser online), storage writability (localStorage and IndexedDB
+for workspace drafts), minimum viewport width (warn-only), clock skew versus
+the server's `server_time` from `/v1/state` (warn past 120 s), and WebCrypto
+availability. Results render as PASS / WARN / FAIL with a "safe to enter"
+summary; only hard capability loss (storage/crypto) or being offline is a
+FAIL, and warnings never block entry by themselves.
+
+Operator responsibilities before the event:
+
+- Rehearse this checklist on participant-grade devices and networks (the kind
+  participants will actually bring, on the venue LAN) at least once before
+  T-3, alongside the dry-run readiness item, so the checks pass on devices of
+  the same class as the fleet.
+- Have the fallback procedure documented at the desk for a FAIL or repeated
+  WARN: move the participant to the **unsupported-device table** (a spare
+  laptop or shared machine with a supported browser), or escalate offline
+  (paper fallback / manual receipt per section 7 procedures) if the venue
+  network itself is the problem (TIM-13/TIM-15).
+- A FAIL state (blocked storage, missing WebCrypto, offline) means the
+  participant cannot draft or submit on that device; do not wave it through
+  a timed level - swap the device or browser before the level opens.
 
 ## 2. Reason codes
 
@@ -99,12 +125,15 @@ one of them writes an audit entry.
 5. Verify audit chain health: Operations > Audit > Verify chain must report
    "Hash chain intact". A broken chain before doors is a stop-and-investigate
    condition.
-6. Confirm accounts: participants appear under the event with their team
-   assignment (`GET /v1/admin/events/{event_id}/participants`); create a
-   missing account with `POST /v1/admin/events/{event_id}/participants`
-   (`{email, name, team_id}`; the response carries `password_setup_required`
-   so the desk knows who still needs an initial password). There are no
-   invite tokens; passwords are handed over in person.
+6. Confirm account provisioning in Admin > Participants. An administrator
+   registers each participant with an email, name and team assignment. There
+   are no invite tokens, activation URLs or public activation endpoint. On
+   first sign-in, only a registered participant who already belongs to a team
+   may choose an initial password. Staff accounts are created through
+   `POST /v1/auth/register` with an administrator-assigned password and
+   step-up confirmation. Unknown emails, incorrect passwords, passwordless
+   staff and participants without team membership receive the same generic
+   invalid-credentials response.
 
 ## 4. Launch sequence (doors to first submission)
 
@@ -181,6 +210,29 @@ verify it against Submissions in the exports or the admin views rather than
 guessing; receipt codes are HMAC-derived from the submission id and received
 time, so the desk can confirm a filing happened at a claimed time.
 
+## 5a. Emergency kill switches (runtime flags, REM-036)
+
+When intake itself is the problem (a submission flood, a broken flow), the
+runtime overlay flags disable a capability without an API restart and without
+touching the clock. Every flip is admin + step-up + reason and is audited
+(`ops.flag_changed`).
+
+- Disable ALL participant submission intake: `POST /v1/admin/ops/flags/flag_submissions_enabled`
+  with `{"enabled": false, "reason": "<incident code>"}`. This gates both
+  `/v1/submissions` (bug reports and CTF flags) and `/v1/levels/{n}/submit`;
+  participants see 503 `SUBMISSIONS_DISABLED`.
+- Disable dispute intake: `flag_disputes_enabled`. Disable the deadline
+  auto-submit scanner: `flag_auto_submit_enabled` (use only with a
+  compensating manual plan; missed levels stay `missed`). Disable hidden
+  functional tests: `flag_hidden_tests_enabled`.
+- Inspect current state: `GET /v1/ops/flags` (staff). The API applies a flip
+  within 5 seconds; the worker on its next scan cycle.
+- To restore, flip back on (the overlay can only disable what the environment
+  allows - it can never grant a capability the env denies).
+- Environment-level ceilings (`RUNNER_ENABLED`, `AI_ASSESSMENT_ENABLED`,
+  `TELEMETRY_ENABLED`, all default false) still need a restart and can only
+  ever disable.
+
 ## 6. Pause, resume, extend
 
 All via Stage control with a reason code. Effects are server side and
@@ -240,7 +292,11 @@ Receipts issued before the outage remain valid.
 Symptoms: evaluation jobs fail and retry with backoff (10, 60, 300, 900
 seconds) and eventually dead-letter; participants keep submitting fine.
 Response: no participant impact while it is brief. Restore gt access, then
-requeue dead evaluation jobs after confirming the handler state. The matcher
+requeue dead evaluation jobs after confirming the handler state, using the
+step-up-protected `POST /v1/admin/jobs/{job_id}/requeue` endpoint (find the
+job id in the live-ops dead-letter list, `job_queue.dead_letter_jobs`, which
+shows the ten most recent dead jobs with id, kind and last error; fall back
+to the System health job counts to detect them). The matcher
 is a pure function of report, ground truth revision, rule set, and claims, so
 replays are safe.
 
@@ -258,14 +314,13 @@ and pause only if the fallback also fails.
 Response order: preserve, then decide. 1) Note the time and the reporting
 team; the audit log and request ids are your friends. 2) Preserve evidence:
 exports (submissions, ledger) and the audit chain verify result. 3) Do not
-announce anything naming a team. 4) The organizers decide per the rules;
-account disqualification is applied by removing the account's team
-membership (or the team's members) in the admin console — there is no
-account status flag — after which the login path refuses the account with
-the generic invalid-credentials response; record the decision and its
-reason in the audit trail. Note for the post-event retro: v1 has no
-dedicated disqualification endpoint, so treat this as a manual, witnessed,
-two-person operation.
+announce anything naming a team. 4) The organizers decide per the published
+rules. An administrator removes the participant from the event team through
+Admin > Participants and records the reason in the audit trail. Account
+lifecycle status is not used for disqualification; user rows remain for
+ledger/audit foreign keys. Removing the final team membership revokes the
+participant's sessions and prevents future sign-in. Do not edit user rows or
+score history directly.
 
 ### 7.6 Report cap or cooldown complaints
 
@@ -274,39 +329,65 @@ per round, 20 second cooldown) and visible to participants in `/v1/config`;
 explain rather than override. Real evaluation interference goes through the
 review queue, not cap changes.
 
-### 7.7 Lost password or locked account
+### 7.7 First sign-in or forgotten password
 
-There are no invite tokens to reissue. Access follows team membership: if a
-participant cannot sign in, check that they still belong to a team (section
-3 item 6) and re-add the membership if it was removed. For a forgotten
-password mid-event, an administrator resets it with `POST
-/v1/admin/users/{user_id}/password-reset` (step-up protected; an admin
-cannot reset their own password) and hands the new password to the person in
-person — there is no self-service password change. The reset revokes all
-sessions and refresh tokens and bumps the token version (ATH-03).
+There is no invite-reissue or public activation flow. A registered participant
+with an existing team membership and no password sets the initial password
+during sign-in. Staff accounts never use passwordless first-claim; their
+initial password is assigned by an administrator.
+
+For a forgotten password, an administrator uses Admin > Participants or the
+admin password-reset operation after step-up confirmation. The administrator
+assigns a new password; the reset revokes the user's sessions and increments
+the token version. Deliver the new password through an organization-approved
+authenticated one-to-one channel, never by email, event chat or team chat.
+Unknown emails, passwordless staff and unassigned participants are not
+repaired by creating public tokens; verify registration and team membership
+through the admin roster.
 
 ## 8. Finalize sequence (end to release)
 
 1. Stage `end` at the deadline (or after the last extension). Confirm the
    ended status chip.
-2. Evaluate: Release row, Evaluate button. `POST /v1/admin/stages/{stage_id}/release`
-   with `{"action": "evaluate"}`. Stage moves to evaluating and the
-   release_feedback job is queued.
-3. Record functional test results while evaluating: Challenge tools >
-   Ground-truth test results (step-up required), one submission at a time
+2. Evaluate: the organizer opens the Step-Up panel in Live Operations
+   and confirms their password. Recent step-up is required for both Evaluate
+   and Release. Then use Release row, Evaluate:
+   `POST /v1/admin/stages/{stage_id}/release` with `{"action": "evaluate"}`.
+   This moves the stage to evaluating. Each submission's evaluation job was
+   enqueued when that submission was accepted; the worker continues draining
+   those jobs. This action does not apply release-default review points or
+   penalties.
+3. Record functional test results while the stage is active, paused, ended,
+   evaluating, or released-but-unpublished (a legacy released stage with a
+   null marker stays workable so its blockers can clear), but never after
+   publication: Challenge tools > Ground-truth
+   test results (step-up required), one submission at a time
    (`submission_id`, tests_passed, tests_total). Each recording enqueues the
-   functional_test ledger application (ADR-019). This is the step that feeds
-   the 50 percent component.
-4. Clear the review backlog: every open review item needs a decision before
-   release, because release applies the default review quality (0.8,
-   RELEASE_DEFAULT, disputable) to any accepted report that lacks a reviewer
-   score. Decide, do not leave money on the table by accident.
-5. Release: Release row, Release results button, `{"action": "release"}`.
-   Stage moves to released; release_feedback runs (penalties capped at 20
-   percent of stage max, feedback_released set true for the stage) and the
-   leaderboard refreshes with public visibility. Participants now see real
-   statuses, matched bug codes, points, the Results breakdown, and the
-   leaderboard snapshot.
+   functional_test ledger application (ADR-019). It must be accepted before
+   result publication.
+4. Clear required review work. Submissions in needs_review/in_review and
+   open review items other than optional auto-accept confirmation must be
+   resolved. Queued, running or dead-lettered scoring jobs also block release,
+   and for level stages so do participants the deadline auto-submit scanner
+   still owes a submission (wait for the scan or requeue a dead
+   auto-submit job). Recover a dead-lettered job with the step-up-protected
+   `POST /v1/admin/jobs/{job_id}/requeue` (job ids are listed in the live-ops
+   dead-letter list) after confirming the handler state;
+   do not treat a dead-letter as completed.
+5. Release: confirm the Step-Up panel still shows a recent
+   confirmation, then use Release row, Release results:
+   `POST /v1/admin/stages/{stage_id}/release` with `{"action": "release"}`.
+   The API refuses publication while scoring jobs, required reviews, or
+   promised auto-submissions remain.
+   The stage enters released, but participant data stays hidden until the
+   release worker applies default review quality (0.8, RELEASE_DEFAULT,
+   disputable) where needed, applies capped penalties, sets
+   `feedback_released` and `results_published_at`, and queues a fresh public
+   leaderboard snapshot in one transaction. Pre-publication snapshots are
+   not served as final results. Participants see scores only after the
+   publication marker commits and a post-publication snapshot is available.
+   If the release worker fails, repair/replay the job or retry Release after
+   blockers clear; do not manually set the publication marker.
 6. The released to final transition exists in the stage state model; there is
    no operator button for it in v1, so released is the resting state after
    publication.
@@ -355,6 +436,7 @@ sessions and refresh tokens and bumps the token version (ATH-03).
 | Exports | GET /v1/admin/events/{id}/export/{results,submissions,ledger} |
 | Disputes | GET /v1/admin/disputes, POST /v1/admin/disputes/{id}/resolve |
 | Manual adjustment | POST /v1/admin/adjustments (admin role) |
-| Participant create | POST /v1/admin/events/{id}/participants (step-up) |
-| Password reset | POST /v1/admin/users/{user_id}/password-reset (step-up) |
+| Staff registration | POST /v1/auth/register (admin + step-up; administrator-assigned password) |
+| Participant registration | POST /v1/admin/events/{id}/participants (admin + step-up; team assignment) |
+| Participant password reset | POST /v1/admin/users/{id}/password-reset (admin + step-up) |
 | Test results | POST /v1/admin/challenges/{id}/ground-truth/test-results (step-up) |

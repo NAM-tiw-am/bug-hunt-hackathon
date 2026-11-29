@@ -52,17 +52,23 @@ version when you accept the rules inside the lobby.
 
 ## 3. The main task
 
+The competition runs as four levels on the platform (Level 1 explain, Level 2
+trace, Level 3 fix, Level 4 report); your team advances through them in
+order, with no backtracking. The two CTF bonus flags are separate from the
+levels and are described in section 7.
+
 1. Every team receives the same preconfigured full-stack application with
-   intentionally planted defects (the Papyrus campus notes app: Node.js,
-   SQLite, and a browser front end). You receive the source files through the
-   platform when the round opens.
+   intentionally planted defects (the Marina campus notes app: Node.js,
+   SQLite, and a browser front end). Your team lead locks one of the two
+   provided repository options (A or B) before Level 1 opens. You receive
+   the source files through the platform when the levels open.
 2. Your job: run the app locally, reproduce the failures, trace each one to
    its root cause, fix the code, and file structured bug reports through the
    platform before the deadline. Some defects span more than one file.
 3. The application's own README lists the behaviors the app should have.
    The gap between promised behavior and observed behavior is your working
    list.
-4. The server owns the clock. The round starts and ends by platform time
+4. The server owns the clock. The event starts and ends by platform time
    (Asia/Kolkata); the countdowns in your lobby and workspace are the
    authoritative ones. There is a short grace period after the deadline for
    in-flight submissions only.
@@ -93,8 +99,8 @@ severity.
 6. Claimed severity (low, medium, high, critical) is informational only.
    Awarded points come from the platform's ground truth, never from the
    severity you claim.
-7. Submissions need an active round. While the round is paused, submissions
-   are rejected; after the deadline they are rejected with the round-ended
+7. Submissions need an open level. While the event is paused, submissions
+   are rejected; after the deadline they are rejected with the level-ended
    error. A submission the server already accepted keeps its receipt even if
    the clock moved at the same moment.
 8. Drafts autosave while you write; a draft is not a submission. Only a
@@ -146,13 +152,14 @@ The full model is documented for organizers; this is what participants need.
 4. Flags are a bonus, never a substitute: no prize position depends on flags
    alone.
 
-## 8. Code execution note
+## 8. Code submission and execution note
 
 No participant code runs on the platform in this event. You run the challenge
 app on your own machine only; the platform stores and serves challenge files
-inertly and never executes anything a participant uploads (participants do
-not upload code at all in v1). Hidden functional tests are run by the
-organizers offline, not by a platform runner.
+inertly and never executes anything a participant uploads. Levels 3 and 4
+accept an uploaded fix artifact (`.zip`/`.diff`/`.patch`) as the submission
+payload; the platform inspects and stores it, never executes it. Hidden
+functional tests are run by the organizers offline, not by a platform runner.
 
 ## 9. Conduct and scope
 
@@ -232,6 +239,13 @@ remains grounds for disqualification.
    trail. The affected countdowns reflect the adjustment automatically.
 3. The platform targets WCAG 2.2 AA: keyboard operability, visible focus,
    text-plus-color status indicators, and reduced-motion support.
+4. Before you enter a timed level, the lobby runs a system check on your
+   device: connectivity, storage writability, viewport, clock
+   synchronization with the server, and WebCrypto availability. If it
+   reports a failure (not a mere warning), tell the desk immediately - you
+   will be moved to a supported device or the venue's unsupported-device
+   table so a technical fault does not eat your time; offline escalation
+   procedures are documented for the organizers.
 
 ## 14. Privacy summary
 

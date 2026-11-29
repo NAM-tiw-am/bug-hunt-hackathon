@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "note": "RESTRICTED: plaintext side quest codes for seeding; never ships to participants.",
+  "flags": [
+    {
+      "flag_key": "SQ-1",
+      "plaintext": "FLAG{layer_by_layer_b64_5e21}",
+      "points": 30,
+      "max_awards": 99,
+      "position_label": "field notes"
+    },
+    {
+      "flag_key": "SQ-2",
+      "plaintext": "FLAG{gateway_7f3a9c21}",
+      "points": 30,
+      "max_awards": 99,
+      "position_label": "gateway log"
+    },
+    {
+      "flag_key": "SQ-3",
+      "plaintext": "FLAG{ghost_commit_9a1c}",
+      "points": 30,
+      "max_awards": 99,
+      "position_label": "ghost bundle"
+    },
+    {
+      "flag_key": "SQ-4",
+      "plaintext": "FLAG{vigenere_fallback_2b7d}",
+      "points": 40,
+      "max_awards": 99,
+      "position_label": "notice board"
+    },
+    {
+      "flag_key": "SQ-5",
+      "plaintext": "FLAG{lsb_pixels_e64f}",
+      "points": 40,
+      "max_awards": 99,
+      "position_label": "campus photo"
+    }
+  ]
+}

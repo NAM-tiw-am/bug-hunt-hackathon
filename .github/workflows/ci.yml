@@ -77,7 +77,7 @@ jobs:
           - group: evaluator
             tests: >-
               tests/test_security_dependencies.py tests/test_evaluator_handlers.py
-              tests/test_evaluator_matching.py tests/test_matching.py
+              tests/test_results_release.py tests/test_evaluator_matching.py tests/test_matching.py
           - group: participant
             tests: >-
               tests/test_participant_challenges.py
@@ -85,7 +85,8 @@ jobs:
               tests/test_participant_public_state.py
               tests/test_participant_review_announcements.py
               tests/test_participant_submission_responses.py
-              tests/test_error_http.py tests/test_authorization.py
+              tests/test_review_second_review.py tests/test_error_http.py
+              tests/test_authorization.py
           - group: admin-core
             tests: >-
               tests/test_admin_event_operations.py tests/test_admin_5_1_p0.py

@@ -1,4 +1,4 @@
-Status: describes the implementation as of 2026-11-28 (migrations 0001 through 0008 included)
+Status: describes the implementation as of 2026-11-29 (migrations 0001 through 0014 included)
 
 # Data Model
 
@@ -8,9 +8,9 @@ Source of truth: the ordered SQL files in `backend/migrations/`, applied by `scr
 
 - Versioned plain SQL files in `backend/migrations/`, applied in filename order by `scripts/migrate.sh`. `app.schema_migrations (filename PRIMARY KEY, applied_at)` records what ran; applied files are skipped, `ON_ERROR_STOP=1` aborts on failure. Rationale recorded in `scripts/gen_initial_migration.py` (ADR-018): transparent, reviewable SQL over an ORM-autogenerate black box, expand/contract style.
 - Migrations always run as `PGUSER=pgadmin` (database owner). Runtime roles (`app_api`, `gt_admin`) never migrate; DDL grants are established by `scripts/dev_db.sh` plus migration ownership.
-- The migration sequence is `0001_init.sql`, `0002_score_ledger_immutable.sql`, `0003_four_level_flow.sql`, `0004_stage_ordinal_unique.sql`, `0005_ground_truth_flag_keys.sql`, `0005_ledger_award_unique.sql`, `0006_remove_legacy_account_tokens.sql`, `0007_remove_account_status.sql`, and `0008_drop_team_status.sql`. The two `0005_*` files are separate, filename-tracked migrations and run in lexicographic filename order. The seed script (`backend/seed.py`) is data, not DDL, and is dev/test-only.
+- The migration sequence is `0001_init.sql`, `0002_score_ledger_immutable.sql`, `0003_four_level_flow.sql`, `0004_stage_ordinal_unique.sql`, `0005_ground_truth_flag_keys.sql`, `0005_ledger_award_unique.sql`, `0006_remove_legacy_account_tokens.sql`, `0007_remove_account_status.sql`, `0008_drop_team_status.sql`, `0009_scoring_pipeline.sql`, `0010_gt_bug_level.sql`, `0011_stage_results_publication.sql`, `0012_jobs_lease_owner.sql`, `0013_artifact_status_check.sql`, and `0014_feature_flags.sql`. The two `0005_*` files are separate, filename-tracked migrations and run in lexicographic filename order. The seed script (`backend/seed.py`) is data, not DDL, and is dev/test-only.
 
-## 2. Schema `app` (32 tables, participant/admin domain)
+## 2. Schema `app` (41 tables, participant/admin domain)
 
 Readable and writable by `app_api` and `gt_admin`.
 
@@ -28,7 +28,7 @@ Readable and writable by `app_api` and `gt_admin`.
 
 - `events`: `slug UNIQUE`, `status DEFAULT 'draft'`, `starts_at/ends_at`, `timezone VARCHAR(60)`, `duration_minutes DEFAULT 180`, `max_participants DEFAULT 50`, `max_teams DEFAULT 12`, `rules_version DEFAULT 1`, `config JSONB` (features, scoring weights, schedule, public_summary), `config_version DEFAULT 1`. Index on tenant.
 - `event_config_revisions`: `event_id FK`, `version` (per-event max+1 on insert), `config JSONB NOT NULL`, `rule_set_hash VARCHAR(80)` (sha256 of canonical JSON), `reason TEXT NOT NULL`, `created_by FK`, `frozen_at` (set when the revision freezes the event config, DAT-04).
-- `stages`: `event_id FK`, `name`, `kind`, `ordinal DEFAULT 1`, `status DEFAULT 'draft'`, `starts_at/ends_at`, `grace_seconds DEFAULT 3`, `config JSONB` (caps, feedback/leaderboard modes, participant-safe `max_points` evaluation ceiling, penalty policy), `rule_set_hash`, `started_at/ended_at`. `UNIQUE (event_id, kind, ordinal)` is enforced by migration 0004. Index on event.
+- `stages`: `event_id FK`, `name`, `kind`, `ordinal DEFAULT 1`, `status DEFAULT 'draft'`, `starts_at/ends_at`, `grace_seconds DEFAULT 3`, `config JSONB` (caps, feedback/leaderboard modes, participant-safe `max_points` evaluation ceiling, penalty policy), `rule_set_hash`, `started_at/ended_at`, `results_published_at TIMESTAMPTZ NULL` (publication-completion marker added by migration 0011). `UNIQUE (event_id, kind, ordinal)` is enforced by migration 0004. Index on event. The marker is not backfilled for legacy released rows; participant results remain hidden until the explicit release barrier and publication transaction complete.
 - `stage_transitions`: `stage_id FK`, `from_status`, `to_status` (stores the resulting status; legacy pause rows may contain `pause`), `actor_id FK`, `reason_code`. Index on stage.
 - `time_adjustments`: `stage_id FK`, `user_id FK nullable` (null = whole stage), `delta_seconds INTEGER NOT NULL`, `reason_code VARCHAR(40)`, `created_by FK`. Deadline math sums global + per-user rows. Indexes: stage, user.
 - `teams`: `event_id FK`, `name`, `join_code UNIQUE`, optional `seat_label`; there is no team status column. `team_members` links users to teams with a unique `(team_id, user_id)` pair and `is_lead` marker. Removing a member/team is the supported disqualification lifecycle.
@@ -56,7 +56,8 @@ Readable and writable by `app_api` and `gt_admin`.
 
 ### Platform machinery
 
-- `jobs`: `kind VARCHAR(40)`, `payload JSONB`, `status VARCHAR(12) DEFAULT 'queued'` (queued | running | done | dead), `attempts DEFAULT 0`, `max_attempts DEFAULT 5`, `run_after`, `lease_until` (120 s claim lease), `last_error TEXT`, `updated_at`. Indexes: status, `(status, run_after)` (claim path), kind.
+- `jobs`: `kind VARCHAR(40)`, `payload JSONB`, `status VARCHAR(12) DEFAULT 'queued'` (queued | running | done | dead), `attempts DEFAULT 0`, `max_attempts DEFAULT 5`, `run_after`, `lease_until` (120 s claim lease), `lease_owner` (migration 0012: worker id holding the current lease, NULL when pending/done), `last_error TEXT`, `updated_at`. Indexes: status, `(status, run_after)` (claim path), kind.
+- `feature_flags` (migration 0014): runtime kill-switch overlay `name` (allow-listed catalog), `enabled`, `reason`, `changed_by`, `changed_at`, `expires_at`. Effective value is overlay AND the fail-closed environment ceiling; writes only via the audited admin step-up endpoint.
 - `outbox_events`: `event_type`, `payload JSONB`, `delivered_at`, `attempts`. Index on event_type.
 - `announcements`: `event_id FK`, `severity DEFAULT 'info'`, `audience DEFAULT 'all'`, `body TEXT`, `created_by FK`. Index on event.
 - `readiness_items`: `event_id`, `key`, `label`, `state DEFAULT 'unchecked'` (checked | unchecked | na), `owner`, `note`, `checked_at`, `UNIQUE (event_id, key)`. Seed installs 8 items (load test, gt isolation, backup/restore, pen test, challenge audit, dry run, rules published, runbooks); any unchecked row blocks the live transition.
@@ -84,7 +85,8 @@ section 2 (app_api/gt_admin/scheduler).
   concurrency like `drafts`.
 - `submission_artifacts`: immutable artifact metadata (kind zip/diff/patch,
   sha256, size, entry count, uncompressed size, private storage key,
-  staged->submitted status) bound to a submission at submit time. Bytes live
+  status staged|submitted|used|abandoned - migration 0013 widened the CHECK)
+  bound to a submission at submit time. Bytes live
   behind the storage adapter (`app/storage.py`), never in the database.
 - `team_members.is_lead`: explicit lead flag (one true row per team); teams
   created before the flag fall back to the deterministic lowest joined_at
@@ -132,4 +134,4 @@ gt_bugs 1--* gt_locations / gt_aliases / gt_test_cases
 | Who writes gt | `gt_admin` sessions in `routers/admin.py` gt endpoints (step-up required, pre-seal only) and `backend/seed.py` |
 | Cross-team data access | Every participant query filters by `author_id`/`team_id` from the token; UUIDv7 ids are not enumerable |
 | Score mutation | None; append-only ledger plus reversal/adjustment entries |
-| Verdict leakage | `submissions.feedback_released` gates every participant-facing verdict field |
+| Verdict leakage | Participant verdict fields require `submissions.feedback_released`, the stage being released/final, and a non-null `stages.results_published_at` publication marker |

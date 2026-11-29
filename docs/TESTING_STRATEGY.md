@@ -136,7 +136,7 @@ See `CI_CD_PIPELINE.md`. The committed workflow has seven logical jobs: secret s
 - `secret-scan`: gitleaks over the full pull-request commit range.
 - `backend-quality`: Ruff lint/format, Bandit and pip-audit.
 - `backend-test-shards`: six pytest runners, each with its own PostgreSQL 17 service container and migrations (conftest is service-compatible: it calls `dev_db.sh`/`migrate.sh`, which need `psql` on PATH and `PGPORT=5433`).
-- `backend-tests`: combines the six shard coverage artifacts and enforces the 65% branch and statement gate; this keeps the original backend tests check name.
+- `backend-tests`: combines the six shard coverage artifacts and enforces the 85% combined branch and statement gate (5 points below the 90% measured locally); this keeps the original backend tests check name.
 - `backend-e2e`: seeded PostgreSQL 17, API and worker, then the journey.
 - `frontend-quality`: npm audit, lint, rendering tests and production build on Node 22.
 - `source-hygiene`: frontend em-dash and platform placeholder gates.
@@ -162,3 +162,10 @@ Per-suite gates for every code change:
 - frontend build clean.
 - frontend SSR rendering regression test clean.
 - oxlint clean.
+
+
+## Publication-barrier and review regression coverage
+
+The result-publication changes add PostgreSQL-backed tests for the release API and worker barrier, queued and dead scoring work (the barrier SQL also counts running jobs), unresolved submissions, required open review items, step-up enforcement, participant results and leaderboard visibility, legacy per-submission feedback flags without the stage publication marker (submission surfaces plus the leaderboard, results and team-score endpoints), signed penalty arithmetic, late-mutation refusals after publication, dead-job recovery through the requeue endpoint, and independent second review. The E2E journey exercises organizer Evaluate, blocker-free explicit Release, post-publication participant reads, disputes, and the public leaderboard refresh.
+
+Use the CI result for the exact candidate commit for authoritative counts and outcomes. The current workflow uses six PostgreSQL-backed backend test shards followed by a combined coverage gate; do not infer success from test collection or from only one shard.

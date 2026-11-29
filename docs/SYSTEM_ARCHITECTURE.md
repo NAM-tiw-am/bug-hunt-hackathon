@@ -1,10 +1,10 @@
-Status: describes the implementation as of 2026-11-28
+Status: describes the implementation as of 2026-11-29
 
 # System Architecture
 
 ## 1. What the platform is
 
-The Bug Hunt CTF platform runs the "Fall Back" full-stack debugging competition: teams receive a pre-broken application ("Papyrus"), submit structured bug reports and CTF flags through the platform, and the platform matches reports against organizer-held ground truth, scores them from an append-only ledger, and releases results at the end of the round. It is a FastAPI modular monolith plus a single worker process, with PostgreSQL 17 as the only durable store. There is no Redis, no message broker, no object storage and no microservices in v1.
+The Bug Hunt CTF platform runs the "Fall Back" full-stack debugging competition: teams receive a pre-broken application ("Marina"), submit structured bug reports and CTF flags through the platform, and the platform matches reports against organizer-held ground truth, scores them from an append-only ledger, and releases results at the end of the round. It is a FastAPI modular monolith plus a single worker process, with PostgreSQL 17 as the only durable store. There is no Redis, no message broker, no object storage and no microservices in v1.
 
 Code locations:
 
@@ -15,7 +15,7 @@ Code locations:
 | Domain services | `backend/app/matching.py`, `scoring.py`, `evaluator.py`, `audit.py`, `jobs.py`, `security.py` | No scoring logic lives in HTTP handlers |
 | Models | `backend/app/models_app.py`, `models_gt.py` | SQLAlchemy 2.0, two engines (see Section 3) |
 | Worker | `backend/worker.py` | Single loop, polls every 2 s, drains up to 20 jobs per pass |
-| Migrations | Ordered SQL files in `backend/migrations/` (0001 through 0008) | Applied by `scripts/migrate.sh`, tracked in `app.schema_migrations` |
+| Migrations | Ordered SQL files in `backend/migrations/` (0001 through 0011) | Applied by `scripts/migrate.sh`, tracked in `app.schema_migrations` |
 | Seed | `backend/seed.py` | Dev-only demo data (tenant, event, stage, challenge files, ground truth) |
 | Frontend | `frontend/` | React 19 + Vite + TypeScript + Tailwind 4, TanStack Query polling |
 | Challenge app | `challenge-app/` | Node 22.5+ / Express 4 / `node:sqlite`, 10 planted bugs (275 points) + 2 flags (60 points) |
@@ -84,7 +84,7 @@ Implemented in `backend/app/main.py`:
 6. Validation: Pydantic models per endpoint; participant-visible config values come from the stage row, never from the client.
 7. Transaction: handlers run inside `app_session()` (single commit/rollback). The submission path inserts submission + job + outbox + audit in ONE transaction (see `routers/submissions.py`).
 8. Error envelope: every error is `{"error": {"code", "message", "request_id", "details"}}` from the catalog in `errors.py`; unhandled exceptions return 500 `INTERNAL_ERROR` with the request id, never a stack trace.
-9. Response headers: `X-Request-Id`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: private, no-store` (public, max-age=10 for `/v1/public/*` and `/health`).
+9. Response headers (REM-026 baseline): `X-Request-Id`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: private, no-store` (public, max-age=10 for `/v1/public/*` and `/health`), `X-Frame-Options: DENY`, `Permissions-Policy: geolocation=(), microphone=(), camera=()`, `Strict-Transport-Security: max-age=31536000; includeSubDomains`, and a restrictive `Content-Security-Policy` (`default-src 'self'`).
 
 Time authority: the only clock used for acceptance and state decisions is `SELECT clock_timestamp()` inside the transaction (`db.db_now`, ADR-012; TIM-01/02). The submission path reads it once after locking the stage row.
 
@@ -115,7 +115,7 @@ draft -> sealed -> armed -> active -> paused -> active (resume)
 - `start` sets `started_at = clock_timestamp()` and `ends_at = started_at + event.duration_minutes` in the same statement.
 - `pause` / `resume` / `end` / `extend` all require a reason string; every transition inserts a row into `app.stage_transitions` with from-status, resulting to-status, actor and reason code (ADM-LV-02, TIM-05). `extend` records a status self-transition.
 - `extend` shifts `ends_at` by 1..3600 seconds. Per-user or per-team make-up time is a separate mechanism: `app.time_adjustments` rows (reason codes ACCOMMODATION | OUTAGE | DEVICE_FAILURE | OTHER) are summed into the effective end for deadline checks and the `/v1/state` readout.
-- `evaluate` moves ended -> evaluating and enqueues `release_feedback`; `release` moves to released, enqueues `release_feedback` and `refresh_leaderboard` with visibility public.
+- `evaluate` moves ended -> evaluating and enqueues nothing: per-submission evaluation was already enqueued when submissions were accepted. `release` requires a recent step-up, checks the publication barrier (queued/running/dead scoring jobs, needs_review/in_review submissions, required open review items) and then enqueues only `release_feedback` with `publish=true`; the publication worker repeats the barrier under the stage row lock, applies release defaults and penalties, sets `results_published_at`, and enqueues the public `refresh_leaderboard` snapshot in that same transaction. Releasing an already-published stage is idempotent and re-arms the public snapshot refresh when it is missing. A dead job blocks release until it is requeued through `POST /v1/admin/jobs/{job_id}/requeue` (step-up required).
 
 `resume` compensates `ends_at` from the latest real active-to-paused transition, not from stage start or an `extend` self-transition. Legacy `pause` rows are recognized, the compensation is capped at 7200 seconds, and the stage row lock serializes concurrent control actions. Verify the resulting deadline during rehearsal.
 
@@ -134,7 +134,7 @@ disputed: participant opens dispute after release
 
 `kind = ctf_flag` path: `received -> matched_auto` (flag verified, bonus ledgered) or `rejected_auto` (unknown flag) or `duplicate` (max_awards reached or award unit already claimed).
 
-Statuses visible to participants are coarsened to `received` until `feedback_released` is true (INT-01 verdict-oracle defense); see `routers/submissions.py::my_submissions`.
+Statuses visible to participants are coarsened to `received` until results are published: feedback requires `feedback_released` on the submission, the stage being released/final, and a non-null `stages.results_published_at` marker (INT-01 verdict-oracle defense); see `routers/submissions.py::my_submissions` and `routers/leaderboard.py`.
 
 ## 6. Job queue and worker
 

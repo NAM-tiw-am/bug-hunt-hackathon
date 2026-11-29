@@ -28,6 +28,7 @@ Values map to `backend/app/config.py`. All via environment (systemd `Environment
 | `runner_enabled` | `false` | ADR-010 kill switch |
 | `ai_assessment_enabled` | `false` | ADR-013 kill switch |
 | `telemetry_enabled` | `false` | default off |
+| `EVALUATOR_SPLIT` | `1` | pre-split acknowledgment, required for a production boot (SECURITY_ARCHITECTURE Section 13, KNOWN_GAPS item 9) |
 | `log_level` | `INFO` | raise to DEBUG only in an incident window |
 
 Note: `config.py` shows `refresh_reuse_grace_s`, `access_token_ttl_s` (600), `refresh_token_ttl_s` (3 days), `max_sessions_per_user` (2), `max_body_bytes` (512 KiB), `submission_max_desc_chars` (2000). Keep defaults unless the runbook says otherwise.
@@ -60,3 +61,18 @@ Note: `config.py` shows `refresh_reuse_grace_s`, `access_token_ttl_s` (600), `re
 ## 6. Rollback and kill switches
 
 Kill switches are environment-level: set `runner_enabled=False`, `ai_assessment_enabled=False` (both already default), and, as a last resort, set the stage to paused from the admin API to freeze submissions while keeping read-only views. Process rollback is redeploying the previous release directory and, if the schema moved, applying the documented forward-fix path (migrations are forward-only; no destructive revert). Database recovery follows BACKUP_AND_RECOVERY.md (point-in-time from backups; restore rehearsal pre-requisite 5). Full incident steps, escalation order, and degradation ladder: DEPLOYMENT_RUNBOOK.md and EVENT_OPERATIONS_PLAYBOOK.md. Every rollback decision must leave an audit entry.
+
+## REM-020/035: Evidence status
+
+Audit remediation REM-020/035 (2026-11-28) records where this plan stands:
+
+- **Capacity, load, fault and monitoring evidence is UNEXECUTED.** Pre-requisite 4 (load test rehearsal) is unchecked: LOAD_TEST_REPORT.md has no measured numbers, and no fault or monitoring drill has been run.
+- **The target hosting environment has not been proven.** No deployment artifact (compose, reverse proxy, tunnel, systemd units, Cloudflare Access) has been run on the target VM: this plan has never been executed end-to-end, and sections 3-5 are the still-to-run steps. CI validates application code, not the deployment.
+- **`scripts/load_test.py` exists but results are from the dev sandbox only.** No accepted load numbers exist for the target environment.
+
+Missing evidence items (each blocks its corresponding gate above):
+
+- [ ] Load run at target spec: execute LOAD_TEST_REPORT.md at the approved cap on the D1 target hardware (pre-requisite 4).
+- [ ] Soak: sustained run capturing pool saturation, queue lag and outbox latency.
+- [ ] Fault-injection: DB/worker restart, lease expiry, network loss and token-recovery drills with no duplicate scores or lost submissions.
+- [ ] External probe/monitor confirmation: an external uptime probe or monitor observes the deployed API, and an alert fires and is acknowledged during a rehearsal drill.

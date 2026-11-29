@@ -8,6 +8,11 @@ the pointer - using the SAME transactional submission path and validation as
 a manual submit, one `clock_timestamp()` read per transaction, idempotent
 under retries, duplicate scheduler runs, worker crashes and a manual submit
 racing the deadline (the pointer row lock picks exactly one winner).
+
+Publication is the only close: stages in any pre-close state up to and
+including a released-but-unpublished stage are still served, so an end,
+evaluate, or release transition racing the scan can never drop the remaining
+participants. Once the publication marker commits, the scan is a no-op.
 """
 
 from __future__ import annotations
@@ -24,14 +29,21 @@ from .errors import ApiError
 from .jobs import handler
 from .routers.levels import MAX_LOCATIONS, FlagIn, _compute_diff_from_draft, _stage_computed_diff, _validate_flag
 
+# REM-021: fixed key for the singleton-scheduler pg advisory lock. Every
+# worker uses the same constant so exactly one of them holds the scheduler
+# lock at any moment; the API health probe also reads it (via pg_locks) to
+# report whether a leader is elected.
+AUTO_SUBMIT_LEADER_LOCK_KEY = 425542913
+
 
 def _expired_levels(session) -> list[dict]:
     rows = (
         session.execute(
             text(
-                "SELECT st.id, st.event_id, st.ordinal, st.ends_at, st.grace_seconds, st.config, st.status "
+                "SELECT st.id, st.event_id, st.ordinal, st.ends_at, st.ended_at, st.grace_seconds, st.config, st.status "
                 "FROM app.stages st JOIN app.events e ON e.id = st.event_id "
-                "WHERE st.kind = 'level' AND st.status IN ('active', 'paused') "
+                "WHERE st.kind = 'level' AND st.status IN ('active', 'paused', 'ended', 'evaluating', 'released', 'final') "
+                "AND st.results_published_at IS NULL "
                 "AND st.ends_at IS NOT NULL AND e.status IN ('ready', 'live', 'closed')"
             )
         )
@@ -45,7 +57,14 @@ def _expired_levels(session) -> list[dict]:
             text("SELECT COALESCE(SUM(delta_seconds), 0) FROM app.time_adjustments WHERE stage_id = CAST(:s AS uuid)"),
             {"s": str(r["id"])},
         ).scalar_one()
-        eff_end = r["ends_at"] + timedelta(seconds=int(adj or 0) + int(r["grace_seconds"] or 0))
+        # The effective close is the scheduled deadline, or the actual end
+        # time when an organizer closed the stage early. A stage that was
+        # ended before the scanner ever saw it must not strand in-flight
+        # participants: the deadline promise still applies to it.
+        eff_close = r["ends_at"]
+        if r["ended_at"] is not None and r["ended_at"] < eff_close:
+            eff_close = r["ended_at"]
+        eff_end = eff_close + timedelta(seconds=int(adj or 0) + int(r["grace_seconds"] or 0))
         if now > eff_end:
             out.append(dict(r))
     return out
@@ -163,7 +182,16 @@ def _auto_payload_for(
 
 def _auto_submit_one(member: dict, user_id: str, level_no: int, stage: dict) -> str | None:
     """Transactional auto-submit for one participant. Returns the submission id
-    or None when a concurrent writer (manual submit) won the race."""
+    or None when a concurrent writer (manual submit) won the race.
+
+    REM-053: idempotent under retries and duplicate scheduler runs - the
+    pointer row is taken FOR UPDATE (flow.get_pointer_for_update), so a
+    retried or duplicate scan sees the already-advanced pointer and no-ops
+    before inserting anything; the idempotency_key "auto-{submission_id}"
+    merely stays unique per attempt, and the award path in evaluator_level.py
+    claims with ON CONFLICT so a retry after a crash converges to one
+    receipt/one award, never a 500.
+    """
     event_id = str(member["event_id"])
     with app_session() as s:
         ptr = flow.get_pointer_for_update(s, user_id)
@@ -176,7 +204,21 @@ def _auto_submit_one(member: dict, user_id: str, level_no: int, stage: dict) -> 
             text("SELECT challenge_version_id FROM app.team_repo_choices WHERE team_id = CAST(:t AS uuid)"),
             {"t": str(member["team_id"])},
         ).first()
-        s.execute(text("SELECT id FROM app.stages WHERE id = CAST(:s AS uuid) FOR UPDATE"), {"s": str(stage["id"])})
+        stage_state = (
+            s.execute(
+                text("SELECT status, results_published_at FROM app.stages WHERE id = CAST(:s AS uuid) FOR UPDATE"),
+                {"s": str(stage["id"])},
+            )
+            .mappings()
+            .first()
+        )
+        if stage_state is None or stage_state["results_published_at"] is not None:
+            # The publication marker, not the bare stage status, closes the
+            # auto-submit window: a released-but-unpublished stage still owes
+            # its in-flight participants the deadline promise. Any job this
+            # creates is serialized against publication by the worker-side
+            # barrier re-check (jobs.stage_release_blockers).
+            return None
         now = s.execute(text("SELECT clock_timestamp()")).scalar_one()
         cfg = stage["config"] or {}
         if choice is None:
@@ -264,7 +306,17 @@ def _auto_submit_one(member: dict, user_id: str, level_no: int, stage: dict) -> 
 
 
 def scan_and_submit() -> int:
-    """Scan every expired level and auto-submit its pending participants."""
+    """Scan every expired level and auto-submit its pending participants.
+
+    REM-021: MUST run under the worker leader's pg advisory lock (acquired in
+    worker.py); non-leader workers skip it.
+    """
+    # REM-036: operator kill switch, read once per scan cycle so a flip
+    # reaches the worker on its next cycle without a restart (fail closed).
+    from .feature_flags import is_enabled as flag_enabled
+
+    if not flag_enabled("flag_auto_submit_enabled"):
+        return 0
     count = 0
     with app_session() as session:
         expired = _expired_levels(session)

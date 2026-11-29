@@ -11,6 +11,7 @@ import pytest
 from app import evaluator, evaluator_level, security
 from app.db import app_session, gt_session
 from app.scoring import add_ledger_entry, claim_award_unit
+from flow_helpers import gt_bug
 from sqlalchemy import text
 
 
@@ -442,11 +443,18 @@ def test_review_item_creation_is_idempotent_for_sequential_jobs(evaluation_case)
     assert items[0]["status"] == "open"
 
 
-def _level_flag(*, category: str = "logic", file_path: str = "routes/notes.js") -> dict:
+def _level_flag(*, category: str = "logic", file_path: str = "routes/notes.js", alias_free: bool = False) -> dict:
     return {
         "title": "Synthetic level report",
         "category": category,
-        "description": "The wrong row identifier is passed to the query.",
+        # alias_free avoids the fixture alias ("wrong row") so alias evidence
+        # stays at 0 and the decision is driven by location and category only.
+        "description": (
+            "The request writes through an identifier that belongs to a different record "
+            "and the statement is assembled without any parameter binding."
+            if alias_free
+            else "The wrong row identifier is passed to the query."
+        ),
         "evidence": "The request updated a different note.",
         "locations": [{"file_path": file_path, "line_start": 10, "line_end": 12}],
     }
@@ -493,12 +501,15 @@ def test_level_duplicate_submission_stays_duplicate_without_another_award(evalua
     assert claims == 1
 
 
-def test_level_partial_match_routes_to_review_without_scoring(evaluation_case):
+def test_level_partial_match_routes_to_confirmation_without_scoring(evaluation_case):
+    """Location-aligned, category outside the family, no alias evidence:
+    decide() routes it for confirmation (accept_partial branch) and nothing
+    scores before a reviewer confirms."""
     _insert_bug(evaluation_case, category="data_handling")
     submission_id = _insert_submission(
         evaluation_case,
         "level_report",
-        {"level_no": 1, "flags": [_level_flag(category="injection")]},
+        {"level_no": 1, "flags": [_level_flag(category="injection", alias_free=True)]},
     )
 
     evaluator_level.evaluate_level_submission({"submission_id": submission_id, "level_no": 1})
@@ -508,7 +519,62 @@ def test_level_partial_match_routes_to_review_without_scoring(evaluation_case):
     jobs = _jobs()
     assert len(jobs) == 1
     assert jobs[0]["kind"] == "create_review_item"
+    assert jobs[0]["payload"]["reason"] == "level1_accept_partial"
+
+
+def test_level_same_family_match_routes_to_review_without_scoring(evaluation_case):
+    """Location-aligned, category in the same taxonomy family (error_handling
+    family includes logic, so C=0.6), still no alias evidence: borderline
+    match routed to human review, never scored."""
+    _insert_bug(evaluation_case)
+    submission_id = _insert_submission(
+        evaluation_case,
+        "level_report",
+        {"level_no": 1, "flags": [_level_flag(category="error_handling", alias_free=True)]},
+    )
+
+    evaluator_level.evaluate_level_submission({"submission_id": submission_id, "level_no": 1})
+
+    assert _submission_row(submission_id)["status"] == "needs_review"
+    assert _ledger(submission_id) == []
+    jobs = _jobs()
+    assert len(jobs) == 1
     assert jobs[0]["payload"]["reason"] == "level1_needs_review"
+
+
+def test_level2_decoy_site_report_cannot_auto_accept_the_chain(evaluation_case):
+    """The coverage gate is the anti-symptom mechanism: a one-location report
+    at a Level 2 unit's breadcrumb site with alias-bearing text must never
+    auto-accept the full chain award (expansion spec 5.1)."""
+    manifest_bug = gt_bug("BUG-16")
+    decoy = next(loc for loc in manifest_bug["locations"] if not loc["primary"])
+    submission_id = _insert_submission(
+        evaluation_case,
+        "level_report",
+        {
+            "level_no": 2,
+            "flags": [
+                {
+                    "title": "Digest worker skips rows",
+                    "category": manifest_bug["category"],
+                    "description": "The digest worker should skip outbox rows that have no recipient instead of choking on them.",
+                    "evidence": "The worker log names the outbox row and the digest stays empty.",
+                    "locations": [
+                        {
+                            "file_path": decoy["file_path"],
+                            "line_start": decoy["line_start"],
+                            "line_end": decoy["line_end"],
+                        }
+                    ],
+                }
+            ],
+        },
+    )
+
+    evaluator_level.evaluate_level_submission({"submission_id": submission_id, "level_no": 2})
+
+    assert _submission_row(submission_id)["status"] == "needs_review", _submission_row(submission_id)
+    assert _ledger(submission_id) == []
 
 
 def test_level_invalid_report_is_rejected_without_review_or_score(evaluation_case):
@@ -574,11 +640,11 @@ def test_release_scores_once_keeps_feedback_hidden_until_release_and_populates_p
             {"id": evaluation_case["stage_id"]},
         )
 
-    evaluator.release_feedback({"stage_id": evaluation_case["stage_id"]})
+    evaluator.release_feedback({"stage_id": evaluation_case["stage_id"], "publish": False})
 
     assert _submission_row(accepted)["feedback_released"] is False
     assert _submission_row(rejected)["feedback_released"] is False
-    assert len([row for row in _ledger(accepted) if row["component"] == "code_review"]) == 1
+    assert len([row for row in _ledger(accepted) if row["component"] == "code_review"]) == 0
     with app_session() as session:
         penalties = session.execute(
             text(
@@ -591,9 +657,9 @@ def test_release_scores_once_keeps_feedback_hidden_until_release_and_populates_p
             text("UPDATE app.stages SET status = :status WHERE id = CAST(:id AS uuid)"),
             {"status": released_status, "id": evaluation_case["stage_id"]},
         )
-    assert penalties == 1
+    assert penalties == 0
 
-    evaluator.release_feedback({"stage_id": evaluation_case["stage_id"]})
+    evaluator.release_feedback({"stage_id": evaluation_case["stage_id"], "publish": True})
 
     assert _submission_row(accepted)["feedback_released"] is True
     assert _submission_row(rejected)["feedback_released"] is True
@@ -635,10 +701,23 @@ def test_leaderboard_refresh_finalizes_release_before_taking_snapshot(evaluation
             {"id": rejected},
         )
         session.execute(
-            text("UPDATE app.stages SET status = 'released' WHERE id = CAST(:id AS uuid)"),
+            text("UPDATE app.stages SET status = 'released', results_published_at = NULL WHERE id = CAST(:id AS uuid)"),
             {"id": evaluation_case["stage_id"]},
         )
 
+    # Snapshot refresh is not allowed to finalize scores or publish an unpublished stage.
+    evaluator.refresh_leaderboard({"stage_id": evaluation_case["stage_id"], "visibility": "public"})
+    assert _submission_row(accepted)["feedback_released"] is False
+    with app_session() as session:
+        assert (
+            session.execute(
+                text("SELECT count(*) FROM app.leaderboard_snapshots WHERE stage_id = CAST(:stage AS uuid)"),
+                {"stage": evaluation_case["stage_id"]},
+            ).scalar_one()
+            == 0
+        )
+
+    evaluator.release_feedback({"stage_id": evaluation_case["stage_id"], "publish": True})
     evaluator.refresh_leaderboard({"stage_id": evaluation_case["stage_id"], "visibility": "public"})
 
     assert _submission_row(accepted)["feedback_released"] is True

@@ -30,7 +30,9 @@ DECISION_CASES = [
     ("accept_partial", "decided", 0.5),
     ("duplicate", "duplicate", 0.0),
     ("reject_invalid", "rejected_auto", 0.0),
-    ("unplanned_valid", "needs_review", 0.0),
+    # REM-012: unplanned_valid is scored on the spot (terminal 'decided');
+    # needs_second_review requeues the item as 'open' for a second reviewer
+    ("unplanned_valid", "decided", 0.0),
     ("needs_second_review", "in_review", 0.0),
 ]
 
@@ -93,7 +95,7 @@ def _insert_review_item(
                 "line_end, category, flag_code, received_at) VALUES "
                 "(CAST(:id AS uuid), CAST(:tenant AS uuid), CAST(:event AS uuid), CAST(:stage AS uuid), "
                 "CAST(:challenge AS uuid), CAST(:team AS uuid), CAST(:author AS uuid), :kind, :key, "
-                "CAST(:payload AS jsonb), :hash, :status, :receipt, :title, 'db.js', 10, 12, 'logic', :flag, :received)"
+                "CAST(:payload AS jsonb), :hash, :status, :receipt, :title, 'config/env.js', 10, 12, 'logic', :flag, :received)"
             ),
             {
                 "id": submission_id,
@@ -170,8 +172,10 @@ def test_review_queue_is_ordered_and_excludes_internal_fields(client):
     response = reviewer.get("/v1/review/queue")
     assert response.status_code == 200, response.text
     body = response.json()
-    assert set(body) == {"queue"}
-    assert [item["review_item_id"] for item in body["queue"]] == [
+    # REM-028 (PR #61): the queue response is a paginated envelope with
+    # items/total/next_cursor (priority-first ordering).
+    assert set(body) == {"items", "total", "next_cursor"}
+    assert [item["review_item_id"] for item in body["items"]] == [
         claimed["item_id"],
         opened["item_id"],
         mine["item_id"],
@@ -181,14 +185,14 @@ def test_review_queue_is_ordered_and_excludes_internal_fields(client):
         (opened, "open", False, 2),
         (mine, "claimed", True, 3),
     ]
-    for item, (fixture, status, claimed_by_me, priority) in zip(body["queue"], expected, strict=True):
+    for item, (fixture, status, claimed_by_me, priority) in zip(body["items"], expected, strict=True):
         assert set(item) == QUEUE_ITEM_KEYS
         assert item == {
             "review_item_id": fixture["item_id"],
             "submission_id": fixture["submission_id"],
             "kind": "bug_report",
             "title": fixture["title"],
-            "file_path": "db.js",
+            "file_path": "config/env.js",
             "line_range": [10, 12],
             "category": "logic",
             "received_at": fixture["received_at"],
@@ -233,9 +237,9 @@ def test_claim_persists_ownership_and_blocks_another_active_reviewer(client):
     assert replay.status_code == 200
     assert replay.json() == {"ok": True}
     blocked = reviewer_two.post(f"/v1/review/items/{fixture['item_id']}/claim")
-    assert blocked.status_code == 422
-    assert blocked.json()["error"]["code"] == "VALIDATION_ERROR"
-    assert blocked.json()["error"]["details"] == {"claim": "Claimed by another reviewer."}
+    # REM-012: another reviewer's live claim is a conflict, not a soft error
+    assert blocked.status_code == 409
+    assert blocked.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
     with app_session() as s:
         persisted = (
             s.execute(
@@ -307,7 +311,7 @@ def test_review_detail_returns_plain_payload_file_context_and_team_history(clien
             s.execute(
                 text(
                     "SELECT content, lang, line_count FROM app.challenge_files "
-                    "WHERE challenge_version_id = CAST(:challenge AS uuid) AND path = 'db.js'"
+                    "WHERE challenge_version_id = CAST(:challenge AS uuid) AND path = 'config/env.js'"
                 ),
                 {"challenge": str(context["challenge_id"])},
             )
@@ -327,7 +331,7 @@ def test_review_detail_returns_plain_payload_file_context_and_team_history(clien
             "kind": "bug_report",
             "title": fixture["title"],
             "payload": fixture["payload"],
-            "file_path": "db.js",
+            "file_path": "config/env.js",
             "line_start": 10,
             "line_end": 12,
             "category": "logic",
@@ -456,22 +460,34 @@ def test_claimed_decision_persists_mapping_review_job_and_audit(
             text("SELECT count(*) FROM app.score_ledger_entries WHERE submission_id = CAST(:submission AS uuid)"),
             {"submission": fixture["submission_id"]},
         ).scalar_one()
+        second_review_count = s.execute(
+            text(
+                "SELECT count(*) FROM app.review_items WHERE submission_id = CAST(:submission AS uuid) "
+                "AND reason = 'needs_second_review' AND status = 'open'"
+            ),
+            {"submission": fixture["submission_id"]},
+        ).scalar_one()
     assert str(review["submission_id"]) == fixture["submission_id"]
     assert str(review["reviewer_id"]) == str(context["reviewer_id"])
     assert review["decision"] == decision
     assert review["rubric"] == rubric
     assert float(review["quality"]) == quality
     assert review["notes"] == notes
-    assert item == "decided"
+    assert item == ("open" if decision == "needs_second_review" else "decided")
     assert submission == submission_status
-    assert len(jobs) == 1
-    assert jobs[0]["status"] == "queued"
-    assert jobs[0]["payload"] == {
-        "submission_id": fixture["submission_id"],
-        "review_id": str(review["id"]),
-        "decision": decision,
-    }
-    assert str(uuid.UUID(jobs[0]["payload"]["review_id"])) == str(review["id"])
+    expected_jobs = 0 if decision == "needs_second_review" else 1
+    assert len(jobs) == expected_jobs
+    if decision == "needs_second_review":
+        assert second_review_count == 1
+        assert ledger_count == 0
+    else:
+        assert jobs[0]["status"] == "queued"
+        assert jobs[0]["payload"] == {
+            "submission_id": fixture["submission_id"],
+            "review_id": str(review["id"]),
+            "decision": decision,
+        }
+        assert str(uuid.UUID(jobs[0]["payload"]["review_id"])) == str(review["id"])
     assert str(audit["actor_id"]) == str(context["reviewer_id"])
     assert audit["actor_role"] == "reviewer"
     assert audit["action"] == "review.decided"
@@ -615,6 +631,10 @@ def test_announcements_require_authentication(client):
 
 def test_announcements_are_newest_first_with_default_explicit_and_capped_limits(client):
     participant = _authenticated_client(client, "p1.team1@example.com")
+    # REM-034: reads without an explicit event_id fall back to the tenant's
+    # latest announced (ready/live) event; announce the seed event for this test
+    with app_session() as s:
+        s.execute(text("UPDATE app.events SET status='ready' WHERE status='configured'"))
     base = datetime(2026, 1, 1, tzinfo=UTC)
     with app_session() as s:
         organizer_id = s.execute(text("SELECT id FROM app.users WHERE email = 'organizer@example.com'")).scalar_one()
@@ -631,7 +651,7 @@ def test_announcements_are_newest_first_with_default_explicit_and_capped_limits(
                     "id": str(uuid.uuid4()),
                     "event": str(event_id),
                     "severity": "warning" if index % 2 else "info",
-                    "audience": "staff" if index % 3 == 0 else "all",
+                    "audience": "all",
                     "body": f"Announcement fixture {index}",
                     "author": str(organizer_id),
                     "created": base + timedelta(minutes=index),
@@ -642,22 +662,27 @@ def test_announcements_are_newest_first_with_default_explicit_and_capped_limits(
         (None, 50),
         ("?limit=2", 2),
         ("?limit=100", 100),
-        ("?limit=500", 100),
-        ("?limit=0", 0),
     ):
         response = participant.get(f"/v1/announcements{query or ''}")
         assert response.status_code == 200, response.text
         body = response.json()
-        assert set(body) == {"announcements"}
+        # REM-034: the read is event-scoped and carries a pagination cursor
+        assert set(body) == {"event_id", "announcements", "next_cursor"}
+        assert body["event_id"] == str(event_id)
         assert len(body["announcements"]) == expected_count
         expected_indices = list(range(104, 104 - expected_count, -1))
         assert [item["body"] for item in body["announcements"]] == [
             f"Announcement fixture {index}" for index in expected_indices
         ]
         for item, index in zip(body["announcements"], expected_indices, strict=True):
-            assert set(item) == {"id", "severity", "audience", "body", "author", "created_at"}
+            assert set(item) == {"id", "event_id", "severity", "audience", "body", "author", "created_at"}
             assert item["severity"] == ("warning" if index % 2 else "info")
-            assert item["audience"] == ("staff" if index % 3 == 0 else "all")
+            assert item["audience"] == "all"
             assert item["author"] == "Kalpesh Parashar"
             assert item["created_at"] == (base + timedelta(minutes=index)).isoformat()
             assert str(uuid.UUID(item["id"])) == item["id"]
+    # REM-028: the limit window is 1..200; 0 and 500 are validation errors
+    for bad in ("?limit=0", "?limit=500"):
+        response = participant.get(f"/v1/announcements{bad}")
+        assert response.status_code == 422, (bad, response.text)
+        assert response.json()["error"]["code"] == "VALIDATION_ERROR"

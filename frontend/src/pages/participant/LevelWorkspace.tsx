@@ -20,21 +20,25 @@ import {
   submitLevelWithKey,
   fetchProgress,
 } from '../../lib/api-levels'
-import type { FlagDraft } from '../../lib/api-levels'
+import type { FlagDraft, LevelSubmitBody } from '../../lib/api-levels'
 import { guardRedirect, nodePath } from '../../lib/guards'
 import { useLevelsQuery, useProgressQuery, useServerNow } from '../../lib/event-session'
 import { api, ApiRequestError, newIdempotencyKey } from '../../lib/api'
 import { useAuth } from '../../lib/auth'
 import {
   clearWorkspaceState,
+  enqueueOutboxEntry,
+  listOutboxEntries,
   loadWorkspaceState,
   reconcileWorkspace,
+  removeOutboxEntry,
   saveWorkspaceState,
   serverDraftToWorkspace,
 } from '../../lib/persistence'
-import type { WorkspacePersistedState } from '../../lib/persistence'
+import type { OutboxEntry, WorkspacePersistedState } from '../../lib/persistence'
+import { submitFromOutbox } from '../../lib/api-levels'
 import { buildMultiFileDiff } from '../../lib/diff'
-import { fmtCountdown } from '../../lib/format'
+import { fmtCountdown, fmtDateTime } from '../../lib/format'
 import { EventProgressBar } from '../../components/event/ProgressBar'
 import { EventWarnings } from '../../components/event/Warnings'
 import { ConfirmModal } from '../../components/event/ConfirmModal'
@@ -47,7 +51,7 @@ import { UploadDialog } from '../../components/workspace/UploadDialog'
 import type { StagedArtifact } from '../../components/workspace/UploadDialog'
 import { Button, Chip, ErrorBanner, EmptyState, LoadingShell, Panel, StatusChip } from '../../ui/components'
 
-type SaveStatus = 'idle' | 'saved-local' | 'saving-server' | 'saved-server' | 'submit-queued' | 'accepted' | 'save-failed'
+type SaveStatus = 'idle' | 'saved-local' | 'saving-server' | 'saved-server' | 'submit-queued' | 'queued-offline' | 'accepted' | 'save-failed'
 
 const SAVE_CHIP: Record<SaveStatus, { label: string; tone: 'muted' | 'info' | 'ok' | 'warn' | 'signal' | 'danger' }> = {
   idle: { label: 'Draft empty', tone: 'muted' },
@@ -55,6 +59,7 @@ const SAVE_CHIP: Record<SaveStatus, { label: string; tone: 'muted' | 'info' | 'o
   'saving-server': { label: 'Saving to server', tone: 'info' },
   'saved-server': { label: 'Saved to server', tone: 'ok' },
   'submit-queued': { label: 'Submit queued', tone: 'warn' },
+  'queued-offline': { label: 'Saved offline - will submit when connection returns', tone: 'warn' },
   accepted: { label: 'Submission accepted', tone: 'ok' },
   'save-failed': { label: 'Save failed - retry', tone: 'danger' },
 }
@@ -109,6 +114,10 @@ export default function LevelWorkspace() {
   const [submitError, setSubmitError] = useState<ApiRequestError | null>(null)
   const [saveStatus, setSaveStatus] = useState<SaveStatus>('idle')
   const [restoreNotice, setRestoreNotice] = useState<string | null>(null)
+  const [outbox, setOutbox] = useState<OutboxEntry[]>([])
+  const [outboxOpen, setOutboxOpen] = useState(false)
+  const [draining, setDraining] = useState(false)
+  const [online, setOnline] = useState<boolean>(() => (typeof navigator === 'undefined' ? true : navigator.onLine))
   const [conflict, setConflict] = useState<{ local: WorkspacePersistedState; serverState: WorkspacePersistedState } | null>(null)
   const [runState] = useState<'idle' | 'unavailable'>('idle')
 
@@ -274,6 +283,65 @@ export default function LevelWorkspace() {
     })()
   }, [ws, n, user, files])
 
+  /* ---------- offline outbox (REM-030) ---------- */
+
+  const refreshOutbox = useCallback(async (): Promise<void> => {
+    try {
+      setOutbox(await listOutboxEntries())
+    } catch {
+      // IndexedDB may be unavailable; the badge simply shows no entries.
+    }
+  }, [])
+
+  useEffect(() => {
+    void refreshOutbox()
+  }, [refreshOutbox])
+
+  // Drain the outbox when the connection returns: submitFromOutbox replays
+  // each entry with its stored idempotency key, then the badge list refreshes.
+  useEffect(() => {
+    const onOnline = () => {
+      setOnline(true)
+      void (async () => {
+        setDraining(true)
+        try {
+          await submitFromOutbox()
+        } finally {
+          setDraining(false)
+          await refreshOutbox()
+          void queryClient.invalidateQueries({ queryKey: ['progress'] })
+          void queryClient.invalidateQueries({ queryKey: ['team-score'] })
+        }
+      })()
+    }
+    const onOffline = () => setOnline(false)
+    window.addEventListener('online', onOnline)
+    window.addEventListener('offline', onOffline)
+    return () => {
+      window.removeEventListener('online', onOnline)
+      window.removeEventListener('offline', onOffline)
+    }
+  }, [refreshOutbox, queryClient])
+
+  async function removeQueued(entry: OutboxEntry) {
+    try {
+      await removeOutboxEntry(entry)
+      await refreshOutbox()
+    } catch {
+      // Removing is best-effort; the badge re-renders from the next refresh.
+    }
+  }
+
+  async function retryQueued() {
+    setDraining(true)
+    try {
+      await submitFromOutbox()
+    } finally {
+      setDraining(false)
+      await refreshOutbox()
+    }
+  }
+
   /* ---------- file content ---------- */
 
   const fileQ = useQuery({
@@ -335,18 +403,19 @@ export default function LevelWorkspace() {
     setSubmitting(true)
     setSubmitError(null)
     setSaveStatus('submit-queued')
+    const body: LevelSubmitBody = editable
+      ? submitMode === 'artifact' && artifact
+        ? { artifact_id: artifact.artifact_id }
+        : { compute_diff: true }
+      : { flags, confirm_empty: submitConfirmEmpty }
     try {
       await flushNow()
-      const body = editable
-        ? submitMode === 'artifact' && artifact
-          ? { artifact_id: artifact.artifact_id }
-          : { compute_diff: true }
-        : { flags, confirm_empty: submitConfirmEmpty }
       await submitLevelWithKey(n, body, idemKeyRef.current)
       // Acknowledged: only now clear local level data.
       await clearWorkspaceState(user?.id ?? '', n).catch(() => undefined)
       setSaveStatus('accepted')
       setSubmitOpen(false)
+      await refreshOutbox()
       void queryClient.invalidateQueries({ queryKey: ['progress'] })
       void queryClient.invalidateQueries({ queryKey: ['levels'] })
       void queryClient.invalidateQueries({ queryKey: ['team-score'] })
@@ -354,6 +423,30 @@ export default function LevelWorkspace() {
       const next = progress?.pointer ? nodePath(progress.pointer.level_no, progress.pointer.node) : '/dashboard'
       navigate(next, { replace: true })
     } catch (err) {
+      // REM-030: network loss / offline (fetch throws or the browser reports
+      // offline) enqueues the exact submission in the durable outbox with
+      // its idempotency key, then surfaces the offline-saved state. The same
+      // key is reused on replay so the server cannot record it twice.
+      const isNetworkFailure =
+        (err instanceof ApiRequestError && (err.network || err.status === 0)) ||
+        (typeof navigator !== 'undefined' && !navigator.onLine)
+      if (isNetworkFailure) {
+        try {
+          await enqueueOutboxEntry({
+            levelNo: n,
+            userId: user?.id ?? '',
+            body,
+            idempotencyKey: idemKeyRef.current,
+            queuedAt: new Date().toISOString(),
+          })
+          await refreshOutbox()
+          setSaveStatus('queued-offline')
+          setSubmitOpen(false)
+        } catch {
+          setSaveStatus('save-failed')
+        }
+        return
+      }
       setSaveStatus('save-failed')
       if (err instanceof ApiRequestError) {
         setSubmitError(err)
@@ -423,6 +516,14 @@ export default function LevelWorkspace() {
 
   return (
     <div style={{ minHeight: '100vh', display: 'flex', flexDirection: 'column' }}>
+      {/* REM-031: skip link so keyboard users bypass the header chrome. */}
+      <a
+        href="#ws-main"
+        className="sr-only focusable"
+        style={{ position: 'absolute', left: 8, top: 8, zIndex: 50, display: 'inline-block', padding: '6px 12px', background: 'var(--panel)', border: '1px solid var(--signal)', borderRadius: 'var(--radius)' }}
+      >
+        Skip to workspace content
+      </a>
       <EventProgressBar levels={levelsQ.data} progress={progressQ.data} nowMs={nowMs} />
       <div style={{ borderBottom: '1px solid var(--line)', background: 'var(--panel)' }}>
         <div className="wrap-wide" style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', padding: '10px 0' }}>
@@ -432,11 +533,20 @@ export default function LevelWorkspace() {
           <StatusChip value={levelsQ.data?.levels.find((l) => l.level_no === n)?.status ?? null} />
           {ws?.editable && <Chip tone="signal">editable</Chip>}
           {!ws?.editable && <Chip tone="muted">read only</Chip>}
+          {/* REM-030: connection state chip - online/offline in the header. */}
+          <Chip tone={online ? 'ok' : 'danger'}>{online ? 'online' : 'offline'}</Chip>
           <span className="countdown" style={{ fontSize: 18 }} aria-live="off">
             {msLeft === null ? '--:--:--' : msLeft <= 0 ? "Time's up" : fmtCountdown(msLeft)}
           </span>
           <span style={{ marginLeft: 'auto', display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
             <Chip tone={chip.tone}>{chip.label}</Chip>
+            {/* REM-030: outbox badge with the pending count; expands to the
+                queued list with retry/remove controls. */}
+            {outbox.length > 0 && (
+              <Button size="sm" variant={outboxOpen ? 'primary' : 'ghost'} onClick={() => setOutboxOpen((o) => !o)} aria-expanded={outboxOpen}>
+                Outbox ({outbox.length}) pending
+              </Button>
+            )}
             <Button size="sm" onClick={() => navigate(`/level/${n}/explain`)}>Explain</Button>
             <Button size="sm" onClick={() => navigate(`/level/${n}/rules`)}>Rules</Button>
             <Button
@@ -456,7 +566,15 @@ export default function LevelWorkspace() {
             {editable && (
               <>
                 <Button size="sm" onClick={() => setUploadOpen(true)}>Upload artifact</Button>
-                <Button size="sm" variant="primary" onClick={() => requestSubmit(false)}>Submit level</Button>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  onClick={() => requestSubmit(false)}
+                  aria-keyshortcuts="Control+Enter"
+                  title="Ctrl/Cmd+Enter also opens this from the editor area"
+                >
+                  Submit level
+                </Button>
               </>
             )}
           </span>
@@ -465,10 +583,38 @@ export default function LevelWorkspace() {
 
       <EventWarnings levels={levelsQ.data} progress={progressQ.data} nowMs={nowMs} onFinalMinute={onFinalMinute} onDeadline={onDeadline} />
 
-      <div className="wrap-wide" style={{ flex: 1, padding: '14px 0 24px' }}>
+      <div className="wrap-wide" style={{ flex: 1, padding: '14px 0 24px' }} id="ws-main" tabIndex={-1}>
         {restoreNotice && (
           <div className="banner banner-tone-info" role="status">
             <span className="banner-title">{restoreNotice}</span>
+          </div>
+        )}
+        {/* REM-030: the queued-submission surface. Entries persist across
+            reloads with their idempotency key; retry drains in order and
+            remove discards one entry explicitly. */}
+        {outboxOpen && outbox.length > 0 && (
+          <div className="banner banner-tone-warn" role="region" aria-label="Offline submission outbox">
+            <span className="banner-title">{`Saved offline - ${outbox.length} submission${outbox.length === 1 ? '' : 's'} waiting for a connection`}</span>
+            <ul style={{ margin: '6px 0', paddingLeft: 18 }}>
+              {outbox.map((entry) => (
+                <li key={entry.idempotencyKey} className="small">
+                  {`Level ${entry.levelNo} queued ${fmtDateTime(entry.queuedAt)}`}
+                </li>
+              ))}
+            </ul>
+            <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
+              <Button size="sm" variant="primary" disabled={draining || !online} onClick={() => void retryQueued()}>
+                {draining ? 'Submitting...' : 'Retry now'}
+              </Button>
+              {outbox.map((entry) => (
+                <Button key={entry.idempotencyKey} size="sm" onClick={() => void removeQueued(entry)} aria-label={`Discard queued level ${entry.levelNo} submission`}>
+                  Discard L{entry.levelNo}
+                </Button>
+              ))}
+              <span className="muted small" style={{ alignSelf: 'center' }}>
+                {online ? 'Connection is back; retry submits with the same attempt id.' : 'Retries start automatically when the connection returns.'}
+              </span>
+            </div>
           </div>
         )}
         {conflict && (
@@ -558,7 +704,7 @@ export default function LevelWorkspace() {
                       Export my changes as .diff
                     </Button>
                   </div>
-                  <EditableEditor path={activePath} content={displayContent} onChange={onEdit} />
+                  <EditableEditor path={activePath} content={displayContent} onChange={onEdit} onSave={() => void flushNow()} />
                 </div>
               )}
             </Panel>

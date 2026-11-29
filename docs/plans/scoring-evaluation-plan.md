@@ -42,7 +42,7 @@ Re-verified directly against repository files on 2026-11-28. Runtime execution o
 | L4 buggy/fixed variant tests & docs | MISSING | `backend/app/evaluator_level.py`, `backend/app/config.py` | No variant test harness (buggy vs fixed) and no `test_quality` / `docs_quality` rubric/AI pipeline (`ai_assessment_enabled=False`). Blocked on `D-04` and `D-05`. |
 | Leaderboard versioning & `304` polling | PARTIAL | `backend/app/routers/leaderboard.py`, `backend/app/scoring.py` | `leaderboard_snapshots` stores `version` and `visibility`. **Gap:** `GET /v1/leaderboard/{stage_id}` ignores `?since=<version>` and never returns `304 Not Modified`. |
 | Participant verdict hiding (INT-01) | PARTIAL | `backend/app/routers/submissions.py`, `backend/app/routers/levels.py` | `my_submissions` masks `matched_auto`/`needs_review`/`in_review`/`decided`/`ledgered` to `received` before `feedback_released`, **but** does not mask `rejected_auto` or `duplicate`. `GET /v1/team/score` sums `score_ledger_entries` per level with no `feedback_released` gate, so live component points are participant-visible before release. |
-| A/B repo fairness & production content | BLOCKED | `backend/seed.py`, `docs/KNOWN_GAPS_AND_OWNER_DECISIONS.md` | Option A (Papyrus) and Option B (Marina) in `seed.py` are dev fixtures only. Blocked on `D-10` independent solver certification. |
+| A/B repo fairness & production content | BLOCKED | `backend/seed.py`, `docs/KNOWN_GAPS_AND_OWNER_DECISIONS.md` | Option A (Marina) and Option B (Marina) in `seed.py` are dev fixtures only. Blocked on `D-10` independent solver certification. |
 
 ---
 

@@ -43,7 +43,7 @@ def _upload(pc, level: int, filename: str, data: bytes):
 
 def test_upload_valid_zip_stages_artifact(client):
     pc = _team_at_level3(client)
-    data = _zip_bytes([("routes/notes.js", b"fixed code\n"), ("README.md", b"updated docs\n")])
+    data = _zip_bytes([("http/routes/notes.js", b"fixed code\n"), ("README.md", b"updated docs\n")])
     r = _upload(pc, 3, "level3-fix.zip", data)
     assert r.status_code == 200, r.text
     body = r.json()
@@ -118,8 +118,8 @@ def test_upload_rejects_oversized_file(client):
 
 def test_diff_upload_and_submit_binds_artifact(client):
     pc = _team_at_level3(client)
-    diff = b"""--- a/routes/notes.js
-+++ b/routes/notes.js
+    diff = b"""--- a/http/routes/notes.js
++++ b/http/routes/notes.js
 @@ -40,7 +40,7 @@
 -    db.q.deleteNote.run(note.author_id)
 +    db.q.deleteNote.run(note.id)
@@ -162,13 +162,15 @@ def test_computed_diff_submission_from_draft(client):
     pc = _team_at_level3(client)
     # save an edited file into the server draft
     files = pc.get("/v1/repo/tree", params={"level": 3}).json()["files"]
-    target = next(f for f in files if f["path"] == "routes/notes.js")
-    content = pc.get("/v1/repo/files/routes/notes.js", params={"level": 3}).json()["content"]
-    fixed = content.replace("note.author_id", "note.id")
+    target = next(f for f in files if f["path"] == "http/routes/notes.js")
+    content = pc.get("/v1/repo/files/http/routes/notes.js", params={"level": 3}).json()["content"]
+    # Use a stable token from the clean Marina source rather than an injected
+    # defect string. The injected variant lives in challenge-app-injected.
+    fixed = content.replace("serializeNote(note)", "serializeNote(note, {})")
     assert fixed != content
     r = pc.put(
         "/v1/levels/3/draft",
-        json={"payload": {"files": {"routes/notes.js": fixed}}},
+        json={"payload": {"files": {"http/routes/notes.js": fixed}}},
     )
     assert r.status_code == 200
     r2 = pc.post(
@@ -180,9 +182,29 @@ def test_computed_diff_submission_from_draft(client):
     detail = pc.get(f"/v1/submissions/{r2.json()['submission_id']}").json()
     assert detail["payload"]["artifact"]["kind"] == "diff"
     # the canonical challenge package is untouched
-    after = pc.get("/v1/repo/files/routes/notes.js", params={"level": 3}).json()["content"]
-    assert "note.author_id" in after  # frozen base unchanged
-    assert target["path"] == "routes/notes.js"
+    after = pc.get("/v1/repo/files/http/routes/notes.js", params={"level": 3}).json()["content"]
+    assert "serializeNote(note)" in after  # frozen base unchanged
+    assert target["path"] == "http/routes/notes.js"
+
+
+def test_l3_workspace_brief_is_gate_delivered_only(client):
+    """The Level 3 brief (repair set, agent rules, handoff draft) rides the
+    gate-checked workspace entry and never the ungated explain read."""
+    pc = _team_at_level3(client)
+    ws = enter_workspace(pc, 3)
+    assert ws.status_code == 200, ws.text
+    brief = ws.json().get("workspace_brief_md") or ""
+    assert "## Repair set R" in brief, "the workspace entry carries the brief"
+    assert "Fix the following tickets" in brief
+
+    content = pc.get("/v1/levels/3/content")
+    assert content.status_code == 200, content.text
+    assert "Repair set R" not in (content.json().get("explain_markdown") or ""), (
+        "the ungated explain read must not carry the brief"
+    )
+    early = pc.get("/v1/levels/1/content")
+    assert early.status_code == 200, early.text
+    assert "Repair set R" not in (early.json().get("explain_markdown") or "")
 
 
 def test_l3_without_artifact_is_rejected(client):

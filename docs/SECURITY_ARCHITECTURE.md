@@ -1,4 +1,4 @@
-Status: describes the implementation as of 2026-11-22
+Status: describes the implementation as of 2026-11-29
 
 # Security Architecture
 
@@ -50,7 +50,7 @@ The event applies fresh step-up confirmation to high-impact account and scoring 
 - Validation: Pydantic models with length/pattern bounds on every field; report category must be in the 12-value taxonomy; the server resolves the challenge from the assignment, so a forged `challenge_id` in the body is ignored (verified in `tests/test_authorization.py::test_forged_challenge_id_is_ignored_by_server`).
 - Path traversal (SEC-03): file lookups normalize the path with `os.path.normpath` and reject `..` prefixes, absolute paths and NUL bytes with 400 `PATH_INVALID`; content is served only from `app.challenge_files` rows (never the filesystem), so even a missed normalization cannot escape the database. Verified by e2e and unit tests.
 - Stored content is inert: uploaded challenge code is text in rows, never executed on platform infrastructure.
-- Verdict oracle (INT-01, the highest-value integrity control): `feedback_mode=hidden` coarsens every participant-visible status to `received` until `release_feedback` sets `feedback_released`; verdicts, matched bug codes and points appear only at release. Combined with caps (max_span 25, 12/file, 80/round), the 20 s per-file cooldown, and the release-only capped penalty, binary-searching the answer key through feedback is not possible. A live leaderboard mode exists in config and reveals only snapshot ranks, never per-report verdicts.
+- Verdict oracle (INT-01, the highest-value integrity control): `feedback_mode=hidden` coarsens every participant-visible status to `received` until publication completes; verdicts, matched bug codes and points appear only when the stage is released/final, the `stages.results_published_at` marker is non-null, and the submission's `feedback_released` flag is set by the release worker. Combined with caps (max_span 25, 12/file, 80/round), the 20 s per-file cooldown, and the release-only capped penalty, binary-searching the answer key through feedback is not possible. A live leaderboard mode exists in config and, before publication, stays hidden; after publication it reveals only snapshot ranks, never per-report verdicts.
 - Penalties are computed once at release from definitively `rejected_auto` reports (fp_factor 0.25 of the lowest severity, capped at 20% of stage max, INT-11); plausible-but-unmatched reports go to review, never auto-penalized (INT-02).
 
 ## 7. IDOR and object access (SEC-02)
@@ -88,7 +88,7 @@ Full detail in `GROUND_TRUTH_ISOLATION.md`. Summary: the answer key lives in sch
 1. MFA for organizer/admin accounts (step-up is password re-entry). Production path documented: Cloudflare Access + WebAuthn (ADR-008).
 2. External WAF / rate limiting at the edge, and Cloudflare-specific defenses (NET-02/03/05): the D1 edge is not set up in this repo at all.
 3. An external penetration test: no pentest report exists; the readiness checklist item `pen_test` ("Security review completed; high/critical closed") is UNCHECKED in the seed data by design and gates going live.
-4. Strict CSP, HSTS and additional security headers: the backend sets nosniff, Referrer-Policy and Cache-Control only; CSP/HSTS belong on the Pages/proxy layer in D1.
+4. CSP edge hardening for the SPA host: the API itself now sets a restrictive baseline on every response (REM-026: `default-src 'self'` CSP, HSTS, `X-Frame-Options: DENY`, `Permissions-Policy`, nosniff, Referrer-Policy, private Cache-Control); the remaining gap is the Pages/proxy layer in front of the SPA host, which should enforce its own CSP/HSTS at the edge.
 5. Audit checkpoint export to an external account (tamper evidence beyond the live database).
 6. Cross-replica rate limiting (SEC-07) and enforcement of the declared per-user concurrency cap.
 7. Supply-chain scanning (SEC-04): dependencies are pinned in `requirements.txt` / lockfiles, but no automated vulnerability scanning is configured.
@@ -98,3 +98,13 @@ Full detail in `GROUND_TRUTH_ISOLATION.md`. Summary: the answer key lives in sch
 - `JWT_SECRET` signs access tokens, derives the Fernet key for successor encryption, and keys the HMAC receipt/flag/ip hashes. It defaults to a dev-only string that `config.py` marks as never-for-production; production must inject it via environment and rejects dev, placeholder, or secrets shorter than 32 bytes at settings load. `tests/conftest.py` sets a test-specific secret.
 - Database credentials (`app_api`, `gt_admin`) are dev constants in `scripts/dev_db.sh`; D1 must replace them and keep the two roles distinct. No secrets are embedded in the frontend bundle (verified: the SPA only talks same-origin `/v1`).
 - Flag plaintexts exist in exactly two places: `backend/seed.py` (dev seed, HMACs only are persisted) and the organizer-held `challenge-app/ORGANIZER_ANSWER_KEY.md` (never ingested by the platform).
+
+## 13. REM-002: Ground-truth credential boundary (open item)
+
+The GT isolation described in Section 8 is enforced at the SQL role level; this section records the known open item at the process level (REM-002, CRITICAL).
+
+- Current state: a single API process serves both audiences. `main.py` mounts the participant routers together with the review/admin/GT routers, and `db.py` constructs `gt_engine` from `DATABASE_URL_GT` in that same process, so the `gt_admin` credential is process-level state even though every participant query still runs as `app_api`.
+- Risk: participant-request-triggered code shares the process with the GT credential. A route bug (code execution in any handler, an import or configuration confusion, a leak of process state) could reach the GT credential directly, bypassing the SQL role separation that otherwise blocks the participant surface. The answer-key trust boundary is therefore the process, not only the SQL role.
+- Planned split: a separate evaluator service owns its own GT credential (a read-only GT role for matching, a distinct authoring role for GT writes); the participant API runs as `app_api` only, with `DATABASE_URL_GT` deliberately unset (`gt_credential_required=False` in `config.py`) and startup refusing to boot if an admin/GT route is mounted. Owner decision: complete the split before D1 (see `KNOWN_GAPS_AND_OWNER_DECISIONS.md`).
+- Interim controls until the split lands: `config.py` refuses a production boot unless `EVALUATOR_SPLIT=1` explicitly acknowledges the pre-split state; `main.py` logs the REM-002 warning on every production boot; SQL role isolation is regression-tested by `backend/tests/test_gt_isolation.py`; GT writes stay behind step-up re-authentication (Section 5) and are refused after a challenge version is sealed.
+- Minimum client version (REM-052/075): enforced by per-request middleware in `main.py` on the `/v1` surface when `minimum_client_version` is set (default empty, gate off) - requests whose `X-Client-Version` header is below the minimum, or that omit the header entirely (the stale cached SPA this control exists for), are rejected with 426 `CLIENT_VERSION_UNSUPPORTED` before routing. The platform SPA sends its build version on every `/v1` request (`frontend/src/lib/api.ts`), and the header is in the CORS allow-list.

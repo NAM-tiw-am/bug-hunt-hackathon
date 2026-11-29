@@ -102,13 +102,25 @@ def participant_client(client, email: str) -> TestClient:
     org = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": STAFF_PW}).json()
     oc = TestClient(client.app)
     oc.headers.update({"Authorization": f"Bearer {org['access_token']}"})
+    # Admin lifecycle routes (event status / readiness / stage control) are
+    # step-up gated (REM-003/005); the shared harness confirms once per
+    # organizer session so tests exercise the guarded paths as an operator
+    # who has actually confirmed identity.
+    oc.post("/v1/auth/step-up", json={"password": STAFF_PW}).raise_for_status()
     event_id = oc.get("/v1/admin/events").json()["events"][0]["id"]
     event_status = oc.get("/v1/admin/events").json()["events"][0]["status"]
     if event_status == "configured":
-        oc.post(f"/v1/admin/events/{event_id}/status", json={"status": "ready"}).raise_for_status()
+        oc.post(
+            f"/v1/admin/events/{event_id}/status", json={"status": "ready", "reason": "test setup: event to ready"}
+        ).raise_for_status()
         for item in oc.get(f"/v1/admin/events/{event_id}/readiness").json()["items"]:
-            oc.post(f"/v1/admin/events/{event_id}/readiness/{item['key']}", json={"state": "checked"})
-        oc.post(f"/v1/admin/events/{event_id}/status", json={"status": "live"}).raise_for_status()
+            oc.post(
+                f"/v1/admin/events/{event_id}/readiness/{item['key']}",
+                json={"state": "checked", "reason": "test setup: readiness checked"},
+            )
+        oc.post(
+            f"/v1/admin/events/{event_id}/status", json={"status": "live", "reason": "test setup: event live"}
+        ).raise_for_status()
     stage = oc.get(f"/v1/admin/events/{event_id}/live").json()["stages"][0]
     stage_id = stage["id"]
     # advance the stage to active from wherever it currently is

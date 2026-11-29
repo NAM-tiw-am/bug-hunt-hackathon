@@ -3,6 +3,7 @@ Status: v1 draft for organizer review, 2026-11-22
 Open fields:
 - [TO BE FILLED: club contact email]
 - [TO BE FILLED: formal legal review sign-off, pre-publication checklist item]
+- [TO BE FILLED: ops contact email for privacy and data-subject requests]
 
 # Terms of Use (Fall Back platform)
 

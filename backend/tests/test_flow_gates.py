@@ -86,6 +86,7 @@ def test_paused_level_blocks_entry(client):
     org = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": STAFF_PW}).json()
     oc = TestClient(client.app)
     oc.headers.update({"Authorization": f"Bearer {org['access_token']}"})
+    oc.post("/v1/auth/step-up", json={"password": STAFF_PW}).raise_for_status()
     from flow_helpers import stage_id_for
 
     sid = stage_id_for(pcs[0], 1)
@@ -111,7 +112,7 @@ def test_submitted_level_is_immutable(client):
                 "title": "Delete uses author id as note id",
                 "category": "data_handling",
                 "description": "The delete route passes note.author_id into a query that matches by note id.",
-                "locations": [{"file_path": "routes/notes.js", "line_start": 40, "line_end": 42}],
+                "locations": [{"file_path": "http/routes/notes.js", "line_start": 20, "line_end": 22}],
             }
         ],
     )
@@ -132,7 +133,7 @@ def test_submitted_level_is_immutable(client):
                     "title": "Delete uses author id as note id",
                     "category": "data_handling",
                     "description": "The delete route passes note.author_id into a query that matches by note id.",
-                    "locations": [{"file_path": "routes/notes.js", "line_start": 40, "line_end": 42}],
+                    "locations": [{"file_path": "http/routes/notes.js", "line_start": 20, "line_end": 22}],
                 }
             ]
         },
@@ -233,8 +234,8 @@ def test_level1_flag_with_two_locations_rejected(client):
                 "category": "logic",
                 "description": "Level 1 flags carry exactly one location, so this must be rejected.",
                 "locations": [
-                    {"file_path": "routes/notes.js", "line_start": 40, "line_end": 42},
-                    {"file_path": "db.js", "line_start": 20, "line_end": 22},
+                    {"file_path": "http/routes/notes.js", "line_start": 20, "line_end": 22},
+                    {"file_path": "config/env.js", "line_start": 20, "line_end": 22},
                 ],
             }
         ],

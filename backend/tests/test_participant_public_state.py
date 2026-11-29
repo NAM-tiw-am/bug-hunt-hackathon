@@ -61,82 +61,100 @@ def _main_stage() -> dict:
 
 
 def test_public_event_exposes_only_allowlisted_fields_and_is_cacheable(client):
-    starts_at = datetime(2030, 1, 2, 3, 4, tzinfo=UTC)
-    ends_at = starts_at + timedelta(minutes=180)
-    public_summary = {"mode": "offline", "team_size": "4-5 participants", "duration_minutes": 180}
+    # the PR keeps public reads scoped to announced events (ready/live); the
+    # seed event starts 'configured', so announce it for this test and restore
     with app_session() as s:
-        event = s.execute(text("SELECT id, config FROM app.events ORDER BY created_at DESC LIMIT 1")).mappings().one()
-        config = event["config"]
-        config["public_summary"] = public_summary
-        config["capacity_note"] = "PRIVATE-CAPACITY-SENTINEL"
-        config["features"]["internal_endpoint"] = "PRIVATE-ENDPOINT-SENTINEL"
-        s.execute(
-            text(
-                "UPDATE app.events SET starts_at = :starts, ends_at = :ends, config = CAST(:config AS jsonb) "
-                "WHERE id = CAST(:event AS uuid)"
-            ),
-            {
-                "starts": starts_at,
-                "ends": ends_at,
-                "config": json.dumps(config),
-                "event": str(event["id"]),
-            },
-        )
+        s.execute(text("UPDATE app.events SET status='ready' WHERE status='configured'"))
+    try:
+        starts_at = datetime(2030, 1, 2, 3, 4, tzinfo=UTC)
+        ends_at = starts_at + timedelta(minutes=180)
+        public_summary = {"mode": "offline", "team_size": "4-5 participants", "duration_minutes": 180}
+        with app_session() as s:
+            event = (
+                s.execute(text("SELECT id, config FROM app.events ORDER BY created_at DESC LIMIT 1")).mappings().one()
+            )
+            config = event["config"]
+            config["public_summary"] = public_summary
+            config["capacity_note"] = "PRIVATE-CAPACITY-SENTINEL"
+            config["features"]["internal_endpoint"] = "PRIVATE-ENDPOINT-SENTINEL"
+            s.execute(
+                text(
+                    "UPDATE app.events SET starts_at = :starts, ends_at = :ends, config = CAST(:config AS jsonb) "
+                    "WHERE id = CAST(:event AS uuid)"
+                ),
+                {
+                    "starts": starts_at,
+                    "ends": ends_at,
+                    "config": json.dumps(config),
+                    "event": str(event["id"]),
+                },
+            )
 
-    response = client.get("/v1/public/event")
-    assert response.status_code == 200
-    assert response.headers["Cache-Control"] == "public, max-age=10"
-    body = response.json()
-    assert set(body) == {"event"}
-    event_body = body["event"]
-    assert set(event_body) == PUBLIC_EVENT_KEYS
-    assert event_body == {
-        "slug": "fall-back-2026",
-        "name": "Fall Back - Full-Stack Software Debugging Challenge",
-        "status": "configured",
-        "starts_at": starts_at.isoformat(),
-        "ends_at": ends_at.isoformat(),
-        "timezone": "Asia/Kolkata",
-        "duration_minutes": 180,
-        "max_participants": 50,
-        "max_teams": 12,
-        "rules_version": 1,
-        "format": public_summary,
-    }
-    assert "PRIVATE-CAPACITY-SENTINEL" not in response.text
-    assert "PRIVATE-ENDPOINT-SENTINEL" not in response.text
+        response = client.get("/v1/public/event")
+        assert response.status_code == 200
+        assert response.headers["Cache-Control"] == "public, max-age=10"
+        body = response.json()
+        assert set(body) == {"event"}
+        event_body = body["event"]
+        assert set(event_body) == PUBLIC_EVENT_KEYS
+        assert event_body == {
+            "slug": "fall-back-2026",
+            "name": "Fall Back - Full-Stack Software Debugging Challenge",
+            "status": "ready",
+            "starts_at": starts_at.isoformat(),
+            "ends_at": ends_at.isoformat(),
+            "timezone": "Asia/Kolkata",
+            "duration_minutes": 180,
+            "max_participants": 50,
+            "max_teams": 12,
+            "rules_version": 1,
+            "format": public_summary,
+        }
+        assert "PRIVATE-CAPACITY-SENTINEL" not in response.text
+        assert "PRIVATE-ENDPOINT-SENTINEL" not in response.text
+    finally:
+        with app_session() as s:
+            s.execute(text("UPDATE app.events SET status='configured' WHERE status='ready'"))
 
 
 def test_public_rules_returns_latest_version_with_exact_safe_keys(client):
-    frozen_at = datetime(2030, 2, 3, 4, 5, tzinfo=UTC)
+    # the PR keeps public reads scoped to announced events (ready/live); the
+    # seed event starts 'configured', so announce it for this test and restore
     with app_session() as s:
-        event_id = s.execute(text("SELECT id FROM app.events ORDER BY created_at DESC LIMIT 1")).scalar_one()
-        s.execute(
-            text(
-                "INSERT INTO app.rules_documents (id, event_id, version, body_md, content_hash, frozen_at) VALUES "
-                "(CAST(:id AS uuid), CAST(:event AS uuid), 2, :body, :hash, :frozen)"
-            ),
-            {
-                "id": str(uuid.uuid4()),
-                "event": str(event_id),
-                "body": "# Published rules\n\nUse only the assigned application.",
-                "hash": "a" * 64,
-                "frozen": frozen_at,
-            },
-        )
+        s.execute(text("UPDATE app.events SET status='ready' WHERE status='configured'"))
+    try:
+        frozen_at = datetime(2030, 2, 3, 4, 5, tzinfo=UTC)
+        with app_session() as s:
+            event_id = s.execute(text("SELECT id FROM app.events ORDER BY created_at DESC LIMIT 1")).scalar_one()
+            s.execute(
+                text(
+                    "INSERT INTO app.rules_documents (id, event_id, version, body_md, content_hash, frozen_at) VALUES "
+                    "(CAST(:id AS uuid), CAST(:event AS uuid), 2, :body, :hash, :frozen)"
+                ),
+                {
+                    "id": str(uuid.uuid4()),
+                    "event": str(event_id),
+                    "body": "# Published rules\n\nUse only the assigned application.",
+                    "hash": "a" * 64,
+                    "frozen": frozen_at,
+                },
+            )
 
-    response = client.get("/v1/public/rules")
-    assert response.status_code == 200
-    assert response.headers["Cache-Control"] == "public, max-age=10"
-    assert response.json() == {
-        "rules": {
-            "version": 2,
-            "body_markdown": "# Published rules\n\nUse only the assigned application.",
-            "frozen_at": frozen_at.isoformat(),
-            "event_name": "Fall Back - Full-Stack Software Debugging Challenge",
+        response = client.get("/v1/public/rules")
+        assert response.status_code == 200
+        assert response.headers["Cache-Control"] == "public, max-age=10"
+        assert response.json() == {
+            "rules": {
+                "version": 2,
+                "body_markdown": "# Published rules\n\nUse only the assigned application.",
+                "frozen_at": frozen_at.isoformat(),
+                "event_name": "Fall Back - Full-Stack Software Debugging Challenge",
+            }
         }
-    }
-    assert set(response.json()["rules"]) == PUBLIC_RULES_KEYS
+        assert set(response.json()["rules"]) == PUBLIC_RULES_KEYS
+    finally:
+        with app_session() as s:
+            s.execute(text("UPDATE app.events SET status='configured' WHERE status='ready'"))
 
 
 def test_public_endpoints_return_null_when_no_publishable_rows_exist(client):
@@ -308,7 +326,8 @@ def test_participant_config_returns_only_operational_allowlists(client):
     assert body == {
         "stage_id": str(stage["id"]),
         "grace_seconds": 17,
-        "runner_enabled": True,
+        # REM-036: the runner flag is event config AND the runtime ceiling
+        "runner_enabled": False,
         "ai_assessment_enabled": True,
         "scoring_weights": weights,
         "ctf_bonus_cap_points": 175,

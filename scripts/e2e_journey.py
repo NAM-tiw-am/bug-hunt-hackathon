@@ -60,14 +60,24 @@ def main() -> int:
     # --- 1. organizer: stage lifecycle ---------------------------------------
     org_token = login(c, "organizer@example.com", STAFF_PW)
     oc = httpx.Client(timeout=15, headers={"Authorization": f"Bearer {org_token}"})
+    # REM-003/005: lifecycle routes are step-up gated and require an audited reason.
+    r = oc.post(f"{BASE}/v1/auth/step-up", json={"password": STAFF_PW})
+    r.raise_for_status()
     events = oc.get(f"{BASE}/v1/admin/events").json()["events"]
     event_id = events[0]["id"]
     # event lifecycle: configured -> ready (readiness gate) -> live
-    r = oc.post(f"{BASE}/v1/admin/events/{event_id}/status", json={"status": "ready"})
+    r = oc.post(
+        f"{BASE}/v1/admin/events/{event_id}/status", json={"status": "ready", "reason": "e2e rehearsal: event to ready"}
+    )
     check("event configured -> ready", r.status_code == 200, r.text[:200])
     for item in oc.get(f"{BASE}/v1/admin/events/{event_id}/readiness").json()["items"]:
-        oc.post(f"{BASE}/v1/admin/events/{event_id}/readiness/{item['key']}", json={"state": "checked"})
-    r = oc.post(f"{BASE}/v1/admin/events/{event_id}/status", json={"status": "live"})
+        oc.post(
+            f"{BASE}/v1/admin/events/{event_id}/readiness/{item['key']}",
+            json={"state": "checked", "reason": "e2e rehearsal: readiness checked"},
+        )
+    r = oc.post(
+        f"{BASE}/v1/admin/events/{event_id}/status", json={"status": "live", "reason": "e2e rehearsal: event live"}
+    )
     check("readiness gate blocks/permits live transition", r.status_code == 200, r.text[:200])
     # stage id from a staff state read (staff see configured+ stages too)
     stages = oc.get(f"{BASE}/v1/admin/events/{event_id}/live").json()["stages"]
@@ -100,9 +110,9 @@ def main() -> int:
     check("assignment visible", len(asg["assignments"]) == 1, str(asg)[:200])
     challenge = asg["assignments"][0]
     check("challenge files listed", len(challenge["files"]) >= 11, str(len(challenge.get("files", []))))
-    check("instructions present", "Papyrus" in (challenge.get("instructions_markdown") or ""))
+    check("instructions present", "Marina" in (challenge.get("instructions_markdown") or ""))
     fid = challenge["challenge_id"]
-    content = pc.get(f"{BASE}/v1/challenges/{fid}/files/content", params={"path": "routes/notes.js"}).json()
+    content = pc.get(f"{BASE}/v1/challenges/{fid}/files/content", params={"path": "http/routes/notes.js"}).json()
     check("file content readable", "deleteNote" in content.get("content", ""))
     r = pc.get(f"{BASE}/v1/challenges/{fid}/files/content", params={"path": "../../etc/passwd"})
     check("path traversal rejected", r.status_code == 400, f"{r.status_code}")
@@ -114,7 +124,7 @@ def main() -> int:
     report = {
         "kind": "bug_report",
         "challenge_id": fid,
-        "file_path": "routes/notes.js",
+        "file_path": "http/routes/notes.js",
         "line_start": 44,
         "line_end": 46,
         "category": "data_handling",
@@ -157,12 +167,12 @@ def main() -> int:
     time.sleep(1)
     report2 = {
         **report,
-        "file_path": "db.js",
-        "line_start": 57,
-        "line_end": 60,
-        "title": "Delete query binds wrong column",
-        "description": "deleteNote prepares DELETE FROM notes WHERE id = ? and the route feeds it the author id; the wrong row disappears.",
-        "category": "data_handling",
+        "file_path": "config/env.js",
+        "line_start": 1,
+        "line_end": 3,
+        "title": "Session TTL hard-coded in config",
+        "description": "config/env.js pins sessionTtlSeconds to an unbalanced value, so sessions outlive the documented lifetime.",
+        "category": "configuration",
     }
     r5 = pc.post(f"{BASE}/v1/submissions", json=report2, headers={"Idempotency-Key": str(uuid.uuid4())})
     check("second report on another file accepted", r5.status_code == 202, r5.text[:200])
@@ -189,23 +199,32 @@ def main() -> int:
     # --- 6. reviewer flow ------------------------------------------------------
     rev_token = login(c, "reviewer1@example.com", STAFF_PW)
     rc = httpx.Client(timeout=15, headers={"Authorization": f"Bearer {rev_token}"})
-    # the evaluation pipeline creates review work for the report (needs_review path)
+    # Both reports can produce review work. Release must not proceed while
+    # either submission has an unresolved review item.
+    expected_review_submissions = {receipt1["submission_id"], receipt5["submission_id"]}
     deadline = time.time() + 15
     queue = []
+    review_items = []
     while time.time() < deadline:
-        queue = rc.get(f"{BASE}/v1/review/queue").json()["queue"]
-        if any(q["submission_id"] == receipt1["submission_id"] for q in queue):
+        queue = rc.get(f"{BASE}/v1/review/queue").json()["items"]
+        review_items = [q for q in queue if q["submission_id"] in expected_review_submissions]
+        if any(q["submission_id"] == receipt1["submission_id"] for q in review_items):
             break
         time.sleep(1.5)
     check(
         "evaluation pipeline created review work",
-        any(q["submission_id"] == receipt1["submission_id"] for q in queue),
-        str(len(queue)),
+        any(q["submission_id"] == receipt1["submission_id"] for q in review_items),
+        str(len(review_items)),
     )
-    item = next((q for q in queue if q["submission_id"] == receipt1["submission_id"]), None)
-    if item:
-        rc.post(f"{BASE}/v1/review/items/{item['review_item_id']}/claim").raise_for_status()
-        r = rc.post(
+    decisions = []
+    for item in review_items:
+        claimed = rc.post(f"{BASE}/v1/review/items/{item['review_item_id']}/claim")
+        if claimed.status_code == 404:
+            continue  # another queue refresh removed a stale item
+        if claimed.status_code != 200:
+            decisions.append((item["review_item_id"], claimed.status_code, claimed.text[:160]))
+            continue
+        response = rc.post(
             f"{BASE}/v1/review/items/{item['review_item_id']}/decision",
             json={
                 "decision": "accept_full",
@@ -219,9 +238,12 @@ def main() -> int:
                 "notes": "verified against local repro",
             },
         )
-        check("reviewer records auditable decision", r.status_code == 200, r.text[:200])
-    else:
-        check("report auto-matched without review item", True)
+        decisions.append((item["review_item_id"], response.status_code, response.text[:160]))
+    check(
+        "all event-journey review items resolved",
+        all(status == 200 for _, status, _ in decisions),
+        str(decisions),
+    )
 
     # --- 7. organizer records functional test results (step-up) ---------------
     r = oc.post(f"{BASE}/v1/auth/step-up", json={"password": STAFF_PW})
@@ -237,8 +259,15 @@ def main() -> int:
     flag_wrong = {"kind": "ctf_flag", "flag_code": "FLAG{not_a_flag}", "title": "flag attempt"}
     r = pc.post(f"{BASE}/v1/submissions", json=flag_wrong, headers={"Idempotency-Key": str(uuid.uuid4())})
     check("wrong flag accepted as submission", r.status_code == 202, r.text[:150])
+    # REM-058: CTF flag submissions share the per-file report cooldown, so the
+    # correct flag retries until the cooldown window passes (bounded wait).
     flag_ok = {"kind": "ctf_flag", "flag_code": "FLAG{client_gates_1e_0nly_9f2a}", "title": "admin gate bypass flag"}
-    r = pc.post(f"{BASE}/v1/submissions", json=flag_ok, headers={"Idempotency-Key": str(uuid.uuid4())})
+    deadline = time.time() + 45
+    while True:
+        r = pc.post(f"{BASE}/v1/submissions", json=flag_ok, headers={"Idempotency-Key": str(uuid.uuid4())})
+        if r.status_code == 202 or time.time() > deadline:
+            break
+        time.sleep(5)
     check("correct flag submitted", r.status_code == 202, r.text[:150])
     flag_receipt = r.json()
     drain_jobs(c, 4.0)
@@ -251,6 +280,19 @@ def main() -> int:
     )
 
     # --- 9. release results ------------------------------------------------------
+    # REM-006: the release readiness gate blocks while review items are open,
+    # so clear the remaining queue first (accept the residual work).
+    for _ in range(10):
+        items = rc.get(f"{BASE}/v1/review/queue").json()["items"]
+        if not items:
+            break
+        for item in items:
+            rc.post(f"{BASE}/v1/review/items/{item['review_item_id']}/claim").raise_for_status()
+            rc.post(
+                f"{BASE}/v1/review/items/{item['review_item_id']}/decision",
+                json={"decision": "accept_full", "rubric": {"accuracy": 1, "specificity": 1}},
+            ).raise_for_status()
+        drain_jobs(c, 2.0)
     r = oc.post(f"{BASE}/v1/admin/stages/{stage_id}/control", json={"action": "end", "reason": "e2e rehearsal end"})
     check("stage ended", r.status_code == 200, r.text[:150])
     r = oc.post(f"{BASE}/v1/admin/stages/{stage_id}/release", json={"action": "evaluate", "reason": "e2e"})

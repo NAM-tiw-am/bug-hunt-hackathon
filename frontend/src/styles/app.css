@@ -33,6 +33,38 @@ body {
   border-radius: var(--radius-sm);
 }
 
+/* Keyboard-operable skip link (REM-054): visually hidden until focused. */
+.skip-link {
+  position: absolute;
+  left: 12px;
+  top: -48px;
+  z-index: 100;
+  padding: 10px 16px;
+  background: var(--panel);
+  color: var(--paper);
+  border: 1px solid var(--signal);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  transition: top 120ms ease;
+}
+
+.skip-link:focus-visible {
+  top: 10px;
+}
+
+/* The programmatically focused main landmark must show its outline. */
+main[tabindex='-1']:focus-visible {
+  outline: 2px solid var(--signal);
+  outline-offset: -4px;
+}
+
+main[tabindex='-1']:focus {
+  outline: none;
+}
+
 ::selection {
   background: var(--signal);
   color: var(--ink);
@@ -618,6 +650,34 @@ input[type='file']::file-selector-button {
   color: var(--muted);
   text-transform: uppercase;
   letter-spacing: 0.1em;
+}
+
+/* Skeleton placeholder lines (REM-054): blocks with a soft pulse, hidden
+   entirely under reduced motion so nothing animates needlessly. */
+.skeleton {
+  display: grid;
+  gap: 10px;
+  padding: 14px 0;
+}
+
+.skeleton-line {
+  display: block;
+  height: 12px;
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .skeleton-line {
+    animation: skeleton-pulse 1.6s ease-in-out infinite;
+  }
+}
+
+@keyframes skeleton-pulse {
+  50% {
+    opacity: 0.45;
+  }
 }
 
 /* ---------- tables ---------- */

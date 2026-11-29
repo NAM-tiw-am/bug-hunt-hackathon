@@ -1,23 +1,60 @@
-// Formatting helpers. All wall-clock rendering uses Asia/Kolkata (IST).
+// Formatting helpers (REM-039): wall-clock rendering uses the ACTIVE EVENT's
+// IANA timezone instead of a hard-coded Asia/Kolkata. The active zone is
+// installed by setEventTimezone() (called from useEventTimezone in
+// event-session.ts, wired in App.tsx) and defaults to Asia/Kolkata while no
+// event payload has arrived. Note the backend field gap: /v1/state does not
+// carry the event timezone; only /v1/public/event (and admin event records)
+// do, so the fallback stays the documented default until that loads.
+//
+// REM-052: documented in docs/API_REFERENCE.md - keep in sync.
+//
+// The zone label is the numeric UTC offset (e.g. GMT+5:30) rather than a
+// literal "IST", so DST-observing zones render their actual offset.
 
-const IST = 'Asia/Kolkata'
+export const EVENT_TIMEZONE_FALLBACK = 'Asia/Kolkata'
 
-const dateFmt = new Intl.DateTimeFormat('en-GB', {
-  timeZone: IST,
-  day: '2-digit',
-  month: 'short',
-  year: 'numeric',
-})
+let activeTimezone = EVENT_TIMEZONE_FALLBACK
 
-const timeFmt = new Intl.DateTimeFormat('en-GB', {
-  timeZone: IST,
-  hour: '2-digit',
-  minute: '2-digit',
-  hour12: false,
-})
+/** Install the active event's IANA timezone for every display formatter. */
+export function setEventTimezone(timeZone: string | null | undefined): void {
+  if (typeof timeZone !== 'string' || timeZone.length === 0 || timeZone === activeTimezone) return
+  activeTimezone = timeZone
+  formatterCache.clear()
+}
 
-const fullFmt = new Intl.DateTimeFormat('en-GB', {
-  timeZone: IST,
+export function getEventTimezone(): string {
+  return activeTimezone
+}
+
+/* ---------- formatter cache (per timezone) ---------- */
+
+const formatterCache = new Map<string, Intl.DateTimeFormat>()
+
+function formatter(timeZone: string, options: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
+  const key = `${timeZone}|${JSON.stringify(options)}`
+  let fmt = formatterCache.get(key)
+  if (fmt === undefined) {
+    fmt = new Intl.DateTimeFormat('en-GB', { timeZone, ...options })
+    formatterCache.set(key, fmt)
+  }
+  return fmt
+}
+
+/** Short UTC-offset label for a zone ("GMT+5:30"); the IANA name if unsupported. */
+function zoneLabel(timeZone: string): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', { timeZone, timeZoneName: 'shortOffset' }).formatToParts(new Date())
+    const name = parts.find((part) => part.type === 'timeZoneName')?.value
+    if (name) return name
+  } catch {
+    // Older engines without timeZoneName:'shortOffset': fall back to the name.
+  }
+  return timeZone
+}
+
+const DATE_OPTS: Intl.DateTimeFormatOptions = { day: '2-digit', month: 'short', year: 'numeric' }
+const TIME_OPTS: Intl.DateTimeFormatOptions = { hour: '2-digit', minute: '2-digit', hour12: false }
+const FULL_OPTS: Intl.DateTimeFormatOptions = {
   weekday: 'short',
   day: '2-digit',
   month: 'short',
@@ -25,35 +62,35 @@ const fullFmt = new Intl.DateTimeFormat('en-GB', {
   hour: '2-digit',
   minute: '2-digit',
   hour12: false,
-})
+}
 
-export function fmtDate(iso: string | null | undefined): string {
+export function fmtDate(iso: string | null | undefined, timeZone: string = activeTimezone): string {
   if (!iso) return 'not set'
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return 'not set'
-  return `${dateFmt.format(d)} IST`
+  return `${formatter(timeZone, DATE_OPTS).format(d)} ${zoneLabel(timeZone)}`
 }
 
-export function fmtTime(iso: string | null | undefined): string {
+export function fmtTime(iso: string | null | undefined, timeZone: string = activeTimezone): string {
   if (!iso) return ''
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return ''
-  return `${timeFmt.format(d)} IST`
+  return `${formatter(timeZone, TIME_OPTS).format(d)} ${zoneLabel(timeZone)}`
 }
 
-export function fmtDateTime(iso: string | null | undefined): string {
+export function fmtDateTime(iso: string | null | undefined, timeZone: string = activeTimezone): string {
   if (!iso) return 'not set'
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return 'not set'
-  return `${fullFmt.format(d)} IST`
+  return `${formatter(timeZone, FULL_OPTS).format(d)} ${zoneLabel(timeZone)}`
 }
 
-/** Split a proposed date (no live event published) into IST parts. */
+/** Split a proposed date (no live event published) into event-zone parts. */
 export function proposedDateLabel(): string {
-  // 6 December 2026, morning session, Asia/Kolkata. Displayed as the
-  // proposed date from the club proposal until the event record publishes.
+  // 6 December 2026, morning session, Asia/Kolkata (the documented default
+  // zone for the club proposal until the event record publishes its own).
   const d = new Date('2026-12-06T10:00:00+05:30')
-  return `${fullFmt.format(d)} IST`
+  return `${formatter(EVENT_TIMEZONE_FALLBACK, FULL_OPTS).format(d)} ${zoneLabel(EVENT_TIMEZONE_FALLBACK)}`
 }
 
 export function fmtBytes(n: number): string {

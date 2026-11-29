@@ -2,6 +2,7 @@ Status: v1 draft for organizer review, 2026-11-22
 
 Open fields:
 - [TO BE FILLED: club contact email]
+- [TO BE FILLED: ops contact email for privacy and data-subject requests]
 
 # Privacy Notice (Fall Back platform)
 
@@ -86,8 +87,19 @@ FILLED: club contact email].
 - You can see and verify your own data at any time: your submissions with
   receipts, your results ledger after release, and your session list through
   the platform API.
+- Session and device visibility: you can list your own active sessions
+  (device, sign-in date, last-seen time) on the Account page and revoke any
+  of them remotely. Revoking a session signs that device out immediately;
+  sign out everywhere by revoking each listed session.
+- Workspace drafts: the report form you are writing is persisted locally in
+  your browser's IndexedDB and synced as a server-side draft so you can
+  continue after a refresh or a device change. Drafts hold only your report
+  text and form choices - no credentials and no answer keys are stored
+  locally on your device.
 - Corrections (for example a name typo) and any deletion question go to the
-  coordinators at [TO BE FILLED: club contact email].
+  coordinators at [TO BE FILLED: club contact email]. Data subject requests
+  (access, correction, deletion, or objection) are handled by the organizers
+  at [TO BE FILLED: ops contact email].
 - Good-faith reports about how this platform handles data are covered by the
   same safe harbor as security reports in the competition rules.
 
@@ -100,3 +112,31 @@ audited controls), but they do not guarantee uninterrupted operation, and
 verified outages are handled through the announced time-adjustment process
 rather than ad hoc extensions. Do not rely on the platform for anything
 beyond the event.
+
+## 8. Integrity checks and anti-collusion scanning (added for REM-044)
+
+To keep the competition fair, the organizers can run automated
+anti-collusion scans over records the platform already holds. These scans
+are run by an admin with a second identity confirmation, and every scan is
+recorded in the audit trail. The three checks are:
+
+- Shared network signal: session records hold a one-way hashed IP
+  (truncated HMAC, not the raw address). The scan reports when the same
+  hashed IP appears in sign-ins of members of different teams during the
+  last seven days. The check reports "no data" where no matching signal
+  exists: the response does not distinguish an absent signal from a clean
+  one.
+- Duplicate submission content: the scan reports when two different teams
+  submit work whose content hash (payload_hash) is identical. Only the
+  hash values and counts are used; submission contents are not read by
+  the scan.
+- Concurrent session anomaly: the scan reports submissions filed by teams
+  whose members hold more than one unrevoked sign-in session at once.
+
+These checks produce signals only; they never automatically disqualify
+anyone. Signals are reviewed under the two-officer process described in
+the competition rules, and any penalty is appealable through the published
+dispute process. Retention of the underlying records (sessions,
+submissions, audit trail) follows the retention rules in section 5; the
+scan report itself is an audit-log entry with counts, not a new data
+store.

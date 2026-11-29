@@ -15,10 +15,10 @@ own limits honestly.
 | Path | What it is |
 | --- | --- |
 | `backend/` | FastAPI API (participant/staff), durable PostgreSQL job queue, worker, seed |
-| `backend/tests/` | Pytest coverage for idempotency, IDOR, ground-truth isolation, scoring, auth, admin operations, and event flows |
+| `backend/tests/` | PostgreSQL-backed integration and regression tests (idempotency, IDOR, account lifecycle, ground-truth isolation, scoring, publication and review workflows) |
 | `backend/migrations/` | Ordered SQL migrations applied by `scripts/migrate.sh` |
 | `frontend/` | React 19 + Vite + TypeScript + Tailwind 4 SPA ("Case File" design system) |
-| `challenge-app/` | "Papyrus", the Node/Express challenge app with 10 planted bugs + 2 flags |
+| `challenge-app/` | "Marina", the Node/Express challenge app (clean source; `scripts/build_marina_challenge.py` generates an injected variant in `challenge-app-injected/` with 22 planted award units + FLAG-1 + 5 side quests) |
 | `docs/` | The full documentation set (27+ documents, see below) |
 | `scripts/` | Dev bootstrap, migrations, seed reset, E2E journey, load test |
 | `.github/workflows/` | CI: secret scan, backend quality, PostgreSQL-backed tests, backend E2E, frontend quality, source hygiene |
@@ -60,11 +60,11 @@ cd frontend && npm install && npm run dev   # proxies /v1 to :8100
 ```
 
 Verification: `scripts/e2e_journey.py` runs 46 checks against a running stack.
-`cd backend && pytest` must pass in full. Use the current CI run for exact
-results rather than relying on historical counts.
+Use the CI run for the exact candidate commit as the source of truth for both
+E2E and PostgreSQL-backed pytest pass/fail results. Collection is not execution.
 
 Demo accounts (dev only, password `Dev-only!Passw0rd!`): `organizer@`,
-`reviewer1@`, `p1.team1@` ... `example.com`. The Papyrus challenge app runs
+`reviewer1@`, `p1.team1@` ... `example.com`. The Marina challenge app runs
 with `cd challenge-app && npm install && npm start` (port 4173).
 
 ## The 60-second security model
@@ -91,7 +91,8 @@ privacy notice and terms. Engineering: `docs/API_REFERENCE.md`,
 `docs/AUTONOMOUS_DECISION_LOG.md`, `docs/ONE_SHOT_ACCEPTANCE_CRITERIA.md`,
 `docs/KNOWNS_LIMITATIONS_AND_FOLLOWUPS.md`. Design:
 `docs/FRONTEND_DESIGN_DIRECTION.md`. AI tooling:
-`docs/AI_TOOLING_RESEARCH_AND_DECISION.md`.
+`docs/AI_TOOLING_RESEARCH_AND_DECISION.md`. Proposed admin-console
+capability gaps: `docs/ADMIN_CONSOLE_GAPS_SPEC.md`.
 
 ## Status and limits (honest)
 
@@ -99,7 +100,7 @@ privacy notice and terms. Engineering: `docs/API_REFERENCE.md`,
   with readiness gate, challenge publishing, idempotent submissions, hidden
   feedback, deterministic matching, reviewer queue, scoring ledger, CTF flag
   verification with caps, leaderboard snapshots, disputes, audit chain, CSV
-  exports, the 46-check E2E journey, the full pytest suite, and a clean frontend build. Current results are recorded by CI.
+  exports, the 46-check E2E journey, PostgreSQL-backed pytest suite, and frontend build (see exact-head CI for current results).
 - Deliberately not in v1: participant code execution (no isolated runner;
   ADR-010 fallback), AI scoring (disabled by default, DEC-13), email delivery
   (accounts are admin-registered; participants claim an initial password on first sign-in, staff passwords are admin-assigned, and resets are admin-only), SSE (5 s polling),
@@ -107,3 +108,8 @@ privacy notice and terms. Engineering: `docs/API_REFERENCE.md`,
   path). The 50-user capacity claim stays provisional until the load-test
   rehearsal passes (`scripts/load_test.py`,
   `docs/LOAD_TEST_REPORT.md`).
+
+
+## Release-safety remediation
+
+The stage evaluation and publication barrier, participant result visibility rules, worker/review serialization, and their regression evidence are tracked in [the remediation register](docs/remediation/README.md). The work does not itself declare the event READY; tenant/event authorization, GT/admin process isolation, and production rehearsal evidence remain separate blockers.

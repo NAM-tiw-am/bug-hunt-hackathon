@@ -50,6 +50,32 @@ export default function Privacy() {
           this platform handles data are covered by the same safe harbor as security reports.
         </p>
       </Panel>
+      <Panel exhibit="EX-04" title="Integrity monitoring and login events">
+        <p>
+          Each sign-in creates a login event with a hashed IP (truncated HMAC, not the raw address), the browser
+          user agent, and timestamps. These events are recorded for anti-collusion analysis: organizers compare
+          login events across teams and flag the same hashed IP appearing for members of different teams during
+          the event window. You consent to this collection at first login through the rules-acceptance flow, and
+          these records are retained on the same schedule as the session and security logs in the retention
+          section above.
+        </p>
+      </Panel>
+
+      <Panel exhibit="EX-05" title="Your sessions and workspace drafts">
+        <p>
+          You can see your own active sessions on the Account page (device, sign-in date, last-seen time) and
+          revoke any of them remotely; revoking a session signs that device out immediately, and signing out
+          everywhere is done by revoking each listed session.
+        </p>
+        <p>
+          The report form you are writing is persisted locally in your browser's IndexedDB and synced as a
+          server-side draft so you can continue after a refresh or a device change. Drafts hold only your report
+          text and form choices - no credentials and no answer keys are stored locally on your device.
+        </p>
+        <p className="muted small">
+          Data subject requests (access, correction, deletion, objection): contact the organizers through the published coordinator contact in the footer.
+        </p>
+      </Panel>
     </div>
   )
 }

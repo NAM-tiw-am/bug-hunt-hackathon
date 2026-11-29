@@ -7,6 +7,8 @@ touching callers. Content addressing: SHA-256 of the bytes; the storage key
 is derived from owner, level and hash so the same upload cannot collide.
 """
 
+# DEFERRED v2 (REM-015): per-team encrypted pre-delivery + timed key release + watermarking: owner-approved waiver, not implemented in D0 profile.
+
 from __future__ import annotations
 
 import hashlib

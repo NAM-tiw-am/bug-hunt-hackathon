@@ -229,7 +229,10 @@ export interface ResultEntry {
 export interface ResultsResponse {
   released: boolean
   message?: string
-  total?: number
+  /** Team's rank among ranked teams; present once released (REM-049). */
+  rank?: number | null
+  /** Null while unreleased (pre-release payloads carry null totals). */
+  total?: number | null
   by_component?: Record<string, number>
   penalties?: number
   entries?: ResultEntry[]
@@ -290,6 +293,7 @@ export interface LiveStage {
   status: StageStatus
   starts_at: string | null
   ends_at: string | null
+  results_published_at: string | null
   config: Record<string, unknown>
 }
 
@@ -325,9 +329,11 @@ export interface AuditEntry {
 
 export interface AuditVerifyResult {
   scope: string
+  scopes_checked: number
   entries: number
   verified: number
   broken_at: string | null
+  broken_scope: string | null
   intact: boolean
 }
 
@@ -349,6 +355,19 @@ export interface SystemHealth {
   environment: string
   runner_enabled: boolean
   ai_assessment_enabled: boolean
+  feature_flags?: Record<string, boolean>
+}
+
+/** REM-036: one row of GET /v1/ops/flags. */
+export interface FeatureFlag {
+  name: string
+  description: string
+  overlay_enabled: boolean | null
+  ceiling_enabled: boolean
+  effective_enabled: boolean
+  reason: string | null
+  changed_at: string | null
+  ceiling_setting: string | null
 }
 
 export interface ExportFile {

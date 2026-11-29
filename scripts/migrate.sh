@@ -31,6 +31,12 @@ MIGDIR="$REPO_ROOT/backend/migrations"
 
 run_sql() { psql -w -d "$DB" -v ON_ERROR_STOP=1 -q "$@"; }
 
+# Self-bootstrap the schemas (the same set dev_db.sh and the CI pre-step
+# create): without this, migrate.sh alone against a bare database dies on the
+# first statement because the app/gt/audit schemas only exist via those
+# bootstrap paths (finding F-C-26).
+run_sql -c "CREATE SCHEMA IF NOT EXISTS app; CREATE SCHEMA IF NOT EXISTS gt; CREATE SCHEMA IF NOT EXISTS audit" >/dev/null
+
 run_sql -c "CREATE TABLE IF NOT EXISTS app.schema_migrations (filename TEXT PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())" >/dev/null
 
 shopt -s nullglob

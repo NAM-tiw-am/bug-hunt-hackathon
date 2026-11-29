@@ -275,7 +275,7 @@ class TestF_C_06_DisputeAdjustmentValidation:
         return _make_dispute(sub, str(team)), str(team)
 
     def test_upheld_dispute_with_valid_points_appends_entry(self, client):
-        oc = _organizer(client)
+        oc = _stepped_up(client)
         dispute_id, team = self._dispute()
         r = oc.post(
             f"/v1/admin/disputes/{dispute_id}/resolve",
@@ -291,7 +291,7 @@ class TestF_C_06_DisputeAdjustmentValidation:
         assert float(row["points"]) == 7.5
 
     def test_nan_adjust_points_is_rejected_and_dispute_stays_open(self, client):
-        oc = _organizer(client)
+        oc = _stepped_up(client)
         dispute_id, team = self._dispute()
         before = _team_total(team)
         r = _post_raw_json(
@@ -311,7 +311,7 @@ class TestF_C_06_DisputeAdjustmentValidation:
         )
 
     def test_infinite_and_oversized_dispute_adjustments_are_rejected(self, client):
-        oc = _organizer(client)
+        oc = _stepped_up(client)
         for bad in ("Infinity", "-Infinity", 1e9, "abc", True):
             dispute_id, team = self._dispute()
             r = oc.post(
@@ -326,7 +326,7 @@ class TestF_C_06_DisputeAdjustmentValidation:
             )
 
     def test_zero_dispute_adjustment_keeps_existing_no_op_semantics(self, client):
-        oc = _organizer(client)
+        oc = _stepped_up(client)
         dispute_id, team = self._dispute()
         r = oc.post(
             f"/v1/admin/disputes/{dispute_id}/resolve",
@@ -516,6 +516,11 @@ class TestF_C_12_TestResultsReferences:
         ids = _seed_ids()
         sub = _make_submission()
         _exec(
+            "UPDATE app.stages SET status='active', results_published_at=NULL "
+            "WHERE id=(SELECT stage_id FROM app.submissions WHERE id=CAST(:sub AS uuid))",
+            {"sub": sub},
+        )
+        _exec(
             "INSERT INTO app.award_claims (id, event_id, stage_id, team_id, award_unit_id, submission_id) VALUES "
             "(CAST(:id AS uuid), CAST(:e AS uuid), CAST(:s AS uuid), "
             "(SELECT team_id FROM app.submissions WHERE id = CAST(:sub AS uuid)), 'BUG-01', CAST(:sub AS uuid)) "
@@ -548,8 +553,19 @@ class TestF_C_12_TestResultsReferences:
             {"s": sub},
         )
         assert len(entries) == 1, entries
-        # BUG-01 is worth 25 points; frozen weights functional_test = 0.5; 3/4 passed
-        assert abs(float(entries[0]["points"]) - 25 * 0.5 * 0.75) < 0.01
+        # The award unit's points come from the ground truth of the challenge
+        # the claim was filed against; frozen weights functional_test = 0.5;
+        # 3/4 passed
+        # gt is read through the restricted connection (the app role must not
+        # see it); the paid amount follows that catalog.
+        with psycopg.connect(GT_DSN) as conn:
+            bug_points = float(
+                conn.execute(
+                    "SELECT points FROM gt.gt_bugs WHERE code = 'BUG-01' AND challenge_version_id = %s",
+                    (challenge,),
+                ).fetchone()[0]
+            )
+        assert abs(float(entries[0]["points"]) - bug_points * 0.5 * 0.75) < 0.01
         assert entries[0]["note"] == "passed 3/4"
 
         # duplicate request: at-least-once delivery stays harmless (idempotent handler)
@@ -609,7 +625,7 @@ class TestF_C_12_TestResultsReferences:
 
         # cross-event: a submission row forged into another event (worst case)
         ev2 = (
-            _organizer(client)
+            _stepped_up(client)
             .post("/v1/admin/events", json={"name": "Other Event", "slug": f"other-{uuid_lib.uuid4().hex[:6]}"})
             .json()["event_id"]
         )
@@ -674,6 +690,11 @@ class TestF_C_12_TestResultsReferences:
         oc = _stepped_up(client)
         challenge = _q("SELECT id FROM app.challenge_versions ORDER BY created_at LIMIT 1", one=True)["id"]
         sub = _make_submission(kind="level_report", status="received")
+        _exec(
+            "UPDATE app.stages SET status='active', results_published_at=NULL "
+            "WHERE id=(SELECT stage_id FROM app.submissions WHERE id=CAST(:sub AS uuid))",
+            {"sub": sub},
+        )
         r = oc.post(
             f"/v1/admin/challenges/{challenge}/ground-truth/test-results",
             json={"submission_id": sub, "tests_passed": 2, "tests_total": 2},
@@ -717,7 +738,7 @@ def _config(weights=None, **extra) -> dict:
 
 class TestF_C_13_ConfigFreeze:
     def test_valid_freeze_stores_real_timestamp_and_snapshot(self, client):
-        oc = _organizer(client)
+        oc = _stepped_up(client)
         ev = _seed_ids()["event_id"]
         before = _q(
             "SELECT config_version, config FROM app.events WHERE id = CAST(:e AS uuid)", {"e": str(ev)}, one=True
@@ -743,7 +764,7 @@ class TestF_C_13_ConfigFreeze:
         assert after["config"]["scoring"]["weights"]["code_review"] == 0.3  # snapshot reflects committed config
 
     def test_invalid_weight_sums_are_rejected(self, client):
-        oc = _organizer(client)
+        oc = _stepped_up(client)
         ev = _seed_ids()["event_id"]
         for weights in (
             {"functional_test": 0.4, "code_review": 0.3, "evidence_report": 0.2},
@@ -756,7 +777,7 @@ class TestF_C_13_ConfigFreeze:
             assert r.status_code == 422, r.text
 
     def test_unknown_weight_component_is_rejected(self, client):
-        oc = _organizer(client)
+        oc = _stepped_up(client)
         ev = _seed_ids()["event_id"]
         r = oc.post(
             f"/v1/admin/events/{ev}/config",
@@ -772,7 +793,7 @@ class TestF_C_13_ConfigFreeze:
         assert "Unknown weight component" in r.json()["error"]["details"]["weights"]
 
     def test_malformed_weight_is_a_clean_422_not_a_500(self, client):
-        oc = _organizer(client)
+        oc = _stepped_up(client)
         ev = _seed_ids()["event_id"]
         r = oc.post(
             f"/v1/admin/events/{ev}/config",
@@ -786,7 +807,7 @@ class TestF_C_13_ConfigFreeze:
         assert r.json()["error"]["code"] == "VALIDATION_ERROR"
 
     def test_nan_and_infinite_weights_are_rejected(self, client):
-        oc = _organizer(client)
+        oc = _stepped_up(client)
         ev = _seed_ids()["event_id"]
         for literal in ("NaN", "Infinity", "-Infinity"):
             raw = (
@@ -809,7 +830,7 @@ class TestF_C_13_ConfigFreeze:
             assert r.status_code == 422, (bad, r.text)
 
     def test_negative_weight_is_rejected(self, client):
-        oc = _organizer(client)
+        oc = _stepped_up(client)
         ev = _seed_ids()["event_id"]
         r = oc.post(
             f"/v1/admin/events/{ev}/config",
@@ -822,7 +843,7 @@ class TestF_C_13_ConfigFreeze:
         assert r.status_code == 422, r.text
 
     def test_freeze_without_weights_or_missing_component_is_rejected(self, client):
-        oc = _organizer(client)
+        oc = _stepped_up(client)
         ev = _seed_ids()["event_id"]
         r = oc.post(
             f"/v1/admin/events/{ev}/config",
@@ -840,7 +861,7 @@ class TestF_C_13_ConfigFreeze:
         assert r.status_code == 422, r.text
 
     def test_non_freeze_revision_tolerates_missing_weights(self, client):
-        oc = _organizer(client)
+        oc = _stepped_up(client)
         ev = _seed_ids()["event_id"]
         r = oc.post(
             f"/v1/admin/events/{ev}/config",
@@ -849,7 +870,7 @@ class TestF_C_13_ConfigFreeze:
         assert r.status_code == 200, r.text
 
     def test_non_finite_ctf_cap_is_rejected(self, client):
-        oc = _organizer(client)
+        oc = _stepped_up(client)
         ev = _seed_ids()["event_id"]
         raw = (
             '{"config": {"scoring": {"weights": {"functional_test": 0.5, "code_review": 0.3, '
@@ -860,7 +881,7 @@ class TestF_C_13_ConfigFreeze:
         assert r.status_code == 422, r.text
 
     def test_freeze_on_nonexistent_event_leaves_no_partial_changes(self, client):
-        oc = _organizer(client)
+        oc = _stepped_up(client)
         fake = str(uuid_lib.uuid4())
         r = oc.post(
             f"/v1/admin/events/{fake}/config",
@@ -872,7 +893,7 @@ class TestF_C_13_ConfigFreeze:
     def test_repeated_freeze_attempts_create_new_frozen_revisions(self, client):
         """Existing semantics: each freeze is a new immutable revision; the event
         snapshot and config_version follow the latest freeze."""
-        oc = _organizer(client)
+        oc = _stepped_up(client)
         ev = _seed_ids()["event_id"]
         first = oc.post(
             f"/v1/admin/events/{ev}/config", json={"config": _config(), "reason": "first freeze", "freeze": True}
@@ -897,7 +918,7 @@ class TestF_C_13_ConfigFreeze:
 
 
 def _ended_stage_id(client: TestClient) -> str:
-    oc = _organizer(client)
+    oc = _stepped_up(client)
     stage = _q("SELECT id FROM app.stages WHERE kind='main' ORDER BY ordinal LIMIT 1", one=True)["id"]
     for action in ("seal", "arm", "start", "end"):
         oc.post(f"/v1/admin/stages/{stage}/control", json={"action": action, "reason": "F-C-15 setup"})
@@ -907,7 +928,7 @@ def _ended_stage_id(client: TestClient) -> str:
 
 class TestF_C_15_ReleaseActions:
     def test_evaluate_and_release_are_supported(self, client):
-        oc = _organizer(client)
+        oc = _stepped_up(client)
         stage = _ended_stage_id(client)
         r = oc.post(f"/v1/admin/stages/{stage}/release", json={"action": "evaluate", "reason": "e2e"})
         assert r.status_code == 200, r.text
@@ -915,16 +936,22 @@ class TestF_C_15_ReleaseActions:
             _q("SELECT status FROM app.stages WHERE id = CAST(:s AS uuid)", {"s": stage}, one=True)["status"]
             == "evaluating"
         )
-        assert _q("SELECT 1 FROM app.jobs WHERE kind = 'release_feedback'", one=True)
+        assert not _q("SELECT 1 FROM app.jobs WHERE kind = 'release_feedback'")
         r = oc.post(f"/v1/admin/stages/{stage}/release", json={"action": "release", "reason": "e2e"})
         assert r.status_code == 200, r.text
         assert (
             _q("SELECT status FROM app.stages WHERE id = CAST(:s AS uuid)", {"s": stage}, one=True)["status"]
             == "released"
         )
+        publish_job = _q(
+            "SELECT payload FROM app.jobs WHERE kind='release_feedback' AND payload ->> 'stage_id' = :stage",
+            {"stage": stage},
+            one=True,
+        )
+        assert publish_job["payload"] == {"stage_id": stage, "publish": True}
 
     def test_unknown_action_is_rejected_without_side_effects(self, client):
-        oc = _organizer(client)
+        oc = _stepped_up(client)
         stage = _ended_stage_id(client)
         jobs_before = _q("SELECT count(*) AS n FROM app.jobs", one=True)["n"]
         for bad in ("relese", "publish", "Release", "RELEASE", 12345, None, ""):
@@ -956,7 +983,7 @@ class TestF_C_15_ReleaseActions:
         ), [a["action"] for a in bogus]
 
     def test_missing_action_is_rejected(self, client):
-        oc = _organizer(client)
+        oc = _stepped_up(client)
         stage = _ended_stage_id(client)
         r = oc.post(f"/v1/admin/stages/{stage}/release", json={"reason": "no action"})
         assert r.status_code == 422, r.text
@@ -968,7 +995,7 @@ class TestF_C_15_ReleaseActions:
         assert r.status_code == 403
 
     def test_valid_action_from_wrong_state_is_still_guarded(self, client):
-        oc = _organizer(client)
+        oc = _stepped_up(client)
         stage = _q("SELECT id FROM app.stages WHERE kind='main' ORDER BY ordinal LIMIT 1", one=True)["id"]
         r = oc.post(f"/v1/admin/stages/{stage}/release", json={"action": "evaluate", "reason": "too early"})
         assert r.status_code == 422, r.text  # draft -> evaluate is not a legal transition
@@ -981,18 +1008,23 @@ class TestF_C_15_ReleaseActions:
 
 class TestF_C_16_Readiness:
     def test_existing_item_updates(self, client):
-        oc = _organizer(client)
+        oc = _stepped_up(client)
         ev = _seed_ids()["event_id"]
         key = _q("SELECT key FROM app.readiness_items LIMIT 1", one=True)["key"]
-        r = oc.post(f"/v1/admin/events/{ev}/readiness/{key}", json={"state": "checked"})
+        r = oc.post(
+            f"/v1/admin/events/{ev}/readiness/{key}", json={"state": "checked", "reason": "F-C-16 readiness coverage"}
+        )
         assert r.status_code == 200, r.text
         row = _q("SELECT state, checked_at FROM app.readiness_items WHERE key = :k", {"k": key}, one=True)
         assert row["state"] == "checked" and row["checked_at"] is not None
 
     def test_unknown_key_returns_404_without_audit_row(self, client):
-        oc = _organizer(client)
+        oc = _stepped_up(client)
         ev = _seed_ids()["event_id"]
-        r = oc.post(f"/v1/admin/events/{ev}/readiness/does-not-exist", json={"state": "checked"})
+        r = oc.post(
+            f"/v1/admin/events/{ev}/readiness/does-not-exist",
+            json={"state": "checked", "reason": "F-C-16 readiness coverage"},
+        )
         assert r.status_code == 404, r.text
         assert r.json()["error"]["code"] == "NOT_FOUND"
         assert not _q(
@@ -1000,28 +1032,33 @@ class TestF_C_16_Readiness:
         )
 
     def test_wrong_event_returns_404(self, client):
-        oc = _organizer(client)
+        oc = _stepped_up(client)
         key = _q("SELECT key FROM app.readiness_items LIMIT 1", one=True)["key"]
         other_ev = str(uuid_lib.uuid4())
-        r = oc.post(f"/v1/admin/events/{other_ev}/readiness/{key}", json={"state": "checked"})
+        r = oc.post(
+            f"/v1/admin/events/{other_ev}/readiness/{key}",
+            json={"state": "checked", "reason": "F-C-16 readiness coverage"},
+        )
         assert r.status_code == 404, r.text
 
     def test_invalid_state_is_rejected(self, client):
-        oc = _organizer(client)
+        oc = _stepped_up(client)
         ev = _seed_ids()["event_id"]
         key = _q("SELECT key FROM app.readiness_items LIMIT 1", one=True)["key"]
-        r = oc.post(f"/v1/admin/events/{ev}/readiness/{key}", json={"state": "maybe"})
+        r = oc.post(f"/v1/admin/events/{ev}/readiness/{key}", json={"state": "maybe", "reason": "invalid state probe"})
         assert r.status_code == 422, r.text
 
     def test_unauthorized_actor_is_rejected(self, client):
         ev = _seed_ids()["event_id"]
         key = _q("SELECT key FROM app.readiness_items LIMIT 1", one=True)["key"]
         pc = participant_client(client, "p3.team1@example.com")
-        r = pc.post(f"/v1/admin/events/{ev}/readiness/{key}", json={"state": "checked"})
+        r = pc.post(
+            f"/v1/admin/events/{ev}/readiness/{key}", json={"state": "checked", "reason": "F-C-16 readiness coverage"}
+        )
         assert r.status_code == 403
 
     def test_concurrent_updates_are_safe(self, client):
-        oc = _organizer(client)
+        oc = _stepped_up(client)
         ev = _seed_ids()["event_id"]
         key = _q("SELECT key FROM app.readiness_items LIMIT 1", one=True)["key"]
         token = oc.headers["Authorization"]
@@ -1030,7 +1067,12 @@ class TestF_C_16_Readiness:
         def worker():
             c = TestClient(client.app)
             c.headers.update({"Authorization": token})
-            results.append(c.post(f"/v1/admin/events/{ev}/readiness/{key}", json={"state": "checked"}).status_code)
+            results.append(
+                c.post(
+                    f"/v1/admin/events/{ev}/readiness/{key}",
+                    json={"state": "checked", "reason": "F-C-16 readiness coverage"},
+                ).status_code
+            )
 
         threads = [threading.Thread(target=worker) for _ in range(4)]
         for t in threads:
@@ -1184,7 +1226,7 @@ class TestF_C_16_StageOrdinals:
 
 class TestF_C_18_InputValidation:
     def test_negative_and_zero_event_durations_are_rejected(self, client):
-        oc = _organizer(client)
+        oc = _stepped_up(client)
         for bad in (-30, 0):
             r = oc.post(
                 "/v1/admin/events",
@@ -1195,7 +1237,7 @@ class TestF_C_18_InputValidation:
         assert r.status_code == 201, r.text
 
     def test_event_timezone_is_persisted(self, client):
-        oc = _organizer(client)
+        oc = _stepped_up(client)
         r = oc.post(
             "/v1/admin/events",
             json={"name": "UTC Event", "slug": "utc-event", "timezone": "UTC"},
@@ -1219,6 +1261,18 @@ class TestF_C_18_InputValidation:
     def test_bug_locations_are_type_checked(self, client):
         oc = _stepped_up(client)
         cid = _draft_challenge(oc)
+        # REM-008 (PR #61): a GT location must reference an uploaded challenge
+        # file with a valid line range, so the fixture uploads a.js first.
+        up = oc.post(
+            f"/v1/admin/challenges/{cid}/files",
+            files={
+                "file": (
+                    "a.js",
+                    b"console.log('ok')\nconsole.log('line 2')\nconsole.log('line 3')\nconsole.log('line 4')\n",
+                )
+            },
+        )
+        assert up.status_code == 200, up.text
         base = {
             "code": "BUG-LOC",
             "title": "Location fixture",
@@ -1284,7 +1338,7 @@ class TestF_C_18_InputValidation:
         assert r.status_code == 201, r.text
 
     def test_time_adjustment_delta_bounds(self, client):
-        oc = _organizer(client)
+        oc = _stepped_up(client)
         ev = _seed_ids()["event_id"]
         stage = _q("SELECT id FROM app.stages WHERE kind='main' LIMIT 1", one=True)["id"]
         url = f"/v1/admin/events/{ev}/time-adjustment"
@@ -1314,8 +1368,10 @@ class TestF_C_18_InputValidation:
             assert r.status_code == 422, (bad, r.text)
         assert _q("SELECT count(*) AS n FROM app.time_adjustments", one=True)["n"] == rows_before
 
+        # REM-005 (PR #61): lifecycle mutations carry a mandatory reason, so
+        # the good-delta bodies include one like the PR contract requires.
         for good_delta in (60, -60, 3600, -3600, "90"):
-            r = oc.post(url, json={**good, "delta_seconds": good_delta})
+            r = oc.post(url, json={**good, "delta_seconds": good_delta, "reason": "valid accommodation window"})
             assert r.status_code == 200, (good_delta, r.text)
         stored = _q(
             "SELECT delta_seconds FROM app.time_adjustments WHERE stage_id = CAST(:s AS uuid) ORDER BY created_at",
@@ -1324,7 +1380,7 @@ class TestF_C_18_InputValidation:
         assert [int(x["delta_seconds"]) for x in stored] == [60, -60, 3600, -3600, 90]
 
     def test_stage_and_user_must_belong_to_the_path_event(self, client):
-        oc = _organizer(client)
+        oc = _stepped_up(client)
         ev = _seed_ids()["event_id"]
         stage = _q("SELECT id FROM app.stages WHERE kind = 'main' LIMIT 1", one=True)["id"]
         other = oc.post(
@@ -1337,7 +1393,7 @@ class TestF_C_18_InputValidation:
         before = _q("SELECT count(*) AS n FROM app.time_adjustments", one=True)["n"]
         r = oc.post(
             f"/v1/admin/events/{ev}/time-adjustment",
-            json={"stage_id": other_stage, "delta_seconds": 60, "reason_code": "OUTAGE"},
+            json={"stage_id": other_stage, "delta_seconds": 60, "reason_code": "OUTAGE", "reason": "cross event probe"},
         )
         assert r.status_code == 404, r.text
         r = oc.post(

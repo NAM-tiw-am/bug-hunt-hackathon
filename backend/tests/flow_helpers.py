@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import uuid
+from pathlib import Path
 
 from conftest import STAFF_PW, login
 from fastapi.testclient import TestClient
@@ -16,6 +18,71 @@ TEAM2 = [
     "p5.team2@example.com",
 ]
 
+# The generated ground truth (organizer/gt-manifest.json) is the single source
+# of truth for award units, so flow tests craft reports from the manifest
+# instead of hardcoding files and line ranges that drift with rebuilds.
+REPO_ROOT = Path(__file__).resolve().parents[2]
+_GT_MANIFEST: dict | None = None
+
+REPAIR_SET_TICKETS = [
+    "P1-01",
+    "P1-04",
+    "P1-06",
+    "P1-08",
+    "P1-12",
+    "P2-01",
+    "P2-02",
+    "P2-04",
+    "P2-07",
+    "P2-09",
+]
+
+
+def gt_manifest() -> dict:
+    global _GT_MANIFEST
+    if _GT_MANIFEST is None:
+        _GT_MANIFEST = json.loads((REPO_ROOT / "organizer" / "gt-manifest.json").read_text())
+    return _GT_MANIFEST
+
+
+def gt_bug(code: str) -> dict:
+    for bug in gt_manifest()["bugs"]:
+        if bug["code"] == code:
+            return bug
+    raise AssertionError(f"award unit {code} not found in organizer/gt-manifest.json")
+
+
+def gt_bug_locations(code: str) -> list[dict]:
+    """The seeded report locations for one award unit (3-line windows)."""
+    return [
+        {"file_path": loc["file_path"], "line_start": loc["line_start"], "line_end": loc["line_end"]}
+        for loc in gt_bug(code)["locations"]
+    ]
+
+
+def gt_bug_report(code: str, extra: str = "") -> dict:
+    """A report that auto-accepts against the manifest entry: all seeded
+    locations, the entry's category, and alias-bearing description text."""
+    bug = gt_bug(code)
+    aliases = ", ".join(keyword for keyword, _ in bug["aliases"])
+    return {
+        "title": bug["title"],
+        "category": bug["category"],
+        "description": f"{bug['explanation']} Matching concepts: {aliases}. {extra}".strip(),
+        "evidence": f"Reproduced per the manifest entry for {bug['code']}.",
+        "locations": gt_bug_locations(code),
+    }
+
+
+def gt_level_points(level_no: int) -> int:
+    """Stage ceiling: level 1 and 2 sum their own award units; levels 3 and 4
+    are scored against the repair set."""
+    bugs = gt_manifest()["bugs"]
+    if level_no in (1, 2):
+        return sum(int(b["points"]) for b in bugs if b["level"] == level_no)
+    ticket_points = {b["ticket"]: int(b["points"]) for b in bugs}
+    return sum(ticket_points[t] for t in REPAIR_SET_TICKETS)
+
 
 def flow_client(client: TestClient, email: str) -> TestClient:
     """A signed-in participant client with rules accepted (no stage arming)."""
@@ -28,18 +95,41 @@ def flow_client(client: TestClient, email: str) -> TestClient:
     return pc
 
 
+def organizer_client(client: TestClient) -> TestClient:
+    """A signed-in ORGANIZER client that has confirmed identity (step-up).
+
+    Admin lifecycle routes are step-up gated and require documented reasons
+    (REM-003/005); flow tests drive them through this helper.
+    """
+    org = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": STAFF_PW}).json()
+    oc = TestClient(client.app)
+    oc.headers.update({"Authorization": f"Bearer {org['access_token']}"})
+    oc.post("/v1/auth/step-up", json={"password": STAFF_PW}).raise_for_status()
+    return oc
+
+
 def go_live(client: TestClient) -> str:
     """Move the seeded event to live (idempotent). Returns the event id."""
     org = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": STAFF_PW}).json()
     oc = TestClient(client.app)
     oc.headers.update({"Authorization": f"Bearer {org['access_token']}"})
+    # Lifecycle transitions are step-up gated and require a documented reason
+    # (REM-003/005); the harness plays an operator who confirmed identity.
+    oc.post("/v1/auth/step-up", json={"password": STAFF_PW}).raise_for_status()
     ev = oc.get("/v1/admin/events").json()["events"][0]
     event_id = ev["id"]
     if ev["status"] == "configured":
-        oc.post(f"/v1/admin/events/{event_id}/status", json={"status": "ready"}).raise_for_status()
+        oc.post(
+            f"/v1/admin/events/{event_id}/status", json={"status": "ready", "reason": "test setup: event to ready"}
+        ).raise_for_status()
         for item in oc.get(f"/v1/admin/events/{event_id}/readiness").json()["items"]:
-            oc.post(f"/v1/admin/events/{event_id}/readiness/{item['key']}", json={"state": "checked"})
-        oc.post(f"/v1/admin/events/{event_id}/status", json={"status": "live"}).raise_for_status()
+            oc.post(
+                f"/v1/admin/events/{event_id}/readiness/{item['key']}",
+                json={"state": "checked", "reason": "test setup: readiness checked"},
+            )
+        oc.post(
+            f"/v1/admin/events/{event_id}/status", json={"status": "live", "reason": "test setup: event live"}
+        ).raise_for_status()
     return event_id
 
 

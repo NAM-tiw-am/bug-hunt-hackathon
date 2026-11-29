@@ -132,7 +132,7 @@ export function EventWarnings({ levels, progress, nowMs, onDeadline, onFinalMinu
       )}
       {deadlineModalOpen && (
         <div className="cmodal-backdrop">
-          <div className="cmodal" role="alertdialog" aria-modal="true" aria-label="Deadline reached">
+          <div className="cmodal" role="alertdialog" aria-modal="true" aria-label="Deadline reached" aria-live="assertive">
             <h2 className="cmodal-title">Time's up</h2>
             <div className="cmodal-body">
               <p>The deadline passed. The server is submitting the latest draft saved for this level.</p>

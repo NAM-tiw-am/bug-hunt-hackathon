@@ -19,6 +19,8 @@ from .errors import ApiError
 LEVEL_COUNT = 4
 # node ordering index: explain < exec < done
 NODE_ORDER = {"explain": 0, "exec": 1, "done": 2}
+# MANUAL-REVALIDATION (REM-062): terminal-state semantics (RELEASED→FINAL,
+# DISPUTED→RESOLVED) must be reconciled with the DB transition constraints.
 LEVEL_STATUSES = ("locked", "available", "in_progress", "submitted", "auto_submitted", "missed")
 DONE_STATUSES = ("submitted", "auto_submitted")
 
@@ -70,6 +72,8 @@ def get_pointer(session: Session, user_id: str) -> dict | None:
 
 
 def get_pointer_for_update(session: Session, user_id: str) -> dict | None:
+    # Confirmed (REM-057): SELECT ... FOR UPDATE locks the pointer row so the
+    # monotonicity check + update serialize against concurrent advances.
     row = (
         session.execute(
             text(
@@ -88,7 +92,10 @@ def init_participant_flow(session: Session, event_id: str, user_id: str) -> dict
     """Create pointer + progress rows on first touch: start at L1 explain.
 
     Level 1 stays `locked` until the team lead locks the repo; L2+ start
-    `locked` behind the team gate. Idempotent.
+    `locked` behind the team gate. Idempotent.  The check-then-insert pattern
+    is safe under concurrency because every INSERT carries ON CONFLICT DO
+    NOTHING (the dashboard fires several init-touching requests on mount, and
+    two of them racing must not 500 on the unique constraints).
     """
     ptr = get_pointer(session, user_id)
     if ptr is not None:
@@ -96,14 +103,16 @@ def init_participant_flow(session: Session, event_id: str, user_id: str) -> dict
     session.execute(
         text(
             "INSERT INTO app.participant_pointers (id, user_id, event_id, level_no, node) "
-            "VALUES (CAST(:id AS uuid), CAST(:u AS uuid), CAST(:e AS uuid), 1, 'explain')"
+            "VALUES (CAST(:id AS uuid), CAST(:u AS uuid), CAST(:e AS uuid), 1, 'explain') "
+            "ON CONFLICT DO NOTHING"
         ),
         {"id": __import__("uuid").uuid4().__str__(), "u": user_id, "e": event_id},
     )
     session.execute(
         text(
             "INSERT INTO app.participant_progress (id, user_id, event_id, level_no, status) "
-            "VALUES (CAST(:id AS uuid), CAST(:u AS uuid), CAST(:e AS uuid), 1, 'locked')"
+            "VALUES (CAST(:id AS uuid), CAST(:u AS uuid), CAST(:e AS uuid), 1, 'locked') "
+            "ON CONFLICT DO NOTHING"
         ),
         {"id": __import__("uuid").uuid4().__str__(), "u": user_id, "e": event_id},
     )
@@ -111,7 +120,8 @@ def init_participant_flow(session: Session, event_id: str, user_id: str) -> dict
         session.execute(
             text(
                 "INSERT INTO app.participant_progress (id, user_id, event_id, level_no, status) "
-                "VALUES (CAST(:id AS uuid), CAST(:u AS uuid), CAST(:e AS uuid), :n, 'locked')"
+                "VALUES (CAST(:id AS uuid), CAST(:u AS uuid), CAST(:e AS uuid), :n, 'locked') "
+                "ON CONFLICT DO NOTHING"
             ),
             {"id": __import__("uuid").uuid4().__str__(), "u": user_id, "e": event_id, "n": n},
         )
@@ -238,6 +248,8 @@ def compute_gate(session: Session, event_id: str, user_id: str, team_id: str | N
     Returns {allowed, reason, waiting_on, stage_status}. Never cached; callers
     use it at request time inside their own transaction.
     """
+    # MANUAL-REVALIDATION (REM-062): window cutoffs use the caller's clock here;
+    # leaderboard/release cutoffs must use DB time.
     stage = level_stage(session, event_id, level_no)
     if stage is None:
         return {"allowed": False, "reason": "Level not configured yet.", "waiting_on": [], "stage_status": None}

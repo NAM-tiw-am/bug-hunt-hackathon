@@ -96,3 +96,18 @@ The rehearsal must pass at the approved cap before `max_participants` is raised 
 ## 7. Capacity reasoning
 
 Steady state: 50 users polling four light endpoints every 5 s is roughly 10 requests per second of background load, trivial for a single FastAPI process on PostgreSQL local storage. What actually stresses the system is synchronised behaviour: the start-of-round submission burst (all 10 teams at once, each hitting the stage-row lock path), a release moment (every participant polls the instant feedback opens), and a leaderboard refresh storm after scoring events. The number that matters is p95 under burst, not the average: a 40 ms average with a 900 ms p95 burst means teams see frozen screens at the worst moment. Postgres local storage keeps round-trip latency low but makes the stage-row lock the contention point (ADR-012); the burst measurement is what validates it. If burst p95 fails, options in order: lengthen the polling interval, move the leaderboard off the submission path, and only then consider a second replica (which triggers the shared rate-limiter follow-up, L-05).
+
+## REM-020/035: Evidence status
+
+Audit remediation REM-020/035 (2026-11-28) records the evidence position explicitly:
+
+- **Capacity, load, fault and monitoring evidence is UNEXECUTED.** Every result cell in section 5 remains UNRUN: no measured p50/p95/p99 numbers exist for API reads, submission burst, worker latency or four-level polling, and no fault drills (DB restart, worker restart, lease expiry, network loss, token recovery) have been run.
+- **The target hosting environment has not been proven.** No deployment artifact has been built, booted or exercised on the target VM (OCI Always Free A1 / ARM64): no compose, reverse proxy, tunnel, systemd or Cloudflare Access validation exists in the repository. GitHub CI validates application code only; it does not prove the target environment.
+- **`scripts/load_test.py` exists but results are from the dev sandbox only.** No accepted load-run output exists at all; any numbers produced so far, if any, came from localhost/dev-sandbox runs, which section 3 labels indicative only and which do not transfer to the target environment.
+
+Missing evidence items (each must be produced before its gate can be checked):
+
+- [ ] Load run at target spec: `scripts/load_test.py` executed at the approved cap on hardware matching the D1 target (OCI A1, 4 OCPU ARM, 24 GB RAM), exact commands and machine profile recorded in section 5.
+- [ ] Soak: a sustained polling + periodic burst run long enough to surface pool saturation, queue lag and outbox delivery latency, with p50/p95/p99 and error counts recorded.
+- [ ] Fault-injection: DB restart, worker restart, lease expiry, network loss and refresh-token recovery drills executed with no duplicate scores or lost submissions.
+- [ ] External probe/monitor confirmation: an external uptime probe or monitor observes the deployed API, an alert fires and is acknowledged during a rehearsal drill, and the observation is recorded.

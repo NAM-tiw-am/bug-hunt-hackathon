@@ -36,6 +36,20 @@
   border-left-color: var(--muted);
 }
 
+/* Line numbers are real anchors (REM-031) but keep the muted gutter look:
+   no link underline, no pointer finger, focus ring only on keyboard nav. */
+a.line-no,
+a.line-no:visited {
+  color: inherit;
+  text-decoration: none;
+  cursor: default;
+}
+
+a.line-no:focus-visible {
+  outline: 1px solid var(--signal);
+  outline-offset: -1px;
+}
+
 .viewer-footer {
   padding: 8px 12px;
   border-top: 1px solid var(--line);

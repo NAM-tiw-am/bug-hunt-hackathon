@@ -66,6 +66,19 @@ export function EventProgressBar({ levels, progress, nowMs }: Props) {
   const pointer = progress?.pointer ?? null
   const frac = levels ? overallFraction(levels, pointer) : 0
   const percent = Math.round(frac * 100)
+  const complete = levels !== undefined && frac >= 1
+
+  // Announce completion once when the final node finishes (REM-054): the
+  // percentage live region ticks constantly, so the completion message needs
+  // its own one-shot announcement to be heard.
+  const completionAnnounced = useRef(false)
+  const [completionAnnounce, setCompletionAnnounce] = useState('')
+  useEffect(() => {
+    if (complete && !completionAnnounced.current) {
+      completionAnnounced.current = true
+      setCompletionAnnounce('Event complete: all levels submitted.')
+    }
+  }, [complete])
 
   const expand = () => {
     if (closeTimer.current !== null) {
@@ -132,6 +145,9 @@ export function EventProgressBar({ levels, progress, nowMs }: Props) {
       </button>
       <span className="sr-only" aria-live="polite">
         {`Event progress ${percent} percent. ${countdownText}.`}
+      </span>
+      <span className="sr-only" aria-live="polite">
+        {completionAnnounce}
       </span>
       {showCountdownChip && (
         <div className="eprogress-chipbar">

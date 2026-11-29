@@ -10,7 +10,9 @@
 
 from __future__ import annotations
 
+import os
 import traceback
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import text
@@ -19,6 +21,103 @@ from sqlalchemy.orm import Session
 from .db import app_session, uuid7
 
 RETRY_BACKOFF_S = [10, 60, 300, 900]
+
+# REM-021/070: stable worker identity for lease ownership (migration 0012).
+# hostname:pid is unique per process on one host and readable in logs; jobs
+# claimed by this process record it so graceful shutdown can requeue exactly
+# this worker's still-running leases (db.requeue_owned_leases).
+WORKER_ID = f"{os.uname().nodename}:{os.getpid()}"
+
+
+def stage_release_blockers(session: Session, stage_id: str) -> dict[str, int]:
+    """Return work that must finish before participant feedback can be published.
+
+    Job rows stay active until their handler's database transaction has committed.
+    Including queued, running, and dead jobs makes this a fail-closed barrier for
+    at-least-once delivery: an expired or dead scoring task must be requeued
+    through the step-up requeue endpoint before the event can publish a partial
+    ledger.
+
+    Level stages additionally count the participants the deadline scanner
+    still owes a submission (``auto_submit``): publication must not drop the
+    promised auto-submissions of in-flight participants. The count mirrors
+    ``auto_submit._pending_participants`` and is deliberately time-unconditional
+    so a release during the grace window also waits for the scanner.
+    """
+    pending_jobs = int(
+        session.execute(
+            text(
+                "SELECT count(*) FROM app.jobs j "
+                "WHERE j.status IN ('queued', 'running', 'dead') AND ("
+                "  (j.kind IN ('evaluate_submission', 'evaluate_level_submission', "
+                "               'verify_flag', 'apply_review_outcome', 'apply_test_results') "
+                "   AND EXISTS (SELECT 1 FROM app.submissions s "
+                "               WHERE s.id::text = j.payload ->> 'submission_id' "
+                "                 AND s.stage_id = CAST(:s AS uuid))) "
+                "  OR (j.kind = 'create_review_item' "
+                "      AND COALESCE(j.payload ->> 'reason', '') <> 'auto_accept_confirm' "
+                "      AND EXISTS (SELECT 1 FROM app.submissions s "
+                "                  WHERE s.id::text = j.payload ->> 'submission_id' "
+                "                    AND s.stage_id = CAST(:s AS uuid))) "
+                "  OR (j.kind = 'release_feedback' "
+                "      AND j.payload ->> 'stage_id' = :stage_id "
+                "      AND COALESCE(j.payload ->> 'publish', 'false') <> 'true')"
+                ")"
+            ),
+            {"s": stage_id, "stage_id": stage_id},
+        ).scalar_one()
+    )
+    unresolved_submissions = int(
+        session.execute(
+            text(
+                "SELECT count(*) FROM app.submissions "
+                "WHERE stage_id = CAST(:s AS uuid) AND status IN ('needs_review', 'in_review')"
+            ),
+            {"s": stage_id},
+        ).scalar_one()
+    )
+    open_review_items = int(
+        session.execute(
+            text(
+                "SELECT count(*) FROM app.review_items ri "
+                "JOIN app.submissions s ON s.id = ri.submission_id "
+                "WHERE s.stage_id = CAST(:s AS uuid) AND ri.status <> 'decided' "
+                "AND COALESCE(ri.reason, '') <> 'auto_accept_confirm'"
+            ),
+            {"s": stage_id},
+        ).scalar_one()
+    )
+    # Keep in sync with auto_submit._pending_participants and _expired_levels:
+    # a level stage with a deadline owes every still-inside participant an
+    # auto-submission at its effective close, so those participants count as
+    # unfinished publication work until the scanner drains them.
+    pending_auto_submit = int(
+        session.execute(
+            text(
+                "SELECT count(*) FROM app.participant_progress pp "
+                "JOIN app.participant_pointers ptr ON ptr.user_id = pp.user_id "
+                "WHERE EXISTS ("
+                "  SELECT 1 FROM app.stages st "
+                "  JOIN app.events e ON e.id = st.event_id "
+                "  WHERE st.id = CAST(:s AS uuid) AND st.kind = 'level' "
+                "    AND st.results_published_at IS NULL AND st.ends_at IS NOT NULL "
+                "    AND e.status IN ('ready', 'live', 'closed')) "
+                "AND pp.event_id = (SELECT event_id FROM app.stages WHERE id = CAST(:s AS uuid)) "
+                "AND pp.level_no = (SELECT ordinal FROM app.stages WHERE id = CAST(:s AS uuid)) "
+                "AND pp.status IN ('locked', 'available', 'in_progress') "
+                "AND ptr.level_no = pp.level_no AND ptr.node IN ('explain', 'exec') "
+                "AND EXISTS (SELECT 1 FROM app.team_members tm JOIN app.teams t ON t.id = tm.team_id "
+                "            WHERE tm.user_id = pp.user_id AND t.event_id = pp.event_id)"
+            ),
+            {"s": stage_id},
+        ).scalar_one()
+    )
+    return {
+        "pending_scoring_jobs": pending_jobs,
+        "unresolved_submissions": unresolved_submissions,
+        "open_review_items": open_review_items,
+        "pending_auto_submit_participants": pending_auto_submit,
+    }
 
 
 def enqueue(session: Session, kind: str, payload: dict, *, max_attempts: int = 5) -> str:
@@ -41,7 +140,7 @@ def enqueue(session: Session, kind: str, payload: dict, *, max_attempts: int = 5
 def claim_next(session: Session, *, lease_s: int = 120, kinds: list[str] | None = None) -> dict | None:
     now = datetime.now(UTC)
     kind_filter = "AND kind = ANY(:kinds)" if kinds else ""
-    params: dict = {"now": now, "lease": lease_s}
+    params: dict = {"now": now, "lease": lease_s, "worker": WORKER_ID}
     if kinds:
         params["kinds"] = kinds
     row = (
@@ -49,7 +148,10 @@ def claim_next(session: Session, *, lease_s: int = 120, kinds: list[str] | None 
             text(
                 # The only dynamic SQL fragment is one of two fixed literals
                 # ("AND kind = ANY(:kinds)" or ""); every value crosses only as a bind parameter.
-                "UPDATE app.jobs SET status='running', lease_until = :lease, attempts = attempts + 1, updated_at = :now "  # nosec B608
+                # lease_owner (REM-021/070, migration 0012) records this worker as the
+                # lease holder so shutdown can requeue exactly its own running jobs.
+                "UPDATE app.jobs SET status='running', lease_until = :lease, lease_owner = :worker, "
+                "attempts = attempts + 1, updated_at = :now "  # nosec B608
                 "WHERE id = (SELECT id FROM app.jobs WHERE status='queued' AND run_after <= :now "
                 "AND (lease_until IS NULL OR lease_until < :now) "
                 + kind_filter
@@ -64,14 +166,32 @@ def claim_next(session: Session, *, lease_s: int = 120, kinds: list[str] | None 
     return dict(row) if row else None
 
 
+def claim_next_for_kind(session: Session, kind: str, *, lease_s: int = 120) -> dict | None:
+    """Claim the next queued job of exactly one kind (REM-021).
+
+    Thin wrapper over claim_next(kinds=[kind]) for call sites that drive a
+    single kind of work (e.g. the scheduler's auto-submit scan) without
+    competing with other kinds. Per-kind lease/backoff controls (attempts,
+    backoff, jitter, timeout, retryable error classes, dead-letter handling)
+    are still the shared RETRY_BACKOFF_S policy in fail(); introducing real
+    per-kind policy tables remains follow-up work tracked by REM-021.
+    """
+    return claim_next(session, lease_s=lease_s, kinds=[kind])
+
+
 def complete(session: Session, job_id: str) -> None:
+    # REM-070: status flip to 'done' clears lease_until, releasing the lease so
+    # requeue_expired_leases cannot reclaim a finished job; lease_owner is
+    # cleared too (NULL when pending/done, per migration 0012).
     session.execute(
-        text("UPDATE app.jobs SET status='done', lease_until=NULL, updated_at=:now WHERE id=:id"),
+        text("UPDATE app.jobs SET status='done', lease_until=NULL, lease_owner=NULL, updated_at=:now WHERE id=:id"),
         {"now": datetime.now(UTC), "id": job_id},
     )
 
 
 def fail(session: Session, job_id: str, error: str) -> None:
+    # REM-070: both branches clear lease_until (status 'dead' or re-queued with a
+    # backoff run_after), releasing the lease for the next attempt/worker.
     row = session.execute(
         text("SELECT attempts, max_attempts, payload, kind FROM app.jobs WHERE id=:id FOR UPDATE"),
         {"id": job_id},
@@ -81,14 +201,16 @@ def fail(session: Session, job_id: str, error: str) -> None:
     attempts, max_attempts = int(row.attempts), int(row.max_attempts)
     if attempts >= max_attempts:
         session.execute(
-            text("UPDATE app.jobs SET status='dead', last_error=:e, lease_until=NULL, updated_at=:now WHERE id=:id"),
+            text(
+                "UPDATE app.jobs SET status='dead', last_error=:e, lease_until=NULL, lease_owner=NULL, updated_at=:now WHERE id=:id"
+            ),
             {"e": error[:2000], "now": datetime.now(UTC), "id": job_id},
         )
     else:
         backoff = RETRY_BACKOFF_S[min(attempts - 1, len(RETRY_BACKOFF_S) - 1)]
         session.execute(
             text(
-                "UPDATE app.jobs SET status='queued', last_error=:e, run_after=:ra, lease_until=NULL, updated_at=:now WHERE id=:id"
+                "UPDATE app.jobs SET status='queued', last_error=:e, run_after=:ra, lease_until=NULL, lease_owner=NULL, updated_at=:now WHERE id=:id"
             ),
             {
                 "e": error[:2000],
@@ -103,7 +225,7 @@ def requeue_expired_leases(session: Session) -> int:
     """Worker crash recovery: jobs whose lease expired go back to queued."""
     res = session.execute(
         text(
-            "UPDATE app.jobs SET status='queued', lease_until=NULL, updated_at=:now "
+            "UPDATE app.jobs SET status='queued', lease_until=NULL, lease_owner=NULL, updated_at=:now "
             "WHERE status='running' AND lease_until < :now"
         ),
         {"now": datetime.now(UTC)},
@@ -149,9 +271,17 @@ def run_one_job() -> bool:
     return True
 
 
-def drain(max_jobs: int = 1000) -> int:
+def drain(max_jobs: int = 1000, stop_when: Callable[[], bool] | None = None) -> int:
+    """Claim and run up to ``max_jobs`` jobs.
+
+    ``stop_when`` (REM-070) is checked before each claim so a draining worker
+    stops claiming new work once shutdown begins; a job already running when
+    the signal arrived still finishes.
+    """
     n = 0
     for _ in range(max_jobs):
+        if stop_when is not None and stop_when():
+            break
         if not run_one_job():
             break
         n += 1

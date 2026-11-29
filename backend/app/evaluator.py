@@ -112,6 +112,7 @@ def _has_component(
     return session.execute(text(query), params).first() is not None
 
 
+# MANUAL-REVALIDATION (REM-013): auto-accept thresholds need a measured blind-validation precision gate before production trust; decide/decide_multi are deterministic but uncalibrated.
 @jobs.handler("evaluate_submission")
 def evaluate_submission(payload: dict) -> None:
     submission_id = payload["submission_id"]
@@ -141,6 +142,15 @@ def evaluate_submission(payload: dict) -> None:
     decision = decide(report, candidates, rule_set, awarded)
     with app_session() as session:
         sub = _submission(session, submission_id)
+        stage_gate = session.execute(
+            text("SELECT results_published_at FROM app.stages WHERE id = CAST(:s AS uuid) FOR SHARE"),
+            {"s": str(sub["stage_id"])},
+        ).first()
+        if stage_gate is None or stage_gate[0] is not None:
+            # Publication-marker gate (ADR-021): every score-affecting handler
+            # serializes on the stage row. A legacy released stage with a NULL
+            # marker stays workable so its release blockers can clear.
+            return
         if decision.outcome == "accept_full":
             bug = decision.bug
             claimed = claim_award_unit(
@@ -207,6 +217,14 @@ def evaluate_submission(payload: dict) -> None:
                 text("UPDATE app.submissions SET status='rejected_auto' WHERE id = CAST(:sid AS uuid)"),
                 {"sid": submission_id},
             )
+        elif decision.outcome == "duplicate":
+            # REM-007 (rescore idempotency): the team already holds this award
+            # unit (e.g. a rescore re-ran the deterministic match); terminal
+            # duplicate, no review item, no re-enqueue.
+            session.execute(
+                text("UPDATE app.submissions SET status='duplicate' WHERE id = CAST(:sid AS uuid)"),
+                {"sid": submission_id},
+            )
         else:  # needs_review
             session.execute(
                 text("UPDATE app.submissions SET status='needs_review' WHERE id = CAST(:sid AS uuid)"),
@@ -221,6 +239,19 @@ def evaluate_submission(payload: dict) -> None:
 def create_review_item(payload: dict) -> None:
     submission_id = payload["submission_id"]
     with app_session() as session:
+        stage = session.execute(
+            text(
+                "SELECT st.status, st.results_published_at FROM app.submissions sub "
+                "JOIN app.stages st ON st.id = sub.stage_id "
+                "WHERE sub.id = CAST(:sid AS uuid) FOR SHARE OF st"
+            ),
+            {"sid": submission_id},
+        ).first()
+        if stage is None or stage[1] is not None:
+            # The publication marker, not the bare stage status, closes work:
+            # a legacy released stage with a NULL marker stays workable so its
+            # release blockers can clear.
+            return
         existing = session.execute(
             text("SELECT 1 FROM app.review_items WHERE submission_id = CAST(:sid AS uuid) AND status <> 'decided'"),
             {"sid": submission_id},
@@ -265,6 +296,15 @@ def verify_flag(payload: dict) -> None:
             )
     with app_session() as session:
         sub = _submission(session, submission_id)
+        if sub is None:
+            raise ValueError("submission missing")
+        stage = session.execute(
+            text("SELECT status, results_published_at FROM app.stages WHERE id = CAST(:s AS uuid) FOR SHARE"),
+            {"s": str(sub["stage_id"])},
+        ).first()
+        if stage is None or stage[1] is not None:
+            # Publication marker gate (legacy released stages stay workable).
+            return
         # Serialize retry detection with the team's other flag awards. A committed
         # bonus for this submission means this job delivery has already succeeded.
         session.execute(
@@ -280,12 +320,6 @@ def verify_flag(payload: dict) -> None:
                 {"sid": submission_id},
             )
             return
-        # Serialize the cap read and ledger write for this team. Without this
-        # lock, concurrent workers can each award against the same stale total.
-        session.execute(
-            text("SELECT id FROM app.teams WHERE id = CAST(:team AS uuid) FOR UPDATE"),
-            {"team": str(sub["team_id"])},
-        ).scalar_one()
         # Award units are the ground-truth flag rows, not public keys. This
         # keeps pools distinct when challenge versions reuse the same flag_key.
         award_unit_id = str(flag["id"])
@@ -345,6 +379,7 @@ def verify_flag(payload: dict) -> None:
         )
 
 
+# ANSWER-PACK (REM-007): rescore re-runs this deterministic evaluator via the admin-triggered rescore endpoint; the full answer-pack/candidate-bug escalation pipeline is deferred (owner decision).
 @jobs.handler("apply_review_outcome")
 def apply_review_outcome(payload: dict) -> None:
     """Apply the persisted reviewer decision to every claimed award unit."""
@@ -353,6 +388,13 @@ def apply_review_outcome(payload: dict) -> None:
     with app_session() as session:
         sub = _submission(session, submission_id)
         if sub is None:
+            return
+        stage = session.execute(
+            text("SELECT status, results_published_at FROM app.stages WHERE id = CAST(:s AS uuid) FOR SHARE"),
+            {"s": str(sub["stage_id"])},
+        ).first()
+        if stage is None or stage[1] is not None:
+            # Publication marker gate (legacy released stages stay workable).
             return
         review = (
             session.execute(
@@ -419,19 +461,169 @@ def apply_review_outcome(payload: dict) -> None:
                 {"sid": submission_id},
             )
         elif decision == "reject_invalid":
+            # REM-011: a rejected report that was auto-awarded (evidence_report ledger
+            # entry + award claim) must net to zero: append one reversal entry per
+            # awarded component (append-only; reverses_entry_id points at the original)
+            # and release the submission's award claim so a later valid report can
+            # claim the unit.
+            entries = (
+                session.execute(
+                    text(
+                        "SELECT id, points, component, award_unit_id FROM app.score_ledger_entries "
+                        "WHERE submission_id = CAST(:sid AS uuid) AND kind = 'award' AND points > 0"
+                    ),
+                    {"sid": submission_id},
+                )
+                .mappings()
+                .all()
+            )
+            for entry in entries:
+                # idempotent guard: a retry of this job must not double-reverse
+                reversed_already = session.execute(
+                    text("SELECT 1 FROM app.score_ledger_entries WHERE reverses_entry_id = CAST(:id AS uuid)"),
+                    {"id": str(entry["id"])},
+                ).first()
+                if reversed_already:
+                    continue
+                add_ledger_entry(
+                    session,
+                    tenant_id=str(sub["tenant_id"]),
+                    event_id=str(sub["event_id"]),
+                    stage_id=str(sub["stage_id"]),
+                    team_id=str(sub["team_id"]),
+                    submission_id=submission_id,
+                    award_unit_id=entry["award_unit_id"],
+                    component=str(entry["component"]),
+                    kind="reversal",
+                    points=-float(entry["points"]),
+                    reason_code="REVIEW_REJECT_REVERSAL",
+                    reverses_entry_id=str(entry["id"]),
+                    note="REVIEW_REJECT_REVERSAL",
+                )
+            # REM-011 correction (audit review): release EVERY claim held by
+            # this submission, not only the first, so a multi-claim submission
+            # cannot strand remaining units after rejection.
+            claim_rows = session.execute(
+                text(
+                    "SELECT stage_id, team_id, award_unit_id FROM app.award_claims "
+                    "WHERE submission_id = CAST(:sid AS uuid)"
+                ),
+                {"sid": submission_id},
+            ).all()
+            for claim_row in claim_rows:
+                session.execute(
+                    text(
+                        "DELETE FROM app.award_claims WHERE stage_id = CAST(:s AS uuid) "
+                        "AND team_id = CAST(:t AS uuid) AND award_unit_id = :u "
+                        "AND submission_id = CAST(:sid AS uuid)"
+                    ),
+                    {
+                        "s": str(claim_row[0]),
+                        "t": str(claim_row[1]),
+                        "u": claim_row[2],
+                        "sid": submission_id,
+                    },
+                )
             session.execute(
                 text("UPDATE app.submissions SET status='rejected_auto' WHERE id = CAST(:sid AS uuid)"),
                 {"sid": submission_id},
             )
         elif decision == "unplanned_valid":
+            # REM-012: a valid-but-unkeyed defect is treated as an accept and scored on
+            # the spot (code_review + evidence_report from the reviewer rubric); the
+            # submission and its review item land in terminal 'decided' states. The old
+            # path re-enqueued create_review_item for the same submission forever.
+            weights = (
+                (sub["event_config"] or {})
+                .get("scoring", {})
+                .get("weights", {"functional_test": 0.5, "code_review": 0.3, "evidence_report": 0.2})
+            )
+            severity_points = {"low": 10, "medium": 20, "high": 30, "critical": 50}
+            report = sub["payload"] or {}
+            bug_points = float(severity_points.get(str(report.get("claimed_severity") or "medium"), 20))
+            review_quality = max(
+                float(rubric.get("code_quality", 0)) * 0.4 + float(rubric.get("root_cause", 0)) * 0.6, 0.5
+            )
+            evidence_quality = max(float(rubric.get("evidence", 0)), 0.6)
+            pts = compute_award_points(
+                bug_points, weights, test_fraction=0.0, review_quality=review_quality, evidence_quality=evidence_quality
+            )
+            # unplanned defects have no gt code: a per-submission synthetic unit id keeps
+            # the (stage, team, award_unit) claim unique without colliding with gt codes
+            unit_id = str(payload.get("award_unit_id") or f"unplanned:{submission_id[:8]}")
+            already_claimed = session.execute(
+                text("SELECT 1 FROM app.award_claims WHERE submission_id = CAST(:sid AS uuid)"),
+                {"sid": submission_id},
+            ).first()
+            claimed = already_claimed is not None or claim_award_unit(
+                session,
+                event_id=str(sub["event_id"]),
+                stage_id=str(sub["stage_id"]),
+                team_id=str(sub["team_id"]),
+                award_unit_id=unit_id,
+                submission_id=submission_id,
+            )
+            if claimed:
+                if not _has_component(session, submission_id, "code_review"):
+                    add_ledger_entry(
+                        session,
+                        tenant_id=str(sub["tenant_id"]),
+                        event_id=str(sub["event_id"]),
+                        stage_id=str(sub["stage_id"]),
+                        team_id=str(sub["team_id"]),
+                        submission_id=submission_id,
+                        award_unit_id=unit_id,
+                        component="code_review",
+                        kind="award",
+                        points=pts["code_review"],
+                        reason_code="UNPLANNED_VALID",
+                        note=f"rubric={json.dumps(rubric, default=str)[:300]}",
+                    )
+                if not _has_component(session, submission_id, "evidence_report"):
+                    add_ledger_entry(
+                        session,
+                        tenant_id=str(sub["tenant_id"]),
+                        event_id=str(sub["event_id"]),
+                        stage_id=str(sub["stage_id"]),
+                        team_id=str(sub["team_id"]),
+                        submission_id=submission_id,
+                        award_unit_id=unit_id,
+                        component="evidence_report",
+                        kind="award",
+                        points=pts["evidence_report"],
+                        reason_code="UNPLANNED_VALID",
+                        note=f"rubric={json.dumps(rubric, default=str)[:300]}",
+                    )
+                session.execute(
+                    text("UPDATE app.submissions SET status='decided' WHERE id = CAST(:sid AS uuid)"),
+                    {"sid": submission_id},
+                )
+            else:
+                # another team already holds the unit: terminal duplicate, no requeue
+                session.execute(
+                    text("UPDATE app.submissions SET status='duplicate' WHERE id = CAST(:sid AS uuid)"),
+                    {"sid": submission_id},
+                )
+            # REM-012: every decision ends with the review item decided
             session.execute(
-                text("UPDATE app.submissions SET status='needs_review' WHERE id = CAST(:sid AS uuid)"),
+                text(
+                    "UPDATE app.review_items SET status='decided' "
+                    "WHERE submission_id = CAST(:sid AS uuid) AND status <> 'decided'"
+                ),
                 {"sid": submission_id},
             )
-            jobs.enqueue(
-                session,
-                "create_review_item",
-                {"submission_id": submission_id, "reason": "unplanned_valid", "priority": 2},
+        elif decision == "needs_second_review":
+            # REM-012: requeue for the second review instead of dead-ending. The router
+            # marked this item 'decided' and the queue only selects open/claimed rows,
+            # so the submission sat in 'in_review' with no visible work left. Reopen the
+            # item with no owner so a second reviewer can claim it; the next decision
+            # on it terminalizes the submission.
+            session.execute(
+                text(
+                    "UPDATE app.review_items SET status='open', claimed_by=NULL, claimed_at=NULL "
+                    "WHERE submission_id = CAST(:sid AS uuid) AND status = 'decided'"
+                ),
+                {"sid": submission_id},
             )
 
 
@@ -443,6 +635,13 @@ def apply_test_results(payload: dict) -> None:
     with app_session() as session:
         sub = _submission(session, submission_id)
         if sub is None:
+            return
+        stage = session.execute(
+            text("SELECT status, results_published_at FROM app.stages WHERE id = CAST(:s AS uuid) FOR SHARE"),
+            {"s": str(sub["stage_id"])},
+        ).first()
+        if stage is None or stage[1] is not None:
+            # Publication marker gate (legacy released stages stay workable).
             return
         claims = (
             session.execute(
@@ -501,23 +700,37 @@ def apply_test_results(payload: dict) -> None:
 
 @jobs.handler("release_feedback")
 def release_feedback(payload: dict) -> None:
-    """Stage release: penalties (capped, applied at release only, INT-01/INT-11),
-    code_review defaults for unreviewed accepts, feedback visibility."""
+    # MANUAL-REVALIDATION (REM-062): terminal-state (RELEASED→FINAL, DISPUTED→RESOLVED) and DB-time cutoff semantics need contract tests.
+    """Publish a completed stage only after every scoring/review worker has drained.
+
+    Evaluation is performed by the per-submission workers. This handler is the
+    explicit organizer-triggered publication transaction: it applies any
+    release defaults and penalties, sets the publication marker, exposes
+    submission feedback, and queues the public leaderboard snapshot atomically.
+    """
     stage_id = payload["stage_id"]
     with app_session() as session:
         stage = (
             session.execute(
                 text(
-                    "SELECT st.id, st.status, st.config, e.id AS event_id, e.tenant_id, e.config AS event_config "
-                    "FROM app.stages st JOIN app.events e ON e.id = st.event_id WHERE st.id = CAST(:s AS uuid) FOR UPDATE OF st"
+                    "SELECT st.id, st.status, st.config, st.results_published_at, "
+                    "e.id AS event_id, e.tenant_id, e.config AS event_config "
+                    "FROM app.stages st JOIN app.events e ON e.id = st.event_id "
+                    "WHERE st.id = CAST(:s AS uuid) FOR UPDATE OF st"
                 ),
                 {"s": stage_id},
             )
             .mappings()
             .first()
         )
-        if stage is None or stage["status"] not in ("evaluating", "released", "final"):
+        if stage is None or payload.get("publish") is not True:
             return
+        if stage["status"] not in ("released", "final") or stage["results_published_at"] is not None:
+            return
+        blockers = jobs.stage_release_blockers(session, stage_id)
+        if any(blockers.values()):
+            raise RuntimeError(f"stage release blocked by unfinished work: {blockers}")
+
         cfg = stage["config"] or {}
         weights = (
             (stage["event_config"] or {})
@@ -531,6 +744,12 @@ def release_feedback(payload: dict) -> None:
         severity_points = {"low": 10, "medium": 20, "high": 30, "critical": 50}
 
         # 1. code_review defaults for every accepted award unit without a review entry
+        # (REM-071): batched - collect every accept and its claimed award units,
+        # fetch which (submission, unit) pairs already have code_review in ONE
+        # query and ALL GT bug points in ONE gt_session query keyed by
+        # (code, challenge_version_id), and compute the stage max ONCE per stage,
+        # instead of one GT session + stage-max query per submission (N+1).
+        # Same shape for the rejects below.
         accepts = (
             session.execute(
                 text(
@@ -544,45 +763,91 @@ def release_feedback(payload: dict) -> None:
             .mappings()
             .all()
         )
+        accept_ids = [str(a["id"]) for a in accepts]
+        # award units are claimed per submission; one submission can hold several
+        claims_by_sub: dict[str, list[str]] = {}
+        # (REM-071) one batch query for which (submission, unit) pairs already
+        # have code_review, instead of one _has_component round trip per unit
+        done_pairs: set[tuple[str, str]] = set()
+        if accept_ids:
+            for sid, unit in session.execute(
+                text(
+                    "SELECT submission_id::text AS sid, award_unit_id FROM app.award_claims "
+                    "WHERE submission_id IN (SELECT unnest(CAST(:sids AS uuid[])))"
+                ),
+                {"sids": accept_ids},
+            ):
+                claims_by_sub.setdefault(sid, []).append(unit)
+            done_pairs = {
+                (str(r[0]), str(r[1]))
+                for r in session.execute(
+                    text(
+                        "SELECT submission_id::text AS sid, award_unit_id FROM app.score_ledger_entries "
+                        "WHERE component = 'code_review' AND kind = 'award' "
+                        "AND submission_id IN (SELECT unnest(CAST(:sids AS uuid[])))"
+                    ),
+                    {"sids": accept_ids},
+                )
+            }
+        pending_units: list[tuple[object, str]] = []
         for a in accepts:
-            claims = (
-                session.execute(
-                    text("SELECT award_unit_id FROM app.award_claims WHERE submission_id = CAST(:sid AS uuid)"),
-                    {"sid": str(a["id"])},
-                )
-                .scalars()
-                .all()
-            )
-            for unit_id in claims:
-                if _has_component(session, str(a["id"]), "code_review", unit_id):
-                    continue
-                with gt_session() as gts:
-                    bug = gts.execute(
+            sid = str(a["id"])
+            for unit_id in claims_by_sub.get(sid, []):
+                if (sid, unit_id) not in done_pairs:
+                    pending_units.append((a, unit_id))
+        gt_bug_points: dict[tuple[str, str], float] = {}
+        if pending_units:
+            with gt_session() as gts:
+                bug_rows = (
+                    gts.execute(
                         text(
-                            "SELECT points FROM gt.gt_bugs WHERE code = :c AND challenge_version_id = CAST(:v AS uuid)"
+                            "SELECT b.code, b.challenge_version_id::text AS cid, b.points FROM gt.gt_bugs b "
+                            "WHERE (b.code, b.challenge_version_id) IN "
+                            "(SELECT unnest(CAST(:codes AS varchar[])) AS code, unnest(CAST(:cids AS uuid[])) AS cid)"
                         ),
-                        {"c": unit_id, "v": str(a["challenge_version_id"])},
-                    ).first()
-                bug_points = float(bug[0]) if bug else 0.0
-                pts = compute_award_points(
-                    bug_points, weights, test_fraction=0.0, review_quality=default_review_quality, evidence_quality=0.0
+                        {
+                            "codes": [unit for _, unit in pending_units],
+                            "cids": [str(a["challenge_version_id"]) for a, _ in pending_units],
+                        },
+                    )
+                    .mappings()
+                    .all()
                 )
-                add_ledger_entry(
-                    session,
-                    tenant_id=str(a["tenant_id"]),
-                    event_id=str(stage["event_id"]),
-                    stage_id=stage_id,
-                    team_id=str(a["team_id"]),
-                    submission_id=str(a["id"]),
-                    award_unit_id=unit_id,
-                    component="code_review",
-                    kind="award",
-                    points=pts["code_review"],
-                    reason_code="RELEASE_DEFAULT",
-                    note=f"default review quality {default_review_quality} applied at release (disputable)",
-                    dedupe_award=True,
-                )
-            if claims:
+            for br in bug_rows:
+                gt_bug_points[(br["code"], br["cid"])] = float(br["points"])
+        version_ids = [
+            str(v)
+            for v in session.execute(
+                text("SELECT DISTINCT challenge_version_id FROM app.assignments WHERE stage_id = CAST(:s AS uuid)"),
+                {"s": stage_id},
+            ).scalars()
+        ]
+        with gt_session() as gts_max:
+            stage_max = _stage_max_points(gts_max, version_ids)
+        for a, unit_id in pending_units:
+            bug_points = gt_bug_points.get((unit_id, str(a["challenge_version_id"])), 0.0)
+            pts = compute_award_points(
+                bug_points, weights, test_fraction=0.0, review_quality=default_review_quality, evidence_quality=0.0
+            )
+            add_ledger_entry(
+                session,
+                tenant_id=str(a["tenant_id"]),
+                event_id=str(stage["event_id"]),
+                stage_id=stage_id,
+                team_id=str(a["team_id"]),
+                submission_id=str(a["id"]),
+                award_unit_id=unit_id,
+                component="code_review",
+                kind="award",
+                points=pts["code_review"],
+                reason_code="RELEASE_DEFAULT",
+                note=f"default review quality {default_review_quality} applied at release (disputable)",
+                dedupe_award=True,
+            )
+        for a in accepts:
+            # any accept holding claims moves to ledgered/SCORED, including ones
+            # whose code_review entry predates the release
+            if claims_by_sub.get(str(a["id"])):
                 session.execute(
                     text(
                         "UPDATE app.submissions SET status='ledgered', evaluation_state='SCORED' WHERE id = CAST(:sid AS uuid)"
@@ -590,7 +855,8 @@ def release_feedback(payload: dict) -> None:
                     {"sid": str(a["id"])},
                 )
 
-        # 2. penalties for definitively invalid reports, capped (applied at release only)
+        # 2. Apply false-positive penalties once per team. The component check
+        # makes the idempotency condition explicit in addition to the reason code.
         if float(penalty_cfg.get("fp_factor", 0)) > 0:
             rejects = (
                 session.execute(
@@ -603,74 +869,97 @@ def release_feedback(payload: dict) -> None:
                 .mappings()
                 .all()
             )
-            for r in rejects:
+            for row in rejects:
                 existing = session.execute(
                     text(
                         "SELECT 1 FROM app.score_ledger_entries WHERE stage_id = CAST(:s AS uuid) "
-                        "AND team_id = CAST(:t AS uuid) AND reason_code = 'INVALID_REPORT_PENALTY' LIMIT 1"
+                        "AND team_id = CAST(:t AS uuid) AND component = 'penalty' "
+                        "AND reason_code = 'INVALID_REPORT_PENALTY' LIMIT 1"
                     ),
-                    {"s": stage_id, "t": str(r["team_id"])},
+                    {"s": stage_id, "t": str(row["team_id"])},
                 ).first()
                 if existing:
                     continue
                 penalty_each = severity_points["low"] * float(penalty_cfg.get("fp_factor", 0.25))
-                cap = _stage_max_points(session, stage_id) * float(penalty_cfg.get("cap_fraction", 0.2))
-                penalty_total = min(penalty_each * int(r["n"]), cap)
+                # (REM-071) stage_max is computed once per stage above, not per team
+                cap = stage_max * float(penalty_cfg.get("cap_fraction", 0.2))
+                penalty_total = min(penalty_each * int(row["n"]), cap)
                 if penalty_total > 0:
                     add_ledger_entry(
                         session,
-                        tenant_id=str(r["tenant_id"]),
+                        tenant_id=str(row["tenant_id"]),
                         event_id=str(stage["event_id"]),
                         stage_id=stage_id,
-                        team_id=str(r["team_id"]),
+                        team_id=str(row["team_id"]),
                         component="penalty",
                         kind="penalty",
                         points=-penalty_total,
                         reason_code="INVALID_REPORT_PENALTY",
-                        note=f"{int(r['n'])} invalid report(s), capped at {cap:.1f}",
+                        note=f"{int(row['n'])} invalid report(s), capped at {cap:.1f}",
                     )
 
-        # 3. publish feedback only for the actual release transition
-        if stage["status"] in ("released", "final"):
-            session.execute(
-                text(
-                    "UPDATE app.submissions SET feedback_released = true, points_visible = COALESCE(("
-                    "SELECT SUM(l.points) FROM app.score_ledger_entries l WHERE l.submission_id = app.submissions.id"
-                    "), 0) WHERE stage_id = CAST(:s AS uuid)"
-                ),
-                {"s": stage_id},
-            )
-
-
-def _stage_max_points(session, stage_id: str) -> float:
-    challenge_ids = (
+        # 3. Publish all per-submission results and the stage marker in one
+        # transaction. The public snapshot is queued in this same transaction.
         session.execute(
-            text("SELECT challenge_version_id FROM app.assignments WHERE stage_id = CAST(:s AS uuid)"),
+            text(
+                "UPDATE app.submissions SET feedback_released = true, points_visible = COALESCE(("
+                "SELECT SUM(l.points) FROM app.score_ledger_entries l "
+                "WHERE l.submission_id = app.submissions.id), 0) "
+                "WHERE stage_id = CAST(:s AS uuid)"
+            ),
             {"s": stage_id},
         )
-        .scalars()
-        .all()
-    )
-    if not challenge_ids:
-        return 0.0
-    with gt_session() as gts:
-        rows = gts.execute(
+        session.execute(
             text(
-                "SELECT COALESCE(SUM(points), 0) FROM gt.gt_bugs WHERE challenge_version_id = ANY(CAST(:ids AS uuid[]))"
+                "UPDATE app.stages SET results_published_at = COALESCE(results_published_at, now()) "
+                "WHERE id = CAST(:s AS uuid)"
             ),
-            {"ids": [str(value) for value in challenge_ids]},
-        ).scalar_one()
+            {"s": stage_id},
+        )
+        # Optional auto-accept confirmations are moot once the release default
+        # has been applied; close them so the reviewer queue never lists work
+        # that can no longer be decided.
+        session.execute(
+            text(
+                "UPDATE app.review_items ri SET status='decided' FROM app.submissions s "
+                "WHERE s.id = ri.submission_id AND s.stage_id = CAST(:s AS uuid) "
+                "AND ri.status <> 'decided' AND COALESCE(ri.reason, '') = 'auto_accept_confirm'"
+            ),
+            {"s": stage_id},
+        )
+        jobs.enqueue(session, "refresh_leaderboard", {"stage_id": stage_id, "visibility": "public"})
+
+
+def _stage_max_points(gts, version_ids: list[str]) -> float:
+    """Sum of GT bug points for a stage's challenge versions, via the GT session.
+
+    GT schema reads MUST go through the gt_admin session (AGENTS.md trust
+    boundary; the app_api role cannot read gt at all). The caller resolves
+    the stage's challenge version ids from the app schema first.
+    """
+    if not version_ids:
+        return 0.0
+    rows = gts.execute(
+        text(
+            "SELECT COALESCE(SUM(points), 0) FROM gt.gt_bugs "
+            "WHERE challenge_version_id IN (SELECT unnest(CAST(:v AS uuid[])))"
+        ),
+        {"v": version_ids},
+    ).scalar_one()
     return float(rows or 0)
 
 
 @jobs.handler("refresh_leaderboard")
 def refresh_leaderboard(payload: dict) -> None:
+    # MANUAL-REVALIDATION (REM-062): terminal-state (RELEASED→FINAL, DISPUTED→RESOLVED) and DB-time cutoff semantics need contract tests.
     stage_id = payload["stage_id"]
     visibility = payload.get("visibility")
     with app_session() as session:
         stage = (
             session.execute(
-                text("SELECT id, status, config, event_id FROM app.stages WHERE id = CAST(:s AS uuid)"),
+                text(
+                    "SELECT id, status, config, event_id, results_published_at FROM app.stages WHERE id = CAST(:s AS uuid)"
+                ),
                 {"s": stage_id},
             )
             .mappings()
@@ -678,8 +967,11 @@ def refresh_leaderboard(payload: dict) -> None:
         )
         if stage is None:
             return
-        if stage["status"] in ("released", "final"):
-            release_feedback({"stage_id": stage_id})
+        # A released status alone is not proof that publication completed.
+        # Never let a leaderboard refresh invoke release scoring or expose an
+        # unpublished stage.
+        if stage["status"] in ("released", "final") and stage["results_published_at"] is None:
+            return
         cfg = stage["config"] or {}
         if visibility is None:
             mode = cfg.get("leaderboard_mode", "hidden")
@@ -722,14 +1014,15 @@ def refresh_leaderboard(payload: dict) -> None:
 
 @jobs.handler("dispatch_outbox")
 def dispatch_outbox(payload: dict) -> None:
+    # DEFERRED v2 (REM-016): real delivery sink (SSE) not yet implemented; delivered_at only set on acknowledged delivery.
     with app_session() as session:
         rows = session.execute(
             text("SELECT id FROM app.outbox_events WHERE delivered_at IS NULL LIMIT 100 FOR UPDATE SKIP LOCKED")
         ).all()
         for r in rows:
+            # attempts counts tried dispatches only; delivered_at stays NULL until a
+            # real consumer (SSE /v1/stream) acknowledges delivery: see the note above.
             session.execute(
-                text(
-                    "UPDATE app.outbox_events SET delivered_at = now(), attempts = attempts + 1 WHERE id = CAST(:id AS uuid)"
-                ),
+                text("UPDATE app.outbox_events SET attempts = attempts + 1 WHERE id = CAST(:id AS uuid)"),
                 {"id": str(r[0])},
             )

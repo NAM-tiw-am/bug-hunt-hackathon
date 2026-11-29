@@ -105,6 +105,11 @@ def test_admin_only_participant_registration_move_remove_and_password_reset(clie
     assert "invite_token" not in participant
     assert "expires_at" not in participant
 
+    # First-password policy (owner decision, PR 59/60 lineage kept from main):
+    # a registered participant who is already attached to a team claims their
+    # initial password at first sign-in; staff credentials are always
+    # admin-assigned. The REM-004 proposal (no self-service claim at all) was
+    # superseded by this owner-chosen policy.
     initial_password = "Participant-First-Password-123"
     first_login = client.post("/v1/auth/login", json={"email": email, "password": initial_password})
     assert first_login.status_code == 200, first_login.text

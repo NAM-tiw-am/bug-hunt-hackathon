@@ -27,6 +27,7 @@ from ..db import app_session, uuid7
 from ..deps import Principal, get_principal, rate_limit, require_role, require_rules_accepted
 from ..errors import ApiError
 from ..jobs import enqueue
+from ..tenancy import require_submission_in_tenant
 
 router = APIRouter(tags=["submissions"])
 
@@ -90,6 +91,35 @@ def _validate_report_fields(body: SubmissionIn, cfg: dict) -> None:
             raise ApiError("SUBMISSION_INVALID", details={"category": "Category must come from the taxonomy."})
 
 
+# MANUAL-REVALIDATION (REM-061): boundary contract tests (field/shape/limit, one above/below) still needed against docs/API_REFERENCE.md.
+def _replay_idempotent(s, p, idempotency_key: str, payload_hash: str, member) -> dict | None:
+    """Return the stored receipt for a repeated key, or None when absent.
+
+    Raises IDEMPOTENCY_CONFLICT when the key is reused with a different
+    payload. Shared by the pre-lock reservation and the under-lock re-check
+    (REM-053): a concurrent same-key request can commit between the two, and
+    the loser must replay the winner's receipt rather than surface cooldown,
+    caps, or deadline errors caused by the winner's now-visible rows.
+    """
+    existing = (
+        s.execute(
+            text(
+                "SELECT id, receipt_code, received_at, status, payload_hash FROM app.submissions "
+                "WHERE author_id = CAST(:u AS uuid) AND idempotency_key = :k"
+            ),
+            {"u": p.id, "k": idempotency_key},
+        )
+        .mappings()
+        .first()
+    )
+    if existing is None:
+        return None
+    if existing["payload_hash"] != payload_hash:
+        raise ApiError("IDEMPOTENCY_CONFLICT")
+    # same payload: original receipt, even if the round has since ended (spec 10.4)
+    return _receipt(existing, member, replay=True)
+
+
 @router.post("/submissions", status_code=202)
 def create_submission(
     body: SubmissionIn,
@@ -99,6 +129,14 @@ def create_submission(
 ):
     require_role("participant")(p)
     require_rules_accepted(p)
+    # REM-036: the operator kill switch gates ALL participant submission
+    # intake (classic bug reports and flags here, level submissions in
+    # levels.py). Checking it here too closes the gap where /v1/submissions
+    # kept accepting work while the ops console reported intake as disabled.
+    from ..feature_flags import is_enabled as flag_enabled
+
+    if not flag_enabled("flag_submissions_enabled"):
+        raise ApiError("SUBMISSIONS_DISABLED")
     rate_limit(f"submit:{p.id}", limit=30, window_s=60)
     payload_hash = security.canonical_payload_hash(body.model_dump())
 
@@ -123,6 +161,7 @@ def create_submission(
         if member is None:
             raise ApiError("AUTH_FORBIDDEN", message="You are not assigned to a team for this event.")
 
+<<<<<<< HEAD
         # --- idempotency replay under the advisory lock ------------------------
         existing = (
             s.execute(
@@ -140,6 +179,12 @@ def create_submission(
                 raise ApiError("IDEMPOTENCY_CONFLICT")
             # same payload: original receipt, even if the round has since ended (spec 10.4)
             return _receipt(existing, member, replay=True)
+=======
+        # --- idempotency reservation (unique (author_id, idempotency_key)) -----
+        replay = _replay_idempotent(s, p, idempotency_key, payload_hash, member)
+        if replay is not None:
+            return replay
+>>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
 
         # --- lock the stage row, then read the DB clock ONCE (ADR-012) ---------
         stage = (
@@ -157,6 +202,14 @@ def create_submission(
         )
         if stage is None:
             raise ApiError("ROUND_NOT_ACTIVE")
+        # --- REM-053: re-check idempotency under the stage lock -----------------
+        # The reservation above ran before the lock; a same-key concurrent
+        # request can commit in that window, and this request would otherwise
+        # surface cooldown/caps/deadline errors caused by the winner's rows
+        # instead of converging on the winner's receipt.
+        replay = _replay_idempotent(s, p, idempotency_key, payload_hash, member)
+        if replay is not None:
+            return replay
         now = s.execute(text("SELECT clock_timestamp()")).scalar_one()  # the ONLY acceptance clock
         cfg = _stage_config(stage)
         eff_end = stage["ends_at"]
@@ -251,9 +304,62 @@ def create_submission(
                 if last is not None:
                     since = (now - last[0]).total_seconds()
                     if since < cooldown:
+<<<<<<< HEAD
                         raise ApiError("SUBMISSION_COOLDOWN", details={"n": int(cooldown - since)})
 
         _validate_report_fields(body, cfg)
+=======
+                        raise ApiError(
+                            "SUBMISSION_COOLDOWN",
+                            details={"n": int(cooldown - since), "retry_after_s": int(cooldown - since)},
+                        )
+        else:
+            # CTF flag: challenge binding same as reports (REM-057: lock the assignment row like the
+            # bug_report branch locks its stage/assignment context before counting against caps).
+            team_id = str(member["team_id"])
+            ch = s.execute(
+                text(
+                    "SELECT a.challenge_version_id FROM app.assignments a WHERE a.stage_id = CAST(:s AS uuid) "
+                    "AND (a.team_id IS NULL OR a.team_id = CAST(:t AS uuid)) LIMIT 1 FOR UPDATE"
+                ),
+                {"s": str(stage["id"]), "t": team_id},
+            ).first()
+            if ch is None:
+                raise ApiError("SUBMISSION_INVALID", details={"challenge": "No challenge assigned to your team."})
+            challenge_id = str(ch[0])
+            # REM-058: flags share the report cap/cooldown policy; dedicated cfg keys win when
+            # present, otherwise the same report values are reused.
+            max_flags_round = int(cfg.get("max_flags_per_round", cfg.get("max_reports_per_round", 80)))
+            flags_round = s.execute(
+                text(
+                    "SELECT count(*) FROM app.submissions WHERE stage_id = CAST(:s AS uuid) "
+                    "AND team_id = CAST(:t AS uuid) AND kind = 'ctf_flag'"
+                ),
+                {"s": str(stage["id"]), "t": team_id},
+            ).scalar_one()
+            if int(flags_round) >= max_flags_round:
+                raise ApiError(
+                    "SUBMISSION_CAP_REACHED",
+                    details={"round": True, "kind": "ctf_flag", "limit": max_flags_round},
+                )
+            flag_cooldown = int(cfg.get("flag_cooldown_s", cfg.get("file_cooldown_s", 20)))
+            if flag_cooldown > 0:
+                last_flag = s.execute(
+                    text(
+                        "SELECT received_at FROM app.submissions WHERE stage_id = CAST(:s AS uuid) "
+                        "AND team_id = CAST(:t AS uuid) AND kind = 'ctf_flag' "
+                        "ORDER BY received_at DESC LIMIT 1"
+                    ),
+                    {"s": str(stage["id"]), "t": team_id},
+                ).first()
+                if last_flag is not None:
+                    since = (now - last_flag[0]).total_seconds()
+                    if since < flag_cooldown:
+                        raise ApiError(
+                            "SUBMISSION_COOLDOWN",
+                            details={"retry_after_s": int(flag_cooldown - since), "kind": "ctf_flag"},
+                        )
+>>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
 
         # The body value is untrusted. Persist the challenge version resolved from
         # this participant's team assignment, not the caller-supplied identifier.
@@ -264,6 +370,11 @@ def create_submission(
         submission_id = str(uuid7())
         receipt = security.receipt_code(submission_id, now)
         status0 = "received"
+<<<<<<< HEAD
+=======
+        # REM-053: the pre-check above can race with a concurrent same-(author, key) INSERT;
+        # a savepoint lets us catch the unique violation and converge to the stored receipt.
+>>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
         try:
             with s.begin_nested():
                 s.execute(
@@ -298,8 +409,16 @@ def create_submission(
                         "received_at": now,
                     },
                 )
+<<<<<<< HEAD
         except IntegrityError:
             existing = (
+=======
+        except IntegrityError as exc:
+            # concurrent same (author_id, idempotency_key) INSERT won the race
+            if "idempotency_key" not in str(exc.orig) and "uq_submissions_author_idempotency_key" not in str(exc.orig):
+                raise
+            raced = (
+>>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
                 s.execute(
                     text(
                         "SELECT id, receipt_code, received_at, status, payload_hash FROM app.submissions "
@@ -310,11 +429,21 @@ def create_submission(
                 .mappings()
                 .first()
             )
+<<<<<<< HEAD
             if existing is None or existing["payload_hash"] != payload_hash:
                 raise ApiError("IDEMPOTENCY_CONFLICT") from None
             return _receipt(existing, member, replay=True)
+=======
+            if raced is None:
+                raise
+            if raced["payload_hash"] != payload_hash:
+                raise ApiError("IDEMPOTENCY_CONFLICT") from exc
+            # same payload: converge to the winner's receipt
+            return _receipt(raced, member, replay=True)
+>>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
         enqueue(s, "evaluate_submission", {"submission_id": submission_id, "rule_set_hash": stage["rule_set_hash"]})
         enqueue(s, "refresh_leaderboard", {"stage_id": str(stage["id"])})
+        # REM-016: delivered_at stays NULL here; only dispatch_outbox (evaluator.py) sets it after acknowledged delivery.
         s.execute(
             text(
                 "INSERT INTO app.outbox_events (id, event_type, payload) VALUES (CAST(:id AS uuid), 'submission_update', "
@@ -346,6 +475,15 @@ def create_submission(
     )
 
 
+def _feedback_is_published(row) -> bool:
+    """Only expose per-submission verdicts after the stage publication transaction commits."""
+    return (
+        bool(row["feedback_released"])
+        and row["stage_status"] in ("released", "final")
+        and row["results_published_at"] is not None
+    )
+
+
 def _receipt(row, member, *, replay: bool) -> dict:
     return {
         "submission_id": str(row["id"]),
@@ -366,9 +504,11 @@ def my_submissions(p: Principal = Depends(get_principal)):
         rows = (
             s.execute(
                 text(
-                    "SELECT id, kind, title, file_path, line_start, line_end, category, status, receipt_code, "
-                    "received_at, flag_code, feedback_released, matched_bug_code, points_visible "
-                    "FROM app.submissions WHERE author_id = CAST(:u AS uuid) ORDER BY received_at DESC LIMIT 200"
+                    "SELECT sub.id, sub.kind, sub.title, sub.file_path, sub.line_start, sub.line_end, sub.category, "
+                    "sub.status, sub.receipt_code, sub.received_at, sub.flag_code, sub.feedback_released, "
+                    "sub.matched_bug_code, sub.points_visible, st.status AS stage_status, st.results_published_at "
+                    "FROM app.submissions sub JOIN app.stages st ON st.id = sub.stage_id "
+                    "WHERE sub.author_id = CAST(:u AS uuid) ORDER BY sub.received_at DESC LIMIT 200"
                 ),
                 {"u": p.id},
             )
@@ -389,12 +529,14 @@ def my_submissions(p: Principal = Depends(get_principal)):
             "received_at": r["received_at"].isoformat(),
             "flag_code": r["flag_code"] if r["kind"] == "ctf_flag" else None,
         }
-        # feedback_mode=hidden until release (INT-01): statuses coarse before release
-        if r["feedback_released"]:
+        # The legacy per-submission flag alone is not sufficient: old releases
+        # may have exposed feedback before all scoring work had drained.
+        if _feedback_is_published(r):
             item["status"] = r["status"]
             item["matched_bug_code"] = r["matched_bug_code"]
             item["points_visible"] = float(r["points_visible"] or 0)
         else:
+            # Do not reveal intermediate or terminal evaluator states before publication.
             item["status"] = "received"
         out.append(item)
     return {"submissions": out}
@@ -404,21 +546,11 @@ def my_submissions(p: Principal = Depends(get_principal)):
 def my_submission(submission_id: str, p: Principal = Depends(get_principal)):
     require_role("participant")(p)
     with app_session() as s:
-        r = (
-            s.execute(
-                text(
-                    "SELECT id, kind, title, file_path, line_start, line_end, category, status, receipt_code, "
-                    "received_at, payload, feedback_released, matched_bug_code, points_visible "
-                    "FROM app.submissions WHERE id = CAST(:sid AS uuid) AND author_id = CAST(:u AS uuid)"
-                ),
-                {"sid": submission_id, "u": p.id},
-            )
-            .mappings()
-            .first()
-        )
-    if r is None:
-        # 404, not 403: existence of others' submissions is not disclosed (SEC-02)
+        # REM-001: tenant-scoped lookup before the ownership check (404, not 403)
+        r = require_submission_in_tenant(s, submission_id, p.tenant_id)
+    if str(r["author_id"]) != p.id:
         raise ApiError("NOT_FOUND")
+    feedback_visible = _feedback_is_published(r)
     return {
         "id": str(r["id"]),
         "kind": r["kind"],
@@ -430,9 +562,9 @@ def my_submission(submission_id: str, p: Principal = Depends(get_principal)):
         "receipt_code": r["receipt_code"],
         "received_at": r["received_at"].isoformat(),
         "payload": r["payload"],
-        "released": bool(r["feedback_released"]),
-        "matched_bug_code": r["matched_bug_code"] if r["feedback_released"] else None,
-        "points": float(r["points_visible"] or 0) if r["feedback_released"] else None,
+        "released": feedback_visible,
+        "matched_bug_code": r["matched_bug_code"] if feedback_visible else None,
+        "points": float(r["points_visible"] or 0) if feedback_visible else None,
     }
 
 
@@ -443,24 +575,24 @@ class DisputeIn(BaseModel):
 @router.post("/submissions/{submission_id}/dispute", status_code=201)
 def create_dispute(submission_id: str, body: DisputeIn, request: Request, p: Principal = Depends(get_principal)):
     require_role("participant")(p)
+    # REM-036: operator kill switch for the dispute intake (fail closed).
+    from ..feature_flags import is_enabled as flag_enabled
+
+    if not flag_enabled("flag_disputes_enabled"):
+        raise ApiError("DISPUTES_DISABLED")
     with app_session() as s:
-        r = s.execute(
-            text(
-                "SELECT id, team_id, feedback_released FROM app.submissions "
-                "WHERE id = CAST(:sid AS uuid) AND author_id = CAST(:u AS uuid)"
-            ),
-            {"sid": submission_id, "u": p.id},
-        ).first()
-        if r is None:
+        # REM-001: tenant-scoped lookup, then ownership below (404, not 403)
+        r = require_submission_in_tenant(s, submission_id, p.tenant_id)
+        if str(r["author_id"]) != p.id:
             raise ApiError("NOT_FOUND")
-        if not r[2]:
+        if not _feedback_is_published(r):
             raise ApiError("VALIDATION_ERROR", details={"dispute": "Disputes open after results are released."})
         s.execute(
             text(
                 "INSERT INTO app.disputes (id, submission_id, team_id, statement) VALUES "
                 "(CAST(:id AS uuid), CAST(:sid AS uuid), CAST(:t AS uuid), :st)"
             ),
-            {"id": str(uuid7()), "sid": submission_id, "t": str(r[1]), "st": body.statement},
+            {"id": str(uuid7()), "sid": submission_id, "t": str(r["team_id"]), "st": body.statement},
         )
         s.execute(
             text("UPDATE app.submissions SET status='disputed' WHERE id = CAST(:sid AS uuid)"), {"sid": submission_id}
@@ -505,6 +637,25 @@ def get_draft(challenge_id: str, p: Principal = Depends(get_principal)):
 def put_draft(challenge_id: str, body: DraftIn, p: Principal = Depends(get_principal)):
     require_role("participant")(p)
     with app_session() as s:
+        # REM-053 follow-up: the first save can race itself (two tabs, or the
+        # auto-save racing a manual save). INSERT ... ON CONFLICT DO NOTHING
+        # makes the loser fall through to the locked update path instead of
+        # surfacing the unique constraint as a 500.
+        inserted = s.execute(
+            text(
+                "INSERT INTO app.drafts (id, author_id, challenge_version_id, payload, version) VALUES "
+                "(CAST(:id AS uuid), CAST(:u AS uuid), CAST(:c AS uuid), CAST(:p AS jsonb), 1) "
+                "ON CONFLICT (author_id, challenge_version_id) DO NOTHING"
+            ),
+            {
+                "id": str(uuid7()),
+                "u": p.id,
+                "c": challenge_id,
+                "p": __import__("json").dumps(body.payload, default=str),
+            },
+        ).rowcount
+        if inserted:
+            return {"version": 1}
         row = s.execute(
             text(
                 "SELECT version FROM app.drafts WHERE author_id = CAST(:u AS uuid) AND challenge_version_id = CAST(:c AS uuid) FOR UPDATE"
@@ -512,19 +663,7 @@ def put_draft(challenge_id: str, body: DraftIn, p: Principal = Depends(get_princ
             {"u": p.id, "c": challenge_id},
         ).first()
         if row is None:
-            s.execute(
-                text(
-                    "INSERT INTO app.drafts (id, author_id, challenge_version_id, payload, version) VALUES "
-                    "(CAST(:id AS uuid), CAST(:u AS uuid), CAST(:c AS uuid), CAST(:p AS jsonb), 1)"
-                ),
-                {
-                    "id": str(uuid7()),
-                    "u": p.id,
-                    "c": challenge_id,
-                    "p": __import__("json").dumps(body.payload, default=str),
-                },
-            )
-            return {"version": 1}
+            raise ApiError("INTERNAL_ERROR")
         if body.version is not None and int(body.version) != int(row[0]):
             raise ApiError("DRAFT_VERSION_CONFLICT")
         s.execute(

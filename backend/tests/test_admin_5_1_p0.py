@@ -29,6 +29,10 @@ def _organizer_client(client: TestClient) -> TestClient:
     oc = TestClient(client.app)
     oc.headers.update({"Authorization": f"Bearer {org['access_token']}"})
     oc._token = org["access_token"]  # type: ignore[attr-defined]
+    # stage controls are step-up gated (REM-005); this helper is only used to
+    # drive them, so step up right after login.
+    r = oc.post("/v1/auth/step-up", json={"password": STAFF_PW})
+    assert r.status_code == 200, r.text
     return oc
 
 
@@ -292,16 +296,16 @@ def test_invalid_pause_resume_transitions_are_rejected(client):
     draft_id = new_stage["stage_id"]
     assert _stage_row(draft_id)["status"] == "draft"
 
-    r = oc.post(f"/v1/admin/stages/{draft_id}/control", json={"action": "pause", "reason": "x"})
+    r = oc.post(f"/v1/admin/stages/{draft_id}/control", json={"action": "pause", "reason": "xxx"})
     assert r.status_code == 422
-    r = oc.post(f"/v1/admin/stages/{draft_id}/control", json={"action": "resume", "reason": "x"})
+    r = oc.post(f"/v1/admin/stages/{draft_id}/control", json={"action": "resume", "reason": "xxx"})
     assert r.status_code == 422
 
     # active stage cannot resume; after pausing it cannot pause again
-    r = oc.post(f"/v1/admin/stages/{stage_id}/control", json={"action": "resume", "reason": "x"})
+    r = oc.post(f"/v1/admin/stages/{stage_id}/control", json={"action": "resume", "reason": "xxx"})
     assert r.status_code == 422
-    oc.post(f"/v1/admin/stages/{stage_id}/control", json={"action": "pause", "reason": "x"})
-    r = oc.post(f"/v1/admin/stages/{stage_id}/control", json={"action": "pause", "reason": "x"})
+    oc.post(f"/v1/admin/stages/{stage_id}/control", json={"action": "pause", "reason": "xxx"})
+    r = oc.post(f"/v1/admin/stages/{stage_id}/control", json={"action": "pause", "reason": "xxx"})
     assert r.status_code == 422
     assert _stage_row(stage_id)["status"] == "paused"
 
@@ -382,7 +386,7 @@ def test_paused_stage_rejects_submissions_and_resume_reaccepts(client):
         json={
             "kind": "bug_report",
             "challenge_id": pc.get("/v1/assignments").json()["assignments"][0]["challenge_id"],
-            "file_path": "db.js",
+            "file_path": "http/routes/notes.js",
             "line_start": 57,
             "line_end": 60,
             "category": "data_handling",
@@ -403,7 +407,7 @@ def test_paused_stage_rejects_submissions_and_resume_reaccepts(client):
         json={
             "kind": "bug_report",
             "challenge_id": pc.get("/v1/assignments").json()["assignments"][0]["challenge_id"],
-            "file_path": "db.js",
+            "file_path": "http/routes/notes.js",
             "line_start": 57,
             "line_end": 60,
             "category": "data_handling",

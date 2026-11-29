@@ -7,6 +7,15 @@
 //   retry of the original request.
 // - Every failure is normalized to ApiRequestError carrying the server error
 //   envelope {error:{code,message,request_id,details}}.
+//
+// REM-023: success envelopes are normalized by unwrap() (bare endpoint
+// payloads pass through; a single-key {data: ...} envelope is unwrapped), and
+// GET requests honor ETag/If-None-Match: an unchanged 304 answer resolves to
+// the last successful payload instead of failing on the empty body.
+// REM-033: a successful refresh broadcasts the new access token to other tabs
+// via localStorage ('auth:broadcast'); a 401 AUTH_SESSION_REVOKED clears the
+// session, notifies subscribers (AuthProvider) and broadcasts the revocation
+// so every open tab drops its stale authenticated state.
 
 export class ApiRequestError extends Error {
   code: string
@@ -43,6 +52,14 @@ export class ApiRequestError extends Error {
 
 let accessToken: string | null = null
 
+// REM-075: this build's client version, sent as X-Client-Version on every
+// /v1 request. The API rejects older clients with 426 CLIENT_VERSION_UNSUPPORTED
+// when MINIMUM_CLIENT_VERSION is set, which is the mechanism that forces a
+// stale cached SPA to refresh after a contract change. Set VITE_CLIENT_VERSION
+// at build time to stamp the release; the default tracks the API major version.
+export const CLIENT_VERSION: string =
+  (import.meta.env.VITE_CLIENT_VERSION as string | undefined) || '1.0.0'
+
 export function setAccessToken(token: string | null): void {
   accessToken = token
 }
@@ -57,6 +74,63 @@ interface RefreshResponse {
   server_time: string
 }
 
+/* ---------- cross-tab auth broadcast (REM-033) ---------- */
+
+const AUTH_BROADCAST_KEY = 'auth:broadcast'
+
+interface AuthBroadcast {
+  t: number
+  access_token?: string
+  revoked?: boolean
+}
+
+function writeAuthBroadcast(message: AuthBroadcast): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(AUTH_BROADCAST_KEY, JSON.stringify(message))
+  } catch {
+    // Storage unavailable (private mode, quota): the single-tab flow still
+    // works; only cross-tab coordination degrades.
+  }
+}
+
+/* ---------- session revocation (REM-033) ---------- */
+
+const sessionRevokedListeners = new Set<() => void>()
+let sessionRevoked = false
+
+/** True once this session was revoked (401 AUTH_SESSION_REVOKED or a broadcast). */
+export function isSessionRevoked(): boolean {
+  return sessionRevoked
+}
+
+/** Subscribe to session revocation; returns an unsubscribe function. */
+export function onSessionRevoked(listener: () => void): () => void {
+  sessionRevokedListeners.add(listener)
+  return () => {
+    sessionRevokedListeners.delete(listener)
+  }
+}
+
+function isRevocationCode(code: string): boolean {
+  return code === 'AUTH_SESSION_REVOKED' || code === 'SESSION_REVOKED'
+}
+
+function markSessionRevoked(): void {
+  if (sessionRevoked) return
+  sessionRevoked = true
+  accessToken = null
+  // Other tabs learn about the revocation through the storage event.
+  writeAuthBroadcast({ t: Date.now(), revoked: true })
+  for (const listener of sessionRevokedListeners) {
+    try {
+      listener()
+    } catch {
+      // A broken listener must not break the revocation path for the rest.
+    }
+  }
+}
+
 let refreshInFlight: Promise<boolean> | null = null
 
 async function performRefresh(): Promise<boolean> {
@@ -67,11 +141,21 @@ async function performRefresh(): Promise<boolean> {
       headers: {
         Origin: window.location.origin,
         'X-BHCTF-Client': 'web',
+        'X-Client-Version': CLIENT_VERSION,
       },
     })
-    if (!res.ok) return false
+    if (!res.ok) {
+      if (res.status === 401) {
+        const err = await parseErrorBody(res)
+        if (err && isRevocationCode(err.code)) markSessionRevoked()
+      }
+      return false
+    }
     const data = (await res.json()) as RefreshResponse
     accessToken = data.access_token
+    // REM-033: tell the other tabs about the rotated token so they adopt it
+    // instead of racing their own refresh against the same token family.
+    writeAuthBroadcast({ t: Date.now(), access_token: data.access_token })
     return true
   } catch {
     return false
@@ -113,17 +197,52 @@ async function parseErrorBody(res: Response): Promise<{ code: string; message: s
   }
 }
 
+/**
+ * Normalize a success envelope (REM-023). The API currently returns bare
+ * endpoint payloads; if an endpoint ever wraps its payload as a single-key
+ * {data: ...} envelope, unwrap it so callers keep dealing with one shape.
+ */
+export function unwrap<T>(payload: T): T {
+  if (payload !== null && typeof payload === 'object' && !Array.isArray(payload)) {
+    const record = payload as Record<string, unknown>
+    const keys = Object.keys(record)
+    if (keys.length === 1 && keys[0] === 'data') {
+      const inner = record['data']
+      if (inner !== null && typeof inner === 'object') return inner as T
+    }
+  }
+  return payload
+}
+
+/* ---------- ETag / 304 cache for GETs (REM-023) ---------- */
+
+const etagCache = new Map<string, { etag: string | null; body: unknown }>()
+
+function cachedBody(path: string): unknown {
+  const hit = etagCache.get(path)
+  return hit ? hit.body : undefined
+}
+
 export async function api<T>(path: string, options: ApiOptions = {}): Promise<T> {
-  const headers: Record<string, string> = { 'X-BHCTF-Client': 'web' }
+  const method = options.method ?? 'GET'
+  const headers: Record<string, string> = { 'X-BHCTF-Client': 'web', 'X-Client-Version': CLIENT_VERSION }
   if (accessToken) headers['Authorization'] = `Bearer ${accessToken}`
   const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData
   if (options.body !== undefined && !isFormData) headers['Content-Type'] = 'application/json'
   if (options.idempotencyKey) headers['Idempotency-Key'] = options.idempotencyKey
 
+  // Revalidation only for GETs, and only once the server handed us an ETag
+  // (endpoints without ETag support simply ignore the header).
+  const isGet = method === 'GET'
+  if (isGet) {
+    const cached = etagCache.get(path)
+    if (cached && cached.etag) headers['If-None-Match'] = cached.etag
+  }
+
   let res: Response
   try {
     res = await fetch(path, {
-      method: options.method ?? 'GET',
+      method,
       headers,
       credentials: 'include',
       body: options.body === undefined ? undefined : isFormData ? (options.body as FormData) : JSON.stringify(options.body),
@@ -137,10 +256,22 @@ export async function api<T>(path: string, options: ApiOptions = {}): Promise<T>
     })
   }
 
-  // One silent refresh + one retry on an expired access token.
+  // 304 Not Modified: the ETag'd GET is unchanged, so resolve to the last
+  // successful payload (empty when the cache is cold) instead of failing to
+  // parse the empty 304 body.
+  if (res.status === 304 && isGet) {
+    const body = cachedBody(path)
+    return (body === undefined ? undefined : body) as T
+  }
+
+  // One silent refresh + one retry on an expired access token; an explicit
+  // revocation code instead clears the session for every consumer.
+  let preParsed: { code: string; message: string; request_id: string; details: Record<string, unknown> } | null = null
   if (res.status === 401 && !options._retried) {
-    const err = await parseErrorBody(res)
-    if (err && err.code === 'AUTH_TOKEN_EXPIRED') {
+    preParsed = await parseErrorBody(res)
+    if (preParsed && isRevocationCode(preParsed.code)) {
+      markSessionRevoked()
+    } else if (preParsed && preParsed.code === 'AUTH_TOKEN_EXPIRED') {
       const ok = await refreshSession()
       if (ok) return api<T>(path, { ...options, _retried: true })
     }
@@ -151,8 +282,8 @@ export async function api<T>(path: string, options: ApiOptions = {}): Promise<T>
   const data: unknown = await res.json().catch(() => null)
 
   if (!res.ok) {
-    let envelope: { code: string; message: string; request_id: string; details: Record<string, unknown> } | null = null
-    if (data && typeof data === 'object' && 'error' in (data as Record<string, unknown>)) {
+    let envelope: { code: string; message: string; request_id: string; details: Record<string, unknown> } | null = preParsed
+    if (envelope === null && data && typeof data === 'object' && 'error' in (data as Record<string, unknown>)) {
       const raw = (data as { error?: { code?: string; message?: string; request_id?: string; details?: Record<string, unknown> } }).error
       if (raw && typeof raw.code === 'string') {
         envelope = {
@@ -172,7 +303,11 @@ export async function api<T>(path: string, options: ApiOptions = {}): Promise<T>
     })
   }
 
-  return data as T
+  const payload = unwrap(data)
+  if (isGet) {
+    etagCache.set(path, { etag: res.headers.get('ETag'), body: payload })
+  }
+  return payload as T
 }
 
 export function newIdempotencyKey(): string {

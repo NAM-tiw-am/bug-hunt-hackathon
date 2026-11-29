@@ -63,7 +63,7 @@ A. Registration flow (works today with payments off):
    - Registration state machine: draft -> pending_payment (only when payments
      enabled) -> confirmed -> withdrawn/cancelled. With payments disabled the
      transition is draft -> confirmed directly.
-   - Caps enforced server-side: max teams, max participants, team size 4-5,
+   - Caps enforced server-side: max teams, max participants, team size up to the configured per-team member cap (max_team_members, currently 6; error TEAM_FULL),
      registration deadline from the event row (server clock, never client).
    - Duplicate prevention: one confirmed team per registration code; one
      membership per (event, user); emails unique (existing constraint).

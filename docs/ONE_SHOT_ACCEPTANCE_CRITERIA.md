@@ -12,7 +12,7 @@ Status: CURRENT. The criteria this build set for itself, with status and evidenc
 | Scoring: components 0.5/0.3/0.2, CTF cap 100, append-only ledger, reversal/adjustment entries | VERIFIED | `backend/tests/test_scoring.py` includes these; `backend/app/scoring.py` |
 | Release gate: feedback hidden before, visible after release | VERIFIED | E2E journey release check; hidden-feedback invariant in AGENTS.md and state router |
 | Disputes: participant dispute creates review item; resolution flows to ledger | VERIFIED | E2E journey dispute check; `frontend/src/components/DisputeForm.tsx` |
-| Flags: 2 flags on Papyrus (60 pts) verified with capped bonus | VERIFIED | `verify_flag` in `backend/app/evaluator.py`; challenge-app 2 flags; E2E flag checks |
+| Flags: 2 flags on Marina (60 pts) verified with capped bonus | VERIFIED | `verify_flag` in `backend/app/evaluator.py`; challenge-app 2 flags; E2E flag checks |
 
 ## 2. Reliability
 

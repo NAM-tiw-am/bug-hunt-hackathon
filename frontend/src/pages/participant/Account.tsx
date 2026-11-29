@@ -10,7 +10,7 @@ import { Chip, ConfirmButton, EmptyState, ErrorBanner, KVRow, LoadingShell, Pane
 // GET /v1/me/sessions, each row revocable via DELETE /v1/me/sessions/{id}.
 
 export default function Account() {
-  const { user } = useAuth()
+  const { user, sessionRevoked } = useAuth()
   const queryClient = useQueryClient()
   const sessionsQ = useQuery({
     queryKey: ['me-sessions'],
@@ -38,6 +38,11 @@ export default function Account() {
 
   return (
     <div className="stack-lg">
+      {sessionRevoked && (
+        <div className="banner banner-tone-danger" role="alert">
+          <span className="banner-title">Your session was revoked on another device - sign in again.</span>
+        </div>
+      )}
       <header style={{ display: 'grid', gap: 8 }}>
         <span className="exhibit-num">EX-ACCOUNT</span>
         <h1 className="display" style={{ margin: 0, fontSize: 'clamp(1.6rem, 4vw, 2.4rem)' }}>Account</h1>

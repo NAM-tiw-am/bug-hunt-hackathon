@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { api, refreshSession, setAccessToken } from './api'
+import { api, onSessionRevoked, refreshSession, setAccessToken } from './api'
 import type { Me, LoginResponse, Role } from './types'
 
 export function homePathFor(role: Role): string {
@@ -13,6 +13,15 @@ interface AuthContextValue {
   user: Me | null
   /** loading = session restore in flight; authed = signed in; anon = signed out */
   status: 'loading' | 'authed' | 'anon'
+  /**
+   * REM-033: true after this session was revoked out from under this tab -
+   * either a 401 AUTH_SESSION_REVOKED on any request, or a revocation
+   * broadcast from another tab. The authenticated state is cleared when it
+   * flips; pages (e.g. Account.tsx, owned separately) read this flag from
+   * useAuth() to show a "signed out on another device" banner. It is not
+   * auto-dismissed; a successful login resets it.
+   */
+  sessionRevoked: boolean
   login: (email: string, password: string) => Promise<LoginResponse>
   logout: () => Promise<void>
   refreshMe: () => Promise<void>
@@ -21,10 +30,23 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null)
 
+// Cross-tab coordination channel written by lib/api.ts (REM-033).
+const AUTH_BROADCAST_KEY = 'auth:broadcast'
+
+interface AuthBroadcastMessage {
+  t?: number
+  access_token?: string
+  revoked?: boolean
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<Me | null>(null)
   const [status, setStatus] = useState<'loading' | 'authed' | 'anon'>('loading')
+  const [sessionRevoked, setSessionRevoked] = useState(false)
   const mounted = useRef(true)
+  // Highest broadcast timestamp adopted so far; older/replayed messages are
+  // ignored so a stale tab cannot regress a fresher token set.
+  const lastBroadcastT = useRef(0)
 
   useEffect(() => {
     mounted.current = true
@@ -65,6 +87,58 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [loadMe])
 
+  // REM-033: adopt session state published by other tabs. The writing tab
+  // never receives its own `storage` event, so this only reacts to OTHER tabs:
+  // a fresher token broadcast (their refresh) is adopted, a revocation
+  // broadcast clears the authenticated state here as well.
+  useEffect(() => {
+    function onStorage(event: StorageEvent) {
+      if (event.key !== AUTH_BROADCAST_KEY) return
+      let message: AuthBroadcastMessage | null = null
+      try {
+        message = event.newValue === null ? null : (JSON.parse(event.newValue) as AuthBroadcastMessage)
+      } catch {
+        return
+      }
+      if (message === null || typeof message.t !== 'number' || message.t <= lastBroadcastT.current) return
+      lastBroadcastT.current = message.t
+      if (message.revoked === true) {
+        setAccessToken(null)
+        setUser(null)
+        setStatus('anon')
+        setSessionRevoked(true)
+        return
+      }
+      if (typeof message.access_token === 'string' && message.access_token.length > 0) {
+        setAccessToken(message.access_token)
+        void loadMe()
+          .then((me) => {
+            if (!mounted.current || me === null) return
+            setUser(me)
+            setStatus('authed')
+          })
+          .catch(() => undefined)
+      }
+    }
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
+  }, [loadMe])
+
+  // REM-033: the fetch wrapper reports a 401 AUTH_SESSION_REVOKED (session
+  // revoked on another device / by an admin) so this tab drops its stale
+  // authenticated state instead of waiting for the next failing request.
+  useEffect(
+    () =>
+      onSessionRevoked(() => {
+        if (!mounted.current) return
+        setAccessToken(null)
+        setUser(null)
+        setStatus('anon')
+        setSessionRevoked(true)
+      }),
+    [],
+  )
+
   const login = useCallback(
     async (email: string, password: string): Promise<LoginResponse> => {
       const res = await api<LoginResponse>('/v1/auth/login', {
@@ -75,6 +149,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const me = await loadMe().catch(() => null)
       setUser(me ?? ({ ...res.user, team: null, rules_accepted: false, rules_version: null } as Me))
       setStatus('authed')
+      setSessionRevoked(false)
       return res
     },
     [loadMe],
@@ -102,8 +177,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [refreshMe])
 
   const value = useMemo<AuthContextValue>(
-    () => ({ user, status, login, logout, refreshMe, acceptRules }),
-    [user, status, login, logout, refreshMe, acceptRules],
+    () => ({ user, status, sessionRevoked, login, logout, refreshMe, acceptRules }),
+    [user, status, sessionRevoked, login, logout, refreshMe, acceptRules],
   )
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>

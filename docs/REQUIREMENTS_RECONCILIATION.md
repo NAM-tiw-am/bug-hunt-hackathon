@@ -72,7 +72,7 @@ Fall Back proposal facts, (4) the system architecture and security documents,
 ## R5. Option B challenge content
 
 - Conflict: the baseline requires two repo options with equivalent difficulty;
-  the repository contains only Option A content (Papyrus, Node/Express) with
+  the repository contains only Option A content (Marina, Node/Express) with
   its ground truth.
 - Winner: the baseline requirement.
 - Consequence: a development-only Option B fixture (Marina, FastAPI + SQLite

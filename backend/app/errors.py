@@ -52,6 +52,23 @@ CATALOG: dict[str, tuple[int, str]] = {
     "NOT_FOUND": (404, "Not found."),
     "VALIDATION_ERROR": (422, "Some fields are invalid."),
     "INTERNAL_ERROR": (500, "Something went wrong. Reference: {request_id}."),
+    # --- REM-006 finalization readiness gates ---
+    "FINALIZE_BLOCKED": (409, "Event cannot be finalized: {reason}."),
+    "RELEASE_BLOCKED": (409, "Results cannot be released: {reason}."),
+    # --- REM-005 reason / two-person controls ---
+    "REASON_REQUIRED": (422, "A reason is required for this action."),
+    # --- REM-075 minimum client version gate ---
+    "CLIENT_VERSION_UNSUPPORTED": (426, "Your app version is no longer supported. Please refresh."),
+    # --- REM-007 answer pack / rescore protocol ---
+    "RESCORE_NOT_AVAILABLE": (409, "Rescore is not available for this submission."),
+    # --- REM-017 audit chain ---
+    "AUDIT_CHAIN_BROKEN": (409, "Audit chain verification failed."),
+    # --- REM-043 hidden functional tests ---
+    "HIDDEN_TESTS_UNAVAILABLE": (501, "Hidden functional tests are not available: the runner is not configured."),
+    # --- REM-036 runtime feature flags (operator kill switches) ---
+    "FEATURE_FLAG_INVALID": (422, "Unknown or locked feature flag."),
+    "SUBMISSIONS_DISABLED": (503, "Submissions are temporarily disabled by the operators."),
+    "DISPUTES_DISABLED": (503, "Disputes are temporarily disabled by the operators."),
 }
 
 
@@ -76,7 +93,25 @@ class ApiError(Exception):
 
 async def api_error_handler(_: Request, exc: ApiError) -> JSONResponse:
     request_id = getattr(_.state, "request_id", "-")
+<<<<<<< HEAD
     return error_response(exc.code, request_id, exc.details, exc.message)
+=======
+    message = exc.message
+    with contextlib.suppress(KeyError, IndexError):
+        message = message.format(request_id=request_id, **exc.details)
+    body = {"error": {"code": exc.code, "message": message, "request_id": request_id, "details": exc.details}}
+    headers = {"X-Request-Id": request_id}
+    # Surface a Retry-After header for the rate-limit / cooldown error codes so
+    # clients (and our own frontend) can honour it (REM-022).  Only codes that
+    # carry a real remaining-seconds value emit the header: a per-round cap is
+    # not retryable after an invented five seconds, so a fabricated default
+    # would misrepresent the condition and drive pointless retries.
+    if exc.code in ("AUTH_RATE_LIMITED", "SUBMISSION_COOLDOWN"):
+        retry_after = exc.details.get("retry_after_s")
+        with contextlib.suppress(TypeError, ValueError):
+            headers["Retry-After"] = str(int(retry_after))
+    return JSONResponse(status_code=exc.status, content=body, headers=headers)
+>>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
 
 
 async def unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:

@@ -18,9 +18,15 @@ This file governs any AI agent or human contributor working in
 - The GitHub token for this repo is a secret: read it only from the user's
   upload store or an environment variable; never paste it into source,
   `.env.example`, shell history, markdown, logs, screenshots, or commits.
-- `challenge-app/ORGANIZER_ANSWER_KEY.md` is RESTRICTED. Never ship it to
-  participants, the participant API, or any frontend bundle. The platform seed
-  ingests only the participant file list from `backend/seed.py`.
+- RESTRICTED material lives outside the participant tree: `organizer/`
+  (`gt-manifest.json`, `injection-manifest.json`, `answer-key.md`,
+  `sidequest-plaintext.json`, `hidden_tests/`) and `scripts/challenge_content.py`
+  (defect authoring source). Never ship any of it to participants, the
+  participant API, or any frontend bundle; the leakage lint in
+  `scripts/build_marina_challenge.py` enforces this on every rebuild. The
+  platform seed ingests the participant file list from
+  `challenge-app/PARTICIPANT_FILES.json` (itself a generated artifact) and the
+  ground truth from `organizer/gt-manifest.json`.
 - Demo credentials in `backend/seed.py` are dev-only. Before any real event,
   replace them and rotate `JWT_SECRET` via environment configuration.
 
@@ -40,7 +46,9 @@ This file governs any AI agent or human contributor working in
    `clock_timestamp()` once, validate in order (paused → not active → ended →
    caps → cooldown → schema), commit everything in one transaction.
 6. Feedback is hidden until release. Participant endpoints must not leak
-   verdicts, matched bug codes, or points before `feedback_released`.
+   verdicts, matched bug codes, or points before `feedback_released` AND the
+   stage publication marker `results_published_at` is set (ADR-021); the
+   legacy per-submission flag alone never exposes results.
 7. Error responses use the envelope in `backend/app/errors.py` with a stable
    catalog code; never leak stack traces or account-existence signals.
 8. Migrations are ordered SQL files in `backend/migrations/`, applied by

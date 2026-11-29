@@ -48,7 +48,7 @@ Ground-truth line numbers drift when files are reformatted, so seed-time locatio
 Enumerated from the code (routers are the only participant-reachable surface):
 
 - No participant endpoint imports or opens `gt_session`. Verified by reading `routers/*.py`: only `admin.py` uses it, in the three gt endpoints, behind `require_organizer` + `step_up_verified`.
-- No participant response includes gt-derived values before release: match verdicts (`matched_bug_code`), points and statuses are gated by `submissions.feedback_released` (INT-01), and `GET /v1/config` whitelists safe operational keys only.
+- No participant response includes gt-derived values before release: match verdicts (`matched_bug_code`), points and statuses are gated by `submissions.feedback_released` plus the stage publication marker `stages.results_published_at` (INT-01), and `GET /v1/config` whitelists safe operational keys only.
 - The search endpoint (`GET /v1/challenges/{id}/search`) reads `app.challenge_file_lines` (the participant-visible copy), never gt.
 - The evaluator's gt reads happen in the worker with the gt role and produce only coarse statuses plus ledger notes; ledger notes DO contain feature values (L/C/A and bug codes) but the ledger is participant-visible only after release and only for the team's own entries.
 

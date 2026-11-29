@@ -116,7 +116,15 @@ export function ConfirmModal({
         if (e.target === e.currentTarget && !busy) onCancel()
       }}
     >
-      <div ref={dialogRef} className="cmodal" role="dialog" aria-modal="true" aria-label={title} onKeyDown={onKeyDown}>
+      <div
+        ref={dialogRef}
+        className="cmodal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        aria-busy={busy}
+        onKeyDown={onKeyDown}
+      >
         <h2 className="cmodal-title">{title}</h2>
         <div className="cmodal-body">{children}</div>
         <div className="cmodal-actions">
@@ -140,11 +148,10 @@ export function ConfirmModal({
             {cooldownLeft > 0 ? `${confirmLabel} (${cooldownLeft})` : confirmLabel}
           </button>
         </div>
-        {cooldownSeconds > 0 && (
-          <span className="sr-only" aria-live="polite">
-            {announce}
-          </span>
-        )}
+        <span className="sr-only" aria-live="polite">
+          {announce}
+          {busy ? ' Working on the request.' : ''}
+        </span>
       </div>
     </div>
   )

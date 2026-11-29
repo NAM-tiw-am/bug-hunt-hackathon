@@ -1,21 +1,56 @@
-Status: describes the implementation as of 2026-11-22
+Status: expanded catalog generated 2026-11-28; sections 2+ below describe the
+v1 fixture and remain the reference for Option B's mirrored fixture
 
-# Challenge Design and Ground Truth (Papyrus, Fall Back)
+# Challenge Design and Ground Truth (Marina, Fall Back)
 
-RESTRICTED: organizer material. This document restates contents of
-`challenge-app/ORGANIZER_ANSWER_KEY.md`. Neither this file nor the answer key
-ever ships to participants, the participant API, or any frontend bundle. The
-platform serves participants only the eleven files listed in section 6.
+> **Warning (REM-047): fixtures, not product code.** `challenge-app/` and
+> `challenge-app-option-b/` are deployment artifacts (the packaged challenge
+> participants receive), not platform product code. Any change there - even a
+> one-line "fix" - changes what participants see and what the ground truth
+> scores against, and needs owner sign-off before it is made.
+
+RESTRICTED: organizer material. Neither this file nor the answer key ever
+ships to participants, the participant API, or any frontend bundle.
+
+## 0. Generated catalog supersedes the v1 fixture (2026-11-28)
+
+Option A's ground truth is no longer handwritten here or in `backend/seed.py`.
+The expansion (`docs/CHALLENGE_APP_EXPANSION_SPEC.md`) introduced a two-tree
+pipeline:
+
+- `challenge-app/` is the clean, fully tested ten-slice app (source of
+  truth; 46 green tests gate it).
+- `scripts/build_marina_challenge.py` copies it to `challenge-app-injected/`,
+  injects 22 award units from `organizer/injection-manifest.json` (12 guided
+  Level 1 units worth 200 points, 10 cross-file Level 2 chains worth 425
+  points), runs the leakage lint, resolves anchors into
+  `organizer/gt-manifest.json` and writes the injected tree's participant file
+  manifest.
+- `backend/seed.py` ingests exactly that manifest: level-scoped bugs
+  (`gt.gt_bugs.level`, migration 0010, filtered in
+  `evaluator_level._candidates_for_version`), plus the side quest flag hashes
+  from `organizer/sidequest-flags.json`. Repair set R totals 315 points
+  across the ten Level 3 tickets.
+- `organizer/answer-key.md` (generated) holds reproduction, root cause, fix
+  guidance, decoy patches and the seed-account passwords. Regenerate instead
+  of editing. Offline hidden tests live in `organizer/hidden_tests/`; every
+  unit must fail on the injected build and pass on the repaired build.
+- The shipped `npm test` in the participant tree is green by construction
+  (weakened tests bless shipped behaviour); `npm run test:all` fails exactly
+  at the one strict search integration check, which is award unit P2-03.
+
+Per-unit details live in the generated answer key; the sections below keep
+the v1 design rationale and the Option B fixture description.
 
 ## 1. Design goals
 
-The challenge is "Papyrus", a small campus note-sharing app (Express, Node's
+The challenge is "Marina", a small campus note-sharing app (Express, Node's
 built-in `node:sqlite`, a plain browser front end). It was built against five
 goals:
 
 1. Small and runnable. A team clones or receives the folder, runs `npm install`
    and `npm start`, and opens http://localhost:4173. Data lives in
-   `data/papyrus.sqlite`, created on first start. No external services.
+   `data/marina.sqlite`, created on first start. No external services.
 2. A realistic full-stack surface. The defect set deliberately spans the three
    layers participants will meet in real work: backend routes
    (`routes/auth.js`, `routes/notes.js`, `routes/comments.js`), database access
@@ -274,7 +309,7 @@ hand-built challenges):
   `ORGANIZER_ANSWER_KEY.md` is deliberately excluded from participant-visible
   storage; the seed header states this rule next to the list.
 - Instructions. The participant README becomes the challenge version's
-  instructions markdown ("Papyrus - Campus Notes (challenge edition)", v1).
+  instructions markdown ("Marina - Campus Notes (challenge edition)", v1).
 - Ground truth. The ten bugs and two flags are inserted into the gt schema
   from the manifest in the seed (mirroring the answer key), with a gt revision
   record ("initial seed") listing the codes.
@@ -314,3 +349,27 @@ runner (ADR-010) and is a P2 item; the runner switch ships disabled.
   aggregates (scoring weights, caps, taxonomy), never as per-bug data, until
   the stage releases feedback, at which point participants see matched bug
   codes and points for their own submissions only.
+
+## REM-047: Open items in the challenge fixture
+
+Audit finding REM-047 (F-SEC-12/F-SEC-13, 2026-11-28, needs owner decision)
+records two deviations between the shipped fixtures and this catalogue:
+
+- **An additional untracked XSS sink beyond the documented ones.**
+  `challenge-app/public/app.js` interpolates `note.title`, `author_name` and
+  `subject` into `li.innerHTML` in `renderNotes`/`openNote`, in addition to
+  the documented comments XSS sink (BUG list, section 2). It is not in the
+  ground-truth catalogue, so a participant who reports it cannot be scored
+  on it today. **Owner decision needed: track it (add a GT entry, point
+  value, hidden test) or remove it (rebuild the list items with DOM node
+  creation + `textContent`).**
+- **Option B exposes unplanned public admin/auth surfaces.**
+  `challenge-app-option-b` renders note titles/bodies into `innerHTML`
+  (`loadNotes`) and exposes `/admin/overview` without authentication, plus
+  a placeholder cookie logic on `/api/session/cookie` (`main.py`). The
+  fixture README says the defects mirror Option A one-for-one, so these
+  extra surfaces may be untracked or intentional. This is a documented
+  deviation; **Option A (`challenge-app/`) is the canonical challenge app.**
+  Owner decision needed: add the corresponding GT issues and tests for the
+  Option B surfaces, or fix them in the fixture (with the sign-off warning
+  above), before content freeze.

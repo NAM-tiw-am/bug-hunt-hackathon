@@ -3,12 +3,22 @@
 Claims jobs with FOR UPDATE SKIP LOCKED + leases, runs handlers outside the
 claim transaction, retries with backoff, dead-letters after max attempts.
 Run with:  python worker.py  (see scripts/run_dev.sh)
+
+REM-021: the singleton auto-submit deadline scan is guarded by a PostgreSQL
+session advisory lock, so with N workers running only the elected leader runs
+the scan each cycle; job claiming itself stays parallel.
+REM-070: SIGTERM/SIGINT start a drain - no new claims, in-flight work finishes
+or is reported, one lease requeue pass, then a clean exit.
 """
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import signal
+import threading
 import time
+from types import FrameType
 
 from app import (
     auto_submit,
@@ -16,8 +26,10 @@ from app import (
     evaluator_level,  # noqa: F401  (registers the level evaluation handler)
     jobs,
 )
-from app.db import app_session
+from app.auto_submit import AUTO_SUBMIT_LEADER_LOCK_KEY
+from app.db import app_engine, app_session, requeue_owned_leases
 from app.jobs import requeue_expired_leases
+from sqlalchemy import text
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s worker %(message)s")
 log = logging.getLogger("worker")
@@ -25,11 +37,115 @@ log = logging.getLogger("worker")
 POLL_INTERVAL_S = 2.0
 AUTO_SUBMIT_SCAN_INTERVAL_S = 10.0
 
+# REM-070: set by the SIGTERM/SIGINT handlers; the loop exits when it is set.
+# The lock is reentrant because the signal handler (main thread) may log the
+# in-flight count while the main thread is inside the guarded section.
+_shutdown = threading.Event()
+_in_flight_lock = threading.RLock()
+_in_flight = 0
+
+
+def _request_shutdown(signum: int, _frame: FrameType | None) -> None:
+    """Mark the worker draining: stop claiming, let in-flight work finish."""
+    log.info("signal %d received: draining before exit (in-flight: %d)", signum, _in_flight_count())
+    _shutdown.set()
+
+
+def _enter_flight() -> None:
+    global _in_flight
+    with _in_flight_lock:
+        _in_flight += 1
+
+
+def _leave_flight() -> None:
+    global _in_flight
+    with _in_flight_lock:
+        _in_flight -= 1
+
+
+def _in_flight_count() -> int:
+    with _in_flight_lock:
+        return _in_flight
+
+
+_leader_lock_conn: object | None = None
+
+
+def _try_acquire_leader_lock() -> bool:
+    """REM-021: hold the scheduler advisory lock on a DEDICATED connection.
+
+    A session-scoped ``pg_try_advisory_lock`` taken on a per-cycle pooled
+    checkout can be silently stranded (the pool hands that connection to the
+    next session and the lock is never released nor re-checkable), so with
+    more than one checkout the scan can stop running on every worker at once.
+    The lock is therefore taken once on a dedicated AUTOCOMMIT connection that
+    stays checked out for the whole worker lifetime; it is released when this
+    process exits (graceful shutdown closes it, a crash closes the socket
+    server-side), and every other worker's per-cycle ``pg_try_advisory_lock``
+    keeps failing fast until then.
+
+    The dedicated connection is re-verified each cycle: a database restart or
+    network drop can kill it silently, and a dead leader that never re-acquires
+    would stop the deadline scan on every worker at once.
+    """
+    global _leader_lock_conn
+    if _leader_lock_conn is not None:
+        try:
+            _leader_lock_conn.execute(text("SELECT 1"))  # cheap liveness probe
+        except Exception:  # noqa: BLE001 - any failure means the lock is unverifiable: re-acquire
+            log.warning("scheduler leader lock connection lost; attempting to re-acquire")
+            _release_leader_lock()
+        else:
+            return True
+    conn = app_engine.connect().execution_options(isolation_level="AUTOCOMMIT")
+    acquired = conn.execute(
+        text("SELECT pg_try_advisory_lock(:k) AS acquired"),
+        {"k": AUTO_SUBMIT_LEADER_LOCK_KEY},
+    ).scalar()
+    if not acquired:
+        conn.close()
+        return False
+    _leader_lock_conn = conn
+    log.info(
+        "acquired scheduler leader lock (key %d): this worker runs the auto-submit scan", AUTO_SUBMIT_LEADER_LOCK_KEY
+    )
+    return True
+
+
+def _release_leader_lock() -> None:
+    """REM-021/070: release the scheduler lock on graceful shutdown."""
+    global _leader_lock_conn
+    if _leader_lock_conn is not None:
+        with contextlib.suppress(Exception):
+            # close() on a pooled connection returns it to the pool WITHOUT
+            # ending the session, and session advisory locks survive that, so
+            # the lock must be released explicitly first (otherwise a restart
+            # of leadership inside the same process could never re-acquire).
+            _leader_lock_conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": AUTO_SUBMIT_LEADER_LOCK_KEY})
+        with contextlib.suppress(Exception):
+            _leader_lock_conn.close()
+        _leader_lock_conn = None
+        log.info("released scheduler leader lock (key %d)", AUTO_SUBMIT_LEADER_LOCK_KEY)
+
+
+def _run_auto_submit_scan_if_leader() -> None:
+    """REM-021: only the advisory-lock leader runs the singleton deadline scan."""
+    if not _try_acquire_leader_lock():
+        log.debug("auto-submit scan skipped: another worker holds the scheduler lock")
+        return
+    # the scheduler is the authority for deadline auto-submits even
+    # when every browser is closed (baseline 7.5)
+    submitted = auto_submit.scan_and_submit()
+    if submitted:
+        log.warning("auto-submitted %d participant(s) at level deadline", submitted)
+
 
 def main() -> None:
+    signal.signal(signal.SIGTERM, _request_shutdown)
+    signal.signal(signal.SIGINT, _request_shutdown)
     log.info("worker starting (handlers: %s)", ", ".join(sorted(jobs.HANDLERS)))
     last_scan = 0.0
-    while True:
+    while not _shutdown.is_set():
         try:
             with app_session() as s:
                 recovered = requeue_expired_leases(s)
@@ -37,19 +153,48 @@ def main() -> None:
                 log.warning("recovered %d expired-lease job(s)", recovered)
             now = time.monotonic()
             if now - last_scan >= AUTO_SUBMIT_SCAN_INTERVAL_S:
-                # the scheduler is the authority for deadline auto-submits even
-                # when every browser is closed (baseline 7.5)
-                submitted = auto_submit.scan_and_submit()
-                if submitted:
-                    log.warning("auto-submitted %d participant(s) at level deadline", submitted)
+                _run_auto_submit_scan_if_leader()
                 last_scan = now
-            processed = jobs.drain(max_jobs=20)
+            if _shutdown.is_set():
+                break  # REM-070: never claim new work after drain begins
+            _enter_flight()
+            try:
+                # REM-070: the stop check makes drain stop CLAIMING new jobs
+                # once the shutdown event is set; the job already running
+                # when the signal arrived still finishes (in-flight rule).
+                processed = jobs.drain(max_jobs=20, stop_when=_shutdown.is_set)
+            finally:
+                _leave_flight()
             if processed:
                 log.info("processed %d job(s)", processed)
                 continue  # keep draining while there is work
         except Exception:
             log.exception("worker loop error")
-        time.sleep(POLL_INTERVAL_S)
+        # Event.wait doubles as an interruptible sleep: it returns immediately
+        # once the shutdown event is set, so drain is not delayed by a poll.
+        _shutdown.wait(POLL_INTERVAL_S)
+    _on_shutdown()
+
+
+def _on_shutdown() -> None:
+    """REM-070: stop claiming, report in-flight work, requeue leases once, exit."""
+    log.info("worker shutting down: in-flight jobs at signal time: %d", _in_flight_count())
+    _release_leader_lock()
+    try:
+        with app_session() as s:
+            # Own leases first (REM-021/070, migration 0012): jobs this worker
+            # claimed and had not finished go straight back to the queue keyed on
+            # jobs.WORKER_ID recorded by claim_next, instead of idling until lease
+            # expiry. Then the crash-recovery sweep for any other expired lease.
+            own = requeue_owned_leases(s, jobs.WORKER_ID)
+            if own:
+                log.warning("requeued %d own lease(s) on shutdown", own)
+            recovered = requeue_expired_leases(s)
+        if recovered:
+            log.warning("requeued %d lease(s) on shutdown", recovered)
+    except Exception:
+        log.exception("shutdown lease requeue failed")
+    log.info("worker stopped")
 
 
 if __name__ == "__main__":

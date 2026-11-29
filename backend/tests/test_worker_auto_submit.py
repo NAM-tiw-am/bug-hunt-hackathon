@@ -43,6 +43,12 @@ def _prepare_level(case: dict, level_no: int, *, lock: bool, draft: dict | None 
             .one()
         )
         session.execute(
+            text(
+                "UPDATE app.stages SET status = 'active', results_published_at = NULL WHERE id = CAST(:stage AS uuid)"
+            ),
+            {"stage": str(stage["id"])},
+        )
+        session.execute(
             text("UPDATE app.events SET status = 'live' WHERE id = CAST(:event AS uuid)"), {"event": case["event_id"]}
         )
         session.execute(
@@ -97,7 +103,7 @@ def _valid_draft() -> dict:
                 "category": "logic",
                 "description": "The handler uses the account identifier where the note identifier is required.",
                 "evidence": "The request changed a different note than the one named in the URL.",
-                "locations": [{"file_path": "db.js", "line_start": 40, "line_end": 42}],
+                "locations": [{"file_path": "http/routes/notes.js", "line_start": 40, "line_end": 42}],
             }
         ]
     }
@@ -305,3 +311,126 @@ def test_auto_submit_drops_only_invalid_draft_flags(auto_case):
     assert len(payload["flags"]) == 1
     assert payload["flags"][0]["title"] == "Deadline report for the wrong row"
     assert "1 draft flag(s) failed validation and were dropped" in payload["auto_note"]
+
+
+def test_auto_submit_skips_published_stage_without_side_effects(auto_case):
+    """Once the publication marker is set, auto-submit must not create work."""
+    stage = _prepare_level(auto_case, 1, lock=True, draft=_valid_draft())
+    with app_session() as session:
+        session.execute(
+            text("UPDATE app.stages SET results_published_at = now() WHERE id = CAST(:stage AS uuid)"),
+            {"stage": str(stage["id"])},
+        )
+
+    assert auto_submit._auto_submit_one(auto_case, auto_case["user_id"], 1, stage) is None
+
+    with app_session() as session:
+        submissions = session.execute(
+            text("SELECT count(*) FROM app.submissions WHERE author_id = CAST(:user AS uuid)"),
+            {"user": auto_case["user_id"]},
+        ).scalar_one()
+        jobs = session.execute(text("SELECT count(*) FROM app.jobs")).scalar_one()
+        progress = session.execute(
+            text("SELECT status FROM app.participant_progress WHERE user_id = CAST(:user AS uuid) AND level_no = 1"),
+            {"user": auto_case["user_id"]},
+        ).scalar_one()
+    assert submissions == 0
+    assert jobs == 0
+    assert progress == "in_progress"
+
+
+@pytest.mark.parametrize(
+    "level_no, status",
+    [(1, "ended"), (2, "evaluating"), (1, "released"), (2, "final")],
+)
+def test_auto_submit_covers_late_transitioned_stages(auto_case, level_no, status):
+    """An end, evaluate, or release transition racing the batch must not drop in-flight drafts.
+
+    Only the publication marker closes the window: a released-but-unpublished
+    stage still owes its participants the deadline promise.
+    """
+    stage = _prepare_level(auto_case, level_no, lock=True, draft=_valid_draft())
+    with app_session() as session:
+        session.execute(
+            text("UPDATE app.stages SET status = :status, results_published_at = NULL WHERE id = CAST(:stage AS uuid)"),
+            {"status": status, "stage": str(stage["id"])},
+        )
+
+    submission_id = auto_submit._auto_submit_one(auto_case, auto_case["user_id"], level_no, stage)
+
+    assert submission_id not in (None, "missed")
+    with app_session() as session:
+        progress = session.execute(
+            text(
+                "SELECT status FROM app.participant_progress WHERE user_id = CAST(:user AS uuid) AND level_no = :level"
+            ),
+            {"user": auto_case["user_id"], "level": level_no},
+        ).scalar_one()
+    assert progress == "auto_submitted"
+
+
+def test_scan_picks_up_stage_ended_before_the_scan(auto_case):
+    """A stage ended before the scanner ever saw it still auto-submits at its close."""
+    stage = _prepare_level(auto_case, 1, lock=True, draft=_valid_draft())
+    with app_session() as session:
+        session.execute(
+            text(
+                "UPDATE app.stages SET status = 'ended', results_published_at = NULL, "
+                "ends_at = now() - interval '1 hour', ended_at = now() - interval '1 hour' "
+                "WHERE id = CAST(:stage AS uuid)"
+            ),
+            {"stage": str(stage["id"])},
+        )
+
+    count = auto_submit.scan_and_submit()
+
+    assert count >= 1
+    with app_session() as session:
+        submissions = session.execute(
+            text(
+                "SELECT count(*) FROM app.submissions WHERE author_id = CAST(:user AS uuid) AND kind = 'level_report'"
+            ),
+            {"user": auto_case["user_id"]},
+        ).scalar_one()
+        progress = session.execute(
+            text("SELECT status FROM app.participant_progress WHERE user_id = CAST(:user AS uuid) AND level_no = 1"),
+            {"user": auto_case["user_id"]},
+        ).scalar_one()
+    assert submissions == 1
+    assert progress == "auto_submitted"
+
+
+def test_scan_picks_up_released_but_unpublished_stage(auto_case):
+    """The scanner serves released-but-unpublished stages so their blockers can clear.
+
+    A release that commits between scanner passes must not strand in-flight
+    participants: the publication worker's barrier re-check waits for the
+    submissions this scan creates.
+    """
+    stage = _prepare_level(auto_case, 1, lock=True, draft=_valid_draft())
+    with app_session() as session:
+        session.execute(
+            text(
+                "UPDATE app.stages SET status = 'released', results_published_at = NULL, "
+                "ends_at = now() - interval '1 hour', ended_at = now() - interval '1 hour' "
+                "WHERE id = CAST(:stage AS uuid)"
+            ),
+            {"stage": str(stage["id"])},
+        )
+
+    count = auto_submit.scan_and_submit()
+
+    assert count >= 1
+    with app_session() as session:
+        submissions = session.execute(
+            text(
+                "SELECT count(*) FROM app.submissions WHERE author_id = CAST(:user AS uuid) AND kind = 'level_report'"
+            ),
+            {"user": auto_case["user_id"]},
+        ).scalar_one()
+        progress = session.execute(
+            text("SELECT status FROM app.participant_progress WHERE user_id = CAST(:user AS uuid) AND level_no = 1"),
+            {"user": auto_case["user_id"]},
+        ).scalar_one()
+    assert submissions == 1
+    assert progress == "auto_submitted"

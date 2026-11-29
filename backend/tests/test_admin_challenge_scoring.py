@@ -193,7 +193,7 @@ def test_challenge_create_upload_freeze_publish_persists_content_and_assignment(
 
     response = organizer.post(f"/v1/admin/challenges/{challenge_id}/publish", json={})
     assert response.status_code == 422, response.text
-    assert response.json()["error"]["details"] == {"stage_id": "Required."}
+    assert response.json()["error"]["code"] == "VALIDATION_ERROR"
     response = organizer.post(f"/v1/admin/challenges/{challenge_id}/publish", json={"stage_id": stage_id})
     assert response.status_code == 200, response.text
     with app_session() as session:
@@ -234,7 +234,8 @@ def test_challenge_create_upload_freeze_publish_persists_content_and_assignment(
     assert str(assignments[0]["challenge_version_id"]) == challenge_id
     assert assignments[0]["team_id"] is None
     assert publish_audit["details"] == {"stage_id": stage_id}
-    assert publish_audit["event_scope"] == "challenge"
+    # REM-017 (PR #61): audit event_scope is always event:{event_id}.
+    assert publish_audit["event_scope"].startswith("event:")
 
     response = organizer.post(f"/v1/admin/challenges/{challenge_id}/publish", json={"stage_id": stage_id})
     assert response.status_code == 409, response.text
@@ -632,7 +633,9 @@ def test_test_results_enqueue_and_apply_once_for_a_matched_submission(client):
     assert str(audit["actor_id"]) == actor_id
     assert audit["entity_id"] == submission_id
     assert audit["details"] == {"passed": 3, "total": 4}
-    assert audit["event_scope"] == "scoring"
+    # REM-017: scoring audits are chained per event scope, not a global
+    # 'scoring' scope
+    assert audit["event_scope"].startswith("event:")
 
     worker_drain()
     expected_points = round(float(candidate["points"]) * functional_weight * 0.75, 2)

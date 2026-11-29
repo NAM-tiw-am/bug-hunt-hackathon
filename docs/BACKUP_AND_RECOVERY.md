@@ -1,4 +1,4 @@
-Status: describes the implementation as of 2026-11-22
+Status: describes the implementation as of 2026-11-29
 
 # Backup and Recovery
 
@@ -108,3 +108,35 @@ The audit chain is tamper-evident only up to the last externally anchored checkp
 - The live verification endpoint (`GET /v1/admin/audit/verify`) remains the in-database check.
 - The external checkpoint bounds how far back tampering can hide.
 - This export job does not exist yet; it is a pre-event deliverable, not a v1 capability.
+
+## REM-018/019: Open backup items
+
+Audit remediation REM-018/019 (audit findings F-CKLB-02/F-ARB-07 and F-ARB-02/F-CKLB-04, 2026-11-28) confirms the gaps above are still open:
+
+- **Checkpoints are DB-internal only.** The audit chain lives entirely inside the application database (schema `audit`). There is no external anchoring of any kind: no write-ahead log export carrying the chain, no off-box hash-chain anchor, and no immutable object-store copy of checkpoints. Anyone who can rewrite all rows in the primary database can recompute the chain, so tamper-evidence currently stops at the database boundary.
+- **Base backups + WAL archiving are NOT automated.** Section 3 still holds: no scheduled base-backup job, no WAL archive configuration, no automated backup of any kind exists in the repository.
+- **Restore rehearsal not yet measured.** Section 5 still says UNRUN: no timed restore drill has been executed, so RTO and RPO are unknown and must not be claimed.
+
+### Operator runbook: commands still to execute
+
+The following is the checklist an operator must run (or automate) to close REM-018/019. Paths marked `<...>` are placeholders to be filled with the event's actual values; none of these commands has been rehearsed yet.
+
+Base backup + WAL archiving (pg_basebackup + WAL-G style):
+
+- [ ] Install/implement the archive tool and prepare the destination (separate provider/account, object retention on): `wal-g` (or equivalent) configured with `<WALG_S3_PREFIX>` or `<WALG_FILE_PREFIX>`, keys held outside the DB host, two custodians.
+- [ ] Take a base backup: `wal-g backup-push <PGDATA>` (or `pg_basebackup -D <PGDATA_BASEBACKUP> -Fp -Xs -P -h <DB_HOST> -p <DB_PORT> -U <REPLICATION_ROLE>`).
+- [ ] Enable continuous WAL archiving: set `archive_mode = on`, `archive_command = 'wal-g wal-push %p'` (or `test ! -f <ARCHIVE_DIR>/%f && cp %p <ARCHIVE_DIR>/%f`) in `postgresql.conf`; create the archive slot if using WAL-G.
+- [ ] Schedule nightly base backups: `0 2 * * * wal-g backup-push <PGDATA>` in the DB host cron (or systemd timer), retention per policy.
+- [ ] Verify archive continuity: `wal-g wal-verify integrity` and `wal-g backup-verify`; alert when an expected segment is missing/late.
+
+Audit-chain external anchoring (REM-018):
+
+- [ ] Export checkpoints on an interval: `psql -h <DB_HOST> -d <DB_NAME> -c "SELECT event_scope, seq, hash FROM audit.entries ORDER BY event_scope, seq"` (per scope, plus chain head) to `<CHECKPOINT_BUCKET>` with object retention; sign with a key kept off-box.
+- [ ] Run the verifier against the last exported checkpoint and compare with the live chain prefix.
+
+Restore rehearsal (the measurement step that replaces section 5's UNRUN):
+
+- [ ] Restore base backup: `wal-g backup-fetch <PGDATA_RESTORE> <LATEST>` (or unpack the base backup).
+- [ ] Configure recovery: `recovery_target_timeline = 'latest'`, `restore_command = 'wal-g wal-fetch %f %p'`; start PostgreSQL on the scratch host/instance.
+- [ ] Restore-verify: run the post-restore checklist of section 4 (foreign keys, `GET /v1/admin/audit/verify`, GT role isolation test, one synthetic participant journey) against `<SCRATCH_DB_HOST>`.
+- [ ] Time the drill and record dump size, restore duration, RPO (archive lag at drill time), RTO, verification results and operator names in section 5 and the readiness evidence; then check the `backup_restore` readiness item.

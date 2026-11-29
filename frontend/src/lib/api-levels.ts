@@ -208,7 +208,7 @@ export interface RepoLockResult {
   replay: boolean
 }
 
-export type LevelEvaluationStatus = 'not_submitted' | 'evaluating' | 'complete'
+export type LevelEvaluationStatus = 'not_released' | 'not_submitted' | 'evaluating' | 'complete'
 
 export interface TeamPointsLevel {
   level_no: number
@@ -345,6 +345,30 @@ export function submitLevelWithKey(level: number, body: LevelSubmitBody, key: st
     body,
     idempotencyKey: key,
   })
+}
+
+/**
+ * REM-030: drain the offline outbox. Each entry replays the captured submit
+ * body under its original idempotency key, so the server records it at most
+ * once; a successful replay removes the entry. The routine stops at the first
+ * entry that still fails (network or 5xx) so ordering is preserved, and
+ * returns the number of successful replays.
+ */
+export async function submitFromOutbox(): Promise<number> {
+  const { listOutboxEntries, removeOutboxEntry, bumpOutboxAttempts } = await import('./persistence')
+  let submitted = 0
+  for (const entry of await listOutboxEntries()) {
+    const body = entry.body as unknown as LevelSubmitBody
+    try {
+      await submitLevelWithKey(entry.levelNo, body, entry.idempotencyKey)
+      await removeOutboxEntry(entry)
+      submitted += 1
+    } catch {
+      await bumpOutboxAttempts(entry).catch(() => undefined)
+      break
+    }
+  }
+  return submitted
 }
 
 /** Repo file paths may contain safe special characters; segments are encoded. */

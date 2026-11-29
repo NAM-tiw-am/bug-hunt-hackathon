@@ -55,6 +55,7 @@ export function PublicLayout() {
 
   return (
     <div>
+      <a className="skip-link" href="#main">Skip to content</a>
       <div ref={progressBarRef} className="scroll-progress-bar" aria-hidden="true" />
       <header className="topbar">
         <div className="wrap topbar-inner">
@@ -70,7 +71,7 @@ export function PublicLayout() {
           </nav>
         </div>
       </header>
-      <main id="main" key={location.pathname} className="page-transition">
+      <main id="main" key={location.pathname} className="page-transition" tabIndex={-1}>
         <Outlet />
       </main>
       <SiteFooter />
@@ -139,10 +140,11 @@ export function ConsoleShell({ area, children, aside }: { area: '/app' | '/revie
   const items = NAV[area] ?? []
   return (
     <div>
+      <a className="skip-link" href="#main">Skip to content</a>
       <header className="topbar">
         <div className="wrap-wide topbar-inner">
           <Wordmark />
-          <nav className="topnav" aria-label="Console">
+          <nav className="topnav" aria-label={`${area === '/admin' ? 'Admin' : area === '/review' ? 'Review' : 'Participant'} console`}>
             {items.map((i) => (
               <NavLink key={i.to} to={i.to} end={i.to === area}>
                 {i.label}
@@ -161,7 +163,7 @@ export function ConsoleShell({ area, children, aside }: { area: '/app' | '/revie
           </nav>
         </div>
       </header>
-      <main id="main" className="wrap-wide page">
+      <main id="main" className="wrap-wide page" tabIndex={-1}>
         {aside}
         {children}
       </main>

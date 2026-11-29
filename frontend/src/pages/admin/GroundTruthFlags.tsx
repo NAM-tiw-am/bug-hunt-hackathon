@@ -25,6 +25,48 @@ interface GroundTruthFlag {
 
 const emptyFlag = { flag_key: '', code: '', points: '25', max_awards: '99' }
 
+/** Documented flag key pattern (REM-029): uppercase letters/digits with
+ *  single dashes (FLAG-1, FLAG-2 in the answer key and seed). */
+const FLAG_KEY_PATTERN = /^[A-Z0-9]+(?:-[A-Z0-9]+)*$/
+
+interface FlagFormErrors {
+  flag_key: string | null
+  code: string | null
+  points: string | null
+  max_awards: string | null
+}
+
+function validateFlagForm(
+  flag: { flag_key: string; code: string; points: string; max_awards: string },
+  editing: boolean,
+): FlagFormErrors {
+  const key = flag.flag_key.trim()
+  const pointsNum = Number(flag.points)
+  const awardsNum = Number(flag.max_awards)
+  return {
+    flag_key: !key
+      ? 'Flag key is required.'
+      : key.length > 40
+        ? 'Flag key must be 40 characters or fewer.'
+        : !FLAG_KEY_PATTERN.test(key)
+          ? 'Use the documented key pattern: uppercase letters and digits with single dashes, e.g. FLAG-1.'
+          : null,
+    code: editing
+      ? null // empty means "preserve existing secret"
+      : flag.code.trim().length < 4
+        ? 'A new flag requires a code of at least 4 characters.'
+        : null,
+    points:
+      !flag.points.trim() || Number.isNaN(pointsNum) || pointsNum <= 0 || pointsNum > 500
+        ? 'Points must be a number between 0.01 and 500.'
+        : null,
+    max_awards:
+      !flag.max_awards.trim() || Number.isNaN(awardsNum) || awardsNum < 1 || !Number.isInteger(awardsNum)
+        ? 'Maximum awards must be a whole number of at least 1.'
+        : null,
+  }
+}
+
 export default function GroundTruthFlags() {
   const eventsQ = useQuery({
     queryKey: ['admin-events'],
@@ -39,6 +81,11 @@ export default function GroundTruthFlags() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+
+  // REM-029: revalidate on every keystroke; inline errors and the submit
+  // gate stay in sync with the documented key pattern and numeric bounds.
+  const v = validateFlagForm(flag, editingFlagId !== null)
+  const formValid = Object.values(v).every((e) => e === null)
 
   const challengesQ = useQuery({
     queryKey: ['admin-challenges', eventId],
@@ -177,28 +224,29 @@ export default function GroundTruthFlags() {
       {challengeId && (
         <div className="grid-2">
           <Panel exhibit="01" title={editingFlagId ? 'Edit flag' : 'Create flag'} actions={!elevated ? <StepUpGateHint /> : undefined}>
-            <form onSubmit={saveFlag} className="stack" style={{ gap: 12 }}>
-              <Field label="Flag key" htmlFor="flag-key" required>
-                <input id="flag-key" className="input mono-input" maxLength={40} required value={flag.flag_key} onChange={(e) => setFlag({ ...flag, flag_key: e.target.value })} disabled={!elevated} />
+            <form onSubmit={saveFlag} className="stack" style={{ gap: 12 }} noValidate>
+              <Field label="Flag key" htmlFor="flag-key" required error={v.flag_key} hint="Documented pattern: uppercase segments with dashes, e.g. FLAG-1.">
+                <input id="flag-key" className="input mono-input" maxLength={40} required value={flag.flag_key} onChange={(e) => setFlag({ ...flag, flag_key: e.target.value })} disabled={!elevated} aria-invalid={v.flag_key !== null} />
               </Field>
               <Field
                 label="Flag code"
                 htmlFor="flag-code"
                 required={!editingFlagId}
+                error={v.code}
                 hint={editingFlagId ? 'Leave empty to preserve the current code; enter a new code to replace it.' : 'The code is sent once and stored as an HMAC hash.'}
               >
-                <input id="flag-code" className="input mono-input" type="password" minLength={4} maxLength={200} required={!editingFlagId} value={flag.code} onChange={(e) => setFlag({ ...flag, code: e.target.value })} disabled={!elevated} autoComplete="off" />
+                <input id="flag-code" className="input mono-input" type="password" minLength={4} maxLength={200} required={!editingFlagId} value={flag.code} onChange={(e) => setFlag({ ...flag, code: e.target.value })} disabled={!elevated} autoComplete="off" aria-invalid={v.code !== null} />
               </Field>
               <div className="grid-2">
-                <Field label="Points" htmlFor="flag-points" required>
-                  <input id="flag-points" className="input mono-input" type="number" min={0.01} max={500} step="0.01" required value={flag.points} onChange={(e) => setFlag({ ...flag, points: e.target.value })} disabled={!elevated} />
+                <Field label="Points" htmlFor="flag-points" required error={v.points}>
+                  <input id="flag-points" className="input mono-input" type="number" min={0.01} max={500} step="0.01" required value={flag.points} onChange={(e) => setFlag({ ...flag, points: e.target.value })} disabled={!elevated} aria-invalid={v.points !== null} />
                 </Field>
-                <Field label="Maximum awards" htmlFor="flag-awards" required>
-                  <input id="flag-awards" className="input mono-input" type="number" min={1} max={10000} step={1} required value={flag.max_awards} onChange={(e) => setFlag({ ...flag, max_awards: e.target.value })} disabled={!elevated} />
+                <Field label="Maximum awards" htmlFor="flag-awards" required error={v.max_awards}>
+                  <input id="flag-awards" className="input mono-input" type="number" min={1} max={10000} step={1} required value={flag.max_awards} onChange={(e) => setFlag({ ...flag, max_awards: e.target.value })} disabled={!elevated} aria-invalid={v.max_awards !== null} />
                 </Field>
               </div>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                <Button type="submit" variant="primary" disabled={busy || !elevated || !flag.flag_key.trim() || (!editingFlagId && !flag.code.trim())}>
+                <Button type="submit" variant="primary" disabled={busy || !elevated || !formValid}>
                   {editingFlagId ? 'Save flag changes' : 'Create flag'}
                 </Button>
                 {editingFlagId && (

@@ -18,23 +18,93 @@ import json
 import math
 import uuid
 from contextlib import contextmanager
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
-from fastapi import APIRouter, Depends, File, Request, UploadFile
-from pydantic import BaseModel, EmailStr, Field
+from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
+from pydantic import BaseModel, EmailStr, Field, field_validator
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from .. import security
 from ..audit import audit_verify, audit_write
 from ..config import settings
-from ..db import app_session, gt_session, health_probe, uuid7
+from ..db import app_engine, app_session, gt_session, health_probe, uuid7
 from ..deps import Principal, require_organizer, step_up_verified
 from ..errors import ApiError
-from ..jobs import enqueue
+from ..jobs import enqueue, stage_release_blockers
 from ..scoring import add_ledger_entry
+from ..tenancy import (
+    require_challenge_in_tenant,
+    require_dispute_in_tenant,
+    require_event_in_tenant,
+    require_stage_in_tenant,
+    require_submission_in_tenant,
+    require_team_in_tenant,
+    require_tenant,
+)
 
 router = APIRouter(tags=["admin"])
+
+
+# Owner sign-off notes that are NOT closed by code alone. They are surfaced
+# here so the readiness/health endpoints and reviewers see the open item.
+# OWNER-DECISION (REM-046): the published team-size cap (4-5) and per-event
+# override need owner sign-off before a live event. Default to 4 until that
+# decision lands; teams larger than the cap are rejected at create/register time.
+
+
+def _require_reason(reason: str | None) -> str:
+    """Non-empty reason helper for lifecycle mutations (REM-005).
+
+    A blank reason is rejected with ``REASON_REQUIRED``. Length is bounded so a
+    reason is meaningful but not a free-form essay.
+    """
+    if reason is None or not reason.strip():
+        raise ApiError("REASON_REQUIRED")
+    reason = reason.strip()
+    if len(reason) < 3 or len(reason) > 500:
+        raise ApiError("REASON_REQUIRED", details={"reason": "Reason must be 3..500 characters."})
+    return reason
+
+
+def _finalize_preflight(session, event_id: str) -> tuple[bool, list[str]]:
+    """Compute blocking conditions for event finalization (REM-006).
+
+    Returns ``(ok, blockers)``. Blockers are human-readable reason strings used
+    in the ``FINALIZE_BLOCKED`` / ``RELEASE_BLOCKED`` error details. The caller
+    must rerun this inside the finalization transaction; a preview is not a
+    substitute because a blocker can appear between preview and commit.
+    """
+    blockers: list[str] = []
+    # Review items are open -> claimed -> decided; 'in_review' is a submission
+    # status, not a review-item status, so counting IN ('open','in_review')
+    # let a claimed (assigned but undecided) item through. Anything not yet
+    # decided blocks finalization, matching jobs.stage_release_blockers.
+    open_reviews = session.execute(
+        text(
+            "SELECT count(*) FROM app.review_items ri "
+            "JOIN app.submissions s ON s.id = ri.submission_id "
+            "WHERE s.event_id = CAST(:e AS uuid) AND ri.status <> 'decided'"
+        ),
+        {"e": event_id},
+    ).scalar_one()
+    if int(open_reviews) > 0:
+        blockers.append(f"{int(open_reviews)} open review items")
+    open_disputes = session.execute(
+        text(
+            "SELECT count(*) FROM app.disputes d "
+            "JOIN app.submissions s ON s.id = d.submission_id "
+            "WHERE s.event_id = CAST(:e AS uuid) AND d.status = 'open'"
+        ),
+        {"e": event_id},
+    ).scalar_one()
+    if int(open_disputes) > 0:
+        blockers.append(f"{int(open_disputes)} open disputes")
+    verify = audit_verify(session)
+    if not verify.get("intact", True):
+        blockers.append("audit chain verification failed")
+    return (len(blockers) == 0, blockers)
 
 
 # --- shared input validation (F-C-06 / F-C-18) ----------------------------------
@@ -124,9 +194,9 @@ class EventIn(BaseModel):
 @router.post("/admin/events", status_code=201)
 def create_event(body: EventIn, request: Request, p: Principal = Depends(require_organizer)):
     with app_session() as s:
-        tenant = s.execute(text("SELECT id FROM app.tenants ORDER BY created_at LIMIT 1")).first()
-        if tenant is None:
-            raise ApiError("VALIDATION_ERROR", details={"tenant": "No tenant exists. Run the seed script."})
+        # Tenant identity is server-derived from the principal (REM-001); never
+        # accept it from the request body and never fall back to "first tenant".
+        tenant_id = require_tenant(s, p.tenant_id)
         ev_id = str(uuid7())
         s.execute(
             text(
@@ -137,7 +207,7 @@ def create_event(body: EventIn, request: Request, p: Principal = Depends(require
             ),
             {
                 "id": ev_id,
-                "t": str(tenant[0]),
+                "t": tenant_id,
                 "slug": body.slug,
                 "name": body.name,
                 "starts": body.starts_at,
@@ -150,6 +220,9 @@ def create_event(body: EventIn, request: Request, p: Principal = Depends(require
                         "features": {
                             "runner_enabled": settings.runner_enabled,
                             "ai_assessment_enabled": settings.ai_assessment_enabled,
+                            # Owner-chosen per-team member cap (PR 60 lineage);
+                            # enforced as TEAM_FULL on add + reassign.
+                            "max_team_members": settings.max_team_members,
                         },
                         "scoring": {
                             "weights": {"functional_test": 0.5, "code_review": 0.3, "evidence_report": 0.2},
@@ -169,6 +242,7 @@ def create_event(body: EventIn, request: Request, p: Principal = Depends(require
             entity_type="event",
             entity_id=ev_id,
             request_id=request.state.request_id,
+            event_scope=f"event:{ev_id}",
         )
     return {"event_id": ev_id}
 
@@ -183,17 +257,34 @@ EVENT_TRANSITIONS = {
 }
 
 
+class EventStatusIn(BaseModel):
+    status: str
+    reason: str = Field(min_length=3, max_length=500)
+
+
 @router.post("/admin/events/{event_id}/status")
-def set_event_status(event_id: str, body: dict, request: Request, p: Principal = Depends(require_organizer)):
-    target = body.get("status")
+def set_event_status(
+    event_id: str,
+    body: EventStatusIn,
+    request: Request,
+    p: Principal = Depends(step_up_verified),
+):
+    # TWO-PERSON (REM-005): a second independent approver for irreversible
+    # transitions (close/finalize/archive) is deferred to v1; step-up + a
+    # mandatory audited reason is enforced here.
+    reason = _require_reason(body.reason)
+    target = body.status
     with app_session() as s:
-        cur = s.execute(
+        ev = require_event_in_tenant(s, event_id, p.tenant_id)
+        cur = ev["status"]
+        # Re-lock the event row inside this transaction for the transition.
+        cur_locked = s.execute(
             text("SELECT status FROM app.events WHERE id = CAST(:e AS uuid) FOR UPDATE"), {"e": event_id}
         ).first()
-        if cur is None:
-            raise ApiError("NOT_FOUND")
-        if target not in EVENT_TRANSITIONS.get(cur[0], set()):
-            raise ApiError("VALIDATION_ERROR", details={"transition": f"Cannot move from {cur[0]} to {target}."})
+        if cur_locked is not None:
+            cur = cur_locked[0]
+        if target not in EVENT_TRANSITIONS.get(cur, set()):
+            raise ApiError("VALIDATION_ERROR", details={"transition": f"Cannot move from {cur} to {target}."})
         if target == "live":
             # readiness gate: required items must be checked (ADM-EV-05)
             pending = s.execute(
@@ -210,6 +301,12 @@ def set_event_status(event_id: str, body: dict, request: Request, p: Principal =
                 ),
                 {"e": event_id},
             )
+        # REM-006: finalization readiness gate. Block the transition while any
+        # review item is open, a dispute is open, or the audit chain is broken.
+        if target == "finalized":
+            ok, blockers = _finalize_preflight(s, event_id)
+            if not ok:
+                raise ApiError("FINALIZE_BLOCKED", details={"reason": "; ".join(blockers), "blockers": blockers})
         s.execute(text("UPDATE app.events SET status=:st WHERE id = CAST(:e AS uuid)"), {"st": target, "e": event_id})
         audit_write(
             s,
@@ -219,7 +316,8 @@ def set_event_status(event_id: str, body: dict, request: Request, p: Principal =
             entity_type="event",
             entity_id=event_id,
             request_id=request.state.request_id,
-            details={"from": cur[0], "to": target},
+            event_scope=f"event:{event_id}",
+            details={"from": cur, "to": target, "reason": reason},
         )
     return {"ok": True, "status": target}
 
@@ -280,7 +378,7 @@ class ConfigIn(BaseModel):
 
 
 @router.post("/admin/events/{event_id}/config")
-def revise_config(event_id: str, body: ConfigIn, request: Request, p: Principal = Depends(require_organizer)):
+def revise_config(event_id: str, body: ConfigIn, request: Request, p: Principal = Depends(step_up_verified)):
     """New config revision with reason; publication freezes the snapshot (DAT-04)."""
     # F-C-13: all validation runs BEFORE the freeze transaction starts, so a
     # rejected freeze can never leave a partially applied configuration.
@@ -303,6 +401,7 @@ def revise_config(event_id: str, body: ConfigIn, request: Request, p: Principal 
         raise ApiError("VALIDATION_ERROR", details={"config": "Values must be valid JSON (NaN rejected)."}) from None
     rule_set_hash = "sha256:" + hashlib.sha256(canonical.encode()).hexdigest()
     with app_session() as s:
+<<<<<<< HEAD
         ev = (
             s.execute(
                 text("SELECT id, config, rules_version FROM app.events WHERE id = CAST(:e AS uuid)"),
@@ -315,6 +414,9 @@ def revise_config(event_id: str, body: ConfigIn, request: Request, p: Principal 
             raise ApiError("NOT_FOUND")
         current_config = json.dumps(ev["config"] or {}, sort_keys=True, separators=(",", ":"), allow_nan=False)
         rules_bump = int(body.freeze and current_config != canonical)
+=======
+        require_event_in_tenant(s, event_id, p.tenant_id)  # REM-001 tenant scope
+>>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
         ver = s.execute(
             text("SELECT COALESCE(MAX(version), 0) FROM app.event_config_revisions WHERE event_id = CAST(:e AS uuid)"),
             {"e": event_id},
@@ -351,6 +453,7 @@ def revise_config(event_id: str, body: ConfigIn, request: Request, p: Principal 
             entity_type="event",
             entity_id=event_id,
             request_id=request.state.request_id,
+            event_scope=f"event:{event_id}",
             details={"version": int(ver) + 1, "frozen": body.freeze, "reason": body.reason},
         )
     return {"ok": True, "rule_set_hash": rule_set_hash}
@@ -360,16 +463,7 @@ def revise_config(event_id: str, body: ConfigIn, request: Request, p: Principal 
 def list_config_revisions(event_id: str, p: Principal = Depends(require_organizer)):
     """Return current event config and the bounded immutable revision history."""
     with app_session() as s:
-        event = (
-            s.execute(
-                text("SELECT config, config_version FROM app.events WHERE id = CAST(:e AS uuid)"),
-                {"e": event_id},
-            )
-            .mappings()
-            .first()
-        )
-        if event is None:
-            raise ApiError("NOT_FOUND")
+        event = require_event_in_tenant(s, event_id, p.tenant_id)  # REM-001 tenant scope
         rows = (
             s.execute(
                 text(
@@ -390,19 +484,59 @@ def list_config_revisions(event_id: str, p: Principal = Depends(require_organize
 
 
 @router.get("/admin/events")
-def list_events(p: Principal = Depends(require_organizer)):
+def list_events(
+    p: Principal = Depends(require_organizer),
+    status: str | None = None,
+    limit: int = Query(default=100, ge=1, le=200),
+    cursor: str | None = None,
+):
+    """List events scoped to the caller's tenant (REM-001) with cursor pagination (REM-028)."""
     with app_session() as s:
+        tid = require_tenant(s, p.tenant_id)
+        clauses = ["e.tenant_id = CAST(:tid AS uuid)"]
+        binds: dict = {"tid": tid, "n": limit}
+        if status:
+            clauses.append("e.status = :status")
+            binds["status"] = status
+        if cursor:
+            # cursor is "<created_at_iso> <uuid>"; older rows only.  Fragments
+            # are validated before the SQL CAST (REM-028): a tampered cursor
+            # must fail as 422 VALIDATION_ERROR, not surface as a 500.
+            try:
+                cur_ts, cur_id = cursor.split(" ", 1)
+                uuid.UUID(cur_id)
+                datetime.fromisoformat(cur_ts)
+            except ValueError as err:
+                raise ApiError("VALIDATION_ERROR", details={"cursor": "Invalid cursor."}) from err
+            clauses.append("(e.created_at, e.id) < (CAST(:cts AS timestamptz), CAST(:cid AS uuid))")
+            binds["cts"] = cur_ts
+            binds["cid"] = cur_id
         rows = (
             s.execute(
                 text(
-                    "SELECT id, slug, name, status, starts_at, ends_at, timezone, duration_minutes, "
-                    "max_participants, max_teams, rules_version, config_version FROM app.events ORDER BY created_at DESC"
-                )
+                    "SELECT e.id, e.slug, e.name, e.status, e.starts_at, e.ends_at, e.timezone, e.duration_minutes, "  # nosec B608  # clauses are static column predicates; user values bound via :tid/:status/:cts/:cid/:n
+                    "e.max_participants, e.max_teams, e.rules_version, e.config_version, "
+                    "e.created_at, e.id AS _cursor_id "
+                    "FROM app.events e WHERE "
+                    + " AND ".join(clauses)
+                    + " ORDER BY e.created_at DESC, e.id DESC LIMIT :n"
+                ),
+                binds,
             )
             .mappings()
             .all()
         )
-    return {"events": [dict(r) for r in rows]}
+        total = s.execute(
+            text("SELECT count(*) FROM app.events e WHERE e.tenant_id = CAST(:tid AS uuid)"), {"tid": tid}
+        ).scalar_one()
+    items = [dict(r) for r in rows]
+    next_cursor = None
+    if len(items) >= limit:
+        last = items[-1]
+        next_cursor = f"{last['created_at'].isoformat()} {last['_cursor_id']}"
+    for it in items:
+        it.pop("_cursor_id", None)
+    return {"events": items, "next_cursor": next_cursor, "total": int(total)}
 
 
 # --- stages -------------------------------------------------------------------
@@ -446,6 +580,7 @@ def create_stage(event_id: str, body: StageIn, request: Request, p: Principal = 
     for attempt in range(5):
         try:
             with app_session() as s:
+                require_event_in_tenant(s, event_id, p.tenant_id)  # REM-001 tenant scope
                 ordinal = s.execute(
                     text("SELECT COALESCE(MAX(ordinal), 0) FROM app.stages WHERE event_id = CAST(:e AS uuid)"),
                     {"e": event_id},
@@ -477,6 +612,7 @@ def create_stage(event_id: str, body: StageIn, request: Request, p: Principal = 
                     entity_type="stage",
                     entity_id=st_id,
                     request_id=request.state.request_id,
+                    event_scope=f"event:{event_id}",
                     details={"rule_set_hash": rsh, "ordinal": int(ordinal) + 1},
                 )
             return {"stage_id": st_id, "rule_set_hash": rsh}
@@ -519,13 +655,24 @@ STAGE_TRANSITIONS = {
 }
 
 
+class StageControlIn(BaseModel):
+    action: str
+    reason: str = Field(min_length=3, max_length=500)
+    seconds: int | None = None
+
+
 @router.post("/admin/stages/{stage_id}/control")
-def control_stage(stage_id: str, body: dict, request: Request, p: Principal = Depends(require_organizer)):
+def control_stage(
+    stage_id: str,
+    body: StageControlIn,
+    request: Request,
+    p: Principal = Depends(step_up_verified),
+):
     """arm / start / pause / resume / extend / end - reason code required (ADM-LV-02)."""
-    action = body.get("action")
-    reason = body.get("reason", "")
-    if not reason:
-        raise ApiError("VALIDATION_ERROR", details={"reason": "A reason code is required for stage control."})
+    # TWO-PERSON (REM-005): a second independent approver for stage end / extend
+    # is deferred to v1; step-up + a mandatory audited reason is enforced here.
+    reason = _require_reason(body.reason)
+    action = body.action
     mapping = {
         "seal": ("draft", "sealed"),
         "arm": ("sealed", "armed"),
@@ -535,6 +682,8 @@ def control_stage(stage_id: str, body: dict, request: Request, p: Principal = De
         "end": ("active", "ended"),
     }
     with app_session() as s:
+        # REM-001 tenant scope: load the stage through its event's tenant.
+        st_row = require_stage_in_tenant(s, stage_id, p.tenant_id)
         st = (
             s.execute(
                 text("SELECT id, status, ends_at, starts_at FROM app.stages WHERE id = CAST(:s AS uuid) FOR UPDATE"),
@@ -591,7 +740,7 @@ def control_stage(stage_id: str, body: dict, request: Request, p: Principal = De
             else:
                 s.execute(text("UPDATE app.stages SET status='active' WHERE id = CAST(:s AS uuid)"), {"s": stage_id})
         elif action == "extend":
-            seconds = int(body.get("seconds", 0))
+            seconds = int(body.seconds or 0)
             if seconds <= 0 or seconds > 3600:
                 raise ApiError("VALIDATION_ERROR", details={"seconds": "1..3600"})
             s.execute(
@@ -630,38 +779,131 @@ def control_stage(stage_id: str, body: dict, request: Request, p: Principal = De
             entity_type="stage",
             entity_id=stage_id,
             request_id=request.state.request_id,
+            event_scope=f"event:{st_row['event_id']}",
             details={"reason": reason},
         )
     return {"ok": True, "action": action}
 
 
+class StageReleaseIn(BaseModel):
+    # F-C-15: the action is required; an unknown or missing action must fail
+    # before any state is touched.
+    action: str
+    reason: str = Field(min_length=3, max_length=500)
+
+
 @router.post("/admin/stages/{stage_id}/release")
-def release_results(stage_id: str, body: dict, request: Request, p: Principal = Depends(require_organizer)):
+def release_results(
+    stage_id: str,
+    body: StageReleaseIn,
+    request: Request,
+    p: Principal = Depends(step_up_verified),
+):
     """ENDED -> EVALUATING -> RELEASED: publishes verdicts and leaderboard (ADM-RS-04)."""
     # F-C-15: validate the action BEFORE any operation; an unknown or misspelled
     # action must fail cleanly and never write a bogus entry into the audit
     # chain (previously unknown actions returned 200 ok).
-    action = body.get("action")
-    reason = body.get("reason", "results release")
+    action = body.action
     if action not in ("evaluate", "release"):
         raise ApiError("VALIDATION_ERROR", details={"action": "action must be 'evaluate' or 'release'."})
+    # TWO-PERSON (REM-005): a second approver for result release is deferred to
+    # v1; step-up + a mandatory audited reason is enforced here.
+    reason = _require_reason(body.reason)
+
+    result = {"ok": True}
     with app_session() as s:
-        st = s.execute(
-            text("SELECT status FROM app.stages WHERE id = CAST(:s AS uuid) FOR UPDATE"), {"s": stage_id}
-        ).first()
+        st_row = require_stage_in_tenant(s, stage_id, p.tenant_id)  # REM-001 tenant scope
+        st = (
+            s.execute(
+                text("SELECT status, results_published_at FROM app.stages WHERE id = CAST(:s AS uuid) FOR UPDATE"),
+                {"s": stage_id},
+            )
+            .mappings()
+            .first()
+        )
         if st is None:
             raise ApiError("NOT_FOUND")
-        if action == "evaluate" and st[0] != "ended":
+        if action == "evaluate" and st["status"] != "ended":
             raise ApiError("VALIDATION_ERROR", details={"transition": "Stage must be ended first."})
-        if action == "release" and st[0] not in ("ended", "evaluating"):
-            raise ApiError("VALIDATION_ERROR", details={"transition": f"Cannot release from {st[0]}."})
+        if action == "release":
+            if st["status"] not in ("ended", "evaluating", "released", "final"):
+                raise ApiError("VALIDATION_ERROR", details={"transition": f"Cannot release from {st['status']}."})
+            # REM-006: release readiness gate. Block while any review item is
+            # open, a dispute is open, or the audit chain is broken.
+            ok, blockers = _finalize_preflight(s, str(st_row["event_id"]))
+            if not ok:
+                raise ApiError("RELEASE_BLOCKED", details={"reason": "; ".join(blockers), "blockers": blockers})
         if action == "evaluate":
-            s.execute(text("UPDATE app.stages SET status='evaluating' WHERE id = CAST(:s AS uuid)"), {"s": stage_id})
-            enqueue(s, "release_feedback", {"stage_id": stage_id})
+            if st["status"] == "ended":
+                s.execute(
+                    text("UPDATE app.stages SET status='evaluating' WHERE id = CAST(:s AS uuid)"),
+                    {"s": stage_id},
+                )
+            elif st["status"] != "evaluating":
+                raise ApiError(
+                    "VALIDATION_ERROR",
+                    details={"transition": f"Cannot evaluate from {st['status']}."},
+                )
+            # Per-submission jobs were enqueued on acceptance. Evaluation
+            # must not run the release defaults, penalties, or visibility changes.
+            result["evaluating"] = True
+
         elif action == "release":
-            s.execute(text("UPDATE app.stages SET status='released' WHERE id = CAST(:s AS uuid)"), {"s": stage_id})
-            enqueue(s, "release_feedback", {"stage_id": stage_id})
-            enqueue(s, "refresh_leaderboard", {"stage_id": stage_id, "visibility": "public"})
+            if st["results_published_at"] is not None:
+                result["already_published"] = True
+                # Event-day recovery: if the publication transaction committed
+                # but its public snapshot job died, participants would see
+                # "No results published yet" forever. Re-arm the refresh.
+                fresh_snapshot = s.execute(
+                    text(
+                        "SELECT 1 FROM app.leaderboard_snapshots WHERE stage_id = CAST(:s AS uuid) "
+                        "AND visibility = 'public' AND created_at >= CAST(:p AS timestamptz) LIMIT 1"
+                    ),
+                    {"s": stage_id, "p": st["results_published_at"]},
+                ).first()
+                refresh_pending = s.execute(
+                    text(
+                        "SELECT 1 FROM app.jobs WHERE kind = 'refresh_leaderboard' "
+                        "AND payload ->> 'stage_id' = :s AND status IN ('queued', 'running') LIMIT 1"
+                    ),
+                    {"s": stage_id},
+                ).first()
+                if fresh_snapshot is None and refresh_pending is None:
+                    enqueue(s, "refresh_leaderboard", {"stage_id": stage_id, "visibility": "public"})
+                    result["snapshot_refresh_queued"] = True
+            else:
+                if st["status"] not in ("ended", "evaluating", "released", "final"):
+                    raise ApiError(
+                        "VALIDATION_ERROR",
+                        details={"transition": f"Cannot release from {st['status']}."},
+                    )
+                blockers = stage_release_blockers(s, stage_id)
+                if any(blockers.values()):
+                    raise ApiError(
+                        "VALIDATION_ERROR",
+                        message="Results cannot be released while scoring or required review work remains.",
+                        details={"release_blocked": blockers},
+                    )
+
+                pending_publish = s.execute(
+                    text(
+                        "SELECT 1 FROM app.jobs WHERE kind = 'release_feedback' "
+                        "AND payload ->> 'stage_id' = :s AND payload ->> 'publish' = 'true' "
+                        "AND status IN ('queued', 'running') LIMIT 1"
+                    ),
+                    {"s": stage_id},
+                ).first()
+                if st["status"] not in ("released", "final"):
+                    s.execute(
+                        text("UPDATE app.stages SET status='released' WHERE id = CAST(:s AS uuid)"),
+                        {"s": stage_id},
+                    )
+                if pending_publish is not None:
+                    result["release_pending"] = True
+                else:
+                    enqueue(s, "release_feedback", {"stage_id": stage_id, "publish": True})
+                    result["release_pending"] = True
+
         audit_write(
             s,
             actor_id=p.id,
@@ -670,9 +912,53 @@ def release_results(stage_id: str, body: dict, request: Request, p: Principal = 
             entity_type="stage",
             entity_id=stage_id,
             request_id=request.state.request_id,
-            details={"reason": reason},
+            event_scope=f"event:{st_row['event_id']}",
+            details={"reason": reason, **{k: v for k, v in result.items() if k != "ok"}},
         )
-    return {"ok": True}
+    return result
+
+
+@router.post("/admin/jobs/{job_id}/requeue")
+def requeue_dead_job(job_id: str, request: Request, p: Principal = Depends(step_up_verified)):
+    """Requeue one dead-lettered job (runbook: result-publication recovery).
+
+    The release barrier counts dead jobs as unfinished work by design. This
+    is the supported recovery action so an operator never edits app.jobs by
+    hand during an event. Handlers stay idempotent under redelivery.
+    """
+    if not _is_uuid(job_id):
+        raise ApiError("VALIDATION_ERROR", details={"job_id": "Provide a job id."})
+    with app_session() as s:
+        row = (
+            s.execute(
+                text("SELECT id, kind, status, attempts FROM app.jobs WHERE id = CAST(:j AS uuid) FOR UPDATE"),
+                {"j": job_id},
+            )
+            .mappings()
+            .first()
+        )
+        if row is None:
+            raise ApiError("NOT_FOUND", details={"job_id": "No such job."})
+        if row["status"] != "dead":
+            raise ApiError("VALIDATION_ERROR", details={"job_id": f"Job is {row['status']}, not dead."})
+        s.execute(
+            text(
+                "UPDATE app.jobs SET status='queued', attempts=0, run_after=now(), lease_until=NULL, "
+                "last_error=NULL, updated_at=now() WHERE id = CAST(:j AS uuid)"
+            ),
+            {"j": job_id},
+        )
+        audit_write(
+            s,
+            actor_id=p.id,
+            actor_role=p.role,
+            action="job.requeued",
+            entity_type="job",
+            entity_id=job_id,
+            request_id=request.state.request_id,
+            details={"kind": row["kind"], "previous_attempts": int(row["attempts"])},
+        )
+    return {"ok": True, "kind": row["kind"]}
 
 
 # --- teams and admin-managed participants -------------------------------------
@@ -694,18 +980,21 @@ def create_team(event_id: str, body: TeamIn, request: Request, p: Principal = De
     import secrets
 
     with app_session() as s:
-        ev = s.execute(
-            text("SELECT max_teams FROM app.events WHERE id = CAST(:e AS uuid) FOR UPDATE"),
+        ev = require_event_in_tenant(s, event_id, p.tenant_id)  # REM-001 tenant scope
+        # Re-read the row under FOR UPDATE for the capacity check.
+        ev_locked = s.execute(
+            text("SELECT max_teams, config FROM app.events WHERE id = CAST(:e AS uuid) FOR UPDATE"),
             {"e": event_id},
         ).first()
-        if ev is None:
+        if ev_locked is None:
             raise ApiError("NOT_FOUND")
+        max_teams = int(ev_locked[0] or ev["max_teams"])
         count = s.execute(
             text("SELECT count(*) FROM app.teams WHERE event_id = CAST(:e AS uuid)"),
             {"e": event_id},
         ).scalar_one()
-        if int(count) >= int(ev[0]):
-            raise ApiError("VALIDATION_ERROR", details={"capacity": f"Team cap ({ev[0]}) reached."})
+        if int(count) >= max_teams:
+            raise ApiError("VALIDATION_ERROR", details={"capacity": f"Team cap ({max_teams}) reached."})
         team_id = str(uuid7())
         join_code = secrets.token_hex(4).upper()
         s.execute(
@@ -722,6 +1011,7 @@ def create_team(event_id: str, body: TeamIn, request: Request, p: Principal = De
             entity_type="team",
             entity_id=team_id,
             request_id=request.state.request_id,
+            event_scope=f"event:{event_id}",
         )
     return {"team_id": team_id, "join_code": join_code}
 
@@ -730,14 +1020,7 @@ def create_team(event_id: str, body: TeamIn, request: Request, p: Principal = De
 def list_teams(event_id: str, p: Principal = Depends(require_organizer)):
 
     with app_session() as s:
-        if (
-            s.execute(
-                text("SELECT 1 FROM app.events WHERE id = CAST(:e AS uuid)"),
-                {"e": event_id},
-            ).first()
-            is None
-        ):
-            raise ApiError("NOT_FOUND")
+        require_event_in_tenant(s, event_id, p.tenant_id)  # REM-001 tenant scope
         rows = (
             s.execute(
                 text(
@@ -778,51 +1061,48 @@ def register_event_participant(
     """Create a passwordless participant and attach them directly to an event team."""
     user_id = None
     password_setup_required = True
-    try:
-        with app_session() as s:
-            event = (
-                s.execute(
-                    text("SELECT tenant_id, max_participants FROM app.events WHERE id = CAST(:e AS uuid) FOR UPDATE"),
-                    {"e": event_id},
-                )
-                .mappings()
-                .first()
-            )
-            if event is None:
-                raise ApiError("NOT_FOUND")
-
-            team = s.execute(
-                text("SELECT event_id FROM app.teams WHERE id = CAST(:t AS uuid) FOR UPDATE"),
-                {"t": body.team_id},
-            ).first()
-            if team is None or str(team[0]) != event_id:
-                raise ApiError("VALIDATION_ERROR", details={"team_id": "Choose a team from this event."})
-
-            # The target team row is locked above, so concurrent registrations
-            # for the same team serialize before checking this cap.
-            team_member_count = s.execute(
-                text("SELECT count(*) FROM app.team_members WHERE team_id = CAST(:team AS uuid)"),
-                {"team": body.team_id},
-            ).scalar_one()
-            if int(team_member_count) >= settings.max_team_members:
-                raise ApiError(
-                    "TEAM_FULL",
-                    details={"team_id": f"Team member cap ({settings.max_team_members}) reached."},
-                )
-
-            member_count = s.execute(
-                text(
-                    "SELECT count(DISTINCT tm.user_id) FROM app.team_members tm "
-                    "JOIN app.teams t ON t.id = tm.team_id WHERE t.event_id = CAST(:e AS uuid)"
-                ),
+    with app_session() as s:
+        require_event_in_tenant(s, event_id, p.tenant_id)  # REM-001 tenant scope
+        event = (
+            s.execute(
+                text("SELECT tenant_id, max_participants FROM app.events WHERE id = CAST(:e AS uuid) FOR UPDATE"),
                 {"e": event_id},
-            ).scalar_one()
-            if int(member_count) >= int(event["max_participants"]):
-                raise ApiError(
-                    "VALIDATION_ERROR",
-                    details={"capacity": f"Participant cap ({event['max_participants']}) reached."},
-                )
+            )
+            .mappings()
+            .first()
+        )
+        if event is None:
+            raise ApiError("NOT_FOUND")
 
+        team = require_team_in_tenant(s, body.team_id, p.tenant_id)  # REM-001 tenant scope
+        if str(team["event_id"]) != event_id:
+            raise ApiError("VALIDATION_ERROR", details={"team_id": "Choose a team from this event."})
+        # Lock the team row FOR UPDATE so the per-member-cap count below
+        # serializes concurrent adds to this team (TEAM_FULL semantics).
+        s.execute(text("SELECT 1 FROM app.teams WHERE id = CAST(:t AS uuid) FOR UPDATE"), {"t": body.team_id})
+
+        member_count = s.execute(
+            text(
+                "SELECT count(DISTINCT tm.user_id) FROM app.team_members tm "
+                "JOIN app.teams t ON t.id = tm.team_id WHERE t.event_id = CAST(:e AS uuid)"
+            ),
+            {"e": event_id},
+        ).scalar_one()
+        if int(member_count) >= int(event["max_participants"]):
+            raise ApiError(
+                "VALIDATION_ERROR",
+                details={"capacity": f"Participant cap ({event['max_participants']}) reached."},
+            )
+        # per-team member cap: the target team row is locked FOR UPDATE above,
+        # so concurrent adds to one team serialize before this count.
+        team_member_count = s.execute(
+            text("SELECT count(*) FROM app.team_members WHERE team_id = CAST(:t AS uuid)"),
+            {"t": body.team_id},
+        ).scalar_one()
+        if int(team_member_count) >= settings.max_team_members:
+            raise ApiError("TEAM_FULL", details={"team_id": f"Team member cap ({settings.max_team_members}) reached."})
+
+        try:
             existing = (
                 s.execute(
                     text(
@@ -897,11 +1177,11 @@ def register_event_participant(
                     "password_setup_required": password_setup_required,
                 },
             )
-    except IntegrityError:
-        raise ApiError(
-            "VALIDATION_ERROR",
-            details={"email": "This email or team membership already exists. Refresh the roster and retry."},
-        ) from None
+        except IntegrityError:
+            raise ApiError(
+                "VALIDATION_ERROR",
+                details={"email": "This email or team membership already exists. Refresh the roster and retry."},
+            ) from None
 
     return {
         "participant_id": user_id,
@@ -920,12 +1200,12 @@ def reassign_event_participant(
     p: Principal = Depends(admin_step_up_verified),
 ):
     with app_session() as s:
-        target = s.execute(
-            text("SELECT event_id FROM app.teams WHERE id = CAST(:t AS uuid) FOR UPDATE"),
-            {"t": body.team_id},
-        ).first()
-        if target is None or str(target[0]) != event_id:
+        require_event_in_tenant(s, event_id, p.tenant_id)  # REM-001 tenant scope
+        team = require_team_in_tenant(s, body.team_id, p.tenant_id)  # REM-001 tenant scope
+        if str(team["event_id"]) != event_id:
             raise ApiError("VALIDATION_ERROR", details={"team_id": "Choose a team from this event."})
+        # Re-lock the target team row for the membership insert.
+        s.execute(text("SELECT 1 FROM app.teams WHERE id = CAST(:t AS uuid) FOR UPDATE"), {"t": body.team_id})
         current = s.execute(
             text(
                 "SELECT tm.team_id FROM app.team_members tm "
@@ -981,6 +1261,7 @@ def remove_event_participant(
     p: Principal = Depends(admin_step_up_verified),
 ):
     with app_session() as s:
+        require_event_in_tenant(s, event_id, p.tenant_id)  # REM-001 tenant scope
         row = s.execute(
             text(
                 "SELECT tm.team_id FROM app.team_members tm "
@@ -1040,10 +1321,14 @@ def admin_reset_user_password(
     if user_id == p.id:
         raise ApiError("VALIDATION_ERROR", details={"user_id": "Use another admin account to reset your own password."})
     with app_session() as s:
+        # REM-001 tenant scope: only reset users in the caller's tenant.
+        tid = require_tenant(s, p.tenant_id)
         user = (
             s.execute(
-                text("SELECT email FROM app.users WHERE id = CAST(:u AS uuid) FOR UPDATE"),
-                {"u": user_id},
+                text(
+                    "SELECT email FROM app.users WHERE id = CAST(:u AS uuid) AND tenant_id = CAST(:t AS uuid) FOR UPDATE"
+                ),
+                {"u": user_id, "t": tid},
             )
             .mappings()
             .first()
@@ -1079,32 +1364,100 @@ def admin_reset_user_password(
 
 
 @router.get("/admin/events/{event_id}/participants")
-def list_participants(event_id: str, p: Principal = Depends(require_organizer)):
+def list_participants(
+    event_id: str,
+    search: str | None = Query(default=None, max_length=160),
+    team_id: str | None = Query(default=None),
+    limit: int = Query(default=500, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    cursor: str | None = None,
+    email: str | None = None,
+    p: Principal = Depends(require_organizer),
+):
+    """Tenant-scoped participant roster (REM-001) with roster filters and pagination.
+
+    ``search`` matches name or email case-insensitively with LIKE wildcards
+    escaped; ``email`` is the narrower email-substring filter used by the
+    admin console. When a ``cursor`` is supplied it takes precedence and the
+    page is keyset-paginated; otherwise the page is computed from ``offset``.
+    The response carries both shapes' metadata.
+    """
+    search_term = search.strip() if search is not None else None
+    if search is not None and not search_term:
+        raise ApiError("VALIDATION_ERROR", details={"search": "Search must not be blank."})
+    if search_term is not None and any(ord(char) < 32 for char in search_term):
+        raise ApiError("VALIDATION_ERROR", details={"search": "Search contains an invalid control character."})
+    if team_id is not None:
+        try:
+            team_id = str(uuid.UUID(team_id))
+        except ValueError:
+            raise ApiError("VALIDATION_ERROR", details={"team_id": "Must be a valid UUID."}) from None
+    escaped_search = search_term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") if search_term else None
+    use_cursor = bool(cursor)
     with app_session() as s:
-        if (
-            s.execute(
-                text("SELECT 1 FROM app.events WHERE id = CAST(:e AS uuid)"),
-                {"e": event_id},
-            ).first()
-            is None
-        ):
-            raise ApiError("NOT_FOUND")
+        require_event_in_tenant(s, event_id, p.tenant_id)  # REM-001 tenant scope
+        clauses = ["t.event_id = CAST(:e AS uuid)", "u.role = 'participant'"]
+        binds: dict = {"e": event_id, "n": limit}
+        if escaped_search:
+            clauses.append("(u.name ILIKE :search ESCAPE '\\' OR u.email ILIKE :search ESCAPE '\\')")
+            binds["search"] = f"%{escaped_search}%"
+        if email:
+            escaped_email = email.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            clauses.append("lower(u.email) LIKE :email ESCAPE '\\'")
+            binds["email"] = f"%{escaped_email}%"
+        if team_id:
+            clauses.append("t.id = CAST(:team_id AS uuid)")
+            binds["team_id"] = team_id
+        if cursor:
+            try:
+                cur_email, cur_id = cursor.split("\t", 1)
+                uuid.UUID(cur_id)  # a tampered cursor must fail as 422, not a DB cast error
+            except ValueError as err:
+                raise ApiError("VALIDATION_ERROR", details={"cursor": "Invalid cursor."}) from err
+            clauses.append("(lower(u.email), u.id) > (lower(:cemail), CAST(:cid AS uuid))")
+            binds["cemail"] = cur_email
+            binds["cid"] = cur_id
+        else:
+            binds["o"] = offset
         rows = (
             s.execute(
                 text(
-                    "SELECT u.id, u.email, u.name, u.role, t.id AS team_id, t.name AS team_name, "
+                    "SELECT u.id, u.email, u.name, u.role, t.id AS team_id, t.name AS team_name, "  # nosec B608  # clauses are static column predicates; user values bound via :e/:search/:email/:team_id/:cemail/:cid/:n/:o
                     "(u.password_hash IS NOT NULL) AS password_set, u.created_at "
                     "FROM app.team_members tm JOIN app.teams t ON t.id = tm.team_id "
                     "JOIN app.users u ON u.id = tm.user_id "
-                    "WHERE t.event_id = CAST(:e AS uuid) AND u.role = 'participant' "
-                    "ORDER BY u.email LIMIT 500"
+                    "WHERE "
+                    + " AND ".join(clauses)
+                    + " ORDER BY lower(u.email), u.id LIMIT :n"
+                    + ("" if use_cursor else " OFFSET :o")
                 ),
-                {"e": event_id},
+                binds,
             )
             .mappings()
             .all()
         )
-    return {"participants": [dict(r) for r in rows]}
+        # Total is the count of all rows matching the non-cursor filters only.
+        total_clauses = [c for c in clauses if not c.startswith("(lower(u.email), u.id)")]
+        total_binds = {k: v for k, v in binds.items() if k in {"e", "search", "email", "team_id"}}
+        total = s.execute(
+            text(
+                "SELECT count(DISTINCT u.id) FROM app.team_members tm JOIN app.teams t ON t.id = tm.team_id "  # nosec B608  # total_clauses are the same static column predicates minus the cursor clause; user values bound via total_binds
+                "JOIN app.users u ON u.id = tm.user_id WHERE " + " AND ".join(total_clauses)
+            ),
+            total_binds,
+        ).scalar_one()
+    items = [dict(r) for r in rows]
+    next_cursor = None
+    if use_cursor and len(items) >= limit:
+        last = items[-1]
+        next_cursor = f"{last['email']}\t{last['id']}"
+    return {
+        "participants": items,
+        "next_cursor": next_cursor,
+        "total": int(total),
+        "limit": limit,
+        "offset": offset,
+    }
 
 
 # --- challenges ----------------------------------------------------------------
@@ -1122,14 +1475,7 @@ class ChallengeIn(BaseModel):
 def list_challenge_versions(event_id: str, p: Principal = Depends(require_organizer)):
     """List safe challenge metadata without participant content or ground-truth secrets."""
     with app_session() as s:
-        if (
-            s.execute(
-                text("SELECT 1 FROM app.events WHERE id = CAST(:e AS uuid)"),
-                {"e": event_id},
-            ).first()
-            is None
-        ):
-            raise ApiError("NOT_FOUND")
+        require_event_in_tenant(s, event_id, p.tenant_id)  # REM-001 tenant scope
         rows = (
             s.execute(
                 text(
@@ -1148,6 +1494,7 @@ def list_challenge_versions(event_id: str, p: Principal = Depends(require_organi
 @router.post("/admin/events/{event_id}/challenges", status_code=201)
 def create_challenge(event_id: str, body: ChallengeIn, request: Request, p: Principal = Depends(step_up_verified)):
     with app_session() as s:
+        require_event_in_tenant(s, event_id, p.tenant_id)  # REM-001 tenant scope
         cid = str(uuid7())
         s.execute(
             text(
@@ -1187,13 +1534,16 @@ async def upload_files(
     text_content = content.decode("utf-8", errors="replace")
     line_count = text_content.count("\n") + 1
     with app_session() as s:
-        cv = s.execute(
+        cv = require_challenge_in_tenant(s, challenge_id, p.tenant_id)  # REM-001 tenant scope
+        # Lock the challenge version row so concurrent ground-truth writes
+        # serialize against the status check.
+        cv_lock = s.execute(
             text("SELECT status FROM app.challenge_versions WHERE id = CAST(:c AS uuid) FOR UPDATE"),
             {"c": challenge_id},
         ).first()
-        if cv is None:
+        if cv_lock is None:
             raise ApiError("NOT_FOUND")
-        if cv[0] not in ("draft", "reviewed"):
+        if cv_lock[0] not in ("draft", "reviewed"):
             raise ApiError("GROUND_TRUTH_LOCKED")
         s.execute(
             text(
@@ -1235,7 +1585,7 @@ async def upload_files(
             entity_id=challenge_id,
             request_id=request.state.request_id,
             details={"path": norm},
-            event_scope="challenge",
+            event_scope=f"event:{cv['event_id']}",
         )
     return {"ok": True, "path": norm, "line_count": line_count}
 
@@ -1257,13 +1607,14 @@ def _lang_for(path: str) -> str:
 @router.post("/admin/challenges/{challenge_id}/freeze")
 def freeze_challenge(challenge_id: str, request: Request, p: Principal = Depends(step_up_verified)):
     with app_session() as s:
-        cv = s.execute(
+        cv = require_challenge_in_tenant(s, challenge_id, p.tenant_id)  # REM-001 tenant scope
+        cv_locked = s.execute(
             text("SELECT status FROM app.challenge_versions WHERE id = CAST(:c AS uuid) FOR UPDATE"),
             {"c": challenge_id},
         ).first()
-        if cv is None:
+        if cv_locked is None:
             raise ApiError("NOT_FOUND")
-        if cv[0] not in ("draft", "reviewed"):
+        if cv_locked[0] not in ("draft", "reviewed"):
             raise ApiError("GROUND_TRUTH_LOCKED")
         files = s.execute(
             text("SELECT sha256 FROM app.challenge_files WHERE challenge_version_id = CAST(:c AS uuid) ORDER BY path"),
@@ -1287,29 +1638,40 @@ def freeze_challenge(challenge_id: str, request: Request, p: Principal = Depends
             entity_id=challenge_id,
             request_id=request.state.request_id,
             details={"content_hash": content_hash},
-            event_scope="challenge",
+            event_scope=f"event:{cv['event_id']}",
         )
     return {"ok": True, "content_hash": content_hash}
 
 
+class ChallengePublishIn(BaseModel):
+    stage_id: str
+
+
 @router.post("/admin/challenges/{challenge_id}/publish")
-def publish_challenge(challenge_id: str, body: dict, request: Request, p: Principal = Depends(require_organizer)):
-    stage_id = body.get("stage_id")
+def publish_challenge(
+    challenge_id: str, body: ChallengePublishIn, request: Request, p: Principal = Depends(step_up_verified)
+):
+    stage_id = body.stage_id
     if not stage_id:
         raise ApiError("VALIDATION_ERROR", details={"stage_id": "Required."})
     with app_session() as s:
-        cv = (
+        cv = require_challenge_in_tenant(s, challenge_id, p.tenant_id)  # REM-001 tenant scope
+        cv_locked = (
             s.execute(
-                text("SELECT status, event_id FROM app.challenge_versions WHERE id = CAST(:c AS uuid) FOR UPDATE"),
+                text("SELECT status FROM app.challenge_versions WHERE id = CAST(:c AS uuid) FOR UPDATE"),
                 {"c": challenge_id},
             )
             .mappings()
             .first()
         )
-        if cv is None:
+        if cv_locked is None:
             raise ApiError("NOT_FOUND")
-        if cv["status"] not in ("sealed",):
+        if cv_locked["status"] not in ("sealed",):
             raise ApiError("GROUND_TRUTH_LOCKED")
+        # REM-001: the stage must belong to the same event (and tenant).
+        stage = require_stage_in_tenant(s, stage_id, p.tenant_id)
+        if str(stage["event_id"]) != str(cv["event_id"]):
+            raise ApiError("VALIDATION_ERROR", details={"stage_id": "Stage must belong to the challenge's event."})
         s.execute(
             text(
                 "UPDATE app.challenge_versions SET status='published', published_at=now() WHERE id = CAST(:c AS uuid)"
@@ -1331,7 +1693,7 @@ def publish_challenge(challenge_id: str, body: dict, request: Request, p: Princi
             entity_id=challenge_id,
             request_id=request.state.request_id,
             details={"stage_id": stage_id},
-            event_scope="challenge",
+            event_scope=f"event:{cv['event_id']}",
         )
     return {"ok": True}
 
@@ -1370,10 +1732,56 @@ class BugIn(BaseModel):
     aliases: list[BugAliasIn] = Field(default_factory=list, max_length=12)
 
 
+def _compute_anchor_hash(file_path: str, line_start: int, line_end: int) -> str:
+    """Stable canonical anchor for a GT location (REM-008).
+
+    The anchor is sha256 of ``file_path|line_start|line_end`` so a frozen bug
+    can be re-validated against the same canonical coordinates after a
+    challenge revision. The full source-context hash (surrounding lines) is a
+    future refinement tracked in REM-008 step 3.
+    """
+    material = f"{file_path}|{int(line_start)}|{int(line_end)}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
 @router.post("/admin/challenges/{challenge_id}/ground-truth/bugs", status_code=201)
 def add_bug(challenge_id: str, body: BugIn, request: Request, p: Principal = Depends(step_up_verified)):
     """Writes ground truth via the gt_admin role only (DAT-03)."""
-    with _editable_challenge_lock(challenge_id), gt_session() as gts:
+    # REM-008: validate every location against the challenge's uploaded files.
+    # The file must exist in app.challenge_files and the line range must fit
+    # inside its line_count. We compute a canonical anchor_hash for each
+    # location so a revision can re-verify the bug is still anchored.
+    with app_session() as s:
+        require_challenge_in_tenant(s, challenge_id, p.tenant_id)  # REM-001 tenant scope
+        file_rows = (
+            s.execute(
+                text("SELECT path, line_count FROM app.challenge_files WHERE challenge_version_id = CAST(:c AS uuid)"),
+                {"c": challenge_id},
+            )
+            .mappings()
+            .all()
+        )
+    file_index: dict[str, int] = {str(r["path"]): int(r["line_count"]) for r in file_rows}
+    for loc in body.locations:
+        if loc.line_end < loc.line_start:
+            raise ApiError("VALIDATION_ERROR", details={"locations": "line_end must be >= line_start."})
+        line_count = file_index.get(loc.file_path)
+        if line_count is None:
+            raise ApiError(
+                "VALIDATION_ERROR",
+                details={"locations": f"file_path '{loc.file_path}' is not part of this challenge."},
+            )
+        if loc.line_start < 1 or loc.line_end > line_count:
+            raise ApiError(
+                "VALIDATION_ERROR",
+                details={
+                    "locations": (
+                        f"line range {loc.line_start}-{loc.line_end} is out of bounds for "
+                        f"'{loc.file_path}' (file has {line_count} lines)."
+                    )
+                },
+            )
+    with _editable_challenge_lock(challenge_id, p.tenant_id), gt_session() as gts:
         bug_id = str(uuid7())
         gts.execute(
             text(
@@ -1398,9 +1806,11 @@ def add_bug(challenge_id: str, body: BugIn, request: Request, p: Principal = Dep
                 raise ApiError(
                     "VALIDATION_ERROR", details={"locations": f"line_end < line_start for '{loc.file_path}'."}
                 )
+            anchor = _compute_anchor_hash(loc.file_path, loc.line_start, loc.line_end)
             gts.execute(
                 text(
-                    "INSERT INTO gt.gt_locations (id, bug_id, file_path, line_start, line_end, is_primary) VALUES (CAST(:id AS uuid), CAST(:b AS uuid), :fp, :ls, :le, :prim)"
+                    "INSERT INTO gt.gt_locations (id, bug_id, file_path, line_start, line_end, is_primary, anchor_hash) "
+                    "VALUES (CAST(:id AS uuid), CAST(:b AS uuid), :fp, :ls, :le, :prim, :ah)"
                 ),
                 {
                     "id": str(uuid7()),
@@ -1409,6 +1819,7 @@ def add_bug(challenge_id: str, body: BugIn, request: Request, p: Principal = Dep
                     "ls": loc.line_start,
                     "le": loc.line_end,
                     "prim": loc.is_primary,
+                    "ah": anchor,
                 },
             )
         for al in body.aliases:
@@ -1451,14 +1862,7 @@ class FlagPatchIn(BaseModel):
 def list_ground_truth_flags(challenge_id: str, p: Principal = Depends(step_up_verified)):
     """Return editable flag metadata only; neither plaintext codes nor hashes are exposed."""
     with app_session() as s:
-        if (
-            s.execute(
-                text("SELECT 1 FROM app.challenge_versions WHERE id = CAST(:c AS uuid)"),
-                {"c": challenge_id},
-            ).first()
-            is None
-        ):
-            raise ApiError("NOT_FOUND")
+        require_challenge_in_tenant(s, challenge_id, p.tenant_id)  # REM-001 tenant scope
     with gt_session() as gts:
         rows = (
             gts.execute(
@@ -1476,9 +1880,14 @@ def list_ground_truth_flags(challenge_id: str, p: Principal = Depends(step_up_ve
 
 
 @contextmanager
-def _editable_challenge_lock(challenge_id: str):
-    """Hold the challenge row lock until the isolated ground-truth write completes."""
+def _editable_challenge_lock(challenge_id: str, tenant_id: str | None):
+    """Hold the challenge row lock until the isolated ground-truth write completes.
+
+    Tenant-scoped (REM-001): the challenge must belong to the caller's tenant
+    or this raises a non-enumerating 404 before any GT write.
+    """
     with app_session() as s:
+        require_challenge_in_tenant(s, challenge_id, tenant_id)  # REM-001 tenant scope
         challenge = s.execute(
             text("SELECT status FROM app.challenge_versions WHERE id = CAST(:c AS uuid) FOR UPDATE"),
             {"c": challenge_id},
@@ -1499,7 +1908,7 @@ def add_flag(challenge_id: str, body: FlagIn, request: Request, p: Principal = D
     """
     from ..security import flag_code_hash
 
-    with _editable_challenge_lock(challenge_id):
+    with _editable_challenge_lock(challenge_id, p.tenant_id):
         try:
             with gt_session() as gts:
                 code_hash = flag_code_hash(body.code)
@@ -1573,7 +1982,7 @@ def update_ground_truth_flag(
         raise ApiError("VALIDATION_ERROR", details={"body": "Provide at least one field to update."})
     if any(value is None for value in changes.values()):
         raise ApiError("VALIDATION_ERROR", details={"body": "Fields may be omitted, but cannot be null."})
-    with _editable_challenge_lock(challenge_id):
+    with _editable_challenge_lock(challenge_id, p.tenant_id):
         try:
             with gt_session() as gts:
                 current = (
@@ -1638,54 +2047,41 @@ def update_ground_truth_flag(
         return {"ok": True, "flag_id": flag_id}
 
 
+class TestResultsIn(BaseModel):
+    submission_id: str
+    tests_passed: int = Field(ge=0)
+    tests_total: int = Field(gt=0)
+
+
 @router.post("/admin/challenges/{challenge_id}/ground-truth/test-results")
-def record_test_results(challenge_id: str, body: dict, request: Request, p: Principal = Depends(step_up_verified)):
+def record_test_results(
+    challenge_id: str, body: TestResultsIn, request: Request, p: Principal = Depends(step_up_verified)
+):
     """Organizer records offline functional-test results per submission (ADR-019):
     {submission_id, tests_passed, tests_total} -> enqueues ledger application.
 
     F-C-12: the submission reference is validated BEFORE anything is recorded
-    or enqueued: malformed and nonexistent ids, submissions belonging to a
-    different challenge, unsupported kinds (no award claims to pay) and
-    submissions without a team are rejected here instead of dead-lettering in
-    the worker.
+    or enqueued: submissions belonging to a different challenge or event,
+    unsupported kinds (no award claims to pay) and submissions without a team
+    are rejected here instead of dead-lettering in the worker.
     """
-    sub_id = body.get("submission_id")
-    raw_passed = body.get("tests_passed")
-    raw_total = body.get("tests_total")
-    try:
-        passed = int(raw_passed)
-        total = int(raw_total)
-    except (TypeError, ValueError, OverflowError):
-        raise ApiError(
-            "VALIDATION_ERROR", details={"tests": "Provide submission_id, tests_passed, tests_total."}
-        ) from None
-    if not sub_id or not isinstance(sub_id, str) or not _is_uuid(sub_id) or total <= 0 or passed < 0 or passed > total:
-        raise ApiError("VALIDATION_ERROR", details={"tests": "Provide submission_id, tests_passed, tests_total."})
+    if body.tests_passed > body.tests_total:
+        raise ApiError("VALIDATION_ERROR", details={"tests": "tests_passed cannot exceed tests_total."})
+    if not _is_uuid(body.submission_id):
+        # F-C-12: malformed ids must fail as validation, not as a DB cast error
+        raise ApiError("VALIDATION_ERROR", details={"submission_id": "A valid submission id is required."})
     with app_session() as s:
-        sub = (
-            s.execute(
-                text(
-                    "SELECT id, kind, event_id, stage_id, team_id, challenge_version_id FROM app.submissions "
-                    "WHERE id = CAST(:sid AS uuid)"
-                ),
-                {"sid": sub_id},
-            )
-            .mappings()
-            .first()
-        )
-        if sub is None:
-            raise ApiError("NOT_FOUND", details={"submission_id": "No such submission."})
+        cv = require_challenge_in_tenant(s, challenge_id, p.tenant_id)  # REM-001 tenant scope
+        # REM-001: the submission must belong to this challenge and tenant.
+        sub = require_submission_in_tenant(s, body.submission_id, p.tenant_id)
         if str(sub["challenge_version_id"]) != challenge_id:
             raise ApiError(
                 "VALIDATION_ERROR", details={"submission_id": "Submission does not belong to this challenge."}
             )
-        # the challenge id already equals the submission's challenge version, so
-        # this lookup cannot fail (FK); the event cross-check closes the last
-        # context gap (a hand-forged cross-event reference).
-        challenge_event = s.execute(
-            text("SELECT event_id FROM app.challenge_versions WHERE id = CAST(:c AS uuid)"), {"c": challenge_id}
-        ).scalar_one()
-        if str(challenge_event) != str(sub["event_id"]):
+        # F-C-12: a hand-forged cross-event reference cannot reach the worker;
+        # only kinds that carry award claims can be scored, and a submission
+        # without a team has nothing to pay.
+        if str(cv["event_id"]) != str(sub["event_id"]):
             raise ApiError(
                 "VALIDATION_ERROR", details={"submission_id": "Submission does not belong to this challenge."}
             )
@@ -1713,10 +2109,39 @@ def record_test_results(challenge_id: str, body: dict, request: Request, p: Prin
             )
         if sub["team_id"] is None:
             raise ApiError("VALIDATION_ERROR", details={"submission_id": "Submission has no team to score."})
+
+        stage_state = (
+            s.execute(
+                text("SELECT status, results_published_at FROM app.stages WHERE id = CAST(:s AS uuid) FOR UPDATE"),
+                {"s": str(sub["stage_id"])},
+            )
+            .mappings()
+            .first()
+        )
+        if stage_state is None:
+            raise ApiError("NOT_FOUND")
+        # Publication marker gate: an unpublished legacy released stage can
+        # still receive test results so its release blockers can clear.
+        if stage_state["results_published_at"] is not None:
+            raise ApiError(
+                "VALIDATION_ERROR",
+                details={"tests": "Functional-test results cannot be added after publication."},
+            )
+        if stage_state["status"] not in ("active", "paused", "ended", "evaluating", "released", "final"):
+            raise ApiError(
+                "VALIDATION_ERROR",
+                details={"tests": "Functional-test results can be recorded only during or after an active stage."},
+            )
+
         enqueue(
             s,
             "apply_test_results",
-            {"submission_id": sub_id, "tests_passed": passed, "tests_total": total, "actor_id": p.id},
+            {
+                "submission_id": body.submission_id,
+                "tests_passed": body.tests_passed,
+                "tests_total": body.tests_total,
+                "actor_id": p.id,
+            },
         )
         audit_write(
             s,
@@ -1724,12 +2149,91 @@ def record_test_results(challenge_id: str, body: dict, request: Request, p: Prin
             actor_role=p.role,
             action="scoring.test_results_recorded",
             entity_type="submission",
-            entity_id=sub_id,
+            entity_id=body.submission_id,
             request_id=request.state.request_id,
-            details={"passed": passed, "total": total},
-            event_scope="scoring",
+            details={"passed": body.tests_passed, "total": body.tests_total},
+            event_scope=f"event:{cv['event_id']}",
         )
     return {"ok": True}
+
+
+# Submissions that are past the live evaluation pipeline and may be re-run by
+# an admin rescore operation (REM-007). Anything still pending review or in a
+# non-terminal auto state must be finished first.
+SUBMISSION_TERMINAL_STATES = frozenset(
+    {"matched_auto", "duplicate", "rejected_auto", "decided", "ledgered", "disputed"}
+)
+
+
+class RescoreIn(BaseModel):
+    reason: str = Field(min_length=3, max_length=500)
+
+
+# ANSWER-PACK (REM-007): a full immutable answer-pack data model
+# (gt.answer_packs / gt.answer_pack_entries / one-active-pack index /
+# two-approver activation / correction_id rescore job) is deferred. The rescore
+# path below re-runs the existing evaluator against the current gt_revisions of
+# the challenge, which is the deterministic replay the answer-pack pipeline
+# would invoke; the per-pack versioning/audit surface is the remaining gap.
+@router.post("/admin/submissions/{submission_id}/rescore", status_code=202)
+def rescore_submission(submission_id: str, body: RescoreIn, request: Request, p: Principal = Depends(step_up_verified)):
+    """Re-run evaluation for a terminal submission and record an audit entry (REM-007).
+
+    The submission must be in a terminal state (matched_auto / duplicate /
+    rejected_auto / decided / ledgered / disputed). Non-terminal submissions
+    are still being processed by the live pipeline and are rejected with
+    ``RESCORE_NOT_AVAILABLE`` so an admin cannot race the evaluator. Only
+    ``bug_report`` submissions on an unpublished stage qualify: the V1
+    evaluator re-runs classic bug reports only (level kinds go through
+    ``evaluate_level_submission``), and it refuses to touch a stage whose
+    results are already published, so resetting such a submission would
+    strand it in ``received`` with its verdict wiped.
+    """
+    reason = _require_reason(body.reason)
+    with app_session() as s:
+        sub = require_submission_in_tenant(s, submission_id, p.tenant_id)  # REM-001 tenant scope
+        if sub["status"] not in SUBMISSION_TERMINAL_STATES:
+            raise ApiError(
+                "RESCORE_NOT_AVAILABLE",
+                details={"status": sub["status"]},
+            )
+        if sub["kind"] != "bug_report":
+            raise ApiError(
+                "RESCORE_NOT_AVAILABLE",
+                details={
+                    "kind": sub["kind"],
+                    "reason": "Only bug_report submissions can be re-run by the V1 evaluator.",
+                },
+            )
+        if sub["results_published_at"] is not None:
+            raise ApiError(
+                "RESCORE_NOT_AVAILABLE",
+                details={
+                    "published": True,
+                    "reason": "Stage results are already published; use a reversal entry instead.",
+                },
+            )
+        # Reset the submission to a re-evaluatable state and re-enqueue the
+        # deterministic evaluator. The evaluator is idempotent for already-awarded
+        # units (claim_award_unit deduplicates on award_unit_id), so a re-run is
+        # safe; ledger history stays append-only.
+        s.execute(
+            text("UPDATE app.submissions SET status='received', matched_bug_code=NULL WHERE id = CAST(:s AS uuid)"),
+            {"s": submission_id},
+        )
+        enqueue(s, "evaluate_submission", {"submission_id": submission_id})
+        audit_write(
+            s,
+            actor_id=p.id,
+            actor_role=p.role,
+            action="scoring.rescore_requested",
+            entity_type="submission",
+            entity_id=submission_id,
+            request_id=request.state.request_id,
+            event_scope=f"event:{sub['event_id']}",
+            details={"reason": reason, "prior_status": sub["status"]},
+        )
+    return {"ok": True, "submission_id": submission_id}
 
 
 # --- live ops -------------------------------------------------------------------
@@ -1745,6 +2249,7 @@ def create_announcement(
     event_id: str, body: AnnouncementIn, request: Request, p: Principal = Depends(require_organizer)
 ):
     with app_session() as s:
+        require_event_in_tenant(s, event_id, p.tenant_id)  # REM-001 tenant scope
         s.execute(
             text(
                 "INSERT INTO app.announcements (id, event_id, severity, body, created_by) VALUES (CAST(:id AS uuid), CAST(:e AS uuid), :sev, :b, CAST(:u AS uuid))"
@@ -1759,34 +2264,44 @@ def create_announcement(
             entity_type="event",
             entity_id=event_id,
             request_id=request.state.request_id,
+            event_scope=f"event:{event_id}",
             details={"severity": body.severity},
         )
     return {"ok": True}
 
 
+class TimeAdjustmentIn(BaseModel):
+    stage_id: str
+    delta_seconds: int
+    reason_code: str = Field(default="OTHER", pattern="^(ACCOMMODATION|OUTAGE|DEVICE_FAILURE|OTHER)$")
+    reason: str = Field(min_length=3, max_length=500)
+    user_id: str | None = None
+
+
 @router.post("/admin/events/{event_id}/time-adjustment")
-def time_adjustment(event_id: str, body: dict, request: Request, p: Principal = Depends(require_organizer)):
-    stage_id = body.get("stage_id")
-    # F-C-18: reject NaN/infinity, non-numeric input and absurd deltas BEFORE
-    # any row is written (previously int(body.get(...)) could raise an
-    # unhandled ValueError -> 500, and plus/minus a billion seconds was stored).
-    delta = _validated_delta_seconds(body.get("delta_seconds"))
-    reason_code = body.get("reason_code", "OTHER")
-    user_id = body.get("user_id")
-    if not stage_id or delta == 0:
-        raise ApiError("VALIDATION_ERROR", details={"adjustment": "stage_id and nonzero delta_seconds required."})
-    if reason_code not in ("ACCOMMODATION", "OUTAGE", "DEVICE_FAILURE", "OTHER"):
-        raise ApiError("VALIDATION_ERROR", details={"reason_code": "ACCOMMODATION|OUTAGE|DEVICE_FAILURE|OTHER"})
-    if not _is_uuid(event_id) or not _is_uuid(stage_id) or (user_id is not None and not _is_uuid(user_id)):
-        raise ApiError("VALIDATION_ERROR", details={"adjustment": "event_id, stage_id and user_id must be UUIDs."})
+def time_adjustment(
+    event_id: str,
+    body: TimeAdjustmentIn,
+    request: Request,
+    p: Principal = Depends(step_up_verified),
+):
+    # TWO-PERSON (REM-005): a second approver for large time extensions is
+    # deferred to v1; step-up + a mandatory audited reason is enforced here.
+    reason = _require_reason(body.reason)
+    # F-C-18: reject NaN/infinity, non-integral and absurd deltas BEFORE any
+    # row is written. The ceiling reuses the documented stage-control extend
+    # cap so a single request cannot shift a deadline by hours.
+    delta = _validated_delta_seconds(body.delta_seconds)
+    if delta == 0:
+        raise ApiError("VALIDATION_ERROR", details={"adjustment": "nonzero delta_seconds required."})
     with app_session() as s:
-        stage = s.execute(
-            text("SELECT id FROM app.stages WHERE id = CAST(:s AS uuid) AND event_id = CAST(:e AS uuid) FOR UPDATE"),
-            {"s": stage_id, "e": event_id},
-        ).first()
-        if stage is None:
-            raise ApiError("NOT_FOUND", details={"stage_id": "No such stage for this event."})
-        if user_id is not None:
+        require_event_in_tenant(s, event_id, p.tenant_id)  # REM-001 tenant scope
+        stage = require_stage_in_tenant(s, body.stage_id, p.tenant_id)  # REM-001 tenant scope
+        if str(stage["event_id"]) != event_id:
+            # Non-enumerating 404 for a stage that exists but belongs to a
+            # different event (same tenant): matches the tenant-scoped lookups.
+            raise ApiError("NOT_FOUND")
+        if body.user_id:
             member = s.execute(
                 text(
                     "SELECT 1 FROM app.team_members tm "
@@ -1795,7 +2310,7 @@ def time_adjustment(event_id: str, body: dict, request: Request, p: Principal = 
                     "WHERE tm.user_id = CAST(:u AS uuid) AND t.event_id = CAST(:e AS uuid) "
                     "AND u.role = 'participant'"
                 ),
-                {"u": user_id, "e": event_id},
+                {"u": body.user_id, "e": event_id},
             ).first()
             if member is None:
                 raise ApiError(
@@ -1806,7 +2321,14 @@ def time_adjustment(event_id: str, body: dict, request: Request, p: Principal = 
             text(
                 "INSERT INTO app.time_adjustments (id, stage_id, user_id, delta_seconds, reason_code, created_by) VALUES (CAST(:id AS uuid), CAST(:s AS uuid), CAST(:u AS uuid), :d, :r, CAST(:by AS uuid))"
             ),
-            {"id": str(uuid7()), "s": stage_id, "u": user_id, "d": delta, "r": reason_code, "by": p.id},
+            {
+                "id": str(uuid7()),
+                "s": body.stage_id,
+                "u": body.user_id,
+                "d": body.delta_seconds,
+                "r": body.reason_code,
+                "by": p.id,
+            },
         )
         audit_write(
             s,
@@ -1814,9 +2336,15 @@ def time_adjustment(event_id: str, body: dict, request: Request, p: Principal = 
             actor_role=p.role,
             action="stage.time_adjustment",
             entity_type="stage",
-            entity_id=stage_id,
+            entity_id=body.stage_id,
             request_id=request.state.request_id,
-            details={"delta_seconds": delta, "reason_code": reason_code},
+            event_scope=f"event:{event_id}",
+            details={
+                "delta_seconds": body.delta_seconds,
+                "reason_code": body.reason_code,
+                "reason": reason,
+                "user_id": body.user_id,
+            },
         )
     return {"ok": True}
 
@@ -1825,6 +2353,7 @@ def time_adjustment(event_id: str, body: dict, request: Request, p: Principal = 
 def live_ops(event_id: str, p: Principal = Depends(require_organizer)):
     """Control-room view with REAL state (ADM-LV-01); no fabricated indicators."""
     with app_session() as s:
+        require_event_in_tenant(s, event_id, p.tenant_id)  # REM-001 tenant scope
         counts = s.execute(
             text("SELECT status, count(*) FROM app.submissions WHERE event_id = CAST(:e AS uuid) GROUP BY status"),
             {"e": event_id},
@@ -1844,10 +2373,21 @@ def live_ops(event_id: str, p: Principal = Depends(require_organizer)):
             ),
         ).scalar_one()
         dead = s.execute(text("SELECT count(*) FROM app.jobs WHERE status='dead'")).scalar_one()
+        dead_jobs = (
+            s.execute(
+                text(
+                    "SELECT id, kind, last_error, updated_at FROM app.jobs WHERE status='dead' "
+                    "ORDER BY updated_at DESC LIMIT 10"
+                )
+            )
+            .mappings()
+            .all()
+        )
         stages = (
             s.execute(
                 text(
-                    "SELECT id, name, kind, ordinal, status, starts_at, ends_at, config FROM app.stages WHERE event_id = CAST(:e AS uuid) "
+                    "SELECT id, name, kind, ordinal, status, starts_at, ends_at, config, results_published_at "
+                    "FROM app.stages WHERE event_id = CAST(:e AS uuid) "
                     "ORDER BY (kind = 'level') ASC, ordinal ASC"
                 ),
                 {"e": event_id},
@@ -1863,7 +2403,13 @@ def live_ops(event_id: str, p: Principal = Depends(require_organizer)):
             participants
         ),  # participants with accounts; live presence needs polling stats
         "submission_counts": {r[0]: int(r[1]) for r in counts},
-        "job_queue": {"oldest_queued_age_s": int(queue_age), "dead_letters": int(dead)},
+        "job_queue": {
+            "oldest_queued_age_s": int(queue_age),
+            "dead_letters": int(dead),
+            # The requeue endpoint needs a job id; surface the most recent
+            # dead jobs so an operator never needs a DB shell during an event.
+            "dead_letter_jobs": [dict(r) for r in dead_jobs],
+        },
         "review_backlog": int(rev_backlog),
         "stages": [dict(r) for r in stages],
         "health": probes,
@@ -1881,6 +2427,7 @@ def live_ops(event_id: str, p: Principal = Depends(require_organizer)):
 @router.get("/admin/events/{event_id}/readiness")
 def readiness(event_id: str, p: Principal = Depends(require_organizer)):
     with app_session() as s:
+        require_event_in_tenant(s, event_id, p.tenant_id)  # REM-001 tenant scope
         rows = (
             s.execute(
                 text(
@@ -1894,19 +2441,27 @@ def readiness(event_id: str, p: Principal = Depends(require_organizer)):
     return {"items": [dict(r) for r in rows]}
 
 
+class ReadinessIn(BaseModel):
+    state: str = Field(default="checked", pattern="^(checked|unchecked|na)$")
+    reason: str = Field(min_length=3, max_length=500)
+
+
 @router.post("/admin/events/{event_id}/readiness/{key}")
-def set_readiness(event_id: str, key: str, body: dict, request: Request, p: Principal = Depends(require_organizer)):
-    state = body.get("state", "checked")
-    if state not in ("checked", "unchecked", "na"):
-        raise ApiError("VALIDATION_ERROR")
+def set_readiness(
+    event_id: str, key: str, body: ReadinessIn, request: Request, p: Principal = Depends(step_up_verified)
+):
+    # REM-005 residue (audit finding): readiness toggles are privileged setup
+    # mutations, so they take the same step-up + mandatory audited reason as
+    # the other lifecycle transitions.
     with app_session() as s:
+        require_event_in_tenant(s, event_id, p.tenant_id)  # REM-001 tenant scope
         # F-C-16: an UPDATE that matched zero rows used to still return ok;
         # the caller must learn the readiness item does not exist.
         result = s.execute(
             text(
                 "UPDATE app.readiness_items SET state=CAST(:st AS varchar), checked_at=CASE WHEN CAST(:st AS varchar)='checked' THEN now() ELSE NULL END WHERE event_id = CAST(:e AS uuid) AND key = :k"
             ),
-            {"st": state, "e": event_id, "k": key},
+            {"st": body.state, "e": event_id, "k": key},
         )
         if result.rowcount == 0:
             raise ApiError("NOT_FOUND", details={"key": "No such readiness item for this event."})
@@ -1918,48 +2473,105 @@ def set_readiness(event_id: str, key: str, body: dict, request: Request, p: Prin
             entity_type="event",
             entity_id=event_id,
             request_id=request.state.request_id,
-            details={"key": key, "state": state},
+            details={"key": key, "state": body.state, "reason": body.reason},
+            event_scope=f"event:{event_id}",
         )
     return {"ok": True}
 
 
 @router.get("/admin/audit/verify")
 def audit_chain_verify(p: Principal = Depends(require_organizer)):
+    # REM-017: audit_verify now walks ALL scopes by default (the audit.py core
+    # is fixed); the admin endpoint just surfaces the combined result.
     with app_session() as s:
         result = audit_verify(s)
     return result
 
 
 @router.get("/admin/audit")
-def audit_log(p: Principal = Depends(require_organizer), limit: int = 100, action: str | None = None):
+def audit_log(
+    p: Principal = Depends(require_organizer),
+    limit: int = Query(default=100, ge=1, le=200),
+    cursor: str | None = None,
+    action: str | None = None,
+    actor_id: str | None = None,
+    entity_type: str | None = None,
+    entity_id: str | None = None,
+):
+    """Cursor-paginated audit log (REM-028) with filters (REM-028).
+
+    The audit chain is global; the LISTING is tenant-scoped like every other
+    admin read (REM-001 residual fix from the merge review): an entry is
+    visible when its actor belongs to the caller's tenant or it was written
+    for one of the caller's tenant's event scopes.
+    """
+    clauses: list[str] = []
+    binds: dict = {"n": limit}
+    total_clauses: list[str] = []
+    total_binds: dict = {}
+    tenant_clause = (
+        "(actor_id IN (SELECT id FROM app.users WHERE tenant_id = CAST(:_tid AS uuid)) "
+        "OR event_scope IN (SELECT 'event:' || id::text FROM app.events WHERE tenant_id = CAST(:_tid AS uuid)))"
+    )
+    clauses.append(tenant_clause)
+    binds["_tid"] = p.tenant_id
+    total_clauses.append(tenant_clause)
+    total_binds["_tid"] = p.tenant_id
+    if action:
+        clauses.append("action = :action")
+        binds["action"] = action
+        total_clauses.append("action = :action")
+        total_binds["action"] = action
+    if actor_id:
+        # a tampered non-UUID filter must fail as 422, not a 500 from the DB cast
+        if not _is_uuid(actor_id):
+            raise ApiError("VALIDATION_ERROR", details={"actor_id": "Must be a valid UUID."})
+        clauses.append("actor_id = CAST(:actor_id AS uuid)")
+        binds["actor_id"] = actor_id
+        total_clauses.append("actor_id = CAST(:actor_id AS uuid)")
+        total_binds["actor_id"] = actor_id
+    if entity_type:
+        clauses.append("entity_type = :entity_type")
+        binds["entity_type"] = entity_type
+        total_clauses.append("entity_type = :entity_type")
+        total_binds["entity_type"] = entity_type
+    if entity_id:
+        # a tampered non-UUID filter must fail as 422, not a 500 from the DB cast
+        if not _is_uuid(entity_id):
+            raise ApiError("VALIDATION_ERROR", details={"entity_id": "Must be a valid UUID."})
+        clauses.append("entity_id = CAST(:entity_id AS uuid)")
+        binds["entity_id"] = entity_id
+        total_clauses.append("entity_id = CAST(:entity_id AS uuid)")
+        total_binds["entity_id"] = entity_id
+    if cursor:
+        try:
+            cur_seq = int(cursor)
+        except ValueError as err:
+            raise ApiError("VALIDATION_ERROR", details={"cursor": "Invalid cursor."}) from err
+        clauses.append("seq < :cur_seq")
+        binds["cur_seq"] = cur_seq
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    total_where_sql = ("WHERE " + " AND ".join(total_clauses)) if total_clauses else ""
     with app_session() as s:
-        if action:
-            rows = (
-                s.execute(
-                    text(
-                        "SELECT seq, ts, actor_role, action, entity_type, entity_id, request_id, details FROM audit.entries WHERE action = :a ORDER BY seq DESC LIMIT :n"
-                    ),
-                    {"a": action, "n": min(limit, 500)},
-                )
-                .mappings()
-                .all()
+        rows = (
+            s.execute(
+                text(
+                    "SELECT seq, ts, actor_role, action, entity_type, entity_id, request_id, details "  # nosec B608  # where_sql is "WHERE " + AND-join of static column predicates; user values bound via binds dict
+                    f"FROM audit.entries {where_sql} ORDER BY seq DESC LIMIT :n"
+                ),
+                binds,
             )
-        else:
-            rows = (
-                s.execute(
-                    text(
-                        "SELECT seq, ts, actor_role, action, entity_type, entity_id, request_id, details FROM audit.entries ORDER BY seq DESC LIMIT :n"
-                    ),
-                    {"n": min(limit, 500)},
-                )
-                .mappings()
-                .all()
-            )
-    return {"entries": [dict(r) for r in rows]}
+            .mappings()
+            .all()
+        )
+        total = s.execute(text(f"SELECT count(*) FROM audit.entries {total_where_sql}"), total_binds).scalar_one()  # nosec B608  # total_where_sql is "WHERE " + AND-join of static column predicates; user values bound via total_binds
+    items = [dict(r) for r in rows]
+    next_cursor = str(items[-1]["seq"]) if items and len(items) >= limit else None
+    return {"entries": items, "next_cursor": next_cursor, "total": int(total)}
 
 
 @router.get("/admin/events/{event_id}/export/{kind}")
-def export_csv(event_id: str, kind: str, p: Principal = Depends(require_organizer)):
+def export_csv(event_id: str, kind: str, request: Request, p: Principal = Depends(require_organizer)):
     if kind not in ("results", "submissions", "ledger"):
         raise ApiError("VALIDATION_ERROR", details={"kind": "results|submissions|ledger"})
     import csv
@@ -1969,6 +2581,7 @@ def export_csv(event_id: str, kind: str, p: Principal = Depends(require_organize
     writer = csv.writer(buf)
     created_by = p.id
     with app_session() as s:
+        require_event_in_tenant(s, event_id, p.tenant_id)  # REM-001 tenant scope
         if kind == "results":
             writer.writerow(["team_id", "team_name", "score"])
             rows = s.execute(
@@ -2038,6 +2651,7 @@ def export_csv(event_id: str, kind: str, p: Principal = Depends(require_organize
                     ]
                 )
     content = buf.getvalue()
+    content_hash = hashlib.sha256(content.encode()).hexdigest()
     with app_session() as s:
         s.execute(
             text(
@@ -2048,9 +2662,20 @@ def export_csv(event_id: str, kind: str, p: Principal = Depends(require_organize
                 "e": event_id,
                 "k": f"{kind}_csv",
                 "c": content,
-                "h": __import__("hashlib").sha256(content.encode()).hexdigest(),
+                "h": content_hash,
                 "u": created_by,
             },
+        )
+        audit_write(
+            s,
+            actor_id=p.id,
+            actor_role=p.role,
+            action="event.exported",
+            entity_type="event",
+            entity_id=event_id,
+            request_id=request.state.request_id,
+            event_scope=f"event:{event_id}",
+            details={"kind": kind, "content_hash": content_hash},
         )
     return {"filename": f"{kind}_{event_id[:8]}.csv", "content": content}
 
@@ -2066,66 +2691,149 @@ MAX_DISPUTES_PAGE_SIZE = 100
 @router.get("/admin/disputes")
 def list_disputes(
     p: Principal = Depends(require_organizer),
+    limit: int = Query(default=50, ge=1, le=MAX_DISPUTES_PAGE_SIZE),
+    cursor: str | None = None,
+    offset: int = Query(default=0, ge=0),
+    status: str | None = None,
     event_id: str | None = None,
-    limit: int = 50,
-    offset: int = 0,
+    team_id: str | None = None,
 ):
-    """F-C-23: bounded, deterministic, optionally event-scoped disputes listing.
+    """Tenant-scoped dispute list (REM-001) with cursor pagination (REM-028).
 
-    Previously the endpoint loaded every dispute in the database with no
-    bound and no ordering tiebreak. The response keeps the 'disputes' key and
-    adds pagination metadata.
+    Offset paging stays available for the admin dashboard (F-C-23): when a
+    cursor is supplied it takes precedence, otherwise the page is computed
+    from ``offset``. The response carries both shapes' metadata.
     """
-    if limit < 1 or limit > MAX_DISPUTES_PAGE_SIZE:
-        raise ApiError("VALIDATION_ERROR", details={"limit": f"limit must be between 1 and {MAX_DISPUTES_PAGE_SIZE}."})
-    if offset < 0:
-        raise ApiError("VALIDATION_ERROR", details={"offset": "offset must be >= 0."})
     if event_id is not None and not _is_uuid(event_id):
         raise ApiError("VALIDATION_ERROR", details={"event_id": "Must be a valid event id."})
-    params = {"event_id": event_id, "limit": limit, "offset": offset}
+    if team_id is not None and not _is_uuid(team_id):
+        raise ApiError("VALIDATION_ERROR", details={"team_id": "Must be a valid team id."})
     with app_session() as s:
-        total = s.execute(
-            text(
-                "SELECT count(*) FROM app.disputes d JOIN app.submissions s ON s.id = d.submission_id "
-                "WHERE (CAST(:event_id AS uuid) IS NULL OR s.event_id = CAST(:event_id AS uuid))"
-            ),
-            {"event_id": event_id},
-        ).scalar_one()
+        tid = require_tenant(s, p.tenant_id)
+        clauses = ["s.tenant_id = CAST(:tid AS uuid)"]
+        binds: dict = {"tid": tid, "n": limit}
+        if status:
+            clauses.append("d.status = :status")
+            binds["status"] = status
+        if event_id:
+            clauses.append("s.event_id = CAST(:event_id AS uuid)")
+            binds["event_id"] = event_id
+        if team_id:
+            clauses.append("d.team_id = CAST(:team_id AS uuid)")
+            binds["team_id"] = team_id
+        use_cursor = bool(cursor)
+        if cursor:
+            try:
+                cur_ts, cur_id = cursor.split(" ", 1)
+                # a tampered cursor must fail as validation, not as a DB cast error
+                uuid.UUID(cur_id)
+                datetime.fromisoformat(cur_ts)
+            except ValueError as err:
+                raise ApiError("VALIDATION_ERROR", details={"cursor": "Invalid cursor."}) from err
+            clauses.append("(d.created_at, d.id) < (CAST(:cts AS timestamptz), CAST(:cid AS uuid))")
+            binds["cts"] = cur_ts
+            binds["cid"] = cur_id
+        else:
+            binds["o"] = offset
         rows = (
             s.execute(
                 text(
-                    "SELECT d.id, d.status, d.statement, d.created_at, s.title, s.receipt_code, d.submission_id "
+                    "SELECT d.id, d.status, d.statement, d.created_at, s.title, s.receipt_code, d.submission_id "  # nosec B608  # clauses are static column predicates; OFFSET clause is a fixed literal; user values bound via binds
                     "FROM app.disputes d JOIN app.submissions s ON s.id = d.submission_id "
-                    "WHERE (CAST(:event_id AS uuid) IS NULL OR s.event_id = CAST(:event_id AS uuid)) "
-                    "ORDER BY d.created_at DESC, d.id DESC LIMIT :limit OFFSET :offset"
+                    "WHERE "
+                    + " AND ".join(clauses)
+                    + " ORDER BY d.created_at DESC, d.id DESC LIMIT :n"
+                    + ("" if use_cursor else " OFFSET :o")
                 ),
-                params,
+                binds,
             )
             .mappings()
             .all()
         )
-    return {"disputes": [dict(r) for r in rows], "total": int(total), "limit": limit, "offset": offset}
+        total_clauses = [c for c in clauses if not c.startswith("(d.created_at, d.id)")]
+        total_binds = {k: v for k, v in binds.items() if k in {"tid", "status", "event_id", "team_id"}}
+        total = s.execute(
+            text(
+                "SELECT count(*) FROM app.disputes d JOIN app.submissions s ON s.id = d.submission_id WHERE "  # nosec B608  # total_clauses are the same static column predicates minus the cursor clause; user values bound via total_binds
+                + " AND ".join(total_clauses)
+            ),
+            total_binds,
+        ).scalar_one()
+    items = [dict(r) for r in rows]
+    next_cursor = None
+    if use_cursor and len(items) >= limit:
+        last = items[-1]
+        next_cursor = f"{last['created_at'].isoformat()} {last['id']}"
+    return {
+        "disputes": items,
+        "next_cursor": next_cursor,
+        "total": int(total),
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+class DisputeResolveIn(BaseModel):
+    outcome: str = Field(pattern="^(upheld|rejected)$")
+    resolution: str = Field(min_length=3, max_length=2000)
+    adjust_points: float | None = None
+
+    @field_validator("adjust_points", mode="before")
+    @classmethod
+    def _adjust_points_not_bool(cls, value: object) -> object:
+        # F-C-06: JSON true/false would coerce to 1.0/0.0; reject the boolean
+        # before Pydantic turns it into a valid-looking number.
+        if isinstance(value, bool):
+            raise ValueError("adjust_points must be a finite number, not a boolean")
+        return value
+
+
+def _refresh_public_snapshot_if_published(s, stage_id: str) -> bool:
+    """Queue a public leaderboard refresh after a post-publication ledger change.
+
+    Dispute adjustments and manual corrections legitimately append ledger rows
+    after the publication marker; without a fresh public snapshot the closing
+    standings would silently diverge from the corrected ledger. Deduplicated
+    against an already queued or running public refresh.
+    """
+    published = s.execute(
+        text("SELECT results_published_at FROM app.stages WHERE id = CAST(:s AS uuid)"),
+        {"s": stage_id},
+    ).first()
+    if published is None or published[0] is None:
+        return False
+    pending = s.execute(
+        text(
+            "SELECT 1 FROM app.jobs WHERE kind = 'refresh_leaderboard' "
+            "AND payload ->> 'stage_id' = :s AND payload ->> 'visibility' = 'public' "
+            "AND status IN ('queued', 'running') LIMIT 1"
+        ),
+        {"s": stage_id},
+    ).first()
+    if pending is not None:
+        return False
+    enqueue(s, "refresh_leaderboard", {"stage_id": stage_id, "visibility": "public"})
+    return True
 
 
 @router.post("/admin/disputes/{dispute_id}/resolve")
-def resolve_dispute(dispute_id: str, body: dict, request: Request, p: Principal = Depends(require_organizer)):
-    outcome = body.get("outcome")  # upheld | rejected
-    resolution = body.get("resolution", "")
-    adjust_raw = body.get("adjust_points")  # optional ledger adjustment for the team
-    if outcome not in ("upheld", "rejected"):
-        raise ApiError("VALIDATION_ERROR", details={"outcome": "upheld|rejected"})
-    # F-C-06: validate the adjustment BEFORE any dispute, ledger or audit row
-    # is written; NaN/infinity/malformed values used to flow straight into
-    # NUMERIC and poison SUM(points) for the team. Zero keeps the existing
-    # no-adjustment semantics (falsy check below).
-    adjust_points = None
-    if adjust_raw is not None:
-        adjust_points = _validated_points(adjust_raw, field="adjust_points")
+def resolve_dispute(
+    dispute_id: str,
+    body: DisputeResolveIn,
+    request: Request,
+    p: Principal = Depends(step_up_verified),
+):
+    # TWO-PERSON (REM-048): a second independent approver for material point
+    # changes is deferred to v1; step-up + a mandatory audited reason is
+    # enforced here. Re-resolution is rejected as idempotent.
     with app_session() as s:
-        d = (
+        d = require_dispute_in_tenant(s, dispute_id, p.tenant_id)  # REM-001 tenant scope
+        # Re-lock the dispute row inside this transaction.
+        d_locked = (
             s.execute(
                 text(
-                    "SELECT di.id, di.submission_id, di.team_id, di.status, s.stage_id "
+                    "SELECT di.id, di.submission_id, di.team_id, di.status, di.resolved_by, di.resolved_at, "
+                    "s.stage_id, s.event_id "
                     "FROM app.disputes di JOIN app.submissions s ON s.id = di.submission_id "
                     "WHERE di.id = CAST(:id AS uuid) FOR UPDATE"
                 ),
@@ -2134,40 +2842,53 @@ def resolve_dispute(dispute_id: str, body: dict, request: Request, p: Principal 
             .mappings()
             .first()
         )
-        if d is None:
+        if d_locked is None:
             raise ApiError("NOT_FOUND")
-        if d["status"] in ("upheld", "rejected"):
-            raise ApiError("VALIDATION_ERROR", details={"dispute": "Already resolved."})
+        if d_locked["status"] in ("upheld", "rejected"):
+            # REM-048 idempotency: a second resolve on the same dispute is a
+            # conflict, not a silent no-op, so the operator sees the prior
+            # resolution instead of believing a new one was applied.
+            raise ApiError(
+                "IDEMPOTENCY_CONFLICT",
+                details={
+                    "dispute_id": dispute_id,
+                    "status": d_locked["status"],
+                    "resolved_by": str(d_locked["resolved_by"]) if d_locked["resolved_by"] else None,
+                    "resolved_at": d_locked["resolved_at"].isoformat() if d_locked["resolved_at"] else None,
+                },
+            )
         s.execute(
             text(
-                "UPDATE app.disputes SET status=:o, resolution=:r, resolved_by=CAST(:u AS uuid), resolved_at=now() WHERE id = CAST(:id AS uuid)"
+                "UPDATE app.disputes SET status=:o, resolution=:r, resolved_by=CAST(:u AS uuid), resolved_at=now() "
+                "WHERE id = CAST(:id AS uuid)"
             ),
-            {"o": outcome, "r": resolution, "u": p.id, "id": dispute_id},
+            {"o": body.outcome, "r": body.resolution, "u": p.id, "id": dispute_id},
         )
-        if outcome == "upheld" and adjust_points:
-            # rescoring via ledger adjustment (DAT-05): reversal + new entry
-            stage_id = str(d["stage_id"])
-            team_id = str(d["team_id"])
-            event_id = s.execute(
-                text("SELECT event_id FROM app.stages WHERE id = CAST(:s AS uuid)"), {"s": stage_id}
-            ).scalar_one()
-            tenant_id = s.execute(
-                text("SELECT tenant_id FROM app.events WHERE id = CAST(:e AS uuid)"), {"e": str(event_id)}
-            ).scalar_one()
+        refresh_queued = False
+        if body.outcome == "upheld" and body.adjust_points:
+            # rescoring via ledger adjustment (DAT-05): reversal + new entry.
+            # F-C-06: same finite-number guard as manual_adjustment; JSON NaN
+            # would poison the append-only ledger total.
+            adjust_points = float(_validated_points(body.adjust_points, field="adjust_points"))
+            stage_id = str(d_locked["stage_id"])
+            team_id = str(d_locked["team_id"])
+            event_id = str(d_locked["event_id"])
+            tenant_id = d["tenant_id"]
             add_ledger_entry(
                 s,
                 tenant_id=str(tenant_id),
-                event_id=str(event_id),
+                event_id=event_id,
                 stage_id=stage_id,
                 team_id=team_id,
                 component="adjustment",
                 kind="adjustment",
                 points=float(adjust_points),
                 reason_code="DISPUTE_UPHELD",
-                submission_id=str(d["submission_id"]),
+                submission_id=str(d_locked["submission_id"]),
                 actor_id=p.id,
-                note=f"Dispute {dispute_id[:8]} upheld: {resolution[:200]}",
+                note=f"Dispute {dispute_id[:8]} upheld: {body.resolution[:200]}",
             )
+            refresh_queued = _refresh_public_snapshot_if_published(s, stage_id)
         audit_write(
             s,
             actor_id=p.id,
@@ -2176,73 +2897,90 @@ def resolve_dispute(dispute_id: str, body: dict, request: Request, p: Principal 
             entity_type="dispute",
             entity_id=dispute_id,
             request_id=request.state.request_id,
-            details={"outcome": outcome},
+            event_scope=f"event:{d_locked['event_id']}",
+            details={
+                "outcome": body.outcome,
+                "resolution": body.resolution,
+                "adjust_points": body.adjust_points,
+                **({"snapshot_refresh_queued": True} if refresh_queued else {}),
+            },
         )
-    return {"ok": True}
+    return {"ok": True, **({"snapshot_refresh_queued": True} if refresh_queued else {})}
+
+
+class ManualAdjustmentIn(BaseModel):
+    stage_id: str
+    team_id: str
+    # F-C-06: validated as Decimal through _validated_points in the handler;
+    # a float-typed field would coerce JSON true/1 to 1.0 before the boolean
+    # rejection could fire, so the value passes through untyped here.
+    points: object
+    reason: str = Field(min_length=3, max_length=1000)
 
 
 @router.post("/admin/adjustments")
-def manual_adjustment(body: dict, request: Request, p: Principal = Depends(admin_step_up_verified)):
+def manual_adjustment(body: ManualAdjustmentIn, request: Request, p: Principal = Depends(admin_step_up_verified)):
     """Admin-only manual score adjustment; requires recent password step-up."""
-    stage_id = body.get("stage_id")
-    team_id = body.get("team_id")
-    raw_points = body.get("points")
-    reason = body.get("reason", "")
-    if not stage_id or not team_id or not reason or raw_points is None:
-        raise ApiError("VALIDATION_ERROR", details={"adjustment": "stage_id, team_id, points, reason required."})
-    # F-C-06: NaN passes an ordinary `points == 0` check (every comparison with
-    # NaN is false) and poisons SUM(points) for the team forever; infinities
-    # and oversized values overflow NUMERIC(10,2). Validate as a finite
-    # Decimal BEFORE any ledger or audit row is written.
-    points = _validated_points(raw_points, field="points")
+    # JSON literal NaN/Infinity passes both the ==0 and the magnitude bound and
+    # would poison the append-only ledger total (Postgres SUM propagates NaN).
+    # F-C-06: validate as a finite Decimal BEFORE any ledger or audit row is
+    # written; oversized values overflow the ledger's NUMERIC(10,2).
+    points = _validated_points(body.points, field="points")
     if points == 0:
-        raise ApiError("VALIDATION_ERROR", details={"adjustment": "stage_id, team_id, points, reason required."})
-    if abs(points) > 10000 or len(reason) > 1000:
         raise ApiError(
-            "VALIDATION_ERROR", details={"adjustment": "Points must be within +/-10000 and reason <=1000 chars."}
+            "VALIDATION_ERROR", details={"adjustment": "stage_id, team_id, nonzero points, reason required."}
         )
-    if not _is_uuid(stage_id) or not _is_uuid(team_id):
-        raise ApiError("VALIDATION_ERROR", details={"adjustment": "stage_id and team_id must be UUIDs."})
+    if abs(points) > 10000:
+        raise ApiError("VALIDATION_ERROR", details={"adjustment": "Points must be within +/-10000."})
     with app_session() as s:
-        scope = s.execute(
-            text(
-                "SELECT e.id, e.tenant_id FROM app.stages st JOIN app.events e ON e.id = st.event_id "
-                "JOIN app.teams t ON t.event_id = e.id WHERE st.id = CAST(:s AS uuid) AND t.id = CAST(:t AS uuid)"
-            ),
-            {"s": stage_id, "t": team_id},
-        ).first()
-        if scope is None:
-            raise ApiError("VALIDATION_ERROR", details={"adjustment": "Stage and team must belong to the same event."})
-        event_id, tenant_id = str(scope[0]), str(scope[1])
+        stage = require_stage_in_tenant(s, body.stage_id, p.tenant_id)  # REM-001 tenant scope
+        team = require_team_in_tenant(s, body.team_id, p.tenant_id)  # REM-001 tenant scope
+        if str(team["event_id"]) != str(stage["event_id"]):
+            raise ApiError("VALIDATION_ERROR", details={"team_id": "Team must belong to the stage event."})
+        event_id = str(stage["event_id"])
+        tenant_id = s.execute(
+            text("SELECT tenant_id FROM app.events WHERE id = CAST(:e AS uuid)"), {"e": event_id}
+        ).scalar_one()
         add_ledger_entry(
             s,
             tenant_id=str(tenant_id),
-            event_id=str(event_id),
-            stage_id=stage_id,
-            team_id=team_id,
+            event_id=event_id,
+            stage_id=body.stage_id,
+            team_id=body.team_id,
             component="adjustment",
             kind="adjustment",
             points=float(points),
             reason_code="MANUAL",
             actor_id=p.id,
-            note=reason,
+            note=body.reason,
         )
+        refresh_queued = _refresh_public_snapshot_if_published(s, body.stage_id)
         audit_write(
             s,
             actor_id=p.id,
             actor_role=p.role,
             action="scoring.manual_adjustment",
             entity_type="team",
-            entity_id=team_id,
+            entity_id=body.team_id,
             request_id=request.state.request_id,
-            details={"points": float(points), "reason": reason},
-            event_scope="scoring",
+            details={
+                "points": float(points),
+                "reason": body.reason,
+                **({"snapshot_refresh_queued": True} if refresh_queued else {}),
+            },
+            event_scope=f"event:{event_id}",
         )
-    return {"ok": True}
+    return {"ok": True, **({"snapshot_refresh_queued": True} if refresh_queued else {})}
 
 
 @router.get("/admin/system/health")
 def system_health(p: Principal = Depends(require_organizer)):
+    """Operational health signals for incident diagnosis (REM-056).
+
+    Surfaces job queue depth by status, oldest queued job age, outbox backlog,
+    dead-letter count, and DB pool pressure alongside the basic DB reachability
+    probe so an operator can tell an API-alive / worker-degraded split apart.
+    """
     probes = health_probe()
     with app_session() as s:
         jobs = s.execute(text("SELECT status, count(*) FROM app.jobs GROUP BY status")).all()
@@ -2251,12 +2989,205 @@ def system_health(p: Principal = Depends(require_organizer)):
                 "SELECT COALESCE(MIN(EXTRACT(epoch FROM (now() - created_at))), 0) FROM app.jobs WHERE status='queued'"
             )
         ).scalar_one()
+        outbox_depth = s.execute(text("SELECT count(*) FROM app.outbox_events WHERE delivered_at IS NULL")).scalar_one()
+        outbox_oldest = s.execute(
+            text(
+                "SELECT COALESCE(MIN(EXTRACT(epoch FROM (now() - created_at))), 0) "
+                "FROM app.outbox_events WHERE delivered_at IS NULL"
+            )
+        ).scalar_one()
+        review_backlog = s.execute(
+            text("SELECT count(*) FROM app.review_items WHERE status IN ('open','in_review')")
+        ).scalar_one()
+        open_disputes = s.execute(text("SELECT count(*) FROM app.disputes WHERE status='open'")).scalar_one()
+    # DB pool stats are cheap to read from the SQLAlchemy engine status; surface
+    # them so an operator can spot pool exhaustion without a separate metrics endpoint.
+    pool = app_engine.pool
+    pool_status = {
+        "size": getattr(pool, "size", lambda: None)(),
+        "checked_in": getattr(pool, "checkedin", lambda: None)(),
+        "checked_out": getattr(pool, "checkedout", lambda: None)(),
+        "overflow": getattr(pool, "overflow", lambda: None)(),
+    }
+    # REM-036: report EFFECTIVE values (runtime overlay AND env ceiling),
+    # plus the per-flag overlay detail, so the operator console cannot
+    # claim a capability is on when a kill switch or the boot ceiling
+    # has disabled it.
+    from .. import feature_flags
+
     return {
         "databases": {"app": probes["database_app"], "gt": probes["database_gt"]},
         "jobs": {r[0]: int(r[1]) for r in jobs},
+        "job_queue_depth": int((jobs and sum(int(r[1]) for r in jobs if r[0] == "queued")) or 0),
         "oldest_queued_job_age_s": int(oldest),
+        "outbox": {
+            "depth": int(outbox_depth),
+            "oldest_undelivered_age_s": int(outbox_oldest),
+        },
+        "review_backlog": int(review_backlog),
+        "open_disputes": int(open_disputes),
+        "db_pool": pool_status,
+        "clock": probes.get("clock"),
         "profile": settings.profile,
         "environment": settings.environment,
-        "runner_enabled": settings.runner_enabled,
-        "ai_assessment_enabled": settings.ai_assessment_enabled,
+        "runner_enabled": feature_flags.is_enabled("flag_runner_enabled"),
+        "ai_assessment_enabled": feature_flags.is_enabled("flag_ai_assessment_enabled"),
+        "feature_flags": {f["name"]: f["effective_enabled"] for f in feature_flags.status()},
+    }
+
+
+# --- REM-036: runtime feature flags (DB overlay + audited flip) -----------------
+#
+# The fail-closed ceilings live in Settings (env); the audited runtime overlay
+# lives in the app.feature_flags table (backend/app/feature_flags.py owns the
+# catalog, cache and effective-value logic). Flipping is admin + step-up only,
+# writes an audit entry, and can only ever DISABLE a capability: enabling a
+# flag whose environment ceiling denies it is rejected (FEATURE_FLAG_INVALID),
+# so no flag can grant a permission that the boot configuration denies.
+
+
+class OpsFlagIn(BaseModel):
+    enabled: bool
+    reason: str = Field(min_length=1, max_length=500)
+
+
+@router.post("/admin/ops/flags/{name}")
+def set_feature_flag(name: str, body: OpsFlagIn, request: Request, p: Principal = Depends(admin_step_up_verified)):
+    """REM-036: flip one runtime feature flag (admin + step-up, audited)."""
+    from .. import feature_flags
+
+    if name not in feature_flags.FLAG_CATALOG:
+        raise ApiError("FEATURE_FLAG_INVALID", details={"name": "Unknown feature flag."})
+    previous = feature_flags.is_enabled(name)
+    try:
+        feature_flags.set_flag(name, body.enabled, body.reason, p.id)
+    except PermissionError:
+        # Locked flag: the boot configuration denies this capability, so the
+        # runtime overlay may not grant it (fail-closed ceiling).
+        raise ApiError(
+            "FEATURE_FLAG_INVALID",
+            details={"name": f"Flag {name} is locked by the boot configuration and cannot be enabled at runtime."},
+        ) from None
+    with app_session() as s:
+        audit_write(
+            s,
+            actor_id=p.id,
+            actor_role=p.role,
+            action="ops.flag_changed",
+            entity_type="feature_flag",
+            entity_id=name,
+            request_id=request.state.request_id,
+            details={"enabled": body.enabled, "previous": previous, "reason": body.reason},
+            event_scope="global",
+        )
+    return {"name": name, "enabled": body.enabled, "previous": previous}
+
+
+# --- REM-044: anti-collusion integrity scan (admin, step-up) --------------------
+
+
+@router.post("/admin/integrity/scan")
+def integrity_scan(request: Request, p: Principal = Depends(admin_step_up_verified)):
+    """REM-044: canned anti-collusion SQL checks over app tables.
+
+    Returns a report of three signals; each check is privacy-preserving (hashed
+    IPs, no report contents) and disclosed in docs/PRIVACY_NOTICE.md:
+      (a) same-IP logins across different teams (app.sessions.ip_hash),
+      (b) duplicate submission payload_hash across different teams,
+      (c) submissions from teams with more than one concurrent login session.
+    Where event data is unavailable (no ip_hash recorded), the check reports
+    "no data" rather than fabricating a result.
+    """
+    from datetime import UTC, datetime, timedelta
+
+    with app_session() as s:
+        # (a) same hashed IP used by users of different teams in the last 7 days
+        cutoff = datetime.now(UTC) - timedelta(days=7)
+        same_ip = (
+            s.execute(
+                text(
+                    "SELECT se.ip_hash, count(DISTINCT tm.team_id) AS teams "
+                    "FROM app.sessions se JOIN app.team_members tm ON tm.user_id = se.user_id "
+                    "WHERE se.ip_hash IS NOT NULL AND se.created_at >= :cutoff "
+                    "GROUP BY se.ip_hash HAVING count(DISTINCT tm.team_id) > 1"
+                ),
+                {"cutoff": cutoff},
+            )
+            .mappings()
+            .all()
+        )
+        # (b) duplicate payload_hash across different teams (real check)
+        dup_hash = (
+            s.execute(
+                text(
+                    "SELECT payload_hash, count(DISTINCT team_id) AS teams, count(*) AS submissions "
+                    "FROM app.submissions WHERE team_id IS NOT NULL "
+                    "GROUP BY payload_hash HAVING count(DISTINCT team_id) > 1"
+                ),
+            )
+            .mappings()
+            .all()
+        )
+        # (c) submissions from teams with >1 concurrent (unrevoked) login session
+        multi_session = (
+            s.execute(
+                text(
+                    "SELECT s.team_id, count(*) AS submissions, "
+                    "(SELECT count(DISTINCT se.user_id) FROM app.sessions se "
+                    " JOIN app.team_members tm ON tm.user_id = se.user_id "
+                    " WHERE tm.team_id = s.team_id AND se.revoked_at IS NULL) AS concurrent_members "
+                    "FROM app.submissions s WHERE s.team_id IS NOT NULL GROUP BY s.team_id "
+                    "HAVING (SELECT count(DISTINCT se.user_id) FROM app.sessions se "
+                    " JOIN app.team_members tm ON tm.user_id = se.user_id "
+                    " WHERE tm.team_id = s.team_id AND se.revoked_at IS NULL) > 1"
+                ),
+            )
+            .mappings()
+            .all()
+        )
+        audit_write(
+            s,
+            actor_id=p.id,
+            actor_role=p.role,
+            action="integrity.scan",
+            entity_type="report",
+            entity_id=None,
+            request_id=request.state.request_id,
+            details={
+                "same_ip_teams": len(same_ip),
+                "duplicate_payload_hashes": len(dup_hash),
+                "multi_session_teams": len(multi_session),
+            },
+            event_scope="global",
+        )
+    ip_rows = [{"ip_hash": r["ip_hash"], "teams": int(r["teams"])} for r in same_ip if r["ip_hash"] is not None]
+    return {
+        "checks": {
+            "same_ip_different_team": {
+                # The login-IP signal only exists where sessions recorded an
+                # ip_hash; with no rows at all the check reports "no data"
+                # instead of implying a clean result.
+                "status": "ok" if same_ip else "no data",
+                "matches": ip_rows,
+            },
+            "duplicate_payload_hash_across_teams": {
+                "status": "ok",
+                "matches": [
+                    {"payload_hash": r["payload_hash"], "teams": int(r["teams"]), "submissions": int(r["submissions"])}
+                    for r in dup_hash
+                ],
+            },
+            "submissions_with_concurrent_sessions": {
+                "status": "ok",
+                "matches": [
+                    {
+                        "team_id": str(r["team_id"]),
+                        "submissions": int(r["submissions"]),
+                        "concurrent_members": int(r["concurrent_members"]),
+                    }
+                    for r in multi_session
+                ],
+            },
+        },
+        "note": "Same-IP check relies on app.sessions.ip_hash where recorded; see docs/PRIVACY_NOTICE.md.",
     }

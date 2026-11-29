@@ -84,7 +84,7 @@ def _canonical_json(value: dict) -> str:
 
 
 def test_event_creation_and_listing_persist_caps_and_default_config(client):
-    organizer = _staff(client)
+    organizer = _staff(client, step_up=True)
     request_id = f"event-create-{uuid.uuid4().hex[:8]}"
     response = organizer.post(
         "/v1/admin/events",
@@ -134,6 +134,7 @@ def test_event_creation_and_listing_persist_caps_and_default_config(client):
     assert stored["config"]["features"] == {
         "runner_enabled": settings.runner_enabled,
         "ai_assessment_enabled": settings.ai_assessment_enabled,
+        "max_team_members": settings.max_team_members,
     }
     assert stored["config"]["scoring"]["weights"] == {
         "functional_test": 0.5,
@@ -148,7 +149,7 @@ def test_event_creation_and_listing_persist_caps_and_default_config(client):
 
 
 def test_config_revisions_hash_freeze_and_reject_invalid_weights_atomically(client):
-    organizer = _staff(client)
+    organizer = _staff(client, step_up=True)
     event_id = _create_event(organizer)
     draft_config = {
         "scoring": {"weights": {"functional_test": 0.6, "code_review": 0.4}},
@@ -267,12 +268,14 @@ def json_canonical(value: dict) -> str:
 
 
 def test_event_status_transitions_enforce_readiness_and_persist_schedule(client):
-    organizer = _staff(client)
+    organizer = _staff(client, step_up=True)
     event_id = _create_event(organizer, duration_minutes=45)
 
     from app.db import app_session
 
-    response = organizer.post(f"/v1/admin/events/{event_id}/status", json={"status": "live"})
+    response = organizer.post(
+        f"/v1/admin/events/{event_id}/status", json={"status": "live", "reason": "ADM-COVERAGE status drill"}
+    )
     assert response.status_code == 422, response.text
     with app_session() as session:
         session.execute(
@@ -283,13 +286,21 @@ def test_event_status_transitions_enforce_readiness_and_persist_schedule(client)
             {"id": str(uuid.uuid4()), "event": event_id},
         )
 
-    response = organizer.post(f"/v1/admin/events/{event_id}/status", json={"status": "configured"})
+    response = organizer.post(
+        f"/v1/admin/events/{event_id}/status", json={"status": "configured", "reason": "ADM-COVERAGE configured"}
+    )
     assert response.status_code == 200, response.text
-    response = organizer.post(f"/v1/admin/events/{event_id}/status", json={"status": "closed"})
+    response = organizer.post(
+        f"/v1/admin/events/{event_id}/status", json={"status": "closed", "reason": "ADM-COVERAGE closed"}
+    )
     assert response.status_code == 422, response.text
-    response = organizer.post(f"/v1/admin/events/{event_id}/status", json={"status": "ready"})
+    response = organizer.post(
+        f"/v1/admin/events/{event_id}/status", json={"status": "ready", "reason": "ADM-COVERAGE ready"}
+    )
     assert response.status_code == 200, response.text
-    response = organizer.post(f"/v1/admin/events/{event_id}/status", json={"status": "live"})
+    response = organizer.post(
+        f"/v1/admin/events/{event_id}/status", json={"status": "live", "reason": "ADM-COVERAGE status drill"}
+    )
     assert response.status_code == 422, response.text
     assert response.json()["error"]["details"]["readiness"] == "1 readiness items are unchecked."
 
@@ -306,9 +317,13 @@ def test_event_status_transitions_enforce_readiness_and_persist_schedule(client)
     assert blocked["starts_at"] is None and blocked["ends_at"] is None
     assert _audit_count("event.status_changed", event_id) == 2
 
-    response = organizer.post(f"/v1/admin/events/{event_id}/readiness/venue_network", json={"state": "na"})
+    response = organizer.post(
+        f"/v1/admin/events/{event_id}/readiness/venue_network", json={"state": "na", "reason": "venue network waived"}
+    )
     assert response.status_code == 200, response.text
-    response = organizer.post(f"/v1/admin/events/{event_id}/status", json={"status": "live"})
+    response = organizer.post(
+        f"/v1/admin/events/{event_id}/status", json={"status": "live", "reason": "ADM-COVERAGE status drill"}
+    )
     assert response.status_code == 200, response.text
     assert response.json() == {"ok": True, "status": "live"}
 
@@ -326,7 +341,9 @@ def test_event_status_transitions_enforce_readiness_and_persist_schedule(client)
     assert live["ends_at"] - live["starts_at"] == timedelta(minutes=45)
 
     for target in ("closed", "finalized", "archived"):
-        response = organizer.post(f"/v1/admin/events/{event_id}/status", json={"status": target})
+        response = organizer.post(
+            f"/v1/admin/events/{event_id}/status", json={"status": target, "reason": "ADM-COVERAGE transition"}
+        )
         assert response.status_code == 200, response.text
         assert response.json()["status"] == target
     with app_session() as session:
@@ -345,7 +362,7 @@ def test_event_status_transitions_enforce_readiness_and_persist_schedule(client)
 
 
 def test_stage_lifecycle_controls_persist_state_transitions_and_extensions(client):
-    organizer = _staff(client)
+    organizer = _staff(client, step_up=True)
     event_id = _create_event(organizer, duration_minutes=50)
     response = organizer.post(
         f"/v1/admin/events/{event_id}/stages",
@@ -382,7 +399,9 @@ def test_stage_lifecycle_controls_persist_state_transitions_and_extensions(clien
     assert response.status_code == 422, response.text
     response = organizer.post(f"/v1/admin/stages/{stage_id}/control", json={"action": "arm"})
     assert response.status_code == 422, response.text
-    assert response.json()["error"]["details"]["reason"] == "A reason code is required for stage control."
+    # StageControlIn carries the REM-005 mandatory reason; the typed-model
+    # rejection uses the same VALIDATION_ERROR envelope as any other 422.
+    assert response.json()["error"]["code"] == "VALIDATION_ERROR"
 
     for action in ("seal", "arm", "start"):
         _control(organizer, stage_id, action)
@@ -455,7 +474,7 @@ def test_stage_lifecycle_controls_persist_state_transitions_and_extensions(clien
 
 
 def test_evaluate_moves_an_ended_stage_to_evaluating_and_audits(client):
-    organizer = _staff(client)
+    organizer = _staff(client, step_up=True)
     event_id = _create_event(organizer)
     stage_id = _create_stage(organizer, event_id)
     for action in ("seal", "arm", "start", "end"):
@@ -476,7 +495,7 @@ def test_evaluate_moves_an_ended_stage_to_evaluating_and_audits(client):
 
 
 def test_release_from_ended_enqueues_feedback_and_public_leaderboard_jobs(client):
-    organizer = _staff(client)
+    organizer = _staff(client, step_up=True)
     event_id = _create_event(organizer)
     stage_id = _create_stage(organizer, event_id)
     for action in ("seal", "arm", "start", "end"):
@@ -493,26 +512,40 @@ def test_release_from_ended_enqueues_feedback_and_public_leaderboard_jobs(client
             text("SELECT status FROM app.stages WHERE id = CAST(:stage AS uuid)"), {"stage": stage_id}
         ).scalar_one()
         jobs = (
-            session.execute(text("SELECT kind, payload, status FROM app.jobs ORDER BY created_at, id")).mappings().all()
+            session.execute(
+                text(
+                    "SELECT kind, payload, status FROM app.jobs WHERE payload ->> 'stage_id' = :stage ORDER BY created_at, id"
+                ),
+                {"stage": stage_id},
+            )
+            .mappings()
+            .all()
         )
     assert status == "released"
     jobs_by_kind = {job["kind"]: job for job in jobs}
-    assert set(jobs_by_kind) == {"release_feedback", "refresh_leaderboard"}
+    assert set(jobs_by_kind) == {"release_feedback"}
     assert {job["status"] for job in jobs} == {"queued"}
-    assert jobs_by_kind["release_feedback"]["payload"] == {"stage_id": stage_id}
-    assert jobs_by_kind["refresh_leaderboard"]["payload"] == {"stage_id": stage_id, "visibility": "public"}
+    assert jobs_by_kind["release_feedback"]["payload"] == {"stage_id": stage_id, "publish": True}
     assert _audit_count("stage.release", stage_id) == 1
 
-    response = organizer.post(f"/v1/admin/stages/{stage_id}/release", json={"action": "release"})
-    assert response.status_code == 422, response.text
+    # Repeated release while publication is queued is idempotent.
+    response = organizer.post(
+        f"/v1/admin/stages/{stage_id}/release",
+        json={"action": "release", "reason": "Idempotent release re-check"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["release_pending"] is True
     with app_session() as session:
-        job_count = session.execute(text("SELECT count(*) FROM app.jobs")).scalar_one()
-    assert int(job_count) == 2
-    assert _audit_count("stage.release", stage_id) == 1
+        job_count = session.execute(
+            text("SELECT count(*) FROM app.jobs WHERE kind = 'release_feedback' AND payload ->> 'stage_id' = :stage"),
+            {"stage": stage_id},
+        ).scalar_one()
+    assert int(job_count) == 1
+    assert _audit_count("stage.release", stage_id) == 2
 
 
 def test_release_rejects_unended_stage_without_jobs_or_audit(client):
-    organizer = _staff(client)
+    organizer = _staff(client, step_up=True)
     event_id = _create_event(organizer)
     stage_id = _create_stage(organizer, event_id)
 
@@ -563,6 +596,59 @@ def test_team_creation_enforces_event_cap_and_audits_only_created_teams(client):
     assert {row["name"] for row in teams} == {"Cap Team One", "Cap Team Two"}
     assert {row["join_code"] for row in teams} == {body["join_code"] for body in created}
     assert all(_audit_count("team.created", body["team_id"]) == 1 for body in created)
+
+
+def test_organizer_participant_listing_supports_search_team_filter_and_pagination(client):
+    admin = _staff(client, "admin@example.com", step_up=True)
+    event_id = _create_event(admin, max_participants=8)
+    teams = [
+        admin.post(f"/v1/admin/events/{event_id}/teams", json={"name": name}).json()["team_id"]
+        for name in ("Filter Team A", "Filter Team B")
+    ]
+    for index, team_id in enumerate(teams):
+        response = admin.post(
+            f"/v1/admin/events/{event_id}/participants",
+            json={
+                "email": f"filter-{index}@example.com",
+                "name": f"Filter Person {index}",
+                "team_id": team_id,
+            },
+        )
+        assert response.status_code == 201, response.text
+
+    organizer = _staff(client)
+    base = organizer.get(f"/v1/admin/events/{event_id}/participants?limit=1&offset=0")
+    assert base.status_code == 200, base.text
+    assert base.json()["total"] == 2
+    assert len(base.json()["participants"]) == 1
+    assert base.json()["limit"] == 1 and base.json()["offset"] == 0
+
+    default_page = organizer.get(f"/v1/admin/events/{event_id}/participants")
+    assert default_page.status_code == 200, default_page.text
+    assert default_page.json()["total"] == 2
+    assert len(default_page.json()["participants"]) == 2
+    assert default_page.json()["limit"] == 500
+
+    filtered = organizer.get(f"/v1/admin/events/{event_id}/participants?search=Person%201&team_id={teams[1]}")
+    assert filtered.status_code == 200, filtered.text
+    assert filtered.json()["total"] == 1
+    assert filtered.json()["participants"][0]["email"] == "filter-1@example.com"
+
+    invalid_team = organizer.get(f"/v1/admin/events/{event_id}/participants?team_id=not-a-uuid")
+    assert invalid_team.status_code == 422, invalid_team.text
+    assert invalid_team.json()["error"]["code"] == "VALIDATION_ERROR"
+
+    blank_search = organizer.get(f"/v1/admin/events/{event_id}/participants?search=%20%20")
+    assert blank_search.status_code == 422, blank_search.text
+    assert blank_search.json()["error"]["code"] == "VALIDATION_ERROR"
+
+    wildcard_search = organizer.get(f"/v1/admin/events/{event_id}/participants?search=%25")
+    assert wildcard_search.status_code == 200, wildcard_search.text
+    assert wildcard_search.json()["total"] == 0
+
+    nul_search = organizer.get(f"/v1/admin/events/{event_id}/participants?search=%00")
+    assert nul_search.status_code == 422, nul_search.text
+    assert nul_search.json()["error"]["code"] == "VALIDATION_ERROR"
 
 
 def test_admin_managed_participant_registration_replaces_invites(client):
@@ -681,7 +767,7 @@ def test_announcement_creation_persists_plain_text_and_rejects_invalid_severity(
     assert _audit_count("announcement.created", event_id) == 1
 
     participant = _staff(client, "p1.team1@example.com")
-    visible = participant.get("/v1/announcements")
+    visible = participant.get("/v1/announcements", params={"event_id": event_id})
     assert visible.status_code == 200, visible.text
     notice = next(item for item in visible.json()["announcements"] if item["body"] == body)
     assert notice["severity"] == "critical"
@@ -689,7 +775,7 @@ def test_announcement_creation_persists_plain_text_and_rejects_invalid_severity(
 
 
 def test_time_adjustment_persists_scoped_delta_and_rejects_invalid_requests(client):
-    organizer = _staff(client)
+    organizer = _staff(client, step_up=True)
     participant_id = _user_id("p1.team1@example.com")
 
     from app.db import app_session
@@ -719,6 +805,7 @@ def test_time_adjustment_persists_scoped_delta_and_rejects_invalid_requests(clie
             "user_id": participant_id,
             "delta_seconds": 120,
             "reason_code": "OUTAGE",
+            "reason": "event-ops time adjustment",
         },
     )
     assert response.status_code == 200, response.text
@@ -793,12 +880,13 @@ def test_live_ops_reports_persisted_counts_stage_order_and_real_health(client):
             {"id": str(uuid7()), "submission": submission_id},
         )
         enqueue(session, "coverage_probe", {"event_id": str(context["event_id"])})
+        dead_job_id = str(uuid7())
         session.execute(
             text(
                 "INSERT INTO app.jobs (id, kind, payload, status, max_attempts, last_error) "
                 "VALUES (CAST(:id AS uuid), 'coverage_dead', '{}', 'dead', 1, 'deterministic probe')"
             ),
-            {"id": str(uuid7())},
+            {"id": dead_job_id},
         )
         expected_teams = int(
             session.execute(
@@ -826,6 +914,14 @@ def test_live_ops_reports_persisted_counts_stage_order_and_real_health(client):
     assert live["submission_counts"] == {"received": 1}
     assert live["job_queue"]["dead_letters"] == 1
     assert live["job_queue"]["oldest_queued_age_s"] >= 0
+    # The dead-letter list must expose the job id an operator needs for the
+    # requeue endpoint, with the kind and last error for triage.
+    assert len(live["job_queue"]["dead_letter_jobs"]) == 1
+    dead_entry = live["job_queue"]["dead_letter_jobs"][0]
+    assert dead_entry["id"] == dead_job_id
+    assert dead_entry["kind"] == "coverage_dead"
+    assert dead_entry["last_error"] == "deterministic probe"
+    assert dead_entry["updated_at"]
     assert live["review_backlog"] == 1
     assert live["health"]["database_app"] == "up"
     assert live["health"]["database_gt"] == "up"
@@ -840,7 +936,7 @@ def test_live_ops_reports_persisted_counts_stage_order_and_real_health(client):
 
 
 def test_readiness_known_key_updates_state_timestamp_and_audit(client):
-    organizer = _staff(client)
+    organizer = _staff(client, step_up=True)
 
     from app.db import app_session
 
@@ -858,12 +954,16 @@ def test_readiness_known_key_updates_state_timestamp_and_audit(client):
             .one()
         )
     key = item["key"]
-    response = organizer.post(f"/v1/admin/events/{event_id}/readiness/{key}", json={"state": "done"})
+    response = organizer.post(
+        f"/v1/admin/events/{event_id}/readiness/{key}", json={"state": "done", "reason": "readiness state change"}
+    )
     assert response.status_code == 422, response.text
     assert _audit_count("readiness.updated", event_id) == 0
 
     for state in ("checked", "unchecked", "na"):
-        response = organizer.post(f"/v1/admin/events/{event_id}/readiness/{key}", json={"state": state})
+        response = organizer.post(
+            f"/v1/admin/events/{event_id}/readiness/{key}", json={"state": state, "reason": "readiness state change"}
+        )
         assert response.status_code == 200, response.text
         current = organizer.get(f"/v1/admin/events/{event_id}/readiness")
         assert current.status_code == 200, current.text
@@ -919,18 +1019,23 @@ def test_audit_list_filters_and_verify_reports_an_intact_chain(client):
 
     verified = organizer.get("/v1/admin/audit/verify")
     assert verified.status_code == 200, verified.text
-    assert verified.json()["scope"] == "global"
+    # REM-017: verify recomputes every scope's chain, not only the global one
+    assert verified.json()["scope"] == "all"
     assert verified.json()["intact"] is True
     assert verified.json()["broken_at"] is None
+    assert verified.json()["scopes_checked"] >= 1
     assert verified.json()["entries"] == verified.json()["verified"]
 
     from app.db import app_session
 
     with app_session() as session:
-        expected = int(
-            session.execute(text("SELECT count(*) FROM audit.entries WHERE event_scope = 'global'")).scalar_one()
-        )
-    assert verified.json()["entries"] == min(expected, 5000)
+        expected = int(session.execute(text("SELECT count(*) FROM audit.entries")).scalar_one())
+
+    # REM-017: verify recomputes every scope's chain in batches, so the full
+    # log (not only a capped prefix) is recomputed: entries == verified == row
+    # count, regardless of how large the log has grown.
+    assert verified.json()["entries"] == expected
+    assert verified.json()["verified"] == expected
 
 
 def test_system_health_reports_real_database_and_queue_state(client):

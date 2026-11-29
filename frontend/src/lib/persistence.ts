@@ -13,11 +13,27 @@
 //   both sides are recent (within 5 s) but their content differs, the outcome
 //   is a conflict carrying the newer state so the UI can ask the participant.
 
-import type { FlagDraft } from './api-levels'
+import type { FlagDraft, LevelSubmitBody } from './api-levels'
 
 /* ---------- schema ---------- */
 
 export const WORKSPACE_SCHEMA_VERSION = 1
+
+/** REM-030: durable offline submission outbox entry, replayed on reconnect. */
+export interface OutboxEntry {
+  /** Monotonic id generated at enqueue time; also the IndexedDB key. */
+  id: string
+  levelNo: number
+  userId: string
+  /** The exact submit body captured at enqueue time. */
+  body: LevelSubmitBody
+  /** The idempotency key of the failed attempt; reused on replay. */
+  idempotencyKey: string
+  /** ISO timestamp of when the entry was queued. */
+  queuedAt: string
+  /** Incremented on each failed replay attempt (exposed for backoff UX). */
+  attempts: number
+}
 
 export interface WorkspacePersistedState {
   schemaVersion: 1
@@ -50,8 +66,9 @@ export type ReconcileOutcome =
 /* ---------- IndexedDB access (lazy, browser only) ---------- */
 
 const DB_NAME = 'bhctf'
-const DB_VERSION = 1
+const DB_VERSION = 2
 const STORE_NAME = 'workspace'
+const OUTBOX_STORE_NAME = 'outbox'
 const STORE_KEY_PATH = ['userId', 'levelNo']
 
 // Open connection cache; dropped on versionchange so the next access reopens
@@ -73,6 +90,11 @@ function openDatabase(): Promise<IDBDatabase> {
       const db = openRequest.result
       if (!db.objectStoreNames.contains(STORE_NAME)) {
         db.createObjectStore(STORE_NAME, { keyPath: STORE_KEY_PATH })
+      }
+      // REM-030: added in DB_VERSION 2; existing 'bhctf' databases upgrade
+      // transparently because onupgradeneeded runs for any missing store.
+      if (!db.objectStoreNames.contains(OUTBOX_STORE_NAME)) {
+        db.createObjectStore(OUTBOX_STORE_NAME, { keyPath: 'id' })
       }
     }
     openRequest.onsuccess = () => {
@@ -159,6 +181,85 @@ export async function clearAllForUser(userId: string): Promise<void> {
     }
     cursor.continue()
   }
+  await settled
+}
+
+/* ---------- offline submission outbox (REM-030) ---------- */
+
+function newOutboxId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  return `outbox-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+}
+
+function readOutboxEntry(value: unknown): OutboxEntry | null {
+  if (!isRecord(value)) return null
+  const id = value['id']
+  const levelNo = value['levelNo']
+  const userId = value['userId']
+  const body = value['body']
+  const idempotencyKey = value['idempotencyKey']
+  const queuedAt = value['queuedAt']
+  if (typeof id !== 'string' || typeof levelNo !== 'number' || typeof userId !== 'string') {
+    return null
+  }
+  if (!isRecord(body) || typeof idempotencyKey !== 'string' || typeof queuedAt !== 'string') {
+    return null
+  }
+  const attempts = value['attempts']
+  return {
+    id,
+    levelNo,
+    userId,
+    // Reconstructed from trusted local storage; the enqueue site captured a
+    // LevelSubmitBody, so the record guard is a corruption check only.
+    body: body as LevelSubmitBody,
+    idempotencyKey,
+    queuedAt,
+    attempts: typeof attempts === 'number' ? attempts : 0,
+  }
+}
+
+/** Queue a submission that failed to reach the server; keyed by a fresh id. */
+export async function enqueueOutboxEntry(
+  entry: Omit<OutboxEntry, 'id' | 'attempts'>,
+): Promise<OutboxEntry> {
+  const db = await getDatabase()
+  const stored: OutboxEntry = { ...entry, id: newOutboxId(), attempts: 0 }
+  const tx = db.transaction(OUTBOX_STORE_NAME, 'readwrite')
+  const settled = transactionSettled(tx)
+  tx.objectStore(OUTBOX_STORE_NAME).put(stored)
+  await settled
+  return stored
+}
+
+/** All queued entries ordered oldest-first (the replay order). */
+export async function listOutboxEntries(): Promise<OutboxEntry[]> {
+  const db = await getDatabase()
+  const tx = db.transaction(OUTBOX_STORE_NAME, 'readonly')
+  const values = await requestValue<unknown[]>(tx.objectStore(OUTBOX_STORE_NAME).getAll())
+  return values
+    .map(readOutboxEntry)
+    .filter((entry): entry is OutboxEntry => entry !== null)
+    .sort((a, b) => a.queuedAt.localeCompare(b.queuedAt))
+}
+
+/** Drop one entry after a successful replay (or an explicit user discard). */
+export async function removeOutboxEntry(entry: OutboxEntry): Promise<void> {
+  const db = await getDatabase()
+  const tx = db.transaction(OUTBOX_STORE_NAME, 'readwrite')
+  const settled = transactionSettled(tx)
+  tx.objectStore(OUTBOX_STORE_NAME).delete(entry.id)
+  await settled
+}
+
+/** Mark a failed replay attempt: bump `attempts` in place. */
+export async function bumpOutboxAttempts(entry: OutboxEntry): Promise<void> {
+  const db = await getDatabase()
+  const tx = db.transaction(OUTBOX_STORE_NAME, 'readwrite')
+  const settled = transactionSettled(tx)
+  tx.objectStore(OUTBOX_STORE_NAME).put({ ...entry, attempts: entry.attempts + 1 })
   await settled
 }
 

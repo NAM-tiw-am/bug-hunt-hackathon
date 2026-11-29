@@ -32,9 +32,17 @@ export function CodeViewer(props: {
   const [fontSize, setFontSize] = useState(14)
   const [find, setFind] = useState('')
   const [cursorLine, setCursorLine] = useState(1)
+  const [copied, setCopied] = useState(false)
 
   const dragAnchor = useRef<number | null>(null)
   const matchIdx = useRef(0)
+  const copyTimer = useRef<number | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
+    }
+  }, [])
 
   const lines = useMemo(() => content.replaceAll('\r\n', '\n').split('\n'), [content])
   const totalLines = lines.length
@@ -154,6 +162,19 @@ export function CodeViewer(props: {
     document.getElementById(`code-L${target}`)?.scrollIntoView({ block: 'center' })
   }
 
+  // Copy affordance (REM-031): the whole file content to the clipboard, with
+  // a visible confirmation that reverts so the label is honest.
+  async function copyContent() {
+    try {
+      await navigator.clipboard.writeText(content)
+      setCopied(true)
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
+      copyTimer.current = window.setTimeout(() => setCopied(false), 2000)
+    } catch {
+      setCopied(false)
+    }
+  }
+
   const matchCount = matchLines.length
 
   if (content === '') {
@@ -195,6 +216,16 @@ export function CodeViewer(props: {
           <Button size="sm" onClick={() => setFontSize((s) => Math.min(MAX_FONT, s + 1))} ariaLabel="Increase font size">
             A+
           </Button>
+          {/* REM-031: copy affordance with an explicit aria-label; the
+              confirmation is announced via the viewer-live region above. */}
+          <Button
+            size="sm"
+            onClick={() => void copyContent()}
+            ariaLabel={`Copy file ${path} to clipboard`}
+            aria-live="polite"
+          >
+            {copied ? 'Copied' : 'Copy'}
+          </Button>
           {lang && <Chip tone="muted">{lang}</Chip>}
           <span className="muted small mono">{totalLines} lines {'·'} {fmtBytes(byteCount)}</span>
         </div>
@@ -204,7 +235,8 @@ export function CodeViewer(props: {
         className="codeview"
         tabIndex={0}
         role="application"
-        aria-label={`Code, ${totalLines} lines. Click a line to set the report start, shift-click or press shift-Enter to set the range end.`}
+        aria-label={`Code viewer for ${path}, ${totalLines} lines. Click a line to set the report start, shift-click or press shift-Enter to set the range end. Arrow keys move between lines.`}
+        aria-keyshortcuts="ArrowDown Next line, ArrowUp Previous line, Home First line, End Last line, Enter Set selection, Shift+Enter Extend selection"
         onMouseUp={onViewerMouseUp}
         onKeyDown={onViewerKeyDown}
         style={{ fontSize }}
@@ -223,7 +255,19 @@ export function CodeViewer(props: {
               onMouseDown={(e) => onLineMouseDown(n, e.shiftKey)}
               onMouseMove={() => onLineMouseMove(n)}
             >
-              <span className="line-no">{n}</span>
+              {/* REM-031: the line number is an anchor target, so links can
+                  point at an exact line (e.g. #code-L42 in reported findings). */}
+              <a
+                href={`#code-L${n}`}
+                className="line-no"
+                aria-label={`Line ${n}${isCursor ? ' (current)' : ''}`}
+                onClick={(e) => {
+                  e.preventDefault()
+                  commit(n, n)
+                }}
+              >
+                {n}
+              </a>
               <span className="line-code">{line === '' ? ' ' : line}</span>
             </div>
           )

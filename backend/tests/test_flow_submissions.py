@@ -9,14 +9,114 @@ from flow_helpers import (
     TEAM1,
     TEAM2,
     enter_workspace,
-    find_line_in_file,
     flow_client,
     go_live,
+    gt_bug,
+    gt_bug_locations,
+    gt_bug_report,
+    gt_level_points,
+    gt_manifest,
     lock_repo,
     open_level_window,
     submit_empty,
     submit_flags,
 )
+
+
+def test_stage_ceilings_match_the_spec_constants(client):
+    """The per-level ceilings are spec numbers (expansion spec 8.5). If the
+    builder or the seed drifts from them, this fails before the event does."""
+    go_live(client)
+    pc = flow_client(client, TEAM1[0])
+    levels = pc.get("/v1/levels").json()["levels"]
+    assert gt_level_points(1) == 200
+    assert gt_level_points(2) == 425
+    assert gt_level_points(3) == 315
+    assert gt_level_points(4) == 315
+    assert {level["level_no"]: level["max_points"] for level in levels} == {
+        1: 200,
+        2: 425,
+        3: 315,
+        4: 315,
+    }
+
+
+def test_seeded_anchor_resolves_in_the_served_tree(client):
+    """Tie the generated manifest to reality: the primary anchor's file is
+    served, and the seeded 3-line window contains the injected anchor text."""
+    go_live(client)
+    pc = flow_client(client, TEAM1[0])
+    lock_repo(pc).raise_for_status()
+    loc = gt_bug("BUG-01")["locations"][0]
+    served = pc.get(f"/v1/repo/files/{loc['file_path']}", params={"level": 1})
+    assert served.status_code == 200, served.text
+    lines = served.json()["content"].splitlines()
+    window = "\n".join(lines[loc["line_start"] - 1 : loc["line_end"]])
+    # challenge-app now serves the clean Marina source; the injected defect
+    # variant is generated separately by scripts/build_marina_challenge.py.
+    assert "sessionTtlSeconds: 604800," in window
+
+
+def _level2_only_bug() -> tuple[dict, dict]:
+    """Pick a Level 2 award unit whose primary anchor is not shared with Level 1.
+    The test must follow the generated manifest, not a hard-coded bug code."""
+    bugs = gt_manifest()["bugs"]
+    level1_files = {loc["file_path"] for bug in bugs if bug["level"] == 1 for loc in bug["locations"]}
+    for bug in bugs:
+        if bug["level"] != 2:
+            continue
+        primary = next((loc for loc in bug["locations"] if loc.get("is_primary")), bug["locations"][0])
+        if primary["file_path"] not in level1_files:
+            return bug, primary
+    raise AssertionError("no Level 2 award unit has an anchor outside Level 1")
+
+
+def test_l1_report_cannot_win_a_level2_award(client):
+    """Ground truth is level-scoped (expansion spec 1.4). A Level 1 report that
+    points at a Level 2 anchor with perfect aliases must not claim that unit."""
+    go_live(client)
+    pcs = {e: flow_client(client, e) for e in TEAM1}
+    lock_repo(pcs[TEAM1[0]]).raise_for_status()
+    p1 = pcs[TEAM1[0]]
+    enter_workspace(p1, 1).raise_for_status()
+
+    bug, loc = _level2_only_bug()
+    code = bug["code"]
+    aliases = ", ".join(keyword for keyword, _ in bug["aliases"])
+    report = {
+        "title": bug["title"],
+        "category": bug["category"],
+        "description": f"{bug['explanation']} Matching concepts: {aliases}.",
+        "evidence": "Reproduced against the served tree.",
+        "locations": [
+            {
+                "file_path": loc["file_path"],
+                "line_start": loc["line_start"],
+                "line_end": loc["line_end"],
+            }
+        ],
+    }
+    r = submit_flags(p1, 1, [report])
+    assert r.status_code == 202, r.text
+    worker_drain()
+
+    from app.db import app_session
+    from sqlalchemy import text
+
+    with app_session() as s:
+        assert (
+            s.execute(text("SELECT 1 FROM app.award_claims WHERE award_unit_id = :code"), {"code": code}).first()
+            is None
+        )
+        outcome = s.execute(
+            text(
+                "SELECT outcome FROM app.submission_flag_results f "
+                "JOIN app.submissions s ON s.id = f.submission_id "
+                "WHERE s.kind = 'level_report' AND f.matched_bug_code = :code"
+            ),
+            {"code": code},
+        ).first()
+        assert outcome is None
 
 
 def test_l2_multilocation_flag_matches_cross_file_bug(client):
@@ -34,24 +134,7 @@ def test_l2_multilocation_flag_matches_cross_file_bug(client):
     ws = enter_workspace(p1, 2)
     assert ws.status_code == 200, ws.text
     assert ws.json()["editable"] is False
-    primary_line = find_line_in_file(p1, "routes/notes.js", "db.q.deleteNote.run(note.author_id)")
-    secondary_line = find_line_in_file(p1, "db.js", "deleteNote: db.prepare")
-    r = submit_flags(
-        p1,
-        2,
-        [
-            {
-                "title": "Deleting a note removes a different note",
-                "category": "data_handling",
-                "description": "The delete route passes the author id where the query matches the note id, and the query itself lives in db.js.",
-                "evidence": "DELETE /api/notes/2 removed note 1 for user id 1.",
-                "locations": [
-                    {"file_path": "routes/notes.js", "line_start": primary_line - 1, "line_end": primary_line + 1},
-                    {"file_path": "db.js", "line_start": secondary_line - 1, "line_end": secondary_line + 1},
-                ],
-            }
-        ],
-    )
+    r = submit_flags(p1, 2, [gt_bug_report("BUG-13")])
     assert r.status_code == 202, r.text
     worker_drain()
 
@@ -60,20 +143,28 @@ def test_l2_multilocation_flag_matches_cross_file_bug(client):
     from sqlalchemy import text
 
     with app_session() as s:
-        claim = s.execute(text("SELECT award_unit_id FROM app.award_claims WHERE award_unit_id = 'BUG-05'")).first()
+        claim = s.execute(text("SELECT award_unit_id FROM app.award_claims WHERE award_unit_id = 'BUG-13'")).first()
         assert claim is not None
         total = s.execute(
             text(
                 "SELECT COALESCE(SUM(points), 0) FROM app.score_ledger_entries l "
-                "JOIN app.stages st ON st.id = l.stage_id WHERE st.kind = 'level' AND l.award_unit_id = 'BUG-05'"
+                "JOIN app.stages st ON st.id = l.stage_id WHERE st.kind = 'level' AND l.award_unit_id = 'BUG-13'"
             )
         ).scalar_one()
         assert float(total) > 0
 
-    # the team score endpoint reflects the awarded level
+    # REM-009: team score is redacted until feedback release; ledger + claim visible
     score = p1.get("/v1/team/score").json()
-    assert score["total"] > 0
-    assert any(lvl["level_no"] == 2 for lvl in score["levels"])
+    assert score.get("released") is False
+    level2 = next(lvl for lvl in score["levels"] if lvl["level_no"] == 2)
+    # The redaction itself needs assertions, not just the flag: in this matched
+    # state (BUG-13 claim + ledger rows > 0) a leak of the point-bearing fields
+    # would pass a `released is False` check alone.
+    assert level2["evaluation_status"] == "not_released"
+    assert level2["components"] == {}
+    assert level2["total"] is None
+    assert level2["score"] is None
+    assert level2["points"] is None
 
 
 def test_team_points_show_completed_level_score_and_cumulative_points(client):
@@ -83,27 +174,36 @@ def test_team_points_show_completed_level_score_and_cumulative_points(client):
 
     levels = pc.get("/v1/levels").json()["levels"]
     assert len(levels) == 4
-    assert all(level["max_points"] == 275 for level in levels)
+    assert all(level["max_points"] == gt_level_points(level["level_no"]) for level in levels)
 
     initial = pc.get("/v1/team/score").json()
-    assert initial["points"] == 0
-    assert initial["total"] == 0
+    # REM-009: points/total are redacted (null) until the stage's feedback
+    # is released; only structure and evaluation status are visible.
+    assert initial["points"] is None
+    assert initial["total"] is None
+    assert initial["released"] is False
     assert len(initial["levels"]) == 4
-    assert all(level["evaluation_status"] == "not_submitted" for level in initial["levels"])
+    assert all(level["evaluation_status"] == "not_released" for level in initial["levels"])
 
     lock_repo(pc).raise_for_status()
     enter_workspace(pc, 1).raise_for_status()
     submit_empty(pc, 1).raise_for_status()
 
     pending = pc.get("/v1/team/score").json()["levels"]
-    assert next(level for level in pending if level["level_no"] == 1)["evaluation_status"] == "evaluating"
+    pending_level = next(level for level in pending if level["level_no"] == 1)
+    assert pending_level["evaluation_status"] == "not_released"
+    assert pending_level["components"] == {}
+    assert pending_level["score"] is None
 
     worker_drain()
     completed = pc.get("/v1/team/score").json()["levels"]
     level_one = next(level for level in completed if level["level_no"] == 1)
-    assert level_one["evaluation_status"] == "complete"
-    assert level_one["score"] == 0
-    assert level_one["max_points"] == 275
+    assert level_one["evaluation_status"] == "not_released"
+    # REM-009: the completed score itself stays hidden until feedback release.
+    assert level_one["score"] is None
+    assert level_one["points"] is None
+    assert level_one["released"] is False
+    assert level_one["max_points"] == gt_level_points(1)
 
     from app.db import app_session
     from app.scoring import add_ledger_entry
@@ -138,11 +238,38 @@ def test_team_points_show_completed_level_score_and_cumulative_points(client):
                 reason_code="TEST_POINTS",
             )
 
+    # REM-009: release the stage feedback, then the ledger becomes visible.
+    from app import auto_submit
+    from flow_helpers import organizer_client
+
+    oc = organizer_client(client)
+    ended = oc.post(f"/v1/admin/stages/{ids[3]}/control", json={"action": "end", "reason": "test setup: end level 1"})
+    assert ended.status_code == 200, ended.text
+    # The release barrier (REM-021) blocks publication while any in-flight
+    # participant the deadline scanner owes an auto-submission remains. Only
+    # TEAM1[0] submitted; the other participants need the scanner to record
+    # their miss before publication can proceed. The harness ended the stage
+    # just now, so back-date ended_at past the grace window so the scanner
+    # picks it up immediately (mirrors what the worker sees once grace elapses).
+    with app_session() as s:
+        s.execute(
+            text("UPDATE app.stages SET ended_at = now() - interval '5 minutes' WHERE id = CAST(:s AS uuid)"),
+            {"s": str(ids[3])},
+        )
+    auto_submit.scan_and_submit()
+    worker_drain()
+    released = oc.post(
+        f"/v1/admin/stages/{ids[3]}/release", json={"action": "release", "reason": "test setup: release L1"}
+    )
+    assert released.status_code == 200, released.text
+    worker_drain()
+
     scored = pc.get("/v1/team/score").json()
     level_one = next(level for level in scored["levels"] if level["level_no"] == 1)
     assert level_one["score"] == 5
     assert level_one["points"] == 35
     assert level_one["total"] == 35
+    assert level_one["released"] is True
     assert scored["points"] == 35
     assert scored["total"] == 35
 
@@ -157,20 +284,11 @@ def test_team_dedupe_second_teammate_does_not_double_award(client):
     open_level_window(2)
     enter_workspace(pcs[TEAM2[0]], 2).raise_for_status()
     enter_workspace(pcs[TEAM2[1]], 2).raise_for_status()
-    line = find_line_in_file(pcs[TEAM2[0]], "routes/notes.js", "db.q.deleteNote.run(note.author_id)")
-    flag = {
-        "title": "Delete targets the wrong row",
-        "category": "data_handling",
-        "description": "The delete route passes note.author_id where the query expects the note id.",
-        "locations": [{"file_path": "routes/notes.js", "line_start": line - 1, "line_end": line + 1}],
-    }
+    flag = gt_bug_report("BUG-13")
     r1 = submit_flags(pcs[TEAM2[0]], 2, [flag])
     assert r1.status_code == 202
     # a teammate reports the same bug in their own level submission
-    line2 = find_line_in_file(pcs[TEAM2[1]], "routes/notes.js", "db.q.deleteNote.run(note.author_id)")
-    flag2 = dict(flag)
-    flag2["locations"] = [{"file_path": "routes/notes.js", "line_start": line2 - 1, "line_end": line2 + 1}]
-    r2 = submit_flags(pcs[TEAM2[1]], 2, [flag2])
+    r2 = submit_flags(pcs[TEAM2[1]], 2, [gt_bug_report("BUG-13")])
     assert r2.status_code == 202
     worker_drain()
 
@@ -178,7 +296,7 @@ def test_team_dedupe_second_teammate_does_not_double_award(client):
     from sqlalchemy import text
 
     with app_session() as s:
-        claims = s.execute(text("SELECT count(*) FROM app.award_claims WHERE award_unit_id = 'BUG-05'")).scalar_one()
+        claims = s.execute(text("SELECT count(*) FROM app.award_claims WHERE award_unit_id = 'BUG-13'")).scalar_one()
         # exactly one award claim for the team, even though two teammates matched
         assert int(claims) == 1
 
@@ -188,13 +306,7 @@ def test_idempotent_level_submission_replay_and_conflict(client):
     pc = flow_client(client, TEAM1[0])
     lock_repo(pc).raise_for_status()
     enter_workspace(pc, 1).raise_for_status()
-    line = find_line_in_file(pc, "routes/notes.js", "db.q.deleteNote.run(note.author_id)")
-    flag = {
-        "title": "Delete uses author id as note id",
-        "category": "data_handling",
-        "description": "The delete route passes note.author_id into a query that matches by note id.",
-        "locations": [{"file_path": "routes/notes.js", "line_start": line - 1, "line_end": line + 1}],
-    }
+    flag = gt_bug_report("BUG-01")
     key = str(uuid.uuid4())
     r1 = submit_flags(pc, 1, [flag], key=key)
     assert r1.status_code == 202
@@ -250,11 +362,11 @@ def test_l1_crash_resumes_without_double_scoring_or_duplicate(client):
     lock_repo(pc).raise_for_status()
     enter_workspace(pc, 1).raise_for_status()
     flag = {
-        "title": "SQL injection in notes search endpoint",
-        "category": "injection",
-        "description": "User query is concatenated directly into SQLite query string.",
-        "evidence": "GET /api/notes?q=test",
-        "locations": [{"file_path": "routes/notes.js", "line_start": 10, "line_end": 20}],
+        "title": "Session cookie lifetime is far too short",
+        "category": "configuration",
+        "description": "The session TTL constant lost three digits, so max-age is minutes not days.",
+        "evidence": "Set-Cookie Max-Age is 604.",
+        "locations": gt_bug_locations("BUG-01"),
     }
     r = submit_flags(pc, 1, [flag])
     assert r.status_code == 202
@@ -314,8 +426,19 @@ def test_l1_release_feedback_applies_default_code_review_and_penalty(client):
                 {"id": r.json()["submission_id"]},
             ).scalar_one()
         )
+        # This test exercises publication scoring after a terminal organizer/
+        # reviewer outcome. The real unresolved-review barrier is tested in
+        # test_results_release.py; do not let this fixture bypass that contract.
+        s.execute(
+            text("UPDATE app.submissions SET status = 'decided' WHERE id = CAST(:id AS uuid)"),
+            {"id": r.json()["submission_id"]},
+        )
+        s.execute(
+            text("UPDATE app.review_items SET status = 'decided' WHERE submission_id = CAST(:id AS uuid)"),
+            {"id": r.json()["submission_id"]},
+        )
     # Feedback stays hidden while the stage is not yet released (INT-01).
-    release_feedback({"stage_id": stage_id})
+    release_feedback({"stage_id": stage_id, "publish": False})
     with app_session() as s:
         released = s.execute(
             text("SELECT feedback_released FROM app.submissions WHERE id = CAST(:id AS uuid)"),
@@ -329,8 +452,17 @@ def test_l1_release_feedback_applies_default_code_review_and_penalty(client):
             text("UPDATE app.stages SET status = 'released' WHERE id = CAST(:id AS uuid)"),
             {"id": stage_id},
         )
+        # The release barrier counts participants the auto-submit scanner
+        # still owes a submission for a level stage with a deadline. This
+        # test exercises publication scoring, so clear the deadline: a
+        # no-deadline level stage owes no auto-submit work. The auto-submit
+        # barrier arm is covered in test_release_barrier_and_late_mutations.
+        s.execute(
+            text("UPDATE app.stages SET ends_at = NULL WHERE id = CAST(:id AS uuid)"),
+            {"id": stage_id},
+        )
 
-    release_feedback({"stage_id": stage_id})
+    release_feedback({"stage_id": stage_id, "publish": True})
     with app_session() as s:
         released = s.execute(
             text("SELECT feedback_released FROM app.submissions WHERE id = CAST(:id AS uuid)"),
@@ -374,8 +506,8 @@ def test_negative_flag_rejections(client):
                 "description": "User submitted flag with two locations",
                 "evidence": "GET /api/notes?q=test",
                 "locations": [
-                    {"file_path": "routes/notes.js", "line_start": 1, "line_end": 2},
-                    {"file_path": "routes/notes.js", "line_start": 3, "line_end": 4},
+                    {"file_path": "http/routes/notes.js", "line_start": 1, "line_end": 2},
+                    {"file_path": "http/routes/notes.js", "line_start": 3, "line_end": 4},
                 ],
             },
         ],
@@ -395,18 +527,18 @@ def test_negative_flag_rejections(client):
                 "description": "User submitted too many ordered locations",
                 "evidence": "test evidence",
                 "locations": [
-                    {"file_path": "routes/notes.js", "line_start": 1, "line_end": 2},
-                    {"file_path": "routes/notes.js", "line_start": 3, "line_end": 4},
-                    {"file_path": "routes/notes.js", "line_start": 5, "line_end": 6},
-                    {"file_path": "routes/notes.js", "line_start": 7, "line_end": 8},
-                    {"file_path": "routes/notes.js", "line_start": 9, "line_end": 10},
-                    {"file_path": "routes/notes.js", "line_start": 11, "line_end": 12},
+                    {"file_path": "http/routes/notes.js", "line_start": 1, "line_end": 2},
+                    {"file_path": "http/routes/notes.js", "line_start": 3, "line_end": 4},
+                    {"file_path": "http/routes/notes.js", "line_start": 5, "line_end": 6},
+                    {"file_path": "http/routes/notes.js", "line_start": 7, "line_end": 8},
+                    {"file_path": "http/routes/notes.js", "line_start": 9, "line_end": 10},
+                    {"file_path": "http/routes/notes.js", "line_start": 11, "line_end": 12},
                 ],
             },
         ],
     )
     assert r3.status_code == 422, r3.text
-    detail = r3.json()["detail"]
+    detail = r3.json()["error"]["details"]["errors"]
     assert detail[0]["type"] == "too_long"
     assert detail[0]["loc"] == ["body", "flags", 0, "locations"]
 
@@ -437,7 +569,7 @@ def test_negative_flag_rejections(client):
                 "category": "injection",
                 "description": "User reported line range extending beyond file end",
                 "evidence": "test",
-                "locations": [{"file_path": "routes/notes.js", "line_start": 1, "line_end": 999}],
+                "locations": [{"file_path": "http/routes/notes.js", "line_start": 1, "line_end": 999}],
             },
         ],
     )

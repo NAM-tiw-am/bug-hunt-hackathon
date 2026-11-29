@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, ApiRequestError } from '../../lib/api'
 import { useAuth } from '../../lib/auth'
 import type { AdminEvent } from '../../lib/types'
@@ -32,8 +32,16 @@ interface Participant {
   created_at: string
 }
 
+/** Cursor-paginated roster response (REM-028 backend contract). */
+interface ParticipantsPage {
+  participants: Participant[]
+  next_cursor: string | null
+  total: number
+}
+
+const PAGE_SIZE = 100
+
 const EMPTY_TEAMS: Team[] = []
-const EMPTY_PARTICIPANTS: Participant[] = []
 
 type StaffRole = 'reviewer' | 'organizer' | 'admin'
 
@@ -46,6 +54,8 @@ export default function AdminParticipants() {
     queryFn: () => api<{ events: AdminEvent[] }>('/v1/admin/events'),
   })
   const [eventId, setEventId] = useState('')
+  const [teamFilter, setTeamFilter] = useState('')
+  const [emailFilter, setEmailFilter] = useState('')
   const [stepUpUntil, setStepUpUntil] = useState<number | null>(null)
   const { nowMs, elevated } = useStepUpWindow(stepUpUntil)
   const [error, setError] = useState<string | null>(null)
@@ -57,14 +67,28 @@ export default function AdminParticipants() {
     queryFn: () => api<{ teams: Team[] }>(`/v1/admin/events/${eventId}/teams`),
     enabled: !!eventId,
   })
-  const participantsQ = useQuery({
-    queryKey: ['admin-participants', eventId],
-    queryFn: () => api<{ participants: Participant[] }>(`/v1/admin/events/${eventId}/participants`),
+
+  // REM-027: cursor-paginated roster. Pages accumulate via useInfiniteQuery;
+  // next_cursor from the backend gates the Load more button, so the roster is
+  // no longer silently truncated at the first 100 rows.
+  const participantsQ = useInfiniteQuery({
+    queryKey: ['admin-participants', eventId, teamFilter, emailFilter.trim()],
+    queryFn: ({ pageParam }) =>
+      api<ParticipantsPage>(
+        `/v1/admin/events/${eventId}/participants?limit=${PAGE_SIZE}` +
+          (pageParam ? `&cursor=${encodeURIComponent(pageParam)}` : '') +
+          (teamFilter ? `&team_id=${encodeURIComponent(teamFilter)}` : '') +
+          (emailFilter.trim() ? `&email=${encodeURIComponent(emailFilter.trim())}` : ''),
+      ),
     enabled: !!eventId,
+    initialPageParam: '' as string | undefined,
+    getNextPageParam: (lastPage) => lastPage.next_cursor ?? undefined,
   })
 
   const teams = teamsQ.data?.teams ?? EMPTY_TEAMS
-  const participants = participantsQ.data?.participants ?? EMPTY_PARTICIPANTS
+  const participants = participantsQ.data?.pages.flatMap((p) => p.participants) ?? []
+  const rosterTotal = participantsQ.data?.pages[participantsQ.data.pages.length - 1]?.total
+  const hasMore = participantsQ.hasNextPage === true
 
   const [form, setForm] = useState({ email: '', name: '', team_id: '' })
   const [teamChoices, setTeamChoices] = useState<Record<string, string>>({})
@@ -113,6 +137,8 @@ export default function AdminParticipants() {
     setTeamChoices({})
     setResetTarget(null)
     setResetPasswordValue('')
+    setTeamFilter('')
+    setEmailFilter('')
   }, [eventId])
 
   useEffect(() => {
@@ -366,82 +392,134 @@ Participants without a password choose one at first sign-in. Staff receive an ad
           <Panel exhibit="04" title="Registered participant roster">
             {participantsQ.isLoading && <LoadingShell label="Loading participants" />}
             {participantsQ.isError && <ErrorBanner error={participantsQ.error} onRetry={() => void participantsQ.refetch()} />}
-            {participantsQ.data && participants.length === 0 && <EmptyState title="No participants registered" note="New participant accounts are created from the admin-only form above." />}
+            {participantsQ.data && participants.length === 0 && (
+              <EmptyState
+                title={teamFilter || emailFilter.trim() ? 'No participants match the filters' : 'No participants registered'}
+                note={
+                  teamFilter || emailFilter.trim()
+                    ? 'Clear the team or email filter to see the full roster.'
+                    : 'New participant accounts are created from the admin-only form above.'
+                }
+              />
+            )}
             {participants.length > 0 && (
-              <div className="table-scroll">
-                <table className="table">
-                  <thead>
-                    <tr>
-                      <th>Email</th><th>Name</th><th>Team</th><th>Password</th>
-                      {isAdmin && <th>Admin actions</th>}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {participants.map((participant) => (
-                      <tr key={participant.id}>
-                        <td className="mono small">{participant.email}</td>
-                        <td>{participant.name}</td>
-                        <td>{participant.team_name}</td>
-                        <td><Chip tone={participant.password_set ? 'ok' : 'warn'}>{participant.password_set ? 'set' : 'first sign-in pending'}</Chip></td>
-                        {isAdmin && (
-                          <td style={{ minWidth: 280 }}>
-                            <div className="stack" style={{ gap: 8 }}>
-                              <div style={{ display: 'flex', gap: 6 }}>
-                                <select
-                                  className="select"
-                                  aria-label={`Team for ${participant.email}`}
-                                  value={teamChoices[participant.id] ?? participant.team_id}
-                                  onChange={(e) => setTeamChoices((old) => ({ ...old, [participant.id]: e.target.value }))}
-                                >
-                                  {teams.map((team) => <option key={team.id} value={team.id}>{team.name}</option>)}
-                                </select>
-                                <Button size="sm" disabled={busy || !elevated || (teamChoices[participant.id] ?? participant.team_id) === participant.team_id} onClick={() => void moveParticipant(participant)}>Move</Button>
-                              </div>
-                              {resetTarget === participant.id ? (
-                                <div className="stack" style={{ gap: 6 }}>
-                                  <input
-                                    ref={resetInputRef}
-                                    className="input mono-input"
-                                    type="password"
-                                    autoComplete="new-password"
-                                    minLength={12}
-                                    maxLength={200}
-                                    placeholder="New password (12+ chars)"
-                                    aria-label={`New password for ${participant.email}`}
-                                    value={resetPasswordValue}
-                                    onChange={(e) => setResetPasswordValue(e.target.value)}
-                                  />
-                                  <div style={{ display: 'flex', gap: 6 }}>
-                                    <Button size="sm" variant="primary" disabled={busy || !elevated || resetPasswordValue.length < 12} onClick={() => void resetParticipantPassword(participant)}>Reset password</Button>
-                                    <Button size="sm" variant="ghost" onClick={() => { setResetTarget(null); setResetPasswordValue('') }}>Cancel</Button>
-                                  </div>
-                                </div>
-                              ) : (
-                                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                                  <button
-                                    ref={(node) => { resetTriggerRefs.current[participant.id] = node }}
-                                    type="button"
-                                    className="btn btn-ghost btn-sm"
-                                    disabled={busy || !elevated}
-                                    onClick={() => { setResetTarget(participant.id); setResetPasswordValue('') }}
-                                  >Reset password</button>
-                                  <ConfirmButton
-                                    label="Remove participant"
-                                    confirmLabel="Confirm removal"
-                                    variant="danger"
-                                    disabled={busy || !elevated}
-                                    onConfirm={() => void removeParticipant(participant)}
-                                  />
-                                </div>
-                              )}
-                            </div>
-                          </td>
-                        )}
+              <>
+                <div className="grid-2" style={{ marginBottom: 14 }} role="search" aria-label="Filter participants">
+                  <Field label="Filter by team" htmlFor="roster-team-filter">
+                    <select
+                      id="roster-team-filter"
+                      className="select"
+                      value={teamFilter}
+                      onChange={(e) => setTeamFilter(e.target.value)}
+                    >
+                      <option value="">All teams</option>
+                      {teams.map((team) => (
+                        <option key={team.id} value={team.id}>{team.name}</option>
+                      ))}
+                    </select>
+                  </Field>
+                  <Field label="Filter by email" htmlFor="roster-email-filter">
+                    <input
+                      id="roster-email-filter"
+                      className="input mono-input"
+                      type="search"
+                      value={emailFilter}
+                      placeholder="e.g. vitstudent"
+                      aria-describedby="roster-filter-note"
+                      onChange={(e) => setEmailFilter(e.target.value)}
+                    />
+                  </Field>
+                </div>
+                <div className="table-scroll">
+                  <table className="table">
+                    <caption className="sr-only">
+                      Registered participants{rosterTotal !== undefined ? `, ${rosterTotal} total matching filters` : ''}
+                    </caption>
+                    <thead>
+                      <tr>
+                        <th scope="col">Email</th><th scope="col">Name</th><th scope="col">Team</th><th scope="col">Password</th>
+                        {isAdmin && <th scope="col">Admin actions</th>}
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                    </thead>
+                    <tbody>
+                      {participants.map((participant) => (
+                        <tr key={participant.id}>
+                          <td className="mono small">{participant.email}</td>
+                          <td>{participant.name}</td>
+                          <td>{participant.team_name}</td>
+                          <td><Chip tone={participant.password_set ? 'ok' : 'warn'}>{participant.password_set ? 'set' : 'first sign-in pending'}</Chip></td>
+                          {isAdmin && (
+                            <td style={{ minWidth: 280 }}>
+                              <div className="stack" style={{ gap: 8 }}>
+                                <div style={{ display: 'flex', gap: 6 }}>
+                                  <select
+                                    className="select"
+                                    aria-label={`Team for ${participant.email}`}
+                                    value={teamChoices[participant.id] ?? participant.team_id}
+                                    onChange={(e) => setTeamChoices((old) => ({ ...old, [participant.id]: e.target.value }))}
+                                  >
+                                    {teams.map((team) => <option key={team.id} value={team.id}>{team.name}</option>)}
+                                  </select>
+                                  <Button size="sm" disabled={busy || !elevated || (teamChoices[participant.id] ?? participant.team_id) === participant.team_id} onClick={() => void moveParticipant(participant)}>Move</Button>
+                                </div>
+                                {resetTarget === participant.id ? (
+                                  <div className="stack" style={{ gap: 6 }}>
+                                    <input
+                                      ref={resetInputRef}
+                                      className="input mono-input"
+                                      type="password"
+                                      autoComplete="new-password"
+                                      minLength={12}
+                                      maxLength={200}
+                                      placeholder="New password (12+ chars)"
+                                      aria-label={`New password for ${participant.email}`}
+                                      value={resetPasswordValue}
+                                      onChange={(e) => setResetPasswordValue(e.target.value)}
+                                    />
+                                    <div style={{ display: 'flex', gap: 6 }}>
+                                      <Button size="sm" variant="primary" disabled={busy || !elevated || resetPasswordValue.length < 12} onClick={() => void resetParticipantPassword(participant)}>Reset password</Button>
+                                      <Button size="sm" variant="ghost" onClick={() => { setResetTarget(null); setResetPasswordValue('') }}>Cancel</Button>
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                                    <button
+                                      ref={(node) => { resetTriggerRefs.current[participant.id] = node }}
+                                      type="button"
+                                      className="btn btn-ghost btn-sm"
+                                      disabled={busy || !elevated}
+                                      onClick={() => { setResetTarget(participant.id); setResetPasswordValue('') }}
+                                    >Reset password</button>
+                                    <ConfirmButton
+                                      label="Remove participant"
+                                      confirmLabel="Confirm removal"
+                                      variant="danger"
+                                      disabled={busy || !elevated}
+                                      onConfirm={() => void removeParticipant(participant)}
+                                    />
+                                  </div>
+                                )}
+                              </div>
+                            </td>
+                          )}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <div style={{ display: 'flex', gap: 10, alignItems: 'center', marginTop: 10, flexWrap: 'wrap' }}>
+                  <span className="muted small" aria-live="polite">
+                    showing {participants.length}{rosterTotal !== undefined ? ` of ${rosterTotal}` : ''}
+                    {teamFilter ? ' (filtered by team)' : ''}
+                    {emailFilter.trim() ? ' (filtered by email)' : ''}
+                  </span>
+                  {hasMore && (
+                    <Button size="sm" disabled={participantsQ.isFetchingNextPage} onClick={() => void participantsQ.fetchNextPage()}>
+                      {participantsQ.isFetchingNextPage ? 'Loading' : 'Load more'}
+                    </Button>
+                  )}
+                </div>
+              </>
             )}
             <p className="muted small" style={{ marginTop: 10 }}>
               Registration, team reassignment, removal, and password reset are admin-only on both frontend and backend. Password resets revoke all existing sessions and refresh tokens.

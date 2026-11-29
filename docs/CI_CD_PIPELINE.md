@@ -43,7 +43,7 @@ Each runner:
 
 ### Job 4: backend-tests (coverage gate, required check)
 
-This job keeps the original `Backend tests (pytest + coverage)` check name so branch protection does not need a new entry for every shard. It runs even when a shard fails (`if: !cancelled()`) and fails immediately when any shard result is `failure` or `cancelled`. Otherwise it downloads the six coverage artifacts, runs `coverage combine` and enforces `coverage report --fail-under=65` on the combined data. A per-shard threshold would be wrong here because each group covers only part of `app`.
+This job keeps the original `Backend tests (pytest + coverage)` check name so branch protection does not need a new entry for every shard. It runs even when a shard fails (`if: !cancelled()`) and fails immediately when any shard result is `failure` or `cancelled`. Otherwise it downloads the six coverage artifacts, runs `coverage combine` and enforces `coverage report --fail-under=85` on the combined data. The gate is 5 points below the 90% total coverage measured by a local full-suite `--cov=app --cov-branch` run; the exact-commit CI result is still pending. A per-shard threshold would be wrong here because each group covers only part of `app`.
 
 ### Job 5: backend-e2e
 

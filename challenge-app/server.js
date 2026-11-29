@@ -1,70 +1,115 @@
-// Papyrus - campus notes sharing app (challenge edition).
-// This application contains INTENTIONAL defects seeded for the Fall Back event.
-// Everything runs locally. Do not point it at any external system.
-const path = require("path");
+"use strict";
+
+const fs = require("node:fs");
+const path = require("node:path");
+const crypto = require("node:crypto");
 const express = require("express");
-const { initDb } = require("./db");
-const { authRouter, sessionOf } = require("./routes/auth");
-const { notesRouter } = require("./routes/notes");
-const { commentsRouter } = require("./routes/comments");
+const CONFIG = require("./config/default");
+const { version: assetVersion } = require("./package.json");
+const env = require("./config/env");
+const { openDb, closeDb } = require("./db/client");
+const { seedIfEmpty } = require("./db/seeds/campus");
+const { sessionMiddleware } = require("./http/middleware/session");
+const { errorHandler } = require("./http/middleware/error-handler");
+const authRouter = require("./http/routes/auth");
+const notesRouter = require("./http/routes/notes");
+const searchRouter = require("./http/routes/search");
+const commentsRouter = require("./http/routes/comments");
+const tagsRouter = require("./http/routes/tags");
+const bookmarksRouter = require("./http/routes/bookmarks");
+const profileRouter = require("./http/routes/profile");
+const adminRouter = require("./http/routes/admin");
+const healthRouter = require("./http/routes/health");
+const { startWorker } = require("./workers/digest");
 
-const PORT = process.env.PORT || 4173;
+function createApp() {
+  const db = openDb();
+  seedIfEmpty(db);
+  const app = express();
+  app.disable("x-powered-by");
+  // Every request, including ones rejected before routing, carries an id so
+  // the error envelope can echo it back to the caller.
+  app.use((req, _res, next) => {
+    req.id = crypto.randomUUID();
+    next();
+  });
+  app.use(express.json({ limit: CONFIG.jsonBodyLimitBytes }));
+  // Versioned asset URLs bust caches when package.json changes. Serve the
+  // HTML shells with the token replaced before the static handler sees them.
+  app.use((req, res, next) => {
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      return next();
+    }
+    const file =
+      req.path === "/admin" || req.path === "/admin.html"
+        ? "admin.html"
+        : req.path === "/" || req.path === "/index.html"
+          ? "index.html"
+          : null;
+    if (!file) {
+      return next();
+    }
+    const html = fs
+      .readFileSync(path.join(__dirname, "public", file), "utf8")
+      .split("__ASSET_VERSION__")
+      .join(assetVersion);
+    res.type("html").send(html);
+  });
+  app.use(express.static(path.join(__dirname, "public")));
+  app.use(sessionMiddleware);
+  app.use("/api/auth", authRouter);
+  app.use("/api/notes", notesRouter);
+  app.use("/api/search", searchRouter);
+  app.use("/api/comments", commentsRouter);
+  app.use("/api/tags", tagsRouter);
+  app.use("/api/bookmarks", bookmarksRouter);
+  app.use("/api/profile", profileRouter);
+  app.use("/api/admin", adminRouter);
+  app.use("/api/health", healthRouter);
+  app.get("/admin", (req, res) => {
+    res.sendFile(path.join(__dirname, "public", "admin.html"));
+  });
+  app.use((req, res) => {
+    res.status(404).json({ error: "not_found", detail: "No such route.", request_id: req.id });
+  });
+  app.use(errorHandler);
+  return app;
+}
 
-const db = initDb(path.join(__dirname, "data", "papyrus.sqlite"));
-const app = express();
-
-// Sessions are kept in memory and addressed by a signed-ish cookie value.
-// (A real app would use a proper session store; this one is deliberately small.)
-const sessions = new Map();
-
-app.use(express.json());
-app.use(express.static(path.join(__dirname, "public")));
-
-// BUG-08 (configuration): the cookie lifetime is computed in the wrong unit.
-// CONFIG_TTL_DAYS is days, but maxAge is specified in milliseconds, so the
-// intended "7 days" collapses to 7 milliseconds worth of seconds below.
-const CONFIG_TTL_DAYS = 7;
-const SESSION_TTL_MS = CONFIG_TTL_DAYS * 60 * 60 * 24; // <- unit error lives here
-
-app.use((req, res, next) => {
-  const sessionId = sessionOf(req, SESSION_TTL_MS);
-  if (sessionId && sessions.has(sessionId)) {
-    const session = sessions.get(sessionId);
-    if (session.expiresAt > Date.now()) {
-      req.user = session.user;
+if (require.main === module) {
+  const server = createApp().listen(env.port, env.host, () => {
+    console.log(`Marina listening on http://${env.host}:${env.port}`);
+  });
+  server.on("error", (err) => {
+    console.error("[marina:server]", err.message);
+    closeDb();
+    process.exitCode = 1;
+  });
+  const worker = startWorker(env.digestIntervalSeconds);
+  let shuttingDown = false;
+  function shutdown() {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
+    clearInterval(worker);
+    // Stop accepting new work and drop live sockets so close() can finish.
+    const fallback = setTimeout(() => {
+      closeDb();
+      process.exit(0);
+    }, 5000);
+    fallback.unref();
+    server.close(() => {
+      clearTimeout(fallback);
+      closeDb();
+      process.exit(0);
+    });
+    if (typeof server.closeAllConnections === "function") {
+      server.closeAllConnections();
     }
   }
-  next();
-});
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+}
 
-app.use("/api/auth", authRouter({ db, sessions, ttlMs: () => SESSION_TTL_MS }));
-app.use("/api/notes", notesRouter({ db }));
-app.use("/api/comments", commentsRouter({ db }));
-
-// ---- Admin corner -------------------------------------------------------
-// The admin panel is "protected" by a client-side check only: the server route
-// trusts a query flag and an attacker-controlled cookie. This is one of the
-// deliberately planted security weaknesses (see the participant rules: local
-// challenge environment only).
-app.get("/admin", (req, res) => {
-  res.sendFile(path.join(__dirname, "public", "admin.html"));
-});
-
-app.get("/api/admin/overview", (req, res) => {
-  const wantsAdmin = req.query.view === "admin" || req.headers.cookie?.includes("is_admin=true");
-  if (!wantsAdmin) {
-    return res.status(403).json({ error: "admin only" });
-  }
-  const rows = db.prepare("SELECT id, title, author_id, created_at FROM notes ORDER BY created_at DESC LIMIT 200").all();
-  const notices = db.prepare("SELECT body FROM notices ORDER BY id DESC LIMIT 1").all();
-  res.json({ notes: rows, notices, generatedBy: "papyrus-admin/0.4" });
-});
-
-app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
-  console.error(err);
-  res.status(500).send("Internal Server Error");
-});
-
-app.listen(PORT, () => {
-  console.log(`Papyrus challenge app listening on http://localhost:${PORT}`);
-});
+module.exports = { createApp };

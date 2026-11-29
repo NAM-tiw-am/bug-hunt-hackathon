@@ -47,13 +47,25 @@ def _main_stage() -> dict:
     return dict(row)
 
 
-def _set_stage(stage_id: str, *, status: str, config: dict) -> None:
+def _set_stage(
+    stage_id: str,
+    *,
+    status: str,
+    config: dict,
+    results_published_at: datetime | None = None,
+) -> None:
     with app_session() as s:
         s.execute(
             text(
-                "UPDATE app.stages SET status = :status, config = CAST(:config AS jsonb) WHERE id = CAST(:stage AS uuid)"
+                "UPDATE app.stages SET status = :status, config = CAST(:config AS jsonb), "
+                "results_published_at = :published_at WHERE id = CAST(:stage AS uuid)"
             ),
-            {"status": status, "config": json.dumps(config), "stage": stage_id},
+            {
+                "status": status,
+                "config": json.dumps(config),
+                "stage": stage_id,
+                "published_at": results_published_at,
+            },
         )
 
 
@@ -123,7 +135,7 @@ def _insert_submission(
                 "line_end, category, received_at, feedback_released, matched_bug_code, points_visible) VALUES "
                 "(CAST(:id AS uuid), CAST(:tenant AS uuid), CAST(:event AS uuid), CAST(:stage AS uuid), "
                 "CAST(:challenge AS uuid), CAST(:team AS uuid), CAST(:author AS uuid), 'bug_report', :key, "
-                "CAST(:payload AS jsonb), :hash, :status, :receipt, :title, 'db.js', 1, 3, 'logic', :received, "
+                "CAST(:payload AS jsonb), :hash, :status, :receipt, :title, 'config/env.js', 1, 3, 'logic', :received, "
                 ":released, :matched, :points)"
             ),
             {
@@ -205,7 +217,7 @@ def test_hidden_leaderboard_denies_participants_but_allows_staff(client):
 
     denied = participant.get(f"/v1/leaderboard/{stage['id']}")
     assert denied.status_code == 200
-    assert denied.json() == {"visible": False, "message": "The leaderboard is hidden for this round."}
+    assert denied.json() == {"visible": False, "message": "Results have not been released yet."}
     assert "snapshot" not in denied.json()
 
     staff = reviewer.get(f"/v1/leaderboard/{stage['id']}")
@@ -220,7 +232,12 @@ def test_hidden_leaderboard_denies_participants_but_allows_staff(client):
 
 def test_released_round_publishes_hidden_mode_snapshot_to_participant(client):
     stage = _main_stage()
-    _set_stage(str(stage["id"]), status="released", config={"leaderboard_mode": "hidden"})
+    _set_stage(
+        str(stage["id"]),
+        status="released",
+        config={"leaderboard_mode": "hidden"},
+        results_published_at=datetime(2025, 1, 1, tzinfo=UTC),
+    )
     created_at = datetime(2026, 1, 2, tzinfo=UTC)
     payload = {"rows": [{"team_id": "team-lambda", "total": 115.0}], "visibility": "public"}
     _insert_snapshot(stage, 7, payload, visibility="public", created_at=created_at)
@@ -242,6 +259,7 @@ def test_frozen_leaderboard_uses_latest_snapshot_older_than_delay(client):
         str(stage["id"]),
         status="released",
         config={"leaderboard_mode": "frozen", "leaderboard_delay_s": 3600},
+        results_published_at=datetime(2025, 1, 1, tzinfo=UTC),
     )
     now = datetime.now(UTC)
     snapshots = {
@@ -269,6 +287,7 @@ def test_live_leaderboard_uses_latest_snapshot_regardless_of_age(client):
         str(stage["id"]),
         status="released",
         config={"leaderboard_mode": "live", "leaderboard_delay_s": 3600},
+        results_published_at=datetime(2025, 1, 1, tzinfo=UTC),
     )
     old = datetime(2026, 1, 1, tzinfo=UTC)
     recent = datetime(2026, 1, 2, tzinfo=UTC)
@@ -344,6 +363,7 @@ def test_staff_can_read_restricted_snapshot_before_release(client):
 @pytest.mark.parametrize("payload_visibility", [None, "public"])
 def test_pre_release_refresh_never_stores_public_snapshot(client, payload_visibility):
     stage = _main_stage()
+<<<<<<< HEAD
     _set_stage(str(stage["id"]), status="active", config={"leaderboard_mode": "live"})
     payload = {"stage_id": str(stage["id"])}
     if payload_visibility is not None:
@@ -365,6 +385,14 @@ def test_pre_release_refresh_never_stores_public_snapshot(client, payload_visibi
 def test_visible_leaderboard_without_snapshot_has_explicit_empty_state(client):
     stage = _main_stage()
     _set_stage(str(stage["id"]), status="released", config={"leaderboard_mode": "live"})
+=======
+    _set_stage(
+        str(stage["id"]),
+        status="released",
+        config={"leaderboard_mode": "live"},
+        results_published_at=datetime(2025, 1, 1, tzinfo=UTC),
+    )
+>>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
     participant = participant_client(client, "p1.team1@example.com")
 
     response = participant.get(f"/v1/leaderboard/{stage['id']}")
@@ -394,15 +422,21 @@ def test_results_are_hidden_before_feedback_release(client):
     participant = participant_client(client, "p1.team1@example.com")
 
     response = participant.get(f"/v1/results/{stage['id']}")
-    assert response.status_code == 200
-    assert response.json() == {"released": False, "message": "Results are not released yet."}
+    # REM-009: pre-release results are hard-gated, not a soft 200 flag
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "RELEASE_BLOCKED"
     assert "PRIVATE-VERDICT-SENTINEL" not in response.text
     assert "987.65" not in response.text
 
 
 def test_results_aggregate_only_the_callers_team_and_stage_without_penalties(client):
     stage = _main_stage()
-    _set_stage(str(stage["id"]), status="released", config={"leaderboard_mode": "live"})
+    _set_stage(
+        str(stage["id"]),
+        status="released",
+        config={"leaderboard_mode": "live"},
+        results_published_at=datetime(2025, 1, 1, tzinfo=UTC),
+    )
     received = datetime(2026, 1, 1, tzinfo=UTC)
     first = _insert_submission(
         stage,
@@ -480,7 +514,7 @@ def test_results_aggregate_only_the_callers_team_and_stage_without_penalties(cli
     response = participant.get(f"/v1/results/{stage['id']}")
     assert response.status_code == 200, response.text
     body = response.json()
-    assert set(body) == {"released", "total", "by_component", "penalties", "entries"}
+    assert set(body) == {"released", "total", "by_component", "penalties", "bonuses", "rank", "entries"}
     assert body["released"] is True
     assert body["total"] == 115.0
     assert body["penalties"] == 0.0
@@ -513,7 +547,12 @@ def test_results_aggregate_only_the_callers_team_and_stage_without_penalties(cli
 
 def test_results_count_each_penalty_exactly_once(client):
     stage = _main_stage()
-    _set_stage(str(stage["id"]), status="released", config={"leaderboard_mode": "hidden"})
+    _set_stage(
+        str(stage["id"]),
+        status="released",
+        config={"leaderboard_mode": "hidden"},
+        results_published_at=datetime(2025, 1, 1, tzinfo=UTC),
+    )
     created_at = datetime(2026, 1, 1, tzinfo=UTC)
     fixture = _insert_submission(
         stage,
@@ -552,7 +591,7 @@ def test_results_count_each_penalty_exactly_once(client):
     body = response.json()
     assert body["total"] == 40.0
     assert body["penalties"] == -20.0
-    assert body["by_component"] == {"ctf_bonus": 60.0, "penalty": -20.0}
+    assert body["by_component"] == {"ctf_bonus": 60.0}
     assert sum(entry["points"] for entry in body["entries"]) == body["total"]
 
 
@@ -567,7 +606,12 @@ def test_results_reject_staff_role(client):
 @pytest.mark.parametrize("email", ["p1.team1@example.com", "p1.team2@example.com"])
 def test_results_use_ledger_rows_not_submission_point_metadata(client, email):
     stage = _main_stage()
-    _set_stage(str(stage["id"]), status="released", config={"leaderboard_mode": "live"})
+    _set_stage(
+        str(stage["id"]),
+        status="released",
+        config={"leaderboard_mode": "live"},
+        results_published_at=datetime(2025, 1, 1, tzinfo=UTC),
+    )
     _insert_submission(
         stage,
         email,
@@ -580,10 +624,13 @@ def test_results_use_ledger_rows_not_submission_point_metadata(client, email):
     participant = participant_client(client, email)
     response = participant.get(f"/v1/results/{stage['id']}")
     assert response.status_code == 200
-    assert response.json() == {
+    body = response.json()
+    assert {k: v for k, v in body.items() if k != "rank"} == {
         "released": True,
         "total": 0.0,
         "by_component": {},
         "penalties": 0.0,
+        "bonuses": 0.0,
         "entries": [],
     }
+    assert isinstance(body["rank"], int) and body["rank"] >= 1

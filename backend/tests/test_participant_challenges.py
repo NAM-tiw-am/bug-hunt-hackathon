@@ -102,14 +102,14 @@ def test_assignment_and_content_expose_exact_participant_fields(client):
             s.execute(
                 text(
                     "SELECT path, lang, content, line_count, sha256, size_bytes FROM app.challenge_files "
-                    "WHERE challenge_version_id = CAST(:challenge AS uuid) AND path = 'db.js'"
+                    "WHERE challenge_version_id = CAST(:challenge AS uuid) AND path = 'config/env.js'"
                 ),
                 {"challenge": assignment["challenge_id"]},
             )
             .mappings()
             .one()
         )
-    summary = next(item for item in assignment["files"] if item["path"] == "db.js")
+    summary = next(item for item in assignment["files"] if item["path"] == "config/env.js")
     assert summary == {
         "path": stored["path"],
         "lang": stored["lang"],
@@ -120,7 +120,7 @@ def test_assignment_and_content_expose_exact_participant_fields(client):
 
     content_response = pc.get(
         f"/v1/challenges/{assignment['challenge_id']}/files/content",
-        params={"path": "./routes/../db.js"},
+        params={"path": "./docs/../config/env.js"},
     )
     assert content_response.status_code == 200, content_response.text
     assert content_response.json() == {
@@ -231,7 +231,7 @@ def test_team_assignments_are_isolated_for_listing_content_and_search(client):
 
     probes = []
     for pc, foreign_challenge, foreign_path in (
-        (team_one, challenge_ids["papyrus"], "db.js"),
+        (team_one, challenge_ids["papyrus"], "config/env.js"),
         (team_two, challenge_ids["marina"], "main.py"),
     ):
         for suffix, params in (
@@ -251,7 +251,9 @@ def test_team_assignments_are_isolated_for_listing_content_and_search(client):
         headers={"X-Request-Id": "assignment-ownership-probe"},
     )
     assert unknown.status_code == 404
-    probes.append(unknown.json())
+    # REM-001: an unknown challenge id is the tenant-scoped non-enumerating
+    # 404 (same shape as every other unknown-object lookup)
+    assert unknown.json()["error"]["code"] == "NOT_FOUND"
     assert all(body == probes[0] for body in probes)
     assert probes[0] == {
         "error": {
@@ -273,7 +275,7 @@ def test_rules_acceptance_gates_content_and_search_but_not_listing(client):
     listing = pc.get("/v1/assignments")
     assert listing.status_code == 200
     for suffix, params in (
-        ("files/content", {"path": "db.js"}),
+        ("files/content", {"path": "config/env.js"}),
         ("search", {"q": "search"}),
     ):
         response = pc.get(f"/v1/challenges/{assignment['challenge_id']}/{suffix}", params=params)
@@ -295,7 +297,7 @@ def test_unreleased_stage_blocks_all_challenge_material(client):
     assert listing.status_code == 409
     assert listing.json()["error"]["code"] == "ROUND_NOT_ACTIVE"
     for suffix, params in (
-        ("files/content", {"path": "db.js"}),
+        ("files/content", {"path": "config/env.js"}),
         ("search", {"q": "search"}),
     ):
         response = pc.get(f"/v1/challenges/{assignment['challenge_id']}/{suffix}", params=params)
@@ -317,7 +319,7 @@ def test_unpublished_assignment_is_not_disclosed(client):
         "message": "No challenge assigned yet.",
     }
     for suffix, params in (
-        ("files/content", {"path": "db.js"}),
+        ("files/content", {"path": "config/env.js"}),
         ("search", {"q": "search"}),
     ):
         response = pc.get(f"/v1/challenges/{assignment['challenge_id']}/{suffix}", params=params)

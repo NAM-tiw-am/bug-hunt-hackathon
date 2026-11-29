@@ -1,5 +1,8 @@
+import { useEffect } from 'react'
 import { Route, Routes, Navigate, Outlet } from 'react-router-dom'
 import { PublicLayout, RequireRole, ConsoleShell } from './components/chrome'
+import ErrorBoundary from './components/ErrorBoundary'
+import { submitFromOutbox } from './lib/api-levels'
 import Landing from './pages/Landing'
 import Rules from './pages/Rules'
 import Privacy from './pages/Privacy'
@@ -40,8 +43,22 @@ function AdminResetWrapper() {
 }
 
 export default function App() {
+  // REM-030: drain the offline submission outbox when the connection returns
+  // (and once at startup if already online); replays keep their idempotency
+  // keys so the server records each submission at most once.
+  useEffect(() => {
+    if (!navigator.onLine) return
+    void submitFromOutbox().catch(() => undefined)
+    const onOnline = () => {
+      void submitFromOutbox().catch(() => undefined)
+    }
+    window.addEventListener('online', onOnline)
+    return () => window.removeEventListener('online', onOnline)
+  }, [])
+
   return (
-    <Routes>
+    <ErrorBoundary>
+      <Routes>
       {/* Public case file */}
       <Route element={<PublicLayout />}>
         <Route path="/" element={<Landing />} />
@@ -166,5 +183,6 @@ export default function App() {
 
       <Route path="*" element={<NotFound />} />
     </Routes>
+    </ErrorBoundary>
   )
 }

@@ -373,6 +373,11 @@ export default function AdminSetup() {
                 <div className="small muted">Current configuration version: <strong>{configQ.data.config_version}</strong></div>
                 <form onSubmit={saveConfig} className="stack" style={{ gap: 12, marginTop: 12 }}>
                   <Field label="Configuration JSON" htmlFor="event-config" required>
+                    {/* Follow-up (REM-039): the backend config revision endpoint (ConfigIn)
+                        accepts an arbitrary JSON dict with no explicit timezone field;
+                        the event-level timezone lives on EventIn and is shown in the
+                        header above. When the lib agent exposes timezone in the event
+                        config payload, thread it through here instead of editing raw JSON. */}
                     <textarea id="event-config" className="textarea mono-input" rows={12} spellCheck={false} required value={configText} onChange={(e) => { setConfigText(e.target.value); setConfigDirty(true) }} />
                   </Field>
                   <Field label="Revision reason" htmlFor="config-reason" required>

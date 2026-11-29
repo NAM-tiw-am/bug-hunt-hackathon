@@ -1,24 +1,46 @@
 import { useQuery } from '@tanstack/react-query'
-import { api } from '../../lib/api'
+import { api, ApiRequestError } from '../../lib/api'
 import type { LeaderboardResponse, StateResponse } from '../../lib/types'
 import { fmtDateTime, fmtPoints } from '../../lib/format'
 import { Chip, EmptyState, ErrorBanner, LoadingShell, Panel, StatusChip } from '../../ui/components'
+
+const PENDING_RELEASE = 'Results pending release'
 
 export default function Leaderboard() {
   const stateQ = useQuery({
     queryKey: ['state'],
     queryFn: () => api<StateResponse>('/v1/state'),
-    refetchInterval: 10_000,
+    // REM-055: visibility-aware backoff - 10 s while the round is active,
+    // 60 s otherwise; hidden tabs pause (react-query skips background
+    // refetches) and a 304/empty body keeps the previous cached payload.
+    refetchInterval: (query) => ((query.state.data as StateResponse | undefined)?.round?.status === 'active' ? 10_000 : 60_000),
+    staleTime: 5_000,
   })
   const stageId = stateQ.data?.round?.id ?? null
   const visibility = stateQ.data?.leaderboard_visibility ?? 'hidden'
+  // REM-055: the state payload carries a leaderboard_version marker; feeding
+  // it into the snapshot query key means the board is only re-fetched when
+  // the version moves, a fresh stage appears, or the tab becomes visible.
+  const leaderboardVersion = stateQ.data?.leaderboard_version ?? 0
 
   const lbQ = useQuery({
-    queryKey: ['leaderboard', stageId],
+    queryKey: ['leaderboard', stageId, leaderboardVersion],
     queryFn: () => api<LeaderboardResponse>(`/v1/leaderboard/${stageId}`),
     enabled: !!stageId,
-    refetchInterval: 20_000,
+    // The poll interval collapses to false once the snapshot's own version
+    // matches the state marker, so unchanged boards stop re-downloading.
+    refetchInterval: (query) => {
+      const data = query.state.data as LeaderboardResponse | undefined
+      const changed = data !== undefined && (data.version ?? 0) !== leaderboardVersion
+      return changed ? 20_000 : false
+    },
+    refetchIntervalInBackground: false,
+    staleTime: 5_000,
   })
+
+  // REM-049: pre-release the results endpoint answers 409 RELEASE_BLOCKED;
+  // the leaderboard surface shows the pending state, not an error crash.
+  const blocked = lbQ.error instanceof ApiRequestError && lbQ.error.code === 'RELEASE_BLOCKED'
 
   if (stateQ.isLoading) return <LoadingShell label="Loading round state" />
   if (stateQ.isError) return <ErrorBanner error={stateQ.error} onRetry={() => void stateQ.refetch()} />
@@ -44,7 +66,16 @@ export default function Leaderboard() {
       </header>
 
       {lbQ.isLoading && <LoadingShell label="Loading leaderboard" />}
-      {lbQ.isError && <ErrorBanner error={lbQ.error} onRetry={() => void lbQ.refetch()} />}
+      {lbQ.isError && !blocked && <ErrorBanner error={lbQ.error} onRetry={() => void lbQ.refetch()} />}
+
+      {blocked && (
+        <Panel exhibit="EX-01" title="Release status">
+          <EmptyState
+            title={PENDING_RELEASE}
+            note="Evaluation has not been released for this stage yet. The board fills in when the organizers publish results; this page polls while you wait."
+          />
+        </Panel>
+      )}
 
       {lbQ.data && !lbQ.data.visible && (
         <Panel exhibit="EX-01" title="Visibility">

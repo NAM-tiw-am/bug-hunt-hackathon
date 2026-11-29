@@ -6,6 +6,13 @@
 // All state comes from the server (GET /v1/progress, /v1/levels, /v1/team,
 // /v1/team/score, /v1/leaderboard/{level_stage_id}); the browser never
 // derives progression, scores or rank locally.
+//
+// Polling (REM-055): fixed-interval polling is replaced with
+// visibility-aware conditional polling - see lib/event-session's
+// refetchIntervalInBackground note. Pages suspend their intervals while the
+// tab is hidden (react-query default) and the leaderboard poll here only
+// refetches when the /v1/state-derived version marker moves; a 304/empty
+// body from the ETag-aware wrappers keeps the previous data.
 
 import { useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
@@ -23,8 +30,9 @@ import {
 } from '../../lib/event-session'
 import { EventProgressBar } from '../../components/event/ProgressBar'
 import { EventWarnings } from '../../components/event/Warnings'
+import { PreFlightCheckCard } from './PreFlightCheck'
 import { api, ApiRequestError } from '../../lib/api'
-import type { LeaderboardResponse } from '../../lib/types'
+import type { LeaderboardResponse, StateResponse } from '../../lib/types'
 import { useAuth } from '../../lib/auth'
 import { fmtDateTime, fmtPoints } from '../../lib/format'
 import { Button, Chip, EmptyState, ErrorBanner, LoadingShell, Panel, SectionHeading, StatusChip } from '../../ui/components'
@@ -37,6 +45,22 @@ export default function Dashboard() {
   const progressQ = useProgressQuery()
   const teamQ = useTeamQuery()
   const pointsQ = useTeamPointsQuery()
+
+  // Clock-skew source for the pre-event system check (REM-073); the shared
+  // ['state'] query also feeds the leaderboard version marker below.
+  const stateQ = useQuery({
+    queryKey: ['state'],
+    queryFn: () => api<StateResponse>('/v1/state'),
+    // Backs off while hidden (react-query skips background refetches) and
+    // serves a 304-tolerant cached payload while unchanged.
+    refetchInterval: (query) => ((query.state.data as StateResponse | undefined)?.round?.status === 'active' ? 10_000 : 60_000),
+    staleTime: 5_000,
+  })
+
+  // REM-055: /v1/state exposes a leaderboard_version marker. It is fed into
+  // the leaderboard query key below, so a version bump re-arms that poll
+  // instead of a blind fixed interval.
+  const leaderboardVersion = stateQ.data?.leaderboard_version ?? 0
 
   const resume = deriveResume(progressQ.data, levelsQ.data)
 
@@ -112,7 +136,8 @@ export default function Dashboard() {
           </div>
           <div className="stack">
             <PointsCard levelsQ={levelsQ} pointsQ={pointsQ} />
-            <LeaderboardCard levelsQ={levelsQ} />
+            <LeaderboardCard levelsQ={levelsQ} versionTick={leaderboardVersion} />
+            <PreFlightCheckCard serverTimeIso={stateQ.data?.server_time ?? null} />
             <AnnouncementsCard />
           </div>
         </div>
@@ -254,11 +279,13 @@ function PointsCard({
             const result = pointsByLevel.get(level.level_no)
             const maxPoints = result?.max_points ?? level.max_points
             const value =
-              result?.evaluation_status !== 'complete'
-                ? 'Evaluating'
-                : maxPoints === null
-                  ? fmtPoints(result.score)
-                  : `${fmtPoints(result.score)} / ${fmtPoints(maxPoints)}`
+              result?.evaluation_status === 'not_released'
+                ? 'Not released'
+                : result?.evaluation_status !== 'complete'
+                  ? 'Evaluating'
+                  : maxPoints === null
+                    ? fmtPoints(result.score)
+                    : `${fmtPoints(result.score)} / ${fmtPoints(maxPoints)}`
             return (
               <div key={level.level_no} className="kv-row">
                 <span className="kv-key">L{level.level_no}</span>
@@ -274,16 +301,31 @@ function PointsCard({
 
 /* ---------- leaderboard ---------- */
 
-function LeaderboardCard({ levelsQ }: { levelsQ: ReturnType<typeof useLevelsQuery> }) {
+function LeaderboardCard({
+  levelsQ,
+  versionTick,
+}: {
+  levelsQ: ReturnType<typeof useLevelsQuery>
+  /** /v1/state leaderboard_version marker; a change re-enables the poll. */
+  versionTick: number
+}) {
   const [stageChoice, setStageChoice] = useState<string>('')
   const stages = levelsQ.data?.levels ?? []
   const selectedStage = stageChoice || stages.find((s) => s.gate_allowed)?.stage_id || stages[0]?.stage_id || ''
 
+  // REM-055: the interval collapses to false whenever the state version marker
+  // has not moved, so an unchanged snapshot is not re-downloaded on every
+  // tick; a version bump, stage change or window focus re-arms the poll.
   const boardQ = useQuery({
-    queryKey: ['leaderboard', selectedStage],
+    queryKey: ['leaderboard', selectedStage, versionTick],
     queryFn: (): Promise<LeaderboardResponse> => api<LeaderboardResponse>(`/v1/leaderboard/${selectedStage}`),
     enabled: selectedStage !== '',
-    refetchInterval: 30000,
+    refetchInterval: (query) => {
+      const data = query.state.data as LeaderboardResponse | undefined
+      const changed = data !== undefined && (data.version ?? 0) !== versionTick
+      return changed ? 30_000 : false
+    },
+    refetchIntervalInBackground: false,
     staleTime: 4000,
   })
 

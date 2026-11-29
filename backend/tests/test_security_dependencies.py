@@ -99,8 +99,14 @@ def test_rate_limit_uses_frozen_monotonic_window_and_isolates_keys(_clear_rate_l
 
     assert raised.value.code == "AUTH_RATE_LIMITED"
     assert raised.value.status == 429
+<<<<<<< HEAD
     assert raised.value.details == {"n": 10}
     assert _hits("login:test-client") == [100.0, 100.0]
+=======
+    # REM-022 (PR #61): the error details carry retry_after_s alongside n.
+    assert raised.value.details == {"n": 10, "retry_after_s": 10}
+    assert deps._bucket["login:test-client"] == [100.0, 100.0]
+>>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
 
     deps.rate_limit("login:another-client", limit=2, window_s=10)
     clock.now = 109.999
@@ -135,7 +141,7 @@ def test_rate_limit_http_failure_uses_error_envelope_without_creating_auth_state
         headers={"X-Request-Id": "rate-limit-final"},
     )
     error = _assert_error(denied, 429, "AUTH_RATE_LIMITED")
-    assert error["details"] == {"n": 60}
+    assert error["details"]["n"] == 60 and error["details"].get("retry_after_s") == 60
     assert "60 seconds" in error["message"]
     assert _state_counts() == before
 
@@ -236,7 +242,9 @@ def test_http_role_boundaries_cover_participant_staff_organizer_and_admin(client
         "AUTH_FORBIDDEN",
     )
     assert client.get("/v1/admin/events", headers=_auth(admin)).status_code == 200
-    assert client.get(f"/v1/results/{stage_id}", headers=_auth(participant)).status_code == 200
+    # REM-009 (PR #61): pre-release results are hard-gated with 409
+    # RELEASE_BLOCKED instead of a soft 200 with released=false.
+    _assert_error(client.get(f"/v1/results/{stage_id}", headers=_auth(participant)), 409, "RELEASE_BLOCKED")
     _assert_error(client.get(f"/v1/results/{stage_id}", headers=_auth(organizer)), 403, "AUTH_FORBIDDEN")
     assert _state_counts() == before
 

@@ -61,7 +61,10 @@ Steps:
 Environment variables (all optional in dev, see `backend/app/config.py`):
 
 - `DATABASE_URL_APP`, `DATABASE_URL_GT`, `JWT_SECRET`, `ENVIRONMENT`, `FRONTEND_ORIGIN`, `PROFILE`.
-- Kill switches: `RUNNER_ENABLED` / `AI_ASSESSMENT_ENABLED` / `TELEMETRY_ENABLED` (all default false).
+- Kill-switch ceilings: `RUNNER_ENABLED` / `AI_ASSESSMENT_ENABLED` / `TELEMETRY_ENABLED` (all default false).
+- `EVALUATOR_SPLIT`: required to be `1` for any `ENVIRONMENT=production` boot (pre-split acknowledgment, see SECURITY_ARCHITECTURE Section 13 and KNOWN_GAPS item 9).
+- `MINIMUM_CLIENT_VERSION`: when set, `/v1` requests from clients older than this version (or sending no `X-Client-Version` header) are rejected with 426 `CLIENT_VERSION_UNSUPPORTED`; empty means the gate is off.
+- `HIDDEN_TEST_RUNNER_PATH`: optional external runner executable for hidden functional tests (REM-043; leave unset to disable the runner).
 - A `.env` file next to the backend is read by pydantic-settings.
 
 ## 2. D1: OCI Always Free VM deployment (procedure; artifacts to be created)
@@ -103,21 +106,29 @@ Procedure:
 
 ## Upgrade ordering for the account-policy migrations
 
-For releases that apply migrations `0006_remove_legacy_account_tokens.sql`, `0007_remove_account_status.sql` or `0008_drop_team_status.sql`, do not run the old application against the new schema. `0006` breaks only the invite/reset routes it removes, but `0007` and `0008` drop `app.users.status` and `app.teams.status`, which a pre-migration build selects on authenticated routes (every authenticated request reads `users.status`), so a running old build fails across the whole API, not just on removed routes, until the new build is up:
+For releases that apply migrations `0006_remove_legacy_account_tokens.sql`, `0007_remove_account_status.sql`, `0008_drop_team_status.sql`, `0009_scoring_pipeline.sql`, `0010_gt_bug_level.sql`, `0011_stage_results_publication.sql`, `0012_jobs_lease_owner.sql`, `0013_artifact_status_check.sql`, or `0014_feature_flags.sql`, do not run the old application against the new schema. `0006` breaks only the invite/reset routes it removes, but `0007` and `0008` drop `app.users.status` and `app.teams.status`, which a pre-migration build selects on authenticated routes (every authenticated request reads `users.status`), so a running old build fails across the whole API, not just on removed routes, until the new build is up:
 
 1. Stop the old API and worker processes.
 2. Apply database migrations with `scripts/migrate.sh`.
-3. Start the application build that no longer references invite/password-reset tables, `app.users.status` or `app.teams.status`.
+3. Start the application build that no longer references invite/password-reset tables, `app.users.status` or `app.teams.status`, and that understands the new scoring pipeline columns/tables and `stages.results_published_at`.
 4. Verify `/health`, sign in with one participant and one staff test account, and run the PostgreSQL-backed test suite before reopening the event.
+5. Migration `0011_stage_results_publication.sql` deliberately does not backfill legacy released rows. A stage with a null publication marker remains hidden until an organizer safely completes the explicit release workflow. Never set or backfill this marker manually.
+6. Migration `0012_jobs_lease_owner.sql` adds a nullable `lease_owner` column to `app.jobs`; existing rows get NULL (no owner), which is safe. Migration `0013_artifact_status_check.sql` widens the `app.submission_artifacts.status` CHECK to include `used` and `abandoned`; existing rows already use values within the new constraint. Migration `0014_feature_flags.sql` creates the `app.feature_flags` overlay table; it is additive and requires no data backfill.
 
 ## Event-specific account lifecycle
 
 - Participant accounts are created only by an administrator from Admin > Participants. Registration requires a registered email address, participant name and event team.
 - No invitation token or activation URL is generated. The public `POST /v1/auth/activate` route is not registered for this event.
-- On first sign-in, the server checks the email against registered accounts. Only a passwordless participant who already belongs to a team may set an initial password. Staff accounts must have an administrator-assigned password. Unknown emails, passwordless staff and participants without team membership receive the generic invalid-credentials response.
+- On first sign-in, the server checks the email against registered accounts. Only a passwordless participant who already belongs to a team may set an initial password. Staff accounts must have an administrator-assigned password. Unknown emails, passwordless staff and participants without team membership receive the generic invalid-credentials response. (REM-004's stricter no-claim proposal was superseded by this owner-chosen policy, PR 59/60 lineage.)
 - This event deliberately does not verify mailbox ownership during participant first-password claim. Someone who knows a registered participant email can claim its initial password. This is an accepted risk; administrators must distribute registered participant emails through a controlled channel.
-- Password recovery is not self-service. Only an administrator can reset another account's password after fresh step-up confirmation. The reset revokes the target account's sessions and refresh tokens. Deliver the password in person or through an organization-approved authenticated one-to-one channel; never use email, public/team chat, event chat, tickets, or logs.
-- Legacy invite and public reset-token tables are dropped by migration `0006_remove_legacy_account_tokens.sql`. Account lifecycle status is removed by migration `0007_remove_account_status.sql`; disabled/disqualified legacy users have memberships detached, password hashes cleared and sessions revoked before the column is dropped. Migration `0008_drop_team_status.sql` removes the obsolete team status column; disqualification is represented by removing the member/team. User rows remain for scoring/audit foreign-key history.
+- Password recovery is not self-service. Only an administrator can reset another account's password after fresh step-up confirmation (`POST /v1/admin/users/{user_id}/password-reset`); this is also how a participant's initial password is assigned. The reset revokes the target account's sessions and refresh tokens. Deliver the password in person or through an organization-approved authenticated one-to-one channel; never use email, public/team chat, event chat, tickets, or logs.
+- Legacy invite and public reset-token tables are dropped by migration `0006_remove_legacy_account_tokens.sql`. Account lifecycle status is removed by `0007_remove_account_status.sql`; disabled/disqualified legacy users have memberships detached, password hashes cleared and sessions revoked before the column is dropped. Migration `0008_drop_team_status.sql` removes the obsolete team status column; disqualification is represented by removing the member/team. User rows remain for scoring/audit foreign-key history.
+
+## Worker lifecycle (REM-052 note)
+
+- Worker leader election: the deadline auto-submit scan is guarded by a session-level `pg_try_advisory_lock` on a fixed key (REM-021), so with N workers running only the elected leader runs the singleton scan; the others skip it. No external scheduler is required.
+- Graceful shutdown drain: on SIGTERM/SIGINT the worker stops claiming new jobs, lets in-flight work finish (REM-070), requeues its own still-running leases once (`db.requeue_owned_leases`, keyed on the `lease_owner` column set by `jobs.claim_next` - migration 0012), then exits cleanly. Use a normal `SIGTERM` when restarting the worker under systemd (`TimeoutStopSec` should exceed the longest job).
+- GT credential boundary (REM-002): running pre-split (API and worker on the same host with GT credentials) must be explicitly acknowledged with `EVALUATOR_SPLIT=1` in the environment; otherwise startup refuses. See `docs/SECURITY_ARCHITECTURE.md` section 13.
 
 ## 3. Event-day launch sequence
 
@@ -139,9 +150,10 @@ For releases that apply migrations `0006_remove_legacy_account_tokens.sql`, `000
    - Pause/resume/extend/time-adjustments all require reason codes and are audited (TIM-05).
    - Per-user `time_adjustments` shift only that user's effective deadline.
 8. T-end: `end` -> `evaluate` -> `release`.
-   - `evaluate` runs penalties, code_review defaults and feedback release.
-   - `release` publishes verdicts and the public leaderboard snapshot.
-   - Reviewers should clear the queue before release; `release_feedback` applies the default 0.8 review quality (RELEASE_DEFAULT, disputable) to accepted-but-unreviewed reports.
+   - `evaluate` moves an ended stage to evaluating; it does not apply penalties, review defaults or participant visibility.
+   - Workers complete per-submission evaluation, flag verification, reviewer decisions and organizer-recorded test-result work.
+   - `release` requires fresh step-up and is blocked while queued, running or dead scoring jobs, unresolved submissions, required open review work, or (for level stages) participants the deadline auto-submit scanner still owes a submission remain. The publication worker repeats the barrier while holding the stage row lock.
+   - Only after the barrier passes does the worker apply release defaults/penalties, set feedback flags and `results_published_at`, and enqueue the public leaderboard snapshot in the same transaction. Accepted-but-unreviewed award units receive the configured default review quality (default 0.8), recorded as RELEASE_DEFAULT and disputable.
 9. Post-release:
    - Handle disputes via `/v1/admin/disputes` (upheld adjustments append ledger entries).
    - Verify the audit chain (`GET /v1/admin/audit/verify` intact).
@@ -149,11 +161,11 @@ For releases that apply migrations `0006_remove_legacy_account_tokens.sql`, `000
 
 ## 4. Rollback and kill switches
 
-- Kill switches are environment-level (`config.py`):
-  - `runner_enabled=False` (Run panel absent; ADR-010 fallback).
-  - `ai_assessment_enabled=False` (DEC-13).
-  - `telemetry_enabled=False`.
-  - Set them via env and restart the API process; `GET /v1/admin/system/health` reflects the current state. There is no hot-toggle endpoint by design.
+- Kill switches are environment-level ceilings (`config.py`) plus a runtime overlay (REM-036):
+  - Environment ceilings (restart to change; can only ever disable): `runner_enabled=False` (Run panel absent; ADR-010 fallback), `ai_assessment_enabled=False` (DEC-13), `telemetry_enabled=False`.
+  - Runtime overlay flags (no restart; admin + step-up + reason, every flip audited): `flag_submissions_enabled`, `flag_disputes_enabled`, `flag_auto_submit_enabled`, `flag_hidden_tests_enabled`, `flag_runner_enabled`, `flag_ai_assessment_enabled`. Flip with `POST /v1/admin/ops/flags/{name}` (body `{"enabled": false, "reason": "..."}`), inspect with `GET /v1/ops/flags`. The API picks a change up within 5 seconds; the worker on its next scan cycle. The overlay can only disable a capability the environment allows, never grant one.
+  - `flag_submissions_enabled` gates ALL participant submission intake: `/v1/submissions` (bug reports and CTF flags) and `/v1/levels/{n}/submit`.
+  - `GET /v1/admin/system/health` reflects the current state.
 - Stage transitions are forward-only: there is no un-release or un-end.
   - Containment is process-level: scores are ledger-derived, so corrections are appended disputes/adjustments (`DISPUTE_UPHELD`, `MANUAL`), never mutations.
   - Announce via a `critical` announcement and follow the scoring-correction runbook entry (master guide runbook list).
@@ -165,3 +177,14 @@ For releases that apply migrations `0006_remove_legacy_account_tokens.sql`, `000
 - Full host loss (D1): restore per BACKUP_AND_RECOVERY.md on a fresh VM; the SPA on Cloudflare Pages can display a status notice; do not claim automatic failover (master guide: no fake failover claims).
 - Change freeze: no code or config changes during an active round except the documented control actions (OPS-03).
   - If a fix is unavoidable, it goes through rehearsal on D0 first and is announced.
+
+
+## Result publication recovery
+
+A legacy released stage with a null `results_published_at` remains hidden. Do not backfill or set the marker manually. Reconcile queued/running/dead scoring jobs, resolve required review work, then repeat the explicit step-up Release action. The publication worker repeats the same barrier; an incomplete stage remains unpublished. The marker, feedback flags and public snapshot enqueue are committed atomically. A failed publication task should be retried only after the blocking work is reconciled.
+
+Recovery actions, in order:
+
+- A dead-lettered scoring job blocks release by design. Confirm the handler state (the failure is visible in `/v1/admin/system/health` job counts and the live-ops dead-letter list), then requeue it with the step-up-protected `POST /v1/admin/jobs/{job_id}/requeue`. The job id comes from the live-ops dead-letter list (`job_queue.dead_letter_jobs`, the ten most recent dead jobs); if it is older than that window, query the `app.jobs` table (`SELECT id, kind, last_error FROM app.jobs WHERE status = 'dead'`). The endpoint resets the attempt budget, clears `last_error`, and writes an audit entry. Never edit `app.jobs` rows by hand.
+- Unpublished legacy released stages stay workable: reviewer claims and decisions and organizer test-result recording are refused only after the publication marker is set, so the backlog that blocks a legacy stage's re-release can be cleared through the normal console workflow.
+- If the publication transaction committed but the public leaderboard snapshot is missing (participants see "No results published yet"), repeat the Release action: the idempotent `already_published` response re-arms the public snapshot refresh when no post-publication snapshot exists.

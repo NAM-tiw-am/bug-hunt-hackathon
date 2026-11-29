@@ -15,7 +15,7 @@ def test_participant_cannot_read_other_teams_submission(client):
         json={
             "kind": "bug_report",
             "challenge_id": asg["challenge_id"],
-            "file_path": "db.js",
+            "file_path": "http/routes/notes.js",
             "line_start": 57,
             "line_end": 60,
             "category": "data_handling",
@@ -69,7 +69,7 @@ def test_forged_challenge_id_is_ignored_by_server(client):
         json={
             "kind": "bug_report",
             "challenge_id": fake_challenge,
-            "file_path": "db.js",
+            "file_path": "http/routes/notes.js",
             "line_start": 1,
             "line_end": 3,
             "category": "logic",
