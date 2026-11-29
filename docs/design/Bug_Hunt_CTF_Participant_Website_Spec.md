@@ -31,9 +31,9 @@
 | Option | Stack | Notes |
 |--------|-------|-------|
 | A | MERN + common frontend | Same app and bugs concept as option B |
-| B | nginx + FastAPI + SQLite + the same frontend as option A | Same app, different backend stack |
+| B | nginx + FastAPI + SQLite + the verbatim common frontend | Same app, different backend stack |
 
-Both options must have equal difficulty and an equivalent bug set, so scores are comparable (see §7, D-10).
+Both trees are clean sources on this branch; Option B has no planted defects or flags yet. Both options must have equal difficulty and an equivalent bug set once defects are planted, so scores are comparable (see §7, D-10).
 
 ---
 

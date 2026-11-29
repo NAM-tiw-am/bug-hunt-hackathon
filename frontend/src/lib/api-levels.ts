@@ -225,9 +225,9 @@ export interface TeamPointsLevel {
 export interface TeamPointsResponse {
   team_id: string
   levels: TeamPointsLevel[]
-  /** Legacy alias for points. */
-  total: number
-  points: number
+  /** Legacy alias for points. Null until at least one level is released. */
+  total: number | null
+  points: number | null
   released: boolean
   released_total: number | null
 }

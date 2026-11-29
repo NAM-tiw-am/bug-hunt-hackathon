@@ -8,10 +8,14 @@ Creates deterministic demo data that exercises every role and state:
 - one stage with frozen rule set, challenge "papyrus" ingested from
   ../challenge-app (the GENERATED participant tree; the file list comes from
   challenge-app/PARTICIPANT_FILES.json, which never contains the answer key)
+- a second challenge version "marina" ingested from ../challenge-app-option-b
+  (the clean nginx + FastAPI + SQLite tree; its file list comes from
+  challenge-app-option-b/PARTICIPANT_FILES.json through the same validation)
 - ground truth for option A seeded from organizer/gt-manifest.json (level
   scoped, pattern-resolved locations, DAT-06 anchor hashes) plus the side
-  quest flag hashes from organizer/sidequest-flags.json; option B (Marina)
-  keeps its development fixture ground truth below
+  quest flag hashes from organizer/sidequest-flags.json; option B (Marina) is
+  a clean source with no planted defects or flags, so its ground truth lists
+  are intentionally empty until defects are planted
 - rules document, announcements, admin-managed participants (no invitation tokens)
 
 Never run against a live deployment: known credentials are dev-only.
@@ -43,47 +47,35 @@ from app.flow import init_participant_flow  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 
 
-# Participant-visible files for the generated challenge tree. The list itself
-# is a build artifact (scripts/build_marina_challenge.py) and never contains
-# the answer key, which lives outside the tree by construction.
-def _load_participant_files() -> list[str]:
-    manifest = CHALLENGE_DIR / "PARTICIPANT_FILES.json"
+# Participant-visible files for each challenge tree. Option A's list is a
+# build artifact (scripts/build_marina_challenge.py); Option B's list is
+# generated from the real tree. Neither contains the answer key, which lives
+# outside both trees by construction.
+def _load_participant_files(base_dir: Path) -> list[str]:
+    """Load and validate a participant manifest for one challenge tree."""
+    manifest = base_dir / "PARTICIPANT_FILES.json"
     if not manifest.exists():
-        raise SystemExit(
-            "challenge-app/PARTICIPANT_FILES.json is missing; run python scripts/build_marina_challenge.py first"
-        )
+        raise SystemExit(f"{base_dir.name}/PARTICIPANT_FILES.json is missing; generate it from the real tree first")
     files = list(json.loads(manifest.read_text())["files"])
     for rel in files:
         # Defense in depth: the list is a build artifact, but never trust it
         # with traversal, absolute paths, or organizer-only file names.
         if rel.startswith("/") or ".." in Path(rel).parts or "\\" in rel:
             raise SystemExit(f"unsafe participant file entry: {rel!r}")
-        resolved = (CHALLENGE_DIR / rel).resolve()
-        if not resolved.is_relative_to(CHALLENGE_DIR.resolve()):
+        resolved = (base_dir / rel).resolve()
+        if not resolved.is_relative_to(base_dir.resolve()):
             raise SystemExit(f"participant file escapes the tree: {rel!r}")
         if Path(rel).name.lower() in {"answer-key.md", "organizer_answer_key.md"}:
             raise SystemExit(f"restricted file in participant list: {rel!r}")
     return files
 
 
-PARTICIPANT_FILES = _load_participant_files()
+PARTICIPANT_FILES = _load_participant_files(CHALLENGE_DIR)
 
-# Option B fixture (Marina, FastAPI + SQLite): same product concept, same bug
-# count, severities, categories and point values as Option A. Development
-# fixture only - the production challenge packages are organizer deliverables.
-PARTICIPANT_FILES_B = [
-    "README.md",
-    "requirements.txt",
-    "main.py",
-    "database.py",
-    "routes/__init__.py",
-    "routes/auth.py",
-    "routes/notes.py",
-    "routes/comments.py",
-    "public/index.html",
-    "public/app.js",
-    "public/styles.css",
-]
+# Option B (Marina, nginx + FastAPI + SQLite): the clean source tree that
+# mirrors Option A. Both participant lists use the same validation helper;
+# both stay text-only. Production challenge packages are organizer deliverables.
+PARTICIPANT_FILES_B = _load_participant_files(CHALLENGE_DIR_B)
 
 EVENT_CONFIG = {
     "features": {"runner_enabled": False, "ai_assessment_enabled": False, "telemetry_enabled": False},
@@ -251,158 +243,18 @@ def _level_max_points(level_no: int) -> int:
     return sum(ticket_points[t] for t in REPAIR_SET_TICKETS)
 
 
-# Option B (Marina) ground truth: mirrors the Option A set one-for-one
-# (same codes, severities, categories, points, root-cause groups). Locations
-# anchor on the Option B files. DEVELOPMENT FIXTURE ONLY.
-GT_BUGS_B = [
-    (
-        "BUG-01",
-        "database.py",
-        r"WHERE title LIKE \? OR body LIKE \?",
-        "Search never matches notes",
-        "medium",
-        "input_validation",
-        25,
-        "search-binding",
-        "The prepared statement binds the raw term so LIKE compares the exact full value; wildcards are never added.",
-        [("like", 1.0), ("wildcard", 0.8), ("search", 0.6)],
-        [("routes/notes.py", r"def search\(term", False)],
-    ),
-    (
-        "BUG-02",
-        "routes/notes.py",
-        r'return \{"id": 1, "saved"',
-        "Save response reports the wrong note id",
-        "medium",
-        "logic",
-        25,
-        "create-response-id",
-        "The response reports a hardcoded rowcount-style value instead of the new note id from the insert, so the client banner links to the wrong note.",
-        [("rowcount", 1.0), ("lastrowid", 0.8), ("insert", 0.5), ("wrong id", 0.5)],
-        [("database.py", r"def create_note", False)],
-    ),
-    (
-        "BUG-03",
-        "routes/comments.py",
-        r'f"<li><strong>\{c\[.author_name.\]\}</strong> \{c\[.body.\]\}</li>"',
-        "Comments execute injected markup (controlled XSS)",
-        "critical",
-        "injection",
-        50,
-        "comment-render",
-        "Comment bodies are interpolated into the HTML response without escaping, so markup posted as a comment executes in every reader's browser.",
-        [("innerhtml", 1.0), ("xss", 1.0), ("escape", 0.6), ("htmlresponse", 0.6)],
-        [("public/app.js", r"list\.innerHTML = data\.notes", False)],
-    ),
-    (
-        "BUG-04",
-        "routes/notes.py",
-        r"str\(datetime\.now\(UTC\)\.second\)",
-        "Last edited shows meaningless digits",
-        "low",
-        "logic",
-        15,
-        "updated-at-units",
-        "The update response reports the seconds component of the current time instead of the stored ISO timestamp.",
-        [("second", 1.0), ("iso", 0.6), ("updated", 0.5), ("timestamp", 0.5)],
-        [("database.py", r"def update_note", False)],
-    ),
-    (
-        "BUG-05",
-        "routes/notes.py",
-        r'database\.delete_note\(note\["author_id"\]\)',
-        "Deleting a note removes a different note than requested",
-        "high",
-        "data_handling",
-        40,
-        "delete-target",
-        "The route passes note.author_id where the query expects the note id, so the request silently deletes the note whose id equals the caller's user id.",
-        [("author", 1.0), ("delete", 0.8), ("wrong note", 0.8), ("id mismatch", 0.5)],
-        [("database.py", r"def delete_note", False)],
-    ),
-    (
-        "BUG-06",
-        "database.py",
-        r"WHERE note_id = \? ORDER BY created_at DESC",
-        "Comments render in reverse order",
-        "low",
-        "logic",
-        15,
-        "comment-order",
-        "The comment query orders created_at DESC while the product expects chronological ascending order.",
-        [("desc", 1.0), ("asc", 0.8), ("order", 0.6), ("chronological", 0.6)],
-        [("routes/comments.py", r"def list_comments", False)],
-    ),
-    (
-        "BUG-07",
-        "routes/auth.py",
-        r"INSERT INTO users \(email, name, password_hash, created_at\) VALUES",
-        "Registration crashes with a raw 500 on duplicates",
-        "medium",
-        "input_validation",
-        25,
-        "register-validation",
-        "No duplicate check runs before the INSERT; the UNIQUE constraint error escapes as an unhandled exception.",
-        [("unique", 1.0), ("constraint", 0.8), ("validation", 0.8), ("500", 0.4)],
-        [("database.py", r"CREATE TABLE IF NOT EXISTS users", False)],
-    ),
-    (
-        "BUG-08",
-        "main.py",
-        r"max_age = SESSION_TTL_S // 1000",
-        "Sessions expire after ~10 minutes instead of 7 days",
-        "high",
-        "configuration",
-        40,
-        "cookie-ttl-units",
-        "The TTL is already seconds but is divided by 1000 again, collapsing the intended 7-day TTL to ~10 minutes.",
-        [("maxage", 1.0), ("ttl", 0.8), ("cookie", 0.8), ("units", 0.6)],
-        [("main.py", r"SESSION_TTL_DAYS \* 24 \* 60 \* 60", False)],
-    ),
-    (
-        "BUG-09",
-        "database.py",
-        r"\(SELECT count\(\*\) FROM notes\) AS notes_total",
-        "Profile notes total counts everyone's notes",
-        "medium",
-        "logic",
-        25,
-        "author-stats",
-        "The stats query counts every row of notes with no author filter for the total.",
-        [("count", 1.0), ("stats", 0.8), ("profile", 0.6), ("author", 0.6)],
-        [("routes/auth.py", r"def me\(user_id", False)],
-    ),
-    (
-        "BUG-10",
-        "public/app.js",
-        r'document\.querySelector\("\.search-go"\)',
-        "Search button does nothing (Enter works)",
-        "low",
-        "integration_api_contract",
-        15,
-        "search-handler",
-        "The click handler queries the .search-go class selector but the button only has the search-go id, so the listener never attaches.",
-        [("queryselector", 1.0), ("class", 0.6), ("id", 0.6), ("handler", 0.5)],
-        [("public/index.html", r'id="search-go"', False)],
-    ),
-]
+# Option B (Marina) ground truth. This tree is CLEAN: no defects are planted
+# yet, so both lists are intentionally empty. Keep the variables and the legacy
+# tuple shapes documented here so a future bug-planting pass can populate them
+# without changing _bug_to_dict or _seed_ground_truth:
+#   bug tuple  = (code, filename, pattern, title, severity, category, points,
+#                 root_cause_group, explanation, aliases, extra_locations)
+#   flag tuple = (flag_key, plaintext, points, max_awards, note)
+# Pattern anchors are resolved against this tree at seed time; a miss is a
+# hard failure, never a silent skip (see _seed_ground_truth).
+GT_BUGS_B = []
 
-GT_FLAGS_B = [
-    (
-        "FLAG-1",
-        "FLAG{fastapi_0pen_0verview_7d21}",
-        30,
-        99,
-        "Admin overview API on the Option B app served without authentication (broken access control).",
-    ),
-    (
-        "FLAG-2",
-        "FLAG{b64_1s_n0t_3ncrypt10n_9c4f}",
-        30,
-        99,
-        "Base64-encoded string in the onboarding comment of the Option B public/app.js.",
-    ),
-]
+GT_FLAGS_B = []
 
 # Four level stages with SYNTHETIC development windows (minutes). These are
 # NOT event times; the production schedule is an organizer configuration task.
@@ -641,7 +493,7 @@ def main(reset: bool) -> None:
         instructions = Path(CHALLENGE_DIR / "README.md").read_text()
         # The Option A slug stays "papyrus" as a stable internal identifier:
         # existing assignments, ground truth and tests reference it, and the
-        # Option B fixture already owns the "marina" slug.
+        # The clean Option B tree already owns the "marina" slug.
         s.execute(
             text(
                 "INSERT INTO app.challenge_versions (id, event_id, slug, title, version, instructions_md) "
@@ -697,13 +549,13 @@ def main(reset: bool) -> None:
         )
 
         # --- four-level flow: repo options and level stages -----------------------
-        # Option B challenge version (Marina fixture), development-only.
+        # Option B challenge version (Marina clean source), development-only.
         challenge_b_id = str(uuid7())
         instructions_b = Path(CHALLENGE_DIR_B / "README.md").read_text()
         s.execute(
             text(
                 "INSERT INTO app.challenge_versions (id, event_id, slug, title, version, instructions_md) "
-                "VALUES (CAST(:i AS uuid), CAST(:e AS uuid), 'marina', 'Marina - Campus Notes (Option B fixture)', 1, :inst)"
+                "VALUES (CAST(:i AS uuid), CAST(:e AS uuid), 'marina', 'Marina - Campus Notes (FastAPI edition)', 1, :inst)"
             ),
             {"i": challenge_b_id, "e": event_id, "inst": instructions_b},
         )
@@ -731,7 +583,7 @@ def main(reset: bool) -> None:
             (
                 "B",
                 "Option B: Marina (FastAPI + SQLite)",
-                "nginx + FastAPI + SQLite campus notes app with the same frontend concept.",
+                "nginx + FastAPI + SQLite campus notes app with the same frontend.",
                 challenge_b_id,
             ),
         ]:
@@ -880,7 +732,7 @@ def main(reset: bool) -> None:
         )
         g.execute(
             text(
-                "INSERT INTO gt.gt_revisions (id, challenge_version_id, revision_no, reason, payload) VALUES (CAST(:i AS uuid), CAST(:c AS uuid), 1, 'initial seed (option B fixture)', CAST(:p AS jsonb))"
+                "INSERT INTO gt.gt_revisions (id, challenge_version_id, revision_no, reason, payload) VALUES (CAST(:i AS uuid), CAST(:c AS uuid), 1, 'initial seed (clean option B)', CAST(:p AS jsonb))"
             ),
             {
                 "i": str(uuid7()),
@@ -891,12 +743,12 @@ def main(reset: bool) -> None:
 
     print("seed complete:")
     print(f"  event fall-back-2026, stage {stage_id[:8]}, challenge marina ({len(PARTICIPANT_FILES)} files)")
-    print(f"  option B fixture marina ({len(PARTICIPANT_FILES_B)} files), four level stages (synthetic windows)")
+    print(f"  option B clean source marina ({len(PARTICIPANT_FILES_B)} files), four level stages (synthetic windows)")
     option_a_points = sum(b["points"] for b in GT_BUGS)
     print(
         f"  ground truth: option A {len(GT_BUGS)} level-scoped bugs ({option_a_points} pts, "
         f"max_points L1={_level_max_points(1)} L2={_level_max_points(2)} L3={_level_max_points(3)} L4={_level_max_points(4)}), "
-        f"option B {len(GT_BUGS_B)} fixture bugs ({sum(b[6] for b in GT_BUGS_B)} pts), "
+        f"option B clean source: {len(GT_BUGS_B)} planted bugs ({sum(b[6] for b in GT_BUGS_B)} pts), "
         f"{len(GT_FLAGS) + len(SIDEQUEST_FLAGS)} flags for option A (incl. {len(SIDEQUEST_FLAGS)} side quests)"
     )
     print("  staff: admin@ / organizer@ / reviewer1@ / reviewer2@ example.com - password Dev-only!Passw0rd!")
@@ -907,7 +759,15 @@ def main(reset: bool) -> None:
 
 def _lang(rel: str) -> str:
     ext = rel.rsplit(".", 1)[-1]
-    return {"js": "javascript", "html": "html", "css": "css", "json": "json", "md": "markdown"}.get(ext, "text")
+    return {
+        "js": "javascript",
+        "html": "html",
+        "css": "css",
+        "json": "json",
+        "md": "markdown",
+        "py": "python",
+        "sql": "sql",
+    }.get(ext, "text")
 
 
 def _ingest_challenge(app_session_, challenge_id: str, base_dir: Path, files: list[str]) -> int:
@@ -970,7 +830,10 @@ def _seed_ground_truth(gt_session_, challenge_id: str, base_dir: Path, bugs: lis
     """Insert the sealed ground truth for one challenge version (gt schema only).
 
     Manifest bugs carry level-scoped, already-resolved 3-line locations and
-    anchor hashes; legacy tuple fixtures resolve their pattern here."""
+    anchor hashes; legacy tuple fixtures resolve their pattern here. A pattern
+    that cannot be resolved is a hard failure: skipping it would silently
+    create an unmatchable award unit. Option A uses pre-resolved locations and
+    never takes that branch."""
     for raw in bugs:
         bug = _bug_to_dict(raw)
         bug_id = str(uuid7())
@@ -999,8 +862,10 @@ def _seed_ground_truth(gt_session_, challenge_id: str, base_dir: Path, bugs: lis
                 path = base_dir / loc["file_path"]
                 lineno = find_line(path, loc["pattern"])
                 if lineno is None:
-                    print(f"WARNING: anchor pattern not found for {bug['code']} in {loc['file_path']}")
-                    continue
+                    raise SystemExit(
+                        f"ground-truth anchor miss for {bug['code']} in {loc['file_path']}: "
+                        f"pattern {loc['pattern']!r} matched no line under {base_dir}"
+                    )
                 ls, le, ah = max(1, lineno - 1), lineno + 1, anchor_hash(path, lineno)
             gt_session_.execute(
                 text(

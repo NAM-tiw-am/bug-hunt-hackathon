@@ -67,7 +67,10 @@ def _seed_ids() -> dict:
     return _q(
         "SELECT (SELECT id FROM app.events ORDER BY created_at LIMIT 1) AS event_id, "
         "(SELECT id FROM app.stages WHERE kind='main' ORDER BY ordinal LIMIT 1) AS stage_id, "
-        "(SELECT id FROM app.challenge_versions ORDER BY created_at LIMIT 1) AS challenge_id, "
+        # Pin the option-A (papyrus) challenge: it still carries ground truth.
+        # The seeded event also has the clean option-B marina challenge, so an
+        # unordered LIMIT 1 could pick a version without GT bugs.
+        "(SELECT id FROM app.challenge_versions WHERE slug = 'papyrus') AS challenge_id, "
         "(SELECT tenant_id FROM app.events ORDER BY created_at LIMIT 1) AS tenant_id",
         one=True,
     )
@@ -533,7 +536,9 @@ class TestF_C_12_TestResultsReferences:
         from conftest import worker_drain
 
         oc = _stepped_up(client)
-        challenge = _q("SELECT id FROM app.challenge_versions ORDER BY created_at LIMIT 1", one=True)["id"]
+        # Pin the option-A (papyrus) challenge: the GT-derived BUG-01 points
+        # below exist only for it; an unordered LIMIT 1 could pick marina.
+        challenge = _q("SELECT id FROM app.challenge_versions WHERE slug = 'papyrus'", one=True)["id"]
         sub = self._valid_submission_with_claim()
         team_before = _team_total(
             _q("SELECT team_id FROM app.submissions WHERE id = CAST(:s AS uuid)", {"s": sub}, one=True)["team_id"]
@@ -584,7 +589,9 @@ class TestF_C_12_TestResultsReferences:
         team_after = _team_total(
             _q("SELECT team_id FROM app.submissions WHERE id = CAST(:s AS uuid)", {"s": sub}, one=True)["team_id"]
         )
-        assert team_after - team_before == 9.38
+        # Expected total is GT-derived (BUG-01 = 20 points in the current
+        # manifest): 20 * functional_test weight 0.5 * 3/4 passed = 7.5.
+        assert team_after - team_before == round(bug_points * 0.5 * 0.75, 2)
 
     def test_nonexistent_submission_id_returns_404_and_enqueues_nothing(self, client):
         oc = _stepped_up(client)
@@ -676,7 +683,7 @@ class TestF_C_12_TestResultsReferences:
 
     def test_unsupported_submission_kind_is_rejected(self, client):
         oc = _stepped_up(client)
-        challenge = _q("SELECT id FROM app.challenge_versions ORDER BY created_at LIMIT 1", one=True)["id"]
+        challenge = _q("SELECT id FROM app.challenge_versions WHERE slug = 'papyrus'", one=True)["id"]
         for kind in ("ctf_flag", "level_artifact"):
             sub = _make_submission(kind=kind)
             r = oc.post(
@@ -688,7 +695,8 @@ class TestF_C_12_TestResultsReferences:
 
     def test_level_report_kind_is_supported(self, client):
         oc = _stepped_up(client)
-        challenge = _q("SELECT id FROM app.challenge_versions ORDER BY created_at LIMIT 1", one=True)["id"]
+        # Match the papyrus challenge that _make_submission() binds the fixture to.
+        challenge = _q("SELECT id FROM app.challenge_versions WHERE slug = 'papyrus'", one=True)["id"]
         sub = _make_submission(kind="level_report", status="received")
         _exec(
             "UPDATE app.stages SET status='active', results_published_at=NULL "

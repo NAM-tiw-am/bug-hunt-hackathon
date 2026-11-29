@@ -272,7 +272,7 @@ function PointsCard({
       {data && (
         <div style={{ display: 'grid', gap: 10 }}>
           <div style={{ display: 'flex', alignItems: 'baseline', gap: 12 }}>
-            <span className="countdown" style={{ fontSize: '2.2rem' }}>{fmtPoints(data.points)}</span>
+            <span className="countdown" style={{ fontSize: '2.2rem' }}>{data.points === null ? 'Calculating...' : fmtPoints(data.points)}</span>
             <span className="overline">Total points</span>
           </div>
           {completedLevels.map((level) => {

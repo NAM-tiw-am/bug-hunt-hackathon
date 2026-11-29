@@ -1,27 +1,24 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Marina Campus Notes</title>
-    <link rel="stylesheet" href="/styles.css" />
-  </head>
-  <body>
-    <header>
-      <h1>Marina Campus Notes</h1>
-      <p class="tagline">Share lecture notes with your cohort.</p>
-    </header>
-    <main>
-      <section class="search">
-        <input id="search-term" type="search" placeholder="Search notes..." />
-        <button id="search-go" type="button">Search</button>
-        <p id="search-result" class="muted"></p>
-      </section>
-      <section id="notes-list" class="notes"></section>
-    </main>
-    <footer>
-      <p>Marina fixture (Option B) - development-only challenge content.</p>
-    </footer>
-    <script src="/app.js"></script>
-  </body>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Marina - campus notes</title>
+  <link rel="stylesheet" href="/styles.css?v=__ASSET_VERSION__">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#/notes">Marina</a>
+    <nav class="nav">
+      <a href="#/notes">Notes</a>
+      <a href="#/search">Search</a>
+      <a href="#/bookmarks">Bookmarks</a>
+      <a href="#/profile">Profile</a>
+    </nav>
+    <div class="session-box" id="session-box"></div>
+  </header>
+  <main id="page" class="page"></main>
+  <footer class="footer">Marina campus notes - local instance for the Fall Back challenge.</footer>
+  <script type="module" src="/app.js?v=__ASSET_VERSION__"></script>
+</body>
 </html>

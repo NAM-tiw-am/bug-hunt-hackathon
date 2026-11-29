@@ -1,5 +1,6 @@
 Status: expanded catalog generated 2026-11-28; sections 2+ below describe the
-v1 fixture and remain the reference for Option B's mirrored fixture
+v1 fixture and remain the design reference for Option B's clean mirrored source
+(no defects planted yet)
 
 # Challenge Design and Ground Truth (Marina, Fall Back)
 
@@ -40,7 +41,7 @@ pipeline:
   at the one strict search integration check, which is award unit P2-03.
 
 Per-unit details live in the generated answer key; the sections below keep
-the v1 design rationale and the Option B fixture description.
+the v1 design rationale and the Option B clean source description.
 
 ## 1. Design goals
 

@@ -26,8 +26,10 @@ enforce the blocking ones).
   filtered in `evaluator_level._candidates_for_version`. The expanded Option A
   catalog (22 award units) can be seeded into one challenge version safely.
 - Option A parity gap closed by the generated two-tree pipeline
-  (`challenge-app/` + builder + `organizer/` manifests); Option B (Marina)
-  remains a fixture and still blocks READY (item 3 below).
+  (`challenge-app/` + builder + `organizer/` manifests). Option B (Marina) is
+  now a clean nginx + FastAPI + SQLite source tree with the same frontend and
+  clean parity to Option A, seeded from its own `PARTICIPANT_FILES.json`. It has
+  no planted defects or flags yet and still blocks READY (item 3 below).
 - The coding-agent rules, prompt template and handoff draft for Level 3 ship
   inside the workspace (`agent/`), and the side quest pack + HMAC flag
   manifest are generated (`organizer/sidequest-pack/`); the AI-rules
@@ -45,9 +47,10 @@ enforce the blocking ones).
    Owner decision: approve the policy; blocks score finalization; Admin must have the ability to alter the ability to alter the scores .
    and publication.
 3. Final A/B challenge repositories with equivalent ground truth and hidden
-   tests. The shipped Option A (Marina) and Option B (Marina) are
-   development fixtures. Two independent reviewers must certify equivalence
-   (difficulty, bug count, severity distribution) before READY. 
+   tests. The shipped Option A (Marina) and Option B (Marina) are clean
+   sources; Option B has no planted defects or flags yet. Two independent
+   reviewers must certify equivalence (difficulty, bug count, severity
+   distribution) after defects are planted, before READY.
    Owner decision: supply or approve final packages; blocks READY.
 4. Level 3 side-quest definition. The level is wired end to end but the side
    quest content is organizer input. 
@@ -109,9 +112,10 @@ enforce the blocking ones).
 
 ## What was deliberately NOT built in this branch
 
-- No production answer keys for Option B beyond the clearly labeled fixture
-  manifest in `backend/seed.py` (the fixture mirrors Option A's structure so
-  both options can be exercised; it is not event content).
+- No production answer keys for Option B: its ground truth lists in
+  `backend/seed.py` are intentionally empty on the clean tree (they mirror
+  Option A's structure so a future planting pass can populate them; they are
+  not event content).
 - No runner implementation (the endpoint answers RUNNER_UNAVAILABLE by
   design; see EVENT_FLOW.md section 8).
 - No AI assessment integration (DEC-13 unchanged).

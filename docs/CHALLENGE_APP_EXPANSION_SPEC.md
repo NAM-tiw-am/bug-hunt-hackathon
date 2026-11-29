@@ -57,9 +57,11 @@ its side quest pack, and the seed and configuration changes needed to ingest
 the larger content set.
 
 Out of scope for this document: the Marina option (Option B), the platform
-frontend, MERN translation, and changes to the scoring formula. Option B
-parity remains a separate blocking READY item in
-`docs/KNOWN_GAPS_AND_OWNER_DECISIONS.md`.
+frontend, MERN translation, and changes to the scoring formula. The separate
+parity workstream has rebuilt Option B as a clean nginx + FastAPI + SQLite
+source mirroring Option A. It remains a separate blocking READY item in
+`docs/KNOWN_GAPS_AND_OWNER_DECISIONS.md` until defects are planted and
+certified.
 
 ### 1.2 Time and throughput model
 
@@ -661,8 +663,9 @@ hidden tests or by leaking hints is a failure.
    calibration on three sample submissions.
 6. Decide whether a git-history side quest is acceptable under offline rules,
    since it requires a bundled repository rather than a live clone.
-7. Schedule Option B parity as a separate workstream. It is out of scope here
-   but remains blocking for overall READY.
+7. Option B parity is a separate workstream and out of scope here. The clean
+   nginx + FastAPI + SQLite source is built; it remains blocking for overall
+   READY until defects are planted and independently certified.
 
 ## Appendix A: anchor and alias conventions
 

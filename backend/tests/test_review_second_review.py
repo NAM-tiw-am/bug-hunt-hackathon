@@ -28,7 +28,10 @@ def test_needs_second_review_creates_independent_review_task(client):
                     "JOIN app.teams t ON t.id = tm.team_id "
                     "JOIN app.events e ON e.id = t.event_id "
                     "JOIN app.challenge_versions cv ON cv.event_id = e.id "
-                    "WHERE u.email = 'p1.team1@example.com' LIMIT 1"
+                    # Pin the option-A (papyrus) challenge: it still has GT bugs;
+                    # the clean option-B marina challenge would leave the GT
+                    # lookup below empty. The seeded event carries both.
+                    "WHERE u.email = 'p1.team1@example.com' AND cv.slug = 'papyrus' LIMIT 1"
                 )
             )
             .mappings()
@@ -39,6 +42,7 @@ def test_needs_second_review_creates_independent_review_task(client):
         from app.db import gt_session
 
         with gt_session() as g:
+            # challenge_version_id comes from the papyrus-pinned JOIN above.
             bug = (
                 g.execute(
                     text(

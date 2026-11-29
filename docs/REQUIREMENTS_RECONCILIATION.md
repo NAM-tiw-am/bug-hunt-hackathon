@@ -75,10 +75,11 @@ Fall Back proposal facts, (4) the system architecture and security documents,
   the repository contains only Option A content (Marina, Node/Express) with
   its ground truth.
 - Winner: the baseline requirement.
-- Consequence: a development-only Option B fixture (Marina, FastAPI + SQLite
-  serving the same product concept) is created with an equivalent bug set
-  (same count, severities, categories, point values) and clearly labeled as a
-  dev fixture. It is NOT the production challenge. Final A/B repositories and
+- Consequence: a development-only Option B clean source tree (Marina, nginx +
+  FastAPI + SQLite serving the same frontend) mirrors Option A's structure and
+  seeds from its own participant manifest. It has no planted defects or flags,
+  so there is no equivalent bug set to claim yet. It is the source for a future
+  injected variant, NOT the production challenge. Final A/B repositories and
   ground truth remain organizer deliverables.
 - Owner decision needed: supply or approve final challenge packages and have
   two independent reviewers certify equivalence before READY.
@@ -131,5 +132,6 @@ Fall Back proposal facts, (4) the system architecture and security documents,
 - The proposal facts (event identity, host, offline mode, date, duration,
   team size) are immutable presets.
 - `challenge-app/ORGANIZER_ANSWER_KEY.md` stays restricted and out of every
-  participant-facing surface; the Option B fixture ships its answer material
-  only inside the sealed gt path in the same way.
+  participant-facing surface; the Option B clean tree ships no answer material
+  yet, and any future ground truth will live only inside the sealed gt path in
+  the same way.

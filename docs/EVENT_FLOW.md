@@ -29,8 +29,9 @@ document rather than invented.
 - Flag: one bug report inside a level submission. Level 1 flags carry one
   file/line location; Level 2 flags carry an ordered list of locations.
 - Repo option: one of two stacks for the same application (Option A: MERN-style
-  Node/Express app; Option B: nginx + FastAPI + SQLite serving the same product
-  concept). The team lead locks exactly one, once.
+  Node/Express app; Option B: nginx + FastAPI + SQLite serving the same
+  frontend). Both trees are clean sources on this branch; planted defects and
+  flags are organizer content added later. The team lead locks exactly one, once.
 - Gate: the authoritative server check that decides whether a participant may
   enter a node.
 

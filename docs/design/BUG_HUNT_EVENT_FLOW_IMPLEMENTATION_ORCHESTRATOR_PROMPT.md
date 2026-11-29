@@ -267,9 +267,9 @@ Statuses: `LOCKED`, `AVAILABLE`, `IN_PROGRESS`, `SUBMITTED`, `AUTO_SUBMITTED`, `
 Level 1 presents exactly two options:
 
 - **Option A:** MERN plus the common frontend.
-- **Option B:** nginx + FastAPI + SQLite plus the same frontend as Option A.
+- **Option B:** nginx + FastAPI + SQLite plus the verbatim common frontend.
 
-They represent the same application and must have equivalent intended bug count, severity distribution and difficulty. Their backend implementations differ. Keep the option set data-driven/versioned so more repository options can be supported later without rewriting the event model.
+They represent the same application and must have equivalent intended bug count, severity distribution and difficulty. Their backend implementations differ. Both shipped trees are clean sources: Option B has no planted defects or flags yet, so equivalence is certified only after defects are planted. Keep the option set data-driven/versioned so more repository options can be supported later without rewriting the event model.
 
 ### 5.3 Irreversible lock flow
 
@@ -543,7 +543,7 @@ Strictly separate participant/reviewer/organiser/admin/integrity roles. Add step
 The event needs two project-stack options:
 
 - A: MERN + common frontend.
-- B: nginx + FastAPI + SQLite + the same frontend concept.
+- B: nginx + FastAPI + SQLite + the verbatim common frontend.
 
 Maintain a versioned challenge package manifest with:
 

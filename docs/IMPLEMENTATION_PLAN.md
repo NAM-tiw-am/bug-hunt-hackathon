@@ -41,7 +41,7 @@ full pytest suite green and a granular commit.
 | 6 | Evaluation for level submissions (flag lists, multi-location matching) | backend/app/evaluator_level.py, matching.py | done |
 | 7 | Artifact storage adapter (local D0, object-storage-ready) | backend/app/storage.py | done |
 | 8 | Admin additions: lock override, progress matrix, auto-submit trigger, repo options | backend/app/routers/admin_levels.py | done |
-| 9 | Option B dev fixture (Marina, FastAPI + SQLite) with equivalent GT manifest | challenge-app-option-b/, backend/seed.py | done |
+| 9 | Option B clean source (Marina, nginx + FastAPI + SQLite) mirrored to Option A, with an empty GT manifest pending planted defects | challenge-app-option-b/, backend/seed.py | done (clean tree; no planted bugs or flags yet) |
 | 10 | Seed: four level stages, both repo options, synthetic schedule, pointers | backend/seed.py | done |
 | 11 | Tests: gates, repo-lock (non-lead, concurrency, idempotency), no-backtrack, multi-location, uploads safety, auto-submit, deadline race | backend/tests/test_flow_*.py | done |
 | 12 | Docs: EVENT_FLOW, REQUIREMENTS_RECONCILIATION, KNOWN_GAPS, HISTORY_REWRITE_REPORT, DATA_MODEL and API_REFERENCE updates | docs/ | done |
