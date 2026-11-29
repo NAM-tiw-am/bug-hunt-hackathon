@@ -32,7 +32,7 @@ Verified by `tests/test_auth.py::test_refresh_rotation_and_reuse_detection`.
 
 ## 4. Rate limits (identity-based, NET-01/SEC-07)
 
-In-process sliding window (`deps.rate_limit`): login 20/min per IP and 10/min per email; step-up failures 5 per 300 s per user; submissions 30/min per user; assignments 30/min; file content 120/min; search 30/min; step-up failures 5 per 300 s per user. Keys are identity or identity+action wherever authenticated, because the venue shares one public IP (NET-01). Honest limits (SEC-07): the bucket is per-process, resets on restart, and does not coordinate across replicas; a single-replica D1 deployment makes this correct, and a Redis-backed shared limiter is the documented multi-replica fix. `max_concurrent_requests_per_user` in `config.py` is declared but not enforced by any middleware yet. The authoritative anti-abuse controls for scoring are the database-side caps (Section 6), not these buckets.
+In-process sliding window (`deps.rate_limit`): login 20/min per IP and 10/min per email; step-up failures 5 per 300 s per user; submissions 30/min per user; assignments 30/min; file content 120/min; search 30/min; step-up failures 5 per 300 s per user. Keys are identity or identity+action wherever authenticated, because the venue shares one public IP (NET-01). Idle keys expire after one hour and the map is capped at 10,000 keys; active keys are never evicted to make room, so new keys are throttled when the cap is full. Honest limits (SEC-07): the bucket is still per-process, resets on restart, and does not coordinate across replicas; a single-replica D1 deployment makes this correct, and a Redis-backed shared limiter is the documented multi-replica fix. `max_concurrent_requests_per_user` in `config.py` is declared but not enforced by any middleware yet. The authoritative anti-abuse controls for scoring are the database-side caps (Section 6), not these buckets.
 
 ## 5. Step-up re-authentication (AUTH-09)
 
@@ -46,7 +46,7 @@ The event applies fresh step-up confirmation to high-impact account and scoring 
 
 ## 6. Input handling and the verdict-oracle defense
 
-- Body size: 413 above 512 KiB at the middleware (`content-length` check).
+- Body size: the middleware checks `content-length` and counts the actual request stream, returning 413 `PAYLOAD_TOO_LARGE` above 512 KiB (6 MiB on the upload path) before the handler sees the full body. A malformed `content-length` returns the standard 422 envelope.
 - Validation: Pydantic models with length/pattern bounds on every field; report category must be in the 12-value taxonomy; the server resolves the challenge from the assignment, so a forged `challenge_id` in the body is ignored (verified in `tests/test_authorization.py::test_forged_challenge_id_is_ignored_by_server`).
 - Path traversal (SEC-03): file lookups normalize the path with `os.path.normpath` and reject `..` prefixes, absolute paths and NUL bytes with 400 `PATH_INVALID`; content is served only from `app.challenge_files` rows (never the filesystem), so even a missed normalization cannot escape the database. Verified by e2e and unit tests.
 - Stored content is inert: uploaded challenge code is text in rows, never executed on platform infrastructure.
@@ -95,6 +95,6 @@ Full detail in `GROUND_TRUTH_ISOLATION.md`. Summary: the answer key lives in sch
 
 ## 12. Secrets handling
 
-- `JWT_SECRET` signs access tokens, derives the Fernet key for successor encryption, and keys the HMAC receipt/flag/ip hashes. It defaults to a dev-only string that `config.py` marks as never-for-production; production must inject it via environment. `tests/conftest.py` sets a test-specific secret.
+- `JWT_SECRET` signs access tokens, derives the Fernet key for successor encryption, and keys the HMAC receipt/flag/ip hashes. It defaults to a dev-only string that `config.py` marks as never-for-production; production must inject it via environment and rejects dev, placeholder, or secrets shorter than 32 bytes at settings load. `tests/conftest.py` sets a test-specific secret.
 - Database credentials (`app_api`, `gt_admin`) are dev constants in `scripts/dev_db.sh`; D1 must replace them and keep the two roles distinct. No secrets are embedded in the frontend bundle (verified: the SPA only talks same-origin `/v1`).
 - Flag plaintexts exist in exactly two places: `backend/seed.py` (dev seed, HMACs only are persisted) and the organizer-held `challenge-app/ORGANIZER_ANSWER_KEY.md` (never ingested by the platform).

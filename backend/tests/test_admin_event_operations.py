@@ -256,7 +256,7 @@ def test_config_revisions_hash_freeze_and_reject_invalid_weights_atomically(clie
     assert revisions[1]["frozen_at"] is not None
     assert current["config"] == frozen_config
     assert current["config_version"] == 2
-    assert current["rules_version"] == original["rules_version"]
+    assert current["rules_version"] == original["rules_version"] + 1
     assert _audit_count("event.config_revised", event_id) == 2
 
 

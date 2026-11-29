@@ -684,6 +684,8 @@ def refresh_leaderboard(payload: dict) -> None:
         if visibility is None:
             mode = cfg.get("leaderboard_mode", "hidden")
             visibility = "public" if mode == "live" else "restricted"
+        if stage["status"] not in ("released", "final"):
+            visibility = "restricted"
         teams = session.execute(
             text("SELECT id, name FROM app.teams WHERE event_id = CAST(:e AS uuid)"),
             {"e": str(stage["event_id"])},

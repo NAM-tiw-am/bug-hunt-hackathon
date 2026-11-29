@@ -23,6 +23,7 @@ CATALOG: dict[str, tuple[int, str]] = {
     "ROUND_NOT_ACTIVE": (409, "This round is not active."),
     "ROUND_PAUSED": (409, "The round is paused. Your timer is stopped."),
     "ROUND_ENDED": (409, "Time is up. This report was not accepted."),
+    "PAYLOAD_TOO_LARGE": (413, "The request body is too large."),
     "SUBMISSION_INVALID": (422, "Some fields are invalid."),
     "SUBMISSION_CAP_REACHED": (429, "You have reached the report limit for this file."),
     "SUBMISSION_COOLDOWN": (429, "Please wait {n} seconds before another report on this file."),
@@ -54,6 +55,15 @@ CATALOG: dict[str, tuple[int, str]] = {
 }
 
 
+def error_response(code: str, request_id: str, details: dict | None = None, message: str | None = None) -> JSONResponse:
+    status, default = CATALOG.get(code, (400, "Request failed."))
+    rendered = message or default
+    with contextlib.suppress(KeyError, IndexError):
+        rendered = rendered.format(request_id=request_id, **(details or {}))
+    body = {"error": {"code": code, "message": rendered, "request_id": request_id, "details": details or {}}}
+    return JSONResponse(status_code=status, content=body, headers={"X-Request-Id": request_id})
+
+
 class ApiError(Exception):
     def __init__(self, code: str, details: dict | None = None, message: str | None = None):
         status, default = CATALOG.get(code, (400, "Request failed."))
@@ -66,11 +76,7 @@ class ApiError(Exception):
 
 async def api_error_handler(_: Request, exc: ApiError) -> JSONResponse:
     request_id = getattr(_.state, "request_id", "-")
-    message = exc.message
-    with contextlib.suppress(KeyError, IndexError):
-        message = message.format(request_id=request_id, **exc.details)
-    body = {"error": {"code": exc.code, "message": message, "request_id": request_id, "details": exc.details}}
-    return JSONResponse(status_code=exc.status, content=body, headers={"X-Request-Id": request_id})
+    return error_response(exc.code, request_id, exc.details, exc.message)
 
 
 async def unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:

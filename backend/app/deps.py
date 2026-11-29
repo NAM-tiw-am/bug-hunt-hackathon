@@ -7,9 +7,9 @@ and again in the service queries (SEC-02 / IDOR defense in depth).
 
 from __future__ import annotations
 
+import threading
 import time
 import uuid
-from collections import defaultdict
 from datetime import UTC
 
 import jwt
@@ -27,16 +27,63 @@ _bearer = HTTPBearer(auto_error=False)
 # In-process token bucket keyed by identity (identity-based limits, NET-01).
 # PostgreSQL/DB-backed quotas remain authoritative for submission caps; this
 # bucket only sheds abusive request volume before they hit the transaction.
-_bucket: dict[str, list[float]] = defaultdict(list)
+# Keys expire after idle TTL and the map is bounded; active keys are never
+# evicted to make room, so correctness is preserved over availability.
+_bucket: dict[str, tuple[list[float], float]] = {}
+_bucket_lock = threading.Lock()
+_BUCKET_KEY_TTL_S = 3600.0
+_MAX_BUCKET_KEYS = 10000
+
+
+def _evict_expired(now: float) -> None:
+    for key, (hits, last_seen) in list(_bucket.items()):
+        live = [t for t in hits if now - t < _BUCKET_KEY_TTL_S]
+        if live:
+            _bucket[key] = (live, last_seen)
+        elif now - last_seen >= _BUCKET_KEY_TTL_S:
+            del _bucket[key]
+        else:
+            _bucket[key] = ([], last_seen)
 
 
 def rate_limit(key: str, limit: int, window_s: float) -> None:
     now = time.monotonic()
-    hits = [t for t in _bucket[key] if now - t < window_s]
-    if len(hits) >= limit:
-        raise ApiError("AUTH_RATE_LIMITED", details={"n": int(window_s)})
-    hits.append(now)
-    _bucket[key] = hits[-60:]
+    with _bucket_lock:
+        _evict_expired(now)
+        known = key in _bucket
+        hits = list(_bucket[key][0]) if known else []
+        hits = [t for t in hits if now - t < window_s]
+        if len(hits) >= limit:
+            _bucket[key] = (hits[-60:], now)
+            raise ApiError("AUTH_RATE_LIMITED", details={"n": int(window_s)})
+        if not known and len(_bucket) >= _MAX_BUCKET_KEYS:
+            raise ApiError("AUTH_RATE_LIMITED", details={"n": int(window_s)})
+        hits.append(now)
+        _bucket[key] = (hits[-60:], now)
+
+
+_UUID_PATH_PARAMS = {
+    "challenge_id",
+    "dispute_id",
+    "event_id",
+    "flag_id",
+    "item_id",
+    "session_id",
+    "stage_id",
+    "submission_id",
+    "team_id",
+    "user_id",
+}
+
+
+def validate_uuid_path_params(request: Request) -> None:
+    for name, value in request.path_params.items():
+        if name not in _UUID_PATH_PARAMS or not isinstance(value, str):
+            continue
+        try:
+            uuid.UUID(value)
+        except (TypeError, ValueError, AttributeError):
+            raise ApiError("VALIDATION_ERROR", details={name: "Must be a UUID."}) from None
 
 
 class Principal:

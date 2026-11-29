@@ -35,8 +35,8 @@ Idempotency: `POST /v1/submissions` requires an `Idempotency-Key` header (8..80 
 | POST `/v1/auth/step-up` | any | 5 failures/300 s per user | `{password}` | `{ok, valid_until}`; records `sessions.step_up_at = now()`. Error: 401 `AUTH_INVALID_CREDENTIALS` |
 | GET `/v1/me` | any | none | none | `{id, email, name, role, team{id,name,join_code,event_id,slug,event_status}|null, rules_accepted, rules_version}` |
 | GET `/v1/me/sessions` | any | none | none | `[{id, created_at, last_seen_at, device(user_agent, 80 chars)}]` for unrevoked sessions |
-| DELETE `/v1/me/sessions/{session_id}` | any | own sessions only | none | `{ok:true}`; revokes that session and its refresh tokens |
-| POST `/v1/me/acceptances` | any | none | `{version?}` | `{ok, rules_version}`; inserts `acceptances` (unique per user+version) with hashed IP |
+| DELETE `/v1/me/sessions/{session_id}` | any | own sessions only | none | `{ok:true}`; revokes that session and its refresh tokens. Unknown or foreign session id returns generic 404 `NOT_FOUND` |
+| POST `/v1/me/acceptances` | any | none | `{version?}`; if provided it must equal the server's current rules version | `{ok, rules_version}`; inserts `acceptances` (unique per user+version) with hashed IP. A stale or future version returns 422 `VALIDATION_ERROR` |
 
 ## 3. Round state and participant config
 
@@ -80,7 +80,7 @@ Ordered transaction (routers/submissions.py):
 2. Idempotency: existing `(author_id, idempotency_key)` row with the same canonical payload hash replays the original receipt (`"replay": true`) even after the deadline; a different payload raises 409 `IDEMPOTENCY_CONFLICT` (DAT-02).
 3. Stage row locked `FOR UPDATE`, then `clock_timestamp()` read once (ADR-012).
 4. State validation, first failure wins (spec 10.4): `paused` -> 409 `ROUND_PAUSED`; not active -> 409 `ROUND_NOT_ACTIVE` (ended/evaluating/released/final -> 409 `ROUND_ENDED`); `now > ends_at + adjustments + grace_seconds` -> 409 `ROUND_ENDED`.
-5. Field validation; caps and cooldown read from stage config: `max_span` (default 25), `max_reports_per_file` (12, excluding `rejected_auto`), `max_reports_per_round` (80), `file_cooldown_s` (20) -> 429 `SUBMISSION_CAP_REACHED` / `SUBMISSION_COOLDOWN`, 404 `FILE_NOT_FOUND`, 422 `SUBMISSION_INVALID`.
+5. Assignment and file membership, then caps, then cooldown, then field validation. Stage config: `max_reports_per_file` (12, excluding `rejected_auto`), `max_reports_per_round` (80), `file_cooldown_s` (20), `max_span` (default 25) -> 429 `SUBMISSION_CAP_REACHED` / `SUBMISSION_COOLDOWN`, 404 `FILE_NOT_FOUND`, 422 `SUBMISSION_INVALID`.
 6. Insert submission + `evaluate_submission` job + `refresh_leaderboard` job + outbox event + audit row in ONE transaction; receipt code is HMAC-derived (`security.receipt_code`).
 
 Response: `{submission_id, receipt_code, received_at, status:"received", replay, team_id}`.
@@ -120,7 +120,7 @@ Auth as listed; `step_up` column means the route additionally requires a fresh s
 | --- | --- | --- |
 | POST `/v1/admin/events` | organizer | Body `{name, slug, starts_at?, duration_minutes=180, max_participants=50, max_teams=12, timezone="Asia/Kolkata"}` -> 201 `{event_id}`. Duration must be positive; timezone is persisted. Config embeds the provisional-capacity note (ADR-011) |
 | POST `/v1/admin/events/{id}/status` | organizer | `{status}`; validated transition, readiness gate before `live` (422 with pending count), sets event window on going live |
-| POST `/v1/admin/events/{id}/config` | organizer | `{config, reason (5..500), freeze}`. Weights must sum to 1.0 (422 otherwise). Computes `rule_set_hash` = sha256 of canonical JSON; `freeze:true` snapshots the config onto the event (DAT-04) |
+| POST `/v1/admin/events/{id}/config` | organizer | `{config, reason (5..500), freeze}`. Weights must sum to 1.0 (422 otherwise). Computes `rule_set_hash` = sha256 of canonical JSON; `freeze:true` snapshots the config onto the event (DAT-04) and increments `rules_version` when the frozen config differs from the current one, forcing re-acceptance. No-op freezes and draft revisions leave `rules_version` unchanged |
 | GET `/v1/admin/events/{id}/config/revisions` | organizer | Returns `{config_version, current_config, revisions[]}` with immutable version, config, hash, reason, created and frozen timestamps; latest 100 revisions |
 | GET `/v1/admin/events` | organizer | List with status, window, rules/config versions |
 | POST `/v1/admin/events/{id}/stages` | organizer | Body `{name, kind="main", grace_seconds=3, config?}`; merges `DEFAULT_STAGE_CONFIG`, computes the stage `rule_set_hash` -> 201 `{stage_id, rule_set_hash}` |
@@ -162,9 +162,11 @@ Auth as listed; `step_up` column means the route additionally requires a fresh s
 
 ## 9. Error codes (catalog)
 
-`AUTH_INVALID_CREDENTIALS` 401, `AUTH_TOKEN_EXPIRED` 401, `AUTH_SESSION_REVOKED` 401, `AUTH_RATE_LIMITED` 429, `AUTH_FORBIDDEN` 403, `RULES_NOT_ACCEPTED` 403, `ROUND_NOT_ACTIVE` 409, `ROUND_PAUSED` 409, `ROUND_ENDED` 409, `SUBMISSION_INVALID` 422, `SUBMISSION_CAP_REACHED` 429, `SUBMISSION_COOLDOWN` 429, `IDEMPOTENCY_CONFLICT` 409, `DRAFT_VERSION_CONFLICT` 412, `RUN_RATE_LIMITED` 429, `RUN_LANGUAGE_UNSUPPORTED` 422, `RUNNER_UNAVAILABLE` 503, `FILE_NOT_FOUND` 404, `PATH_INVALID` 400, `KEY_NOT_AVAILABLE` 425, `SERVICE_DEGRADED` 503, `ADMIN_STEP_UP_REQUIRED` 403, `GROUND_TRUTH_LOCKED` 409, `FLAG_INVALID` 422, `FLAG_ALREADY_SUBMITTED` 409, `NOT_FOUND` 404, `VALIDATION_ERROR` 422, `TEAM_FULL` 409, `INTERNAL_ERROR` 500. The `RUN_*`, `KEY_NOT_AVAILABLE`, `FLAG_*` and `SERVICE_DEGRADED` codes are defined for spec compatibility but are not raised anywhere in the current code (verified by grep); the runner and flag endpoints they were designed for are either disabled (ADR-010) or implemented through the generic submission path with `SUBMISSION_INVALID`/`duplicate` outcomes instead.
+`AUTH_INVALID_CREDENTIALS` 401, `AUTH_TOKEN_EXPIRED` 401, `AUTH_SESSION_REVOKED` 401, `AUTH_RATE_LIMITED` 429, `AUTH_FORBIDDEN` 403, `RULES_NOT_ACCEPTED` 403, `ROUND_NOT_ACTIVE` 409, `ROUND_PAUSED` 409, `ROUND_ENDED` 409, `PAYLOAD_TOO_LARGE` 413, `SUBMISSION_INVALID` 422, `SUBMISSION_CAP_REACHED` 429, `SUBMISSION_COOLDOWN` 429, `IDEMPOTENCY_CONFLICT` 409, `DRAFT_VERSION_CONFLICT` 412, `RUN_RATE_LIMITED` 429, `RUN_LANGUAGE_UNSUPPORTED` 422, `RUNNER_UNAVAILABLE` 503, `FILE_NOT_FOUND` 404, `PATH_INVALID` 400, `KEY_NOT_AVAILABLE` 425, `SERVICE_DEGRADED` 503, `ADMIN_STEP_UP_REQUIRED` 403, `GROUND_TRUTH_LOCKED` 409, `FLAG_INVALID` 422, `FLAG_ALREADY_SUBMITTED` 409, `NOT_FOUND` 404, `VALIDATION_ERROR` 422, `TEAM_FULL` 409, `INTERNAL_ERROR` 500. The `RUN_*`, `KEY_NOT_AVAILABLE`, `FLAG_*` and `SERVICE_DEGRADED` codes are defined for spec compatibility but are not raised anywhere in the current code (verified by grep); the runner and flag endpoints they were designed for are either disabled (ADR-010) or implemented through the generic submission path with `SUBMISSION_INVALID`/`duplicate` outcomes instead.
 
-Rate limiting is an in-process sliding-window bucket keyed by identity (`deps.rate_limit`, NET-01 identity keys, SEC-07 caveat: per-replica, resets on restart). `max_concurrent_requests_per_user` exists in `config.py` but no middleware enforces it yet.
+Rate limiting is an in-process sliding-window bucket keyed by identity (`deps.rate_limit`, NET-01 identity keys). Idle keys expire after one hour and the map is capped at 10,000 entries; at the cap, new keys are throttled rather than evicting active keys. SEC-07 caveat: the bucket is still per-replica and resets on restart. `max_concurrent_requests_per_user` exists in `config.py` but no middleware enforces it yet.
+
+Known UUID path parameters (`event_id`, `stage_id`, `team_id`, `user_id`, `challenge_id`, `submission_id`, `item_id`, `session_id`, `flag_id`, `dispute_id`) are validated at the API boundary. Malformed values return 422 `VALIDATION_ERROR`; well-formed but nonexistent IDs keep their established 404 `NOT_FOUND` responses.
 
 ## 10. Four-level event flow endpoints (added 2026-11-25)
 

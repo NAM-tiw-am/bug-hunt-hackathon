@@ -11,12 +11,14 @@ import logging
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import DataError
 
 from .config import cors_origins, settings
-from .errors import ApiError, api_error_handler, unhandled_error_handler
+from .deps import validate_uuid_path_params
+from .errors import ApiError, api_error_handler, error_response, unhandled_error_handler
 from .routers import (
     admin,
     admin_levels,
@@ -35,6 +37,61 @@ logging.basicConfig(level=settings.log_level, format="%(asctime)s %(levelname)s 
 log = logging.getLogger("bughunt")
 
 
+def _header_value(headers, name: bytes) -> str | None:
+    for key, value in headers:
+        if key.lower() == name:
+            return value.decode("latin-1")
+    return None
+
+
+class BodySizeLimitMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = scope.get("headers", [])
+        request_id = _header_value(headers, b"x-request-id") or uuid.uuid4().hex[:16]
+        scope["headers"] = [(key, value) for key, value in headers if key.lower() != b"x-request-id"]
+        scope["headers"].append((b"x-request-id", request_id.encode("latin-1")))
+        limit = settings.max_upload_bytes if scope.get("path") == "/v1/uploads" else settings.max_body_bytes
+        declared = _header_value(headers, b"content-length")
+        if declared is not None:
+            try:
+                declared_bytes = int(declared)
+            except ValueError:
+                await error_response("VALIDATION_ERROR", request_id)(scope, receive, send)
+                return
+            if declared_bytes > limit:
+                await error_response("PAYLOAD_TOO_LARGE", request_id)(scope, receive, send)
+                return
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            chunk = message.get("body", b"")
+            if len(body) + len(chunk) > limit:
+                await error_response("PAYLOAD_TOO_LARGE", request_id)(scope, receive, send)
+                return
+            body.extend(chunk)
+            if not message.get("more_body", False):
+                break
+        payload = bytes(body)
+
+        async def replay_receive():
+            return {"type": "http.request", "body": payload, "more_body": False}
+
+        await self.app(scope, replay_receive, send)
+
+
+async def data_error_handler(request: Request, _: DataError) -> JSONResponse:
+    request_id = getattr(request.state, "request_id", "-")
+    return error_response("VALIDATION_ERROR", request_id)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     log.info("starting Bug Hunt CTF API profile=%s environment=%s", settings.profile, settings.environment)
@@ -47,6 +104,7 @@ def create_app() -> FastAPI:
         title="Bug Hunt CTF Platform API",
         version="1.0.0",
         lifespan=lifespan,
+        dependencies=[Depends(validate_uuid_path_params)],
         docs_url="/v1/docs" if settings.environment == "development" else None,
         openapi_url="/v1/openapi.json" if settings.environment == "development" else None,
     )
@@ -60,28 +118,12 @@ def create_app() -> FastAPI:
         allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "X-BHCTF-Client"],
         max_age=600,
     )
+    app.add_middleware(BodySizeLimitMiddleware)
 
     @app.middleware("http")
     async def request_context_middleware(request: Request, call_next):
         request_id = request.headers.get("x-request-id") or uuid.uuid4().hex[:16]
         request.state.request_id = request_id
-        # body size limit (architecture 7.3); artifact uploads get the upload cap
-        is_upload = request.url.path == "/v1/uploads"
-        limit = settings.max_upload_bytes if is_upload else settings.max_body_bytes
-        cl = request.headers.get("content-length")
-        if cl and int(cl) > limit:
-            return JSONResponse(
-                status_code=413,
-                content={
-                    "error": {
-                        "code": "SUBMISSION_INVALID",
-                        "message": "Request body too large.",
-                        "request_id": request_id,
-                        "details": {},
-                    }
-                },
-                headers={"X-Request-Id": request_id},
-            )
         response = await call_next(request)
         response.headers["X-Request-Id"] = request_id
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -92,6 +134,7 @@ def create_app() -> FastAPI:
         return response
 
     app.add_exception_handler(ApiError, api_error_handler)
+    app.add_exception_handler(DataError, data_error_handler)
     app.add_exception_handler(Exception, unhandled_error_handler)
 
     for router in (

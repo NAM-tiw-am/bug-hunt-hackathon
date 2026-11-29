@@ -84,6 +84,10 @@ def _request() -> Request:
     return Request({"type": "http", "method": "POST", "path": "/", "headers": []})
 
 
+def _hits(key: str) -> list[float]:
+    return deps._bucket[key][0]
+
+
 def test_rate_limit_uses_frozen_monotonic_window_and_isolates_keys(_clear_rate_limits, monkeypatch):
     clock = SimpleNamespace(now=100.0)
     monkeypatch.setattr(deps.time, "monotonic", lambda: clock.now)
@@ -96,17 +100,17 @@ def test_rate_limit_uses_frozen_monotonic_window_and_isolates_keys(_clear_rate_l
     assert raised.value.code == "AUTH_RATE_LIMITED"
     assert raised.value.status == 429
     assert raised.value.details == {"n": 10}
-    assert deps._bucket["login:test-client"] == [100.0, 100.0]
+    assert _hits("login:test-client") == [100.0, 100.0]
 
     deps.rate_limit("login:another-client", limit=2, window_s=10)
     clock.now = 109.999
     with pytest.raises(ApiError):
         deps.rate_limit("login:test-client", limit=2, window_s=10)
-    assert deps._bucket["login:test-client"] == [100.0, 100.0]
+    assert _hits("login:test-client") == [100.0, 100.0]
 
     clock.now = 110.0
     deps.rate_limit("login:test-client", limit=2, window_s=10)
-    assert deps._bucket["login:test-client"] == [110.0]
+    assert _hits("login:test-client") == [110.0]
 
 
 def test_rate_limit_http_failure_uses_error_envelope_without_creating_auth_state(client, monkeypatch):

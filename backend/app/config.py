@@ -11,6 +11,21 @@ from functools import lru_cache
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+JWT_SECRET_MIN_BYTES = 32
+_PLACEHOLDER_JWT_SECRETS = {
+    "changeme",
+    "change-me",
+    "change_me",
+    "placeholder",
+    "replace-me",
+    "replace_me",
+    "secret",
+    "test",
+    "your-jwt-secret",
+    "your_secret",
+    "your-secret",
+}
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
@@ -59,9 +74,29 @@ class Settings(BaseSettings):
     frontend_origin: str = "http://localhost:5173"  # exact CORS allow-list entry; comma-separated for more
 
 
+def _validate_production_jwt_secret(config: Settings) -> None:
+    if config.environment.strip().lower() != "production":
+        return
+    secret = config.jwt_secret
+    normalized = secret.strip().lower()
+    placeholder = (
+        not normalized
+        or normalized in _PLACEHOLDER_JWT_SECRETS
+        or "change_me" in normalized
+        or "changeme" in normalized
+        or "replace_me" in normalized
+        or "replace-me" in normalized
+        or normalized.startswith(("dev-only", "example-", "example_", "placeholder", "your-"))
+    )
+    if placeholder or len(secret.encode("utf-8")) < JWT_SECRET_MIN_BYTES:
+        raise ValueError("JWT_SECRET configuration is invalid for production")
+
+
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    config = Settings()
+    _validate_production_jwt_secret(config)
+    return config
 
 
 settings = get_settings()

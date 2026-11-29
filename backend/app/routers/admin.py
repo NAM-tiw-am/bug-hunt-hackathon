@@ -303,9 +303,18 @@ def revise_config(event_id: str, body: ConfigIn, request: Request, p: Principal 
         raise ApiError("VALIDATION_ERROR", details={"config": "Values must be valid JSON (NaN rejected)."}) from None
     rule_set_hash = "sha256:" + hashlib.sha256(canonical.encode()).hexdigest()
     with app_session() as s:
-        ev = s.execute(text("SELECT id FROM app.events WHERE id = CAST(:e AS uuid)"), {"e": event_id}).first()
+        ev = (
+            s.execute(
+                text("SELECT id, config, rules_version FROM app.events WHERE id = CAST(:e AS uuid)"),
+                {"e": event_id},
+            )
+            .mappings()
+            .first()
+        )
         if ev is None:
             raise ApiError("NOT_FOUND")
+        current_config = json.dumps(ev["config"] or {}, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        rules_bump = int(body.freeze and current_config != canonical)
         ver = s.execute(
             text("SELECT COALESCE(MAX(version), 0) FROM app.event_config_revisions WHERE event_id = CAST(:e AS uuid)"),
             {"e": event_id},
@@ -330,9 +339,9 @@ def revise_config(event_id: str, body: ConfigIn, request: Request, p: Principal 
         if body.freeze:
             s.execute(
                 text(
-                    "UPDATE app.events SET config = CAST(:cfg AS jsonb), config_version = config_version + 1, rules_version = rules_version + 0 WHERE id = CAST(:e AS uuid)"
+                    "UPDATE app.events SET config = CAST(:cfg AS jsonb), config_version = config_version + 1, rules_version = rules_version + :bump WHERE id = CAST(:e AS uuid)"
                 ),
-                {"cfg": canonical, "e": event_id},
+                {"cfg": canonical, "e": event_id, "bump": rules_bump},
             )
         audit_write(
             s,

@@ -503,15 +503,20 @@ def my_sessions(p: Principal = Depends(get_principal)):
 @router.delete("/me/sessions/{session_id}")
 def revoke_session(session_id: str, p: Principal = Depends(get_principal)):
     with app_session() as s:
-        s.execute(
+        result = s.execute(
             text(
                 "UPDATE app.sessions SET revoked_at = now() WHERE id = CAST(:sid AS uuid) AND user_id = CAST(:u AS uuid)"
             ),
             {"sid": session_id, "u": p.id},
         )
+        if result.rowcount == 0:
+            raise ApiError("NOT_FOUND")
         s.execute(
-            text("UPDATE app.refresh_tokens SET status='revoked' WHERE session_id = CAST(:sid AS uuid)"),
-            {"sid": session_id},
+            text(
+                "UPDATE app.refresh_tokens SET status='revoked' WHERE session_id = CAST(:sid AS uuid) "
+                "AND user_id = CAST(:u AS uuid)"
+            ),
+            {"sid": session_id, "u": p.id},
         )
     return {"ok": True}
 
@@ -523,14 +528,21 @@ class AcceptIn(BaseModel):
 @router.post("/me/acceptances")
 def accept_rules(body: AcceptIn, request: Request, p: Principal = Depends(get_principal)):
     with app_session() as s:
-        ev = s.execute(
-            text(
-                "SELECT id, rules_version FROM app.events WHERE status IN ('ready','live','closed','finalized') ORDER BY created_at DESC LIMIT 1"
+        ev = (
+            s.execute(
+                text(
+                    "SELECT id, rules_version FROM app.events WHERE status IN ('ready','live','closed','finalized') "
+                    "ORDER BY created_at DESC LIMIT 1 FOR UPDATE"
+                )
             )
-        ).first()
+            .mappings()
+            .first()
+        )
         if ev is None:
             raise ApiError("NOT_FOUND", message="No published event found.")
-        version = body.version or int(ev[1])
+        version = int(ev["rules_version"])
+        if body.version is not None and int(body.version) != version:
+            raise ApiError("VALIDATION_ERROR", details={"version": "Must match the current rules version."})
         s.execute(
             text(
                 "INSERT INTO app.acceptances (id, user_id, rules_version, ip_hash) VALUES "
@@ -549,7 +561,7 @@ def accept_rules(body: AcceptIn, request: Request, p: Principal = Depends(get_pr
             actor_role=p.role,
             action="rules.accepted",
             entity_type="event",
-            entity_id=str(ev[0]),
+            entity_id=str(ev["id"]),
             request_id=request.state.request_id,
             details={"version": version},
         )

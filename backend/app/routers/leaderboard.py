@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy import text
 
 from ..db import app_session
-from ..deps import Principal, get_principal, require_role
+from ..deps import Principal, get_principal, require_role, require_staff
 from ..errors import ApiError
 
 router = APIRouter(tags=["leaderboard"])
@@ -24,6 +24,9 @@ def leaderboard(
     since: int | None = Query(default=None, ge=0),
     p: Principal = Depends(get_principal),
 ):
+    is_participant = p.role == "participant"
+    if not is_participant:
+        require_staff()(p)
     with app_session() as s:
         stage = (
             s.execute(
@@ -38,19 +41,19 @@ def leaderboard(
         cfg = stage["config"] or {}
         mode = cfg.get("leaderboard_mode", "hidden")
         released = stage["status"] in ("released", "final")
-        if mode == "hidden" and p.role == "participant" and not released:
+        if is_participant and not released:
             return {"visible": False, "message": "The leaderboard is hidden for this round."}
         delay_s = int(cfg.get("leaderboard_delay_s", 600))
         cutoff = datetime.now(UTC) - timedelta(seconds=delay_s if mode == "frozen" else 0)
+        query = (
+            "SELECT version, payload, created_at FROM app.leaderboard_snapshots "
+            "WHERE stage_id = CAST(:s AS uuid) AND created_at <= :cutoff"
+        )
+        if is_participant:
+            query += " AND visibility = 'public'"
+        query += " ORDER BY version DESC LIMIT 1"
         snap = (
-            s.execute(
-                text(
-                    "SELECT version, payload, created_at FROM app.leaderboard_snapshots "
-                    "WHERE stage_id = CAST(:s AS uuid) AND created_at <= :cutoff "
-                    "ORDER BY version DESC LIMIT 1"
-                ),
-                {"s": stage_id, "cutoff": cutoff},
-            )
+            s.execute(text(query), {"s": stage_id, "cutoff": cutoff})
             .mappings()
             .first()
         )

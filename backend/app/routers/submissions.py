@@ -5,7 +5,7 @@ POST /v1/submissions implements the architecture's ordered transaction (8.1):
  2. idempotency reservation with payload hash (same payload -> original receipt,
     different payload -> 409 IDEMPOTENCY_CONFLICT)
  3. lock the stage row, read clock_timestamp() once (ADR-012)
- 4. validate active state, eligibility, assignment, caps, cooldown, schema
+  4. validate active state, assignment, caps, cooldown, schema
  5. insert submission + evaluation job + audit + outbox in ONE transaction
  6. commit, then acknowledge 202 with an immutable receipt
 
@@ -19,6 +19,7 @@ from datetime import datetime, timedelta
 from fastapi import APIRouter, Depends, Header, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 from .. import security
 from ..audit import audit_write
@@ -102,6 +103,10 @@ def create_submission(
     payload_hash = security.canonical_payload_hash(body.model_dump())
 
     with app_session() as s:
+        s.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+            {"lock_key": f"{p.id}:{idempotency_key}"},
+        )
         # --- identity context (server-side only) -------------------------------
         member = (
             s.execute(
@@ -118,7 +123,7 @@ def create_submission(
         if member is None:
             raise ApiError("AUTH_FORBIDDEN", message="You are not assigned to a team for this event.")
 
-        # --- idempotency reservation (unique (author_id, idempotency_key)) -----
+        # --- idempotency replay under the advisory lock ------------------------
         existing = (
             s.execute(
                 text(
@@ -177,11 +182,9 @@ def create_submission(
         if eff_end is not None and now > eff_end + timedelta(seconds=grace):
             raise ApiError("ROUND_ENDED")
 
-        _validate_report_fields(body, cfg)
-
+        team_id = str(member["team_id"])
         if body.kind == "bug_report":
             # assignment + file membership (SEC-02)
-            team_id = str(member["team_id"])
             ch = s.execute(
                 text(
                     "SELECT a.challenge_version_id FROM app.assignments a "
@@ -200,6 +203,20 @@ def create_submission(
             ).first()
             if f is None:
                 raise ApiError("FILE_NOT_FOUND")
+        else:
+            # CTF flag: challenge binding same as reports
+            ch = s.execute(
+                text(
+                    "SELECT a.challenge_version_id FROM app.assignments a WHERE a.stage_id = CAST(:s AS uuid) "
+                    "AND (a.team_id IS NULL OR a.team_id = CAST(:t AS uuid)) LIMIT 1"
+                ),
+                {"s": str(stage["id"]), "t": team_id},
+            ).first()
+            if ch is None:
+                raise ApiError("SUBMISSION_INVALID", details={"challenge": "No challenge assigned to your team."})
+            challenge_id = str(ch[0])
+
+        if body.kind == "bug_report":
             # caps + cooldown (INT-01/INT-05)
             max_per_file = int(cfg.get("max_reports_per_file", 12))
             per_file = s.execute(
@@ -235,19 +252,8 @@ def create_submission(
                     since = (now - last[0]).total_seconds()
                     if since < cooldown:
                         raise ApiError("SUBMISSION_COOLDOWN", details={"n": int(cooldown - since)})
-        else:
-            # CTF flag: challenge binding same as reports
-            team_id = str(member["team_id"])
-            ch = s.execute(
-                text(
-                    "SELECT a.challenge_version_id FROM app.assignments a WHERE a.stage_id = CAST(:s AS uuid) "
-                    "AND (a.team_id IS NULL OR a.team_id = CAST(:t AS uuid)) LIMIT 1"
-                ),
-                {"s": str(stage["id"]), "t": team_id},
-            ).first()
-            if ch is None:
-                raise ApiError("SUBMISSION_INVALID", details={"challenge": "No challenge assigned to your team."})
-            challenge_id = str(ch[0])
+
+        _validate_report_fields(body, cfg)
 
         # The body value is untrusted. Persist the challenge version resolved from
         # this participant's team assignment, not the caller-supplied identifier.
@@ -258,38 +264,55 @@ def create_submission(
         submission_id = str(uuid7())
         receipt = security.receipt_code(submission_id, now)
         status0 = "received"
-        s.execute(
-            text(
-                "INSERT INTO app.submissions (id, tenant_id, event_id, stage_id, challenge_version_id, team_id, "
-                "author_id, kind, idempotency_key, payload, payload_hash, status, receipt_code, title, file_path, "
-                "line_start, line_end, category, flag_code, received_at) "
-                "VALUES (CAST(:id AS uuid), CAST(:t AS uuid), CAST(:ev AS uuid), CAST(:st AS uuid), CAST(:cv AS uuid), "
-                "CAST(:team AS uuid), CAST(:au AS uuid), :kind, :idem, CAST(:payload AS jsonb), :ph, :status, :receipt, "
-                ":title, :fp, :ls, :le, :cat, :flag, :received_at)"
-            ),
-            {
-                "id": submission_id,
-                "t": str(member["tenant_id"]),
-                "ev": str(member["event_id"]),
-                "st": str(stage["id"]),
-                "cv": challenge_id,
-                "team": str(member["team_id"]),
-                "au": p.id,
-                "kind": body.kind,
-                "idem": idempotency_key,
-                "payload": __import__("json").dumps(persisted_payload, default=str),
-                "ph": payload_hash,
-                "status": status0,
-                "receipt": receipt,
-                "title": (body.title or ("Flag submission" if body.kind == "ctf_flag" else "Report"))[:160],
-                "fp": body.file_path,
-                "ls": body.line_start,
-                "le": body.line_end,
-                "cat": body.category,
-                "flag": body.flag_code,
-                "received_at": now,
-            },
-        )
+        try:
+            with s.begin_nested():
+                s.execute(
+                    text(
+                        "INSERT INTO app.submissions (id, tenant_id, event_id, stage_id, challenge_version_id, team_id, "
+                        "author_id, kind, idempotency_key, payload, payload_hash, status, receipt_code, title, file_path, "
+                        "line_start, line_end, category, flag_code, received_at) "
+                        "VALUES (CAST(:id AS uuid), CAST(:t AS uuid), CAST(:ev AS uuid), CAST(:st AS uuid), CAST(:cv AS uuid), "
+                        "CAST(:team AS uuid), CAST(:au AS uuid), :kind, :idem, CAST(:payload AS jsonb), :ph, :status, :receipt, "
+                        ":title, :fp, :ls, :le, :cat, :flag, :received_at)"
+                    ),
+                    {
+                        "id": submission_id,
+                        "t": str(member["tenant_id"]),
+                        "ev": str(member["event_id"]),
+                        "st": str(stage["id"]),
+                        "cv": challenge_id,
+                        "team": str(member["team_id"]),
+                        "au": p.id,
+                        "kind": body.kind,
+                        "idem": idempotency_key,
+                        "payload": __import__("json").dumps(persisted_payload, default=str),
+                        "ph": payload_hash,
+                        "status": status0,
+                        "receipt": receipt,
+                        "title": (body.title or ("Flag submission" if body.kind == "ctf_flag" else "Report"))[:160],
+                        "fp": body.file_path,
+                        "ls": body.line_start,
+                        "le": body.line_end,
+                        "cat": body.category,
+                        "flag": body.flag_code,
+                        "received_at": now,
+                    },
+                )
+        except IntegrityError:
+            existing = (
+                s.execute(
+                    text(
+                        "SELECT id, receipt_code, received_at, status, payload_hash FROM app.submissions "
+                        "WHERE author_id = CAST(:u AS uuid) AND idempotency_key = :k"
+                    ),
+                    {"u": p.id, "k": idempotency_key},
+                )
+                .mappings()
+                .first()
+            )
+            if existing is None or existing["payload_hash"] != payload_hash:
+                raise ApiError("IDEMPOTENCY_CONFLICT") from None
+            return _receipt(existing, member, replay=True)
         enqueue(s, "evaluate_submission", {"submission_id": submission_id, "rule_set_hash": stage["rule_set_hash"]})
         enqueue(s, "refresh_leaderboard", {"stage_id": str(stage["id"])})
         s.execute(
