@@ -7,7 +7,7 @@ Status: CURRENT. The criteria this build set for itself, with status and evidenc
 | Criterion | Status | Evidence |
 | --- | --- | --- |
 | Organizer lifecycle: create event, stages sealed->armed->started, announcements, release, export | VERIFIED | `scripts/e2e_journey.py` organizer checks; `backend/app/routers/admin.py` |
-| Participant loop: activate, login, read event/state, fetch challenge files, submit repair + evidence | VERIFIED | E2E journey participant loop; `backend/tests/test_idempotency.py`; frontend pages `frontend/src/pages/participant/` |
+| Participant loop: login, read event/state, fetch challenge files, submit repair + evidence | VERIFIED | E2E journey participant loop; `backend/tests/test_idempotency.py`; frontend pages `frontend/src/pages/participant/` |
 | Reviewer loop: open review item, decide accept/reject, outcome applied to ledger | VERIFIED | E2E journey reviewer checks; `backend/app/routers/review.py`, `apply_review_outcome` in `backend/app/evaluator.py` |
 | Scoring: components 0.5/0.3/0.2, CTF cap 100, append-only ledger, reversal/adjustment entries | VERIFIED | `backend/tests/test_scoring.py` includes these; `backend/app/scoring.py` |
 | Release gate: feedback hidden before, visible after release | VERIFIED | E2E journey release check; hidden-feedback invariant in AGENTS.md and state router |

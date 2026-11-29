@@ -22,13 +22,12 @@ FILLED: club contact email].
 
 ## 2. What is collected
 
-- Account data: your email address, your name as provided at activation, your
-  role (participant, reviewer, organizer, admin), your account status, and a
-  short internal registration identifier generated at activation. Passwords
-  are stored only as salted hashes; invite tokens and password reset tokens
-  are stored hashed and single use.
-- Team data: your team membership (team name, join code) and your team's
-  status.
+- Account data: your email address, your name, your role (participant,
+  reviewer, organizer, admin), and a short internal registration identifier
+  assigned when the organizers create the account. Passwords are stored only
+  as salted hashes. There are no invite or password-reset tokens: accounts
+  and password resets are created by administrators.
+- Team data: your team membership (team name, join code).
 - Competition records: the submissions you file (report text, target file,
   line range, category, claimed severity, flag codes, timestamps), drafts you
   leave open, the review decisions made on them with reviewer rubric scores,
@@ -38,11 +37,11 @@ FILLED: club contact email].
   hashed IP (truncated HMAC, not the raw address), the browser user agent,
   creation time, and last-seen time. Rules acceptances are recorded per rules
   version with the same hashed IP treatment.
-- Audit trail: every privileged action on the platform (activation, stage
-  control, configuration changes, releases, dispute resolutions, ground
-  truth operations) writes an entry to a hash-chained audit log: actor, role,
-  action, entity, request id, timestamp. This is what makes scoring results
-  reconstructable after the event.
+- Audit trail: every privileged action on the platform (account and team
+  administration, stage control, configuration changes, releases, dispute
+  resolutions, ground truth operations) writes an entry to a hash-chained
+  audit log: actor, role, action, entity, request id, timestamp. This is
+  what makes scoring results reconstructable after the event.
 
 ## 3. Why it is collected
 
@@ -63,10 +62,11 @@ FILLED: club contact email].
 - No AI provider data. AI-assisted scoring is disabled in this deployment
   (ai_assessment_enabled off per DEC-13); participant report text is not sent
   to any external AI service.
-- No email marketing. Mail is limited to operational messages: invites and,
-  when an email provider is configured, password resets. In the current v1
-  deployment there is no mail provider; reset tokens are surfaced through the
-  organizer console path, never by marketing mail.
+- No email marketing. The platform sends no email at all: the deployment has
+  no mail provider, and the account model has no invite or reset mail to
+  send. Administrators hand initial and reset passwords to account holders
+  in person or through an organization-approved authenticated one-to-one
+  channel.
 - No sale or sharing of data with anyone outside the club's organizing team
   and review staff.
 

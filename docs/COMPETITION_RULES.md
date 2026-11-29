@@ -13,7 +13,7 @@ Development Club, VIT Bhopal University. It runs offline on campus on
 6 December 2026 (proposed date) for 180 minutes. These rules are the
 participant-facing contract for the event; the version published through the
 platform at /rules is the authoritative text, and acceptance is recorded per
-version when you activate your account and inside the lobby.
+version when you accept the rules inside the lobby.
 
 ## 1. Eligibility and teams
 
@@ -29,16 +29,21 @@ version when you activate your account and inside the lobby.
 4. The organizers may cap participation (provisional capacity: 50
    participants, 12 teams) and will confirm final numbers before the event.
 
-## 2. Accounts, invites, and activation
+## 2. Accounts and first sign-in
 
-1. Each registered participant receives a single-use invite link (valid 48
-   hours) to the platform's activation page. Activation sets your password and
-   records your acceptance of these rules for the published version.
-2. Passwords must be at least 12 characters; the activation page also checks
-   for upper and lower case letters, a digit, and a symbol.
-3. If your invite expires or the link is lost, contact the organizers at
-   [TO BE FILLED: club contact email] or at the registration desk for a
-   reissued invite.
+1. Accounts are created by the organizers in the platform admin console;
+   there is no public registration, invite link, or activation page. The
+   club confirms your team membership before the event (section 1), and the
+   organizers hand you your sign-in details at the registration desk.
+2. At your first sign-in the login form itself asks you to choose your
+   initial password. A participant can choose an initial password only if
+   they already belong to a team; sign-in without a team membership is
+   refused.
+3. Passwords must be at least 12 characters; the platform enforces this
+   server side. There is no self-service password change or reset: if you
+   forget your password or cannot sign in, contact the organizers at
+   [TO BE FILLED: club contact email] or at the registration desk and an
+   administrator will reset your password for you.
 4. Acceptance of the rules version is a condition of submitting. The platform
    will not accept reports or file access from accounts without a recorded
    acceptance for the current version.
@@ -164,8 +169,8 @@ organizers offline, not by a platform runner.
    polish code, reports, or submissions during the competition window. Web
    search of documentation and reference sites is allowed; asking an AI to
    generate or transform content is not. The venue network is configured so
-   AI services are unreachable during the round, and the honor declaration
-   you accept at activation covers this clause. (Policy rationale and
+   AI services are unreachable during the round, and the rules you accept
+   inside the lobby cover this clause. (Policy rationale and
    enforcement layers: docs/AI_TOOLING_RESEARCH_AND_DECISION.md.)
 6. Proctors may inspect the screen and process list of a participant machine
    on reasonable suspicion, in the presence of a second proctor.
@@ -189,9 +194,10 @@ submissions, for:
 7. Repeated uncivil conduct after a warning.
 
 Disqualification decisions are recorded by the organizers with reasons.
-Affected accounts lose platform access (sign-in is refused with a
-contact-the-organizers message); score effects are applied through the score
-ledger so the audit trail stays intact.
+Affected accounts lose platform access: the organizers remove the account's
+team membership in the admin console, after which sign-in no longer
+succeeds; score effects are applied through the score ledger so the audit
+trail stays intact.
 
 ## 11. Disputes
 

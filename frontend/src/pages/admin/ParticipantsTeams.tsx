@@ -12,7 +12,7 @@ import { CsvImportWizard } from '../../admin/CsvImportWizard'
 type SortKey = 'name' | 'id' | 'email' | 'team' | 'registrationStatus' | 'participationStatus' | 'registeredAt'
 
 export default function ParticipantsTeams() {
-  const { state, updateParticipant, assignTeam, removeParticipant, setParticipantStatus, setRegistrationStatus, addParticipant, addTeam, removeTeam } = useAdmin()
+  const { state, updateParticipant, assignTeam, removeParticipant, setRegistrationStatus, addParticipant, addTeam, removeTeam } = useAdmin()
   const toast = useToast()
   const [params, setParams] = useSearchParams()
   const [tab, setTab] = useState<'participants' | 'teams'>(params.get('tab') === 'teams' || params.get('newTeam') === '1' ? 'teams' : 'participants')
@@ -107,7 +107,7 @@ export default function ParticipantsTeams() {
             <div className="select-wrap">
               <select className="select" aria-label="Filter by participation status" value={statusFilter} onChange={(e) => { setStatusFilter(e.target.value); setPage(1) }}>
                 <option value="">Any status</option>
-                {(['active', 'inactive', 'disabled'] as const).map((s) => <option key={s} value={s}>{s}</option>)}
+                {(['active', 'inactive'] as const).map((s) => <option key={s} value={s}>{s}</option>)}
               </select>
             </div>
             <div className="select-wrap">
@@ -212,9 +212,6 @@ export default function ParticipantsTeams() {
             <KV k="Last active" v={viewing.lastActiveAt ? fmtDateTime(viewing.lastActiveAt) : 'not recorded'} />
           </div>
           <div style={{ marginTop: 12, display: 'inline-flex', gap: 8, flexWrap: 'wrap' }}>
-            <Button size="sm" onClick={() => { setParticipantStatus(viewing.id, viewing.participationStatus === 'disabled' ? 'active' : 'disabled'); toast.push({ kind: 'info', title: viewing.participationStatus === 'disabled' ? 'Participant enabled' : 'Participant disabled' }) }}>
-              {viewing.participationStatus === 'disabled' ? 'Enable' : 'Disable'}
-            </Button>
             <span className="small muted" style={{ alignSelf: 'center' }}>Registration:</span>
             {(['registered', 'pending', 'invited', 'waitlisted'] as RegistrationStatus[]).map((s) => (
               <Button key={s} size="sm" onClick={() => setRegistrationStatus(viewing.id, s)}>{s}</Button>
@@ -281,7 +278,7 @@ function ParticipantForm({ teams, initial, onClose, onSubmit }: { teams: Team[];
         </div>
         <Field label="Participation status" htmlFor="pf-part">
           <div className="select-wrap"><select id="pf-part" className="select" value={form.participationStatus} onChange={(e) => setForm({ ...form, participationStatus: e.target.value as ParticipationStatus })}>
-            {(['active', 'inactive', 'disabled'] as const).map((s) => <option key={s} value={s}>{s}</option>)}
+            {(['active', 'inactive'] as const).map((s) => <option key={s} value={s}>{s}</option>)}
           </select></div>
         </Field>
       </form>

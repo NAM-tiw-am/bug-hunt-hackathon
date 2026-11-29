@@ -13,8 +13,11 @@ modular monolith, React SPA, durable Postgres job queue) for a 1-day offline
 debugging competition ("Fall Back", Software Development Club, VIT Bhopal
 University, 6 December 2026, teams of 4-5, up to 50 participants / 12 teams).
 
-Today accounts exist only through the organizer seed and organizer-created
-invites. There is no public registration and no payments. Design and implement
+Today accounts exist only through administrator-created accounts: staff
+through `POST /v1/auth/register` (administrator-assigned password plus
+step-up) and participants through `POST /v1/admin/events/{event_id}/participants`
+(no password until first sign-in). There is no public registration, invite
+token, or payments flow. Design and implement
 team registration via registration links, with payments behind a placeholder
 gateway adapter that is BUILT IN BUT DISABLED BY DEFAULT. In dev mode
 (PAYMENTS_ENABLED=false) registration must complete without any payment so the
@@ -49,11 +52,14 @@ Follow the repository's AGENTS.md invariants exactly. The non-negotiables:
 A. Registration flow (works today with payments off):
    - Organizer creates an event registration link: a single-use or
      expiring registration code tied to one event (and optionally one team
-     slot). Model it next to the existing `teams.join_code` and `app.invites`
-     patterns.
+     slot). Model it next to the existing `teams.join_code` pattern
+     (`app.invites` was dropped by migration `0006_remove_legacy_account_tokens.sql`;
+     do not reintroduce it).
    - Team lead opens the link, creates the team (name, contact), adds 4-5
-     member emails; members get accounts in `pending` status with an invite
-     (existing invite mechanism) and complete signup by setting a password.
+     member emails; members get participant accounts created through the
+     admin participants endpoint (no password until first sign-in, no
+     account status column) and complete signup by claiming a password at
+     first sign-in.
    - Registration state machine: draft -> pending_payment (only when payments
      enabled) -> confirmed -> withdrawn/cancelled. With payments disabled the
      transition is draft -> confirmed directly.

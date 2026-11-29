@@ -4,7 +4,7 @@ Status: CURRENT. Honest limits of the v1 build, each with severity context, prio
 
 ## Platform limits
 
-L-01 No email provider. Invite/reset tokens are printed to console by seed and admin flows. Priority P0 (before event: hand-deliver credentials). Follow-up: integrate SMTP or a transactional mail service, or keep manual distribution and document it in EVENT_OPERATIONS_PLAYBOOK.md.
+L-01 No email provider. The platform sends no mail and the account model has no invite or reset tokens; initial and reset passwords are handed over in person or through an organization-approved authenticated one-to-one channel (EVENT_OPERATIONS_PLAYBOOK.md). Priority P0 (before event: hand-deliver credentials). Follow-up: integrate SMTP or a transactional mail service, or keep manual distribution.
 
 L-02 No runner. Code execution is disabled (`runner_enabled=False`, ADR-010); no Run panel exists in the UI. Priority: accepted for D1 (P2 to build). Follow-up: only pursue with a hardened isolated VM; do not enable without it.
 
@@ -40,7 +40,7 @@ L-16 Backup/restore rehearsal not performed. BACKUP_AND_RECOVERY.md documents th
 
 L-17 Formal legal review of COMPETITION_RULES, PRIVACY_NOTICE, TERMS_OF_USE pending. Texts are drafts written for a student club context. Priority P1 (before publication). Follow-up: faculty/club advisor sign-off, then publish through the frontend pages (`pages/Rules.tsx`, `pages/Privacy.tsx`, `pages/Terms.tsx`).
 
-L-18 Venue dry run pending. Event operations assume a rehearsal on the actual venue network with the D1 deployment. Priority P0. Follow-up: schedule per EVENT_OPERATIONS_PLAYBOOK.md; include pause/resume (L-07) and invite flow smoke.
+L-18 Venue dry run pending. Event operations assume a rehearsal on the actual venue network with the D1 deployment. Priority P0. Follow-up: schedule per EVENT_OPERATIONS_PLAYBOOK.md; include pause/resume (L-07) and the account flow smoke (RELEASE_PLAN_D1.md).
 
 L-19 Secrets rotation before D1: dev defaults (`dev-only-insecure-secret-replace-me`, dev DB passwords) must be replaced via environment configuration. Priority P0. Follow-up: RELEASE_PLAN_D1.md pre-requisites checklist.
 
