@@ -161,30 +161,10 @@ def create_submission(
         if member is None:
             raise ApiError("AUTH_FORBIDDEN", message="You are not assigned to a team for this event.")
 
-<<<<<<< HEAD
-        # --- idempotency replay under the advisory lock ------------------------
-        existing = (
-            s.execute(
-                text(
-                    "SELECT id, receipt_code, received_at, status, payload_hash FROM app.submissions "
-                    "WHERE author_id = CAST(:u AS uuid) AND idempotency_key = :k"
-                ),
-                {"u": p.id, "k": idempotency_key},
-            )
-            .mappings()
-            .first()
-        )
-        if existing is not None:
-            if existing["payload_hash"] != payload_hash:
-                raise ApiError("IDEMPOTENCY_CONFLICT")
-            # same payload: original receipt, even if the round has since ended (spec 10.4)
-            return _receipt(existing, member, replay=True)
-=======
         # --- idempotency reservation (unique (author_id, idempotency_key)) -----
         replay = _replay_idempotent(s, p, idempotency_key, payload_hash, member)
         if replay is not None:
             return replay
->>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
 
         # --- lock the stage row, then read the DB clock ONCE (ADR-012) ---------
         stage = (
@@ -304,15 +284,12 @@ def create_submission(
                 if last is not None:
                     since = (now - last[0]).total_seconds()
                     if since < cooldown:
-<<<<<<< HEAD
-                        raise ApiError("SUBMISSION_COOLDOWN", details={"n": int(cooldown - since)})
-
-        _validate_report_fields(body, cfg)
-=======
+                        wait_s = int(cooldown - since)
                         raise ApiError(
                             "SUBMISSION_COOLDOWN",
-                            details={"n": int(cooldown - since), "retry_after_s": int(cooldown - since)},
+                            details={"n": wait_s, "retry_after_s": wait_s},
                         )
+            _validate_report_fields(body, cfg)
         else:
             # CTF flag: challenge binding same as reports (REM-057: lock the assignment row like the
             # bug_report branch locks its stage/assignment context before counting against caps).
@@ -359,7 +336,6 @@ def create_submission(
                             "SUBMISSION_COOLDOWN",
                             details={"retry_after_s": int(flag_cooldown - since), "kind": "ctf_flag"},
                         )
->>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
 
         # The body value is untrusted. Persist the challenge version resolved from
         # this participant's team assignment, not the caller-supplied identifier.
@@ -370,11 +346,8 @@ def create_submission(
         submission_id = str(uuid7())
         receipt = security.receipt_code(submission_id, now)
         status0 = "received"
-<<<<<<< HEAD
-=======
         # REM-053: the pre-check above can race with a concurrent same-(author, key) INSERT;
         # a savepoint lets us catch the unique violation and converge to the stored receipt.
->>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
         try:
             with s.begin_nested():
                 s.execute(
@@ -409,16 +382,11 @@ def create_submission(
                         "received_at": now,
                     },
                 )
-<<<<<<< HEAD
-        except IntegrityError:
-            existing = (
-=======
         except IntegrityError as exc:
             # concurrent same (author_id, idempotency_key) INSERT won the race
             if "idempotency_key" not in str(exc.orig) and "uq_submissions_author_idempotency_key" not in str(exc.orig):
                 raise
             raced = (
->>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
                 s.execute(
                     text(
                         "SELECT id, receipt_code, received_at, status, payload_hash FROM app.submissions "
@@ -429,18 +397,12 @@ def create_submission(
                 .mappings()
                 .first()
             )
-<<<<<<< HEAD
-            if existing is None or existing["payload_hash"] != payload_hash:
-                raise ApiError("IDEMPOTENCY_CONFLICT") from None
-            return _receipt(existing, member, replay=True)
-=======
             if raced is None:
                 raise
             if raced["payload_hash"] != payload_hash:
                 raise ApiError("IDEMPOTENCY_CONFLICT") from exc
             # same payload: converge to the winner's receipt
             return _receipt(raced, member, replay=True)
->>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
         enqueue(s, "evaluate_submission", {"submission_id": submission_id, "rule_set_hash": stage["rule_set_hash"]})
         enqueue(s, "refresh_leaderboard", {"stage_id": str(stage["id"])})
         # REM-016: delivered_at stays NULL here; only dispatch_outbox (evaluator.py) sets it after acknowledged delivery.

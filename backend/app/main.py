@@ -12,24 +12,15 @@ import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Request
-<<<<<<< HEAD
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-from sqlalchemy.exc import DataError
-
-from .config import cors_origins, settings
-from .deps import validate_uuid_path_params
-from .errors import ApiError, api_error_handler, error_response, unhandled_error_handler
-=======
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials
+from sqlalchemy.exc import DataError
 
 from .config import cors_origins, settings, validate_production_config
-from .deps import Principal, get_principal, require_staff
-from .errors import ApiError, api_error_handler, unhandled_error_handler
->>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
+from .deps import Principal, get_principal, require_staff, validate_uuid_path_params
+from .errors import ApiError, api_error_handler, error_response, unhandled_error_handler
 from .routers import (
     admin,
     admin_levels,
@@ -48,7 +39,6 @@ logging.basicConfig(level=settings.log_level, format="%(asctime)s %(levelname)s 
 log = logging.getLogger("bughunt")
 
 
-<<<<<<< HEAD
 def _header_value(headers, name: bytes) -> str | None:
     for key, value in headers:
         if key.lower() == name:
@@ -102,7 +92,8 @@ class BodySizeLimitMiddleware:
 async def data_error_handler(request: Request, _: DataError) -> JSONResponse:
     request_id = getattr(request.state, "request_id", "-")
     return error_response("VALIDATION_ERROR", request_id)
-=======
+
+
 def _error_response(request_id: str, status: int, code: str, message: str) -> JSONResponse:
     """Uniform middleware-level error envelope (matches errors.py shape)."""
     return JSONResponse(
@@ -140,7 +131,6 @@ def _client_version_lt(candidate: str, minimum: str) -> bool:
 # the fail-closed environment ceilings and the read cache. GET /v1/ops/flags
 # (staff view) and POST /v1/admin/ops/flags/{name} (admin + step-up, audited)
 # are the only surfaces.
->>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
 
 
 @asynccontextmanager
@@ -199,9 +189,6 @@ def create_app() -> FastAPI:
     async def request_context_middleware(request: Request, call_next):
         request_id = request.headers.get("x-request-id") or uuid.uuid4().hex[:16]
         request.state.request_id = request_id
-<<<<<<< HEAD
-=======
-
         # Minimum client version gate (REM-075): a stale cached SPA must not
         # drive a broken contract against a newer API.  Empty setting = off
         # (dev).  We only gate the versioned /v1 surface so health checks and
@@ -221,22 +208,6 @@ def create_app() -> FastAPI:
                     "Your app version is no longer supported. Please refresh.",
                 )
 
-        # body size limit (architecture 7.3); artifact uploads get the upload cap.
-        is_upload = request.url.path == "/v1/uploads"
-        limit = settings.max_upload_bytes if is_upload else settings.max_body_bytes
-        cl = request.headers.get("content-length")
-        if cl:
-            # Content-Length is client-controlled and only a hint; we still
-            # enforce it early to shed obvious abuse, but the streaming read
-            # below is the authoritative guard (REM-024).
-            try:
-                cl_int = int(cl)
-            except ValueError:
-                return _error_response(request_id, 400, "VALIDATION_ERROR", "Invalid Content-Length.")
-            if cl_int > limit:
-                return _error_response(request_id, 413, "SUBMISSION_INVALID", "Request body too large.")
-
->>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
         response = await call_next(request)
         response.headers["X-Request-Id"] = request_id
         # Security response headers (REM-026): a complete baseline set rather
@@ -261,10 +232,7 @@ def create_app() -> FastAPI:
         return response
 
     app.add_exception_handler(ApiError, api_error_handler)
-<<<<<<< HEAD
     app.add_exception_handler(DataError, data_error_handler)
-    app.add_exception_handler(Exception, unhandled_error_handler)
-=======
 
     # Keep the error envelope uniform: FastAPI's default RequestValidationError
     # body is a bare {"detail": [...]}; wrap it in the same {"error": {...}}
@@ -306,7 +274,6 @@ def create_app() -> FastAPI:
             exc_info=exc,
         )
         return await unhandled_error_handler(request, exc)
->>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
 
     for router in (
         public.router,

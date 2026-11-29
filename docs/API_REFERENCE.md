@@ -165,17 +165,11 @@ Auth as listed; `step_up` column means the route additionally requires a fresh s
 
 ## 9. Error codes (catalog)
 
-<<<<<<< HEAD
-`AUTH_INVALID_CREDENTIALS` 401, `AUTH_TOKEN_EXPIRED` 401, `AUTH_SESSION_REVOKED` 401, `AUTH_RATE_LIMITED` 429, `AUTH_FORBIDDEN` 403, `RULES_NOT_ACCEPTED` 403, `ROUND_NOT_ACTIVE` 409, `ROUND_PAUSED` 409, `ROUND_ENDED` 409, `PAYLOAD_TOO_LARGE` 413, `SUBMISSION_INVALID` 422, `SUBMISSION_CAP_REACHED` 429, `SUBMISSION_COOLDOWN` 429, `IDEMPOTENCY_CONFLICT` 409, `DRAFT_VERSION_CONFLICT` 412, `RUN_RATE_LIMITED` 429, `RUN_LANGUAGE_UNSUPPORTED` 422, `RUNNER_UNAVAILABLE` 503, `FILE_NOT_FOUND` 404, `PATH_INVALID` 400, `KEY_NOT_AVAILABLE` 425, `SERVICE_DEGRADED` 503, `ADMIN_STEP_UP_REQUIRED` 403, `GROUND_TRUTH_LOCKED` 409, `FLAG_INVALID` 422, `FLAG_ALREADY_SUBMITTED` 409, `NOT_FOUND` 404, `VALIDATION_ERROR` 422, `TEAM_FULL` 409, `INTERNAL_ERROR` 500. The `RUN_RATE_LIMITED`, `RUN_LANGUAGE_UNSUPPORTED`, `KEY_NOT_AVAILABLE`, `FLAG_INVALID` and `FLAG_ALREADY_SUBMITTED` codes are defined for spec compatibility but are not raised anywhere in the current code (verified by grep); the runner and flag endpoints they were designed for are either disabled (ADR-010) or implemented through the generic submission path with `SUBMISSION_INVALID`/`duplicate` outcomes instead. `RUNNER_UNAVAILABLE` is raised by the disabled-runner endpoints and `SERVICE_DEGRADED` by the artifact-storage failure path (section 10).
-
-Rate limiting is an in-process sliding-window bucket keyed by identity (`deps.rate_limit`, NET-01 identity keys). Idle keys expire after one hour and the map is capped at 10,000 entries; at the cap, new keys are throttled rather than evicting active keys. SEC-07 caveat: the bucket is still per-replica and resets on restart. `max_concurrent_requests_per_user` exists in `config.py` but no middleware enforces it yet.
-
-Known UUID path parameters (`event_id`, `stage_id`, `team_id`, `user_id`, `challenge_id`, `submission_id`, `item_id`, `session_id`, `flag_id`, `dispute_id`) are validated at the API boundary. Malformed values return 422 `VALIDATION_ERROR`; well-formed but nonexistent IDs keep their established 404 `NOT_FOUND` responses.
-=======
 The API uses the following stable response codes:
 
 - Authentication: `AUTH_INVALID_CREDENTIALS` (401), `AUTH_TOKEN_EXPIRED` (401), `AUTH_SESSION_REVOKED` (401), `AUTH_RATE_LIMITED` (429), `AUTH_FORBIDDEN` (403), `ADMIN_STEP_UP_REQUIRED` (403), `RULES_NOT_ACCEPTED` (403).
 - Round and submission lifecycle: `ROUND_NOT_ACTIVE` (409), `ROUND_PAUSED` (409), `ROUND_ENDED` (409), `SUBMISSION_INVALID` (422), `SUBMISSION_CAP_REACHED` (429), `SUBMISSION_COOLDOWN` (429), `IDEMPOTENCY_CONFLICT` (409), `DRAFT_VERSION_CONFLICT` (412), `NOT_FOUND` (404), `VALIDATION_ERROR` (422), `RELEASE_BLOCKED` (409), `REASON_REQUIRED` (422), `RESCORE_NOT_AVAILABLE` (409), `FINALIZE_BLOCKED` (409), `CLIENT_VERSION_UNSUPPORTED` (426), `AUDIT_CHAIN_BROKEN` (409).
+- Transport: `PAYLOAD_TOO_LARGE` (413).
 - Repository and level flow: `REPO_ALREADY_LOCKED` (409), `REPO_NOT_LOCKED` (409), `LEVEL_NOT_OPEN` (409), `TEAM_GATE_BLOCKED` (409), `LEVEL_ALREADY_SUBMITTED` (409), `TEAM_FULL` (409).
 - Artifact and location input: `ARTIFACT_INVALID` (422), `ARTIFACT_REQUIRED` (422), `LOCATION_INVALID` (422), `FILE_NOT_FOUND` (404), `PATH_INVALID` (400).
 - Runner and service: `RUN_RATE_LIMITED` (429), `RUN_LANGUAGE_UNSUPPORTED` (422), `RUNNER_UNAVAILABLE` (503), `KEY_NOT_AVAILABLE` (425), `SERVICE_DEGRADED` (503), `HIDDEN_TESTS_UNAVAILABLE` (501).
@@ -185,8 +179,9 @@ The API uses the following stable response codes:
 
 The four-level flow codes above are raised by the corresponding server-side repository, gate, submit, and artifact validations. `RUNNER_UNAVAILABLE` is raised by the disabled runner endpoints; `SERVICE_DEGRADED` is raised by artifact-storage failure handling. `KEY_NOT_AVAILABLE` is raised by challenge-file reads while a stage is armed or active before its `starts_at` (armed/pre-start reads are 425 so a cached SPA does not mislead during setup); `RUN_RATE_LIMITED`, `RUN_LANGUAGE_UNSUPPORTED`, `FLAG_INVALID`, and `FLAG_ALREADY_SUBMITTED` remain compatibility codes not raised by current routes. CTF flag submissions use the generic submission path and return the ordinary submission receipt; invalid/duplicate outcomes are represented in evaluator state and remain hidden until publication. CTF flag intake shares the report caps and cooldown configuration (`max_flags_per_round` falls back to `max_reports_per_round`; REM-058).
 
-Rate limiting is an in-process sliding-window bucket keyed by identity (`deps.rate_limit`, NET-01 identity keys, SEC-07 caveat: per-replica, resets on restart). `max_concurrent_requests_per_user` exists in `config.py` but no middleware enforces it yet.
->>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
+Rate limiting is an in-process sliding-window bucket keyed by identity (`deps.rate_limit`, NET-01 identity keys). Idle keys expire after one hour and the map is capped at 10,000 entries; at the cap, new keys are throttled rather than evicting active keys. Rate-limit and cooldown errors include `retry_after_s` in their details, and the API mirrors it as a `Retry-After` header for `AUTH_RATE_LIMITED` and `SUBMISSION_COOLDOWN`. SEC-07 caveat: the bucket is still per-replica and resets on restart. `max_concurrent_requests_per_user` exists in `config.py` but no middleware enforces it yet.
+
+Known UUID path parameters (`event_id`, `stage_id`, `team_id`, `user_id`, `challenge_id`, `submission_id`, `item_id`, `session_id`, `flag_id`, `dispute_id`) are validated at the API boundary. Malformed values return 422 `VALIDATION_ERROR`; well-formed but nonexistent IDs keep their established 404 `NOT_FOUND` responses.
 
 ## 10. Four-level event flow endpoints (added 2026-11-25)
 

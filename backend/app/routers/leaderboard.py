@@ -90,21 +90,16 @@ def leaderboard(
         )
         if is_participant:
             query += " AND visibility = 'public'"
-        query += " ORDER BY version DESC LIMIT 1"
+        query += (
+            " AND (CAST(:published_at AS timestamptz) IS NULL "
+            "OR created_at >= CAST(:published_at AS timestamptz)) "
+            "ORDER BY version DESC LIMIT 1"
+        )
         snap = (
-<<<<<<< HEAD
-            s.execute(text(query), {"s": stage_id, "cutoff": cutoff})
-=======
             s.execute(
-                text(
-                    "SELECT version, payload, created_at FROM app.leaderboard_snapshots "
-                    "WHERE stage_id = CAST(:s AS uuid) AND created_at <= :cutoff "
-                    "AND (CAST(:published_at AS timestamptz) IS NULL OR created_at >= CAST(:published_at AS timestamptz)) "
-                    "ORDER BY version DESC LIMIT 1"
-                ),
+                text(query),
                 {"s": stage_id, "cutoff": cutoff, "published_at": stage["results_published_at"]},
             )
->>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
             .mappings()
             .first()
         )

@@ -99,14 +99,9 @@ def test_rate_limit_uses_frozen_monotonic_window_and_isolates_keys(_clear_rate_l
 
     assert raised.value.code == "AUTH_RATE_LIMITED"
     assert raised.value.status == 429
-<<<<<<< HEAD
-    assert raised.value.details == {"n": 10}
-    assert _hits("login:test-client") == [100.0, 100.0]
-=======
     # REM-022 (PR #61): the error details carry retry_after_s alongside n.
     assert raised.value.details == {"n": 10, "retry_after_s": 10}
-    assert deps._bucket["login:test-client"] == [100.0, 100.0]
->>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
+    assert _hits("login:test-client") == [100.0, 100.0]
 
     deps.rate_limit("login:another-client", limit=2, window_s=10)
     clock.now = 109.999

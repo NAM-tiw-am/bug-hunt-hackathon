@@ -45,20 +45,6 @@ def _evict_expired(now: float) -> None:
         else:
             _bucket[key] = ([], last_seen)
 
-# Bounded memory: unauthenticated login attempts use attacker-chosen emails as
-# keys, so the key space must not grow without limit (slow memory exhaustion).
-# Past the soft cap the map is pruned to the most recently used keys.
-_BUCKET_SOFT_CAP = 10_000
-_BUCKET_PRUNE_KEEP = 5_000
-
-
-def _prune_buckets_if_large(now: float) -> None:
-    if len(_bucket) < _BUCKET_SOFT_CAP:
-        return
-    recent = sorted(_bucket.items(), key=lambda kv: kv[1][-1] if kv[1] else 0.0, reverse=True)[:_BUCKET_PRUNE_KEEP]
-    _bucket.clear()
-    _bucket.update(recent)
-
 
 def rate_limit(key: str, limit: int, window_s: float) -> None:
     """In-process token bucket keyed by identity (NET-01 / REM-022).
@@ -71,7 +57,6 @@ def rate_limit(key: str, limit: int, window_s: float) -> None:
     can honour ``Retry-After`` instead of guessing.
     """
     now = time.monotonic()
-<<<<<<< HEAD
     with _bucket_lock:
         _evict_expired(now)
         known = key in _bucket
@@ -79,9 +64,10 @@ def rate_limit(key: str, limit: int, window_s: float) -> None:
         hits = [t for t in hits if now - t < window_s]
         if len(hits) >= limit:
             _bucket[key] = (hits[-60:], now)
-            raise ApiError("AUTH_RATE_LIMITED", details={"n": int(window_s)})
+            retry_after = max(1, round(hits[0] + window_s - now))
+            raise ApiError("AUTH_RATE_LIMITED", details={"n": int(window_s), "retry_after_s": retry_after})
         if not known and len(_bucket) >= _MAX_BUCKET_KEYS:
-            raise ApiError("AUTH_RATE_LIMITED", details={"n": int(window_s)})
+            raise ApiError("AUTH_RATE_LIMITED", details={"n": int(window_s), "retry_after_s": int(window_s)})
         hits.append(now)
         _bucket[key] = (hits[-60:], now)
 
@@ -108,16 +94,6 @@ def validate_uuid_path_params(request: Request) -> None:
             uuid.UUID(value)
         except (TypeError, ValueError, AttributeError):
             raise ApiError("VALIDATION_ERROR", details={name: "Must be a UUID."}) from None
-=======
-    _prune_buckets_if_large(now)
-    hits = [t for t in _bucket[key] if now - t < window_s]
-    if len(hits) >= limit:
-        # Earliest hit that will fall out of the window = when a slot frees up.
-        retry_after = max(1, round(hits[0] + window_s - now))
-        raise ApiError("AUTH_RATE_LIMITED", details={"n": int(window_s), "retry_after_s": retry_after})
-    hits.append(now)
-    _bucket[key] = hits[-60:]
->>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
 
 
 class Principal:

@@ -93,9 +93,6 @@ class ApiError(Exception):
 
 async def api_error_handler(_: Request, exc: ApiError) -> JSONResponse:
     request_id = getattr(_.state, "request_id", "-")
-<<<<<<< HEAD
-    return error_response(exc.code, request_id, exc.details, exc.message)
-=======
     message = exc.message
     with contextlib.suppress(KeyError, IndexError):
         message = message.format(request_id=request_id, **exc.details)
@@ -111,7 +108,6 @@ async def api_error_handler(_: Request, exc: ApiError) -> JSONResponse:
         with contextlib.suppress(TypeError, ValueError):
             headers["Retry-After"] = str(int(retry_after))
     return JSONResponse(status_code=exc.status, content=body, headers=headers)
->>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
 
 
 async def unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:

@@ -5,9 +5,8 @@ from __future__ import annotations
 import asyncio
 import uuid
 
-from app.errors import ApiError
 from app.main import data_error_handler
-from conftest import login, participant_client
+from conftest import STAFF_PW, login, participant_client
 from fastapi import Request
 from fastapi.testclient import TestClient
 from flow_helpers import TEAM1, flow_client, go_live, lock_repo
@@ -23,6 +22,7 @@ def _staff(client: TestClient, email: str = "organizer@example.com") -> TestClie
     token = login(client, email)["access_token"]
     staff = TestClient(client.app)
     staff.headers.update({"Authorization": f"Bearer {token}"})
+    staff.post("/v1/auth/step-up", json={"password": STAFF_PW}).raise_for_status()
     return staff
 
 

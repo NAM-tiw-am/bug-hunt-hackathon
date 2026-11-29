@@ -607,9 +607,6 @@ def revoke_session(session_id: str, request: Request, p: Principal = Depends(get
     # same non-enumerating NOT_FOUND before touching refresh_tokens.  The
     # refresh_tokens UPDATE is also scoped to a session we have proven we own.
     with app_session() as s:
-<<<<<<< HEAD
-        result = s.execute(
-=======
         owner = s.execute(
             text("SELECT user_id FROM app.sessions WHERE id = CAST(:sid AS uuid)"),
             {"sid": session_id},
@@ -618,8 +615,7 @@ def revoke_session(session_id: str, request: Request, p: Principal = Depends(get
             # Non-enumerating: a foreign or missing session id looks identical
             # to the caller, so session existence is not leaked.
             raise ApiError("NOT_FOUND")
-        s.execute(
->>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
+        result = s.execute(
             text(
                 "UPDATE app.sessions SET revoked_at = now() WHERE id = CAST(:sid AS uuid) AND user_id = CAST(:u AS uuid)"
             ),
@@ -629,15 +625,8 @@ def revoke_session(session_id: str, request: Request, p: Principal = Depends(get
             raise ApiError("NOT_FOUND")
         s.execute(
             text(
-<<<<<<< HEAD
                 "UPDATE app.refresh_tokens SET status='revoked' WHERE session_id = CAST(:sid AS uuid) "
                 "AND user_id = CAST(:u AS uuid)"
-            ),
-            {"sid": session_id, "u": p.id},
-=======
-                "UPDATE app.refresh_tokens SET status='revoked' "
-                "WHERE session_id = CAST(:sid AS uuid) "
-                "AND EXISTS (SELECT 1 FROM app.sessions s WHERE s.id = refresh_tokens.session_id AND s.user_id = CAST(:u AS uuid))"
             ),
             {"sid": session_id, "u": p.id},
         )
@@ -649,7 +638,6 @@ def revoke_session(session_id: str, request: Request, p: Principal = Depends(get
             entity_type="session",
             entity_id=session_id,
             request_id=request.state.request_id,
->>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
         )
     return {"ok": True}
 
@@ -661,31 +649,22 @@ class AcceptIn(BaseModel):
 @router.post("/me/acceptances")
 def accept_rules(body: AcceptIn, request: Request, p: Principal = Depends(get_principal)):
     with app_session() as s:
-<<<<<<< HEAD
+        # REM-001: resolve the active event WITHIN the caller's tenant so a
+        # participant accepts their own tenant's rules version, never another
+        # tenant's.  ``p.tenant_id`` is server-derived identity.
         ev = (
             s.execute(
                 text(
-                    "SELECT id, rules_version FROM app.events WHERE status IN ('ready','live','closed','finalized') "
+                    "SELECT id, rules_version FROM app.events "
+                    "WHERE tenant_id = CAST(:tid AS uuid) "
+                    "AND status IN ('ready','live','closed','finalized') "
                     "ORDER BY created_at DESC LIMIT 1 FOR UPDATE"
-                )
+                ),
+                {"tid": p.tenant_id},
             )
             .mappings()
             .first()
         )
-=======
-        # REM-001: resolve the active event WITHIN the caller's tenant so a
-        # participant accepts their own tenant's rules version, never another
-        # tenant's.  ``p.tenant_id`` is server-derived identity.
-        ev = s.execute(
-            text(
-                "SELECT id, rules_version FROM app.events "
-                "WHERE tenant_id = CAST(:tid AS uuid) "
-                "AND status IN ('ready','live','closed','finalized') "
-                "ORDER BY created_at DESC LIMIT 1"
-            ),
-            {"tid": p.tenant_id},
-        ).first()
->>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
         if ev is None:
             raise ApiError("NOT_FOUND", message="No published event found.")
         version = int(ev["rules_version"])

@@ -326,17 +326,28 @@ def test_participant_cannot_see_leaderboard_points_before_release(client, mode):
     response = participant.get(f"/v1/leaderboard/{stage['id']}")
 
     assert response.status_code == 200
-    assert response.json() == {"visible": False, "message": "The leaderboard is hidden for this round."}
+    assert response.json() == {"visible": False, "message": "Results have not been released yet."}
     assert "snapshot" not in response.json()
     assert "999.5" not in response.text
 
 
 def test_participant_cannot_query_restricted_snapshot_after_config_change(client):
     stage = _main_stage()
-    _set_stage(str(stage["id"]), status="released", config={"leaderboard_mode": "hidden"})
+    published_at = datetime(2025, 1, 1, tzinfo=UTC)
+    _set_stage(
+        str(stage["id"]),
+        status="released",
+        config={"leaderboard_mode": "hidden"},
+        results_published_at=published_at,
+    )
     payload = {"rows": [{"team_id": "team-secret", "score": 777.25}]}
     _insert_snapshot(stage, 1, payload, visibility="restricted", created_at=datetime.now(UTC))
-    _set_stage(str(stage["id"]), status="released", config={"leaderboard_mode": "live"})
+    _set_stage(
+        str(stage["id"]),
+        status="released",
+        config={"leaderboard_mode": "live"},
+        results_published_at=published_at,
+    )
     participant = participant_client(client, "p1.team1@example.com")
 
     response = participant.get(f"/v1/leaderboard/{stage['id']}")
@@ -363,7 +374,6 @@ def test_staff_can_read_restricted_snapshot_before_release(client):
 @pytest.mark.parametrize("payload_visibility", [None, "public"])
 def test_pre_release_refresh_never_stores_public_snapshot(client, payload_visibility):
     stage = _main_stage()
-<<<<<<< HEAD
     _set_stage(str(stage["id"]), status="active", config={"leaderboard_mode": "live"})
     payload = {"stage_id": str(stage["id"])}
     if payload_visibility is not None:
@@ -384,15 +394,12 @@ def test_pre_release_refresh_never_stores_public_snapshot(client, payload_visibi
 
 def test_visible_leaderboard_without_snapshot_has_explicit_empty_state(client):
     stage = _main_stage()
-    _set_stage(str(stage["id"]), status="released", config={"leaderboard_mode": "live"})
-=======
     _set_stage(
         str(stage["id"]),
         status="released",
         config={"leaderboard_mode": "live"},
         results_published_at=datetime(2025, 1, 1, tzinfo=UTC),
     )
->>>>>>> 6b1aa19909074db435abab22a26d6559f3371b88
     participant = participant_client(client, "p1.team1@example.com")
 
     response = participant.get(f"/v1/leaderboard/{stage['id']}")

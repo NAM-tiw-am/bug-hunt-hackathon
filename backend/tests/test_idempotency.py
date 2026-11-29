@@ -158,10 +158,7 @@ def test_concurrent_same_key_same_payload_returns_one_receipt(client):
     submission_id = results[0].json()["submission_id"]
     with app_session() as s:
         submissions = s.execute(
-            text(
-                "SELECT count(*) FROM app.submissions "
-                "WHERE author_id = CAST(:u AS uuid) AND idempotency_key = :k"
-            ),
+            text("SELECT count(*) FROM app.submissions WHERE author_id = CAST(:u AS uuid) AND idempotency_key = :k"),
             {"u": user_id, "k": key},
         ).scalar_one()
         jobs = s.execute(
@@ -202,10 +199,7 @@ def test_concurrent_same_key_different_payload_conflicts_cleanly(client):
     assert conflict.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
     with app_session() as s:
         submissions = s.execute(
-            text(
-                "SELECT count(*) FROM app.submissions "
-                "WHERE author_id = CAST(:u AS uuid) AND idempotency_key = :k"
-            ),
+            text("SELECT count(*) FROM app.submissions WHERE author_id = CAST(:u AS uuid) AND idempotency_key = :k"),
             {"u": user_id, "k": key},
         ).scalar_one()
     assert int(submissions) == 1

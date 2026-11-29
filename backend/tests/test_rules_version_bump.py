@@ -23,6 +23,7 @@ def _staff(client: TestClient) -> TestClient:
     token = login(client, "organizer@example.com")["access_token"]
     staff = TestClient(client.app)
     staff.headers.update({"Authorization": f"Bearer {token}"})
+    staff.post("/v1/auth/step-up", json={"password": STAFF_PW}).raise_for_status()
     return staff
 
 
@@ -112,12 +113,10 @@ def test_rules_bump_invalidates_stale_acceptance(client):
     participant = TestClient(client.app)
     participant.headers.update({"Authorization": f"Bearer {token}"})
     with app_session() as session:
-        user_id = str(
-            session.execute(
-                text("SELECT id FROM app.users WHERE email = :email"), {"email": "p1.team1@example.com"}
-            ).scalar_one()
-        )
-    principal = SimpleNamespace(id=user_id, role="participant")
+        row = session.execute(
+            text("SELECT id, tenant_id FROM app.users WHERE email = :email"), {"email": "p1.team1@example.com"}
+        ).mappings().one()
+    principal = SimpleNamespace(id=str(row["id"]), tenant_id=str(row["tenant_id"]), role="participant")
     assert participant.post("/v1/me/acceptances", json={}).status_code == 200
     deps.require_rules_accepted(principal)
 
