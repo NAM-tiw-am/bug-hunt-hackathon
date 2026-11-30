@@ -7,6 +7,7 @@
 
 import { api, newIdempotencyKey } from './api'
 import type { ChallengeFile, Severity } from './types'
+import type { LeaseState, WorkspaceCommandSpec } from './workspace-api'
 
 /* ---------- enums and primitives ---------- */
 
@@ -109,6 +110,15 @@ export interface WorkspaceResponse {
   ends_at_effective: string | null
   grace_seconds: number
   limits: WorkspaceLimits
+  /* v3.6 additive fields (component 3): optional until the backend ships the
+     workspace sync endpoints; the frontend degrades to honest local-only
+     status when they are absent. See lib/workspace-api.ts for the contract. */
+  workspace_id?: string
+  revision?: number
+  state_hash?: string
+  lease?: LeaseState | null
+  allowed_commands?: WorkspaceCommandSpec[]
+  frozen?: boolean
 }
 
 export interface DraftResponse {

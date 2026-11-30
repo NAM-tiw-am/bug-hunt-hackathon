@@ -32,6 +32,7 @@ from .routers import (
     review,
     state,
     submissions,
+    workspace,
 )
 
 logging.basicConfig(level=settings.log_level, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -244,6 +245,8 @@ def create_app() -> FastAPI:
         review.router,
         admin.router,
         admin_levels.router,
+        # --- v3.6: workspace service routes ---
+        workspace.router,
     ):
         app.include_router(router, prefix="/v1")
 

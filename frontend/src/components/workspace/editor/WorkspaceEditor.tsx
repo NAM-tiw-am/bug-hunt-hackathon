@@ -1,0 +1,198 @@
+// Composition root for the v3.6 participant editor (component 3).
+//
+// Binds the CodeMirror lifecycle component, the autosave engine + durable
+// store, the WSS notification client, the level clipboard policy, the
+// conflict dialog, the sync/deadline status bar and the bounded command
+// panel into one surface. Every UI element reads real state: the policy is
+// resolved from the SERVER-owned level (re-checked on level/lease changes),
+// the sync chips come from the engine snapshot, and the command selector is
+// populated only from the server allowlist.
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { JSX } from 'react'
+import { CodeMirrorEditor } from './CodeMirrorEditor'
+import { SyncStatusBar } from './SyncStatusBar'
+import { ConflictDialog } from './ConflictDialog'
+import { ClipboardDisclosure } from './ClipboardDisclosure'
+import { CommandPanel } from './CommandPanel'
+import { deserializeAdoption } from '../../../lib/workspace-sync/useWorkspaceSync'
+import { useWorkspaceSync } from '../../../lib/workspace-sync/useWorkspaceSync'
+import type { WorkspaceSyncApi } from '../../../lib/workspace-sync/useWorkspaceSync'
+import { useWorkspaceNotifications } from '../../../lib/workspace-sync/useWorkspaceNotifications'
+import { resolveClipboardPolicy } from '../../../lib/workspace-sync/clipboard-policy'
+import type { FileMap } from '../../../lib/workspace-sync/autosave'
+import type { LeaseSnapshot } from '../../../lib/workspace-sync/clipboard-policy'
+import type { WorkspaceCommandSpec } from '../../../lib/workspace-api'
+import { EmptyState, useNowTick } from '../../../ui/components'
+
+const POLICY_RECHECK_INTERVAL_MS = 30000
+
+export interface WorkspaceEditorProps {
+  /** SERVER-owned level (workspace response), never a route-local value. */
+  serverLevel: number
+  workspaceId: string | null
+  revision: number | null
+  stateHash: string | null
+  /** The active file's content as the page last served it. */
+  activePath: string | null
+  activeContent: string
+  /** Full file map known to the client (loaded files + local edits). */
+  fileMap: FileMap
+  lease: LeaseSnapshot | null
+  deadlineMs: number | null
+  frozen: boolean
+  allowedCommands: WorkspaceCommandSpec[] | null
+  degraded: boolean
+  /** Page sink for every doc edit (diff/submit flow keeps working). */
+  onDocChange: (path: string, content: string) => void
+  /** Mod/Cmd+S and "Save now" hook. */
+  onSave: () => void
+  /** Hydrate the page after the server document is adopted. */
+  onAdoptServerFiles: (files: FileMap) => void
+}
+
+export function WorkspaceEditor(props: WorkspaceEditorProps): JSX.Element {
+  const {
+    serverLevel,
+    workspaceId,
+    revision,
+    stateHash,
+    activePath,
+    activeContent,
+    fileMap,
+    lease,
+    deadlineMs,
+    frozen,
+    allowedCommands,
+    degraded,
+    onDocChange,
+    onSave,
+    onAdoptServerFiles,
+  } = props
+
+  // Policy: resolved from server-owned level state on initial render and
+  // re-resolved whenever the server level or lease changes; a periodic
+  // re-check keeps a stale client from ever widening its own policy.
+  const [policyNonce, setPolicyNonce] = useState(0)
+  const policy = useMemo(() => {
+    void policyNonce
+    return resolveClipboardPolicy(serverLevel)
+  }, [serverLevel, policyNonce])
+
+  useEffect(() => {
+    if (serverLevel === 3) return
+    const id = window.setInterval(() => setPolicyNonce((n) => n + 1), POLICY_RECHECK_INTERVAL_MS)
+    return () => window.clearInterval(id)
+  }, [serverLevel])
+
+  const onAdoptRef = useRef(onAdoptServerFiles)
+  onAdoptRef.current = onAdoptServerFiles
+  const onDocChangeRef = useRef(onDocChange)
+  onDocChangeRef.current = onDocChange
+
+  const fileMapRef = useRef<FileMap>(fileMap)
+  useEffect(() => {
+    // Merge, not replace: the page may load more files (per-file fetches)
+    // while the editor holds newer local edits for the active path.
+    fileMapRef.current = { ...fileMap, ...fileMapRef.current }
+  }, [fileMap])
+
+  const handleAdopt = useCallback((files: FileMap): void => {
+    fileMapRef.current = { ...files }
+    onAdoptRef.current(files)
+  }, [])
+
+  const sync: WorkspaceSyncApi = useWorkspaceSync({
+    workspaceId,
+    initialRevision: revision ?? 0,
+    initialStateHash: stateHash,
+    enabled: workspaceId !== null,
+    onAdoptServerFiles: handleAdopt,
+  })
+
+  // Freeze hand-off: L4 discards the pre-freeze pending queue (6.4).
+  useEffect(() => {
+    if (frozen) sync.markFrozen()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [frozen])
+
+  // Editor change sink: keep the durable map current and forward to the page.
+  const handleDocChange = useCallback(
+    (path: string, content: string): void => {
+      fileMapRef.current = { ...fileMapRef.current, [path]: content }
+      if (workspaceId !== null) sync.storeFileMap(fileMapRef.current)
+      onDocChangeRef.current(path, content)
+    },
+    [workspaceId, sync],
+  )
+
+  // WSS notifications: frames are never content; every relevant frame (or a
+  // polling tick when the socket is degraded) triggers a server reconcile.
+  useWorkspaceNotifications({
+    workspaceId,
+    enabled: workspaceId !== null,
+    getLocalState: () => ({
+      revision: sync.snapshot?.baseRevision ?? revision ?? 0,
+      stateHash,
+    }),
+    onNotification: () => void sync.reconcileWithServer(),
+    onPollTick: () => void sync.reconcileWithServer(),
+  })
+
+  const adoptedForPath = useMemo(
+    () => deserializeAdoption(sync.adoptedContent, activePath),
+    [sync.adoptedContent, activePath],
+  )
+  const nowMs = useNowTick(15000)
+
+  const lastDurableRevision = sync.snapshot?.lastReceipt?.revision ?? (revision !== null && revision > 0 ? revision : null)
+
+  return (
+    <div className="stack" style={{ gap: 10 }}>
+      <SyncStatusBar
+        snapshot={sync.snapshot}
+        deadlineMs={deadlineMs}
+        nowMs={nowMs}
+        lease={lease}
+        level={policy.level}
+        degraded={degraded}
+        frozen={frozen}
+        lastDurableRevision={lastDurableRevision}
+        onFlushNow={() => {
+          sync.flushNow()
+          onSave()
+        }}
+      />
+
+      {sync.snapshot?.conflict && (
+        <ConflictDialog
+          serverDocument={sync.snapshot.conflict.serverDocument}
+          localFiles={sync.snapshot.conflict.localFiles}
+          failedChangeId={sync.snapshot.conflict.failedChangeId}
+          applying={false}
+          onTakeServer={sync.takeServer}
+          onOverwriteWithMine={sync.overwriteWithMine}
+          archivedCount={sync.archivedCount}
+        />
+      )}
+
+      <ClipboardDisclosure policy={policy} />
+
+      {activePath ? (
+        <CodeMirrorEditor
+          path={activePath}
+          initialContent={activeContent}
+          policy={policy}
+          onSave={onSave}
+          onDocChange={handleDocChange}
+          adoptToken={sync.adoptToken}
+          adoptContent={adoptedForPath}
+        />
+      ) : (
+        <EmptyState title="No file open" note="Choose a file from the repository tree." />
+      )}
+
+      <CommandPanel workspaceId={workspaceId} allowedCommands={allowedCommands} disabled={false} degraded={degraded} />
+    </div>
+  )
+}

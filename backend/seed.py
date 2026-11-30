@@ -354,6 +354,13 @@ def main(reset: bool) -> None:
     if reset:
         with app_session() as s:
             for stmt in (
+                # v3.6 workspace tables reference teams/events/submissions and
+                # must clear before them (migration 0015/0016). TRUNCATE, not
+                # DELETE: workspace_receipts/workspace_revisions are append-only
+                # (row-level triggers reject DELETE), and a seed reset is a
+                # wholesale re-provision, not an event-time mutation.
+                "TRUNCATE app.workspace_state, app.workspace_revisions, app.workspace_receipts, "
+                "app.workspace_snapshots CASCADE",
                 "DELETE FROM app.submission_artifacts",
                 "DELETE FROM app.level_drafts",
                 "DELETE FROM app.participant_progress",

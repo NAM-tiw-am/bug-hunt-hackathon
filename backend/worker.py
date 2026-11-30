@@ -25,6 +25,7 @@ from app import (
     evaluator,  # noqa: F401  (registers all handlers)
     evaluator_level,  # noqa: F401  (registers the level evaluation handler)
     jobs,
+    workspace_submissions,
 )
 from app.auto_submit import AUTO_SUBMIT_LEADER_LOCK_KEY
 from app.db import app_engine, app_session, requeue_owned_leases
@@ -138,6 +139,15 @@ def _run_auto_submit_scan_if_leader() -> None:
     submitted = auto_submit.scan_and_submit()
     if submitted:
         log.warning("auto-submitted %d participant(s) at level deadline", submitted)
+    # v3.6 §7.2: the fenced workspace levels (3-4) auto-submit through the same
+    # leader cycle via the canonical submission fence; a workspace that already
+    # carries its final submission is skipped (idempotent scan).
+    try:
+        fenced = workspace_submissions.scan_and_submit_fenced()
+        if fenced:
+            log.warning("fenced auto-submitted %d workspace(s) at level deadline", fenced)
+    except Exception:  # noqa: BLE001 - the scan must never kill the worker loop
+        log.exception("workspace fence auto-submit scan failed")
 
 
 def main() -> None:

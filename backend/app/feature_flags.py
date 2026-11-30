@@ -42,6 +42,10 @@ FLAG_CATALOG: dict[str, tuple[str | None, str]] = {
     "flag_submissions_enabled": (None, "Participant submission intake"),
     "flag_disputes_enabled": (None, "Dispute creation"),
     "flag_hidden_tests_enabled": (None, "Hidden functional test execution"),
+    # v3.6 spec 6.5: post-event compaction is a gated operator action; the
+    # environment ceiling (workspace_compaction_enabled) is False by default,
+    # so the compactor can never run on the required 6 December path.
+    "flag_workspace_compaction_enabled": ("workspace_compaction_enabled", "Post-event workspace revision compaction"),
 }
 
 _CACHE_TTL_S = 5.0

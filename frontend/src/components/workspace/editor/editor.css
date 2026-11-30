@@ -1,0 +1,54 @@
+/* Participant CodeMirror editor shell (v3.6 component 3). CodeMirror carries
+   its own styling for the gutter/panels; this file only sizes and themes the
+   host so the editor fills the workspace panel like the textarea editor did. */
+
+.cme {
+  border: 1px solid var(--line, #d8d4c8);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--surface, #fffdf7);
+}
+
+.cme .cm-editor {
+  height: 100%;
+  max-height: 62vh;
+}
+
+.cme .cm-editor.cm-focused {
+  outline: none;
+}
+
+.cme .cm-scroller {
+  overflow: auto;
+}
+
+.cme .cm-gutters {
+  background: var(--surface-muted, #f6f3ea);
+  border-right: 1px solid var(--line, #d8d4c8);
+}
+
+/* Active-line and selection-match accents reuse the app palette. */
+.cme .cm-activeLine,
+.cme .cm-activeLineGutter {
+  background: rgba(38, 99, 210, 0.06);
+}
+
+.cme .cm-selectionMatch {
+  background: rgba(38, 99, 210, 0.14);
+}
+
+/* Bounded command panel output: plain text nodes, capped height, no HTML. */
+.ws-command-output {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line, #d8d4c8);
+  border-radius: 8px;
+  background: var(--surface-muted, #f6f3ea);
+  font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 320px;
+  overflow-y: auto;
+}

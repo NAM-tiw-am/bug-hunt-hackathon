@@ -45,7 +45,8 @@ import { ConfirmModal } from '../../components/event/ConfirmModal'
 import { FlagPanel } from '../../components/workspace/FlagPanel'
 import type { FlagSelection } from '../../components/workspace/FlagPanel'
 import { CodeViewer, FileTree } from '../../components/workspace/CodeViewer'
-import { EditableEditor } from '../../components/workspace/EditableEditor'
+import { WorkspaceEditor } from '../../components/workspace/editor/WorkspaceEditor'
+import { resolveClipboardPolicy } from '../../lib/workspace-sync/clipboard-policy'
 import { BuildPanel } from '../../components/workspace/BuildPanel'
 import { UploadDialog } from '../../components/workspace/UploadDialog'
 import type { StagedArtifact } from '../../components/workspace/UploadDialog'
@@ -474,6 +475,37 @@ export default function LevelWorkspace() {
     setEditedFiles((prev) => ({ ...prev, [activePath]: next }))
   }
 
+  // v3.6: clipboard policy resolved from SERVER-owned level state
+  // (workspace response level_no) on every render; a tampered route cannot
+  // widen it. Re-checked on workspace/lease refetches.
+  const policy = useMemo(() => resolveClipboardPolicy(ws?.level_no ?? n), [ws, n])
+  const wsLease = ws?.lease ?? null
+  const wsFrozen = ws?.frozen ?? false
+  const fullFileMap = useMemo(() => ({ ...baseFiles, ...editedFiles }), [baseFiles, editedFiles])
+
+  // "Take server" adoption: the server document becomes the base; files that
+  // match the (new) base stop counting as local edits.
+  const adoptServerFiles = useCallback(
+    (serverFiles: Record<string, string>) => {
+      setBaseFiles((prev) => ({ ...prev, ...serverFiles }))
+      setEditedFiles((prev) => {
+        const next = { ...prev }
+        for (const [path, content] of Object.entries(serverFiles)) {
+          if (path in next && next[path] !== content) {
+            // Local draft differed and lost; the losing content is already
+            // archived by the sync engine, so the diff view follows the server.
+            next[path] = content
+          } else {
+            delete next[path]
+          }
+        }
+        return next
+      })
+    },
+    [],
+  )
+
+
   async function exportDiff() {
     const changed = Object.keys(editedFiles)
     if (changed.length === 0) return
@@ -692,6 +724,7 @@ export default function LevelWorkspace() {
                   lang={fileQ.data?.lang}
                   selection={selection}
                   onSelectionChange={setSelection}
+                  clipboardPolicy={policy}
                 />
               )}
               {activePath && editable && (
@@ -704,7 +737,29 @@ export default function LevelWorkspace() {
                       Export my changes as .diff
                     </Button>
                   </div>
-                  <EditableEditor path={activePath} content={displayContent} onChange={onEdit} onSave={() => void flushNow()} />
+                  {/* v3.6 component 3: CodeMirror lifecycle editor + durable
+                      revision autosave + level clipboard policy + bounded
+                      command runner. doc state lives in CodeMirror; the page
+                      keeps its diff/submit flow through onDocChange. */}
+                  <WorkspaceEditor
+                    serverLevel={ws?.level_no ?? n}
+                    workspaceId={ws?.workspace_id ?? null}
+                    revision={ws?.revision ?? null}
+                    stateHash={ws?.state_hash ?? null}
+                    activePath={activePath}
+                    activeContent={displayContent}
+                    fileMap={fullFileMap}
+                    lease={wsLease}
+                    deadlineMs={ws?.ends_at_effective ? Date.parse(ws.ends_at_effective) : null}
+                    frozen={wsFrozen}
+                    allowedCommands={ws?.allowed_commands ?? null}
+                    degraded={runState === 'unavailable'}
+                    onDocChange={(path, content) => {
+                      if (path === activePath) onEdit(content)
+                    }}
+                    onSave={() => void flushNow()}
+                    onAdoptServerFiles={adoptServerFiles}
+                  />
                 </div>
               )}
             </Panel>

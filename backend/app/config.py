@@ -106,6 +106,38 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     frontend_origin: str = "http://localhost:5173"  # exact CORS allow-list entry; comma-separated for more
 
+    # --- v3.6: workspace service (spec 6.6 defaults; do not relax without a new load review) ---
+    # Lease TTL 120s, renewed by the client after 90s over HTTPS (spec 6.2).
+    workspace_lease_ttl_s: int = 120
+    workspace_lease_renew_after_s: int = 90
+    # Workspace logical size / file caps enforced pre-append (spec 6.6).
+    workspace_max_bytes: int = 8 * 1024 * 1024  # 8 MiB workspace logical size
+    workspace_max_files: int = 200
+    workspace_max_file_bytes: int = 256 * 1024  # 256 KiB per single file
+    # Full-document revision admission: 32 KiB on the normal autosave path; a
+    # larger full document (up to the file/workspace caps) is a cache-miss or
+    # recovery event admitted only through the separate recovery window.
+    workspace_normal_admission_bytes: int = 32 * 1024
+    # Client autosave cadence (1.5 s idle / 5 s max interval, one in flight);
+    # the server side derives its per-client bucket refill from the same value.
+    workspace_autosave_idle_s: float = 1.5
+    workspace_autosave_max_interval_s: float = 5.0
+    # Burst per client: 10 changes in one second (bucket capacity), refilled at
+    # the autosave cadence; sustained team content rate 100 changes/second.
+    workspace_burst_per_client: int = 10
+    workspace_team_sustained_per_s: int = 100
+    # Global content ingress: 8 MiB/s sustained, 16 MiB burst. Exhaustion
+    # returns retryable backpressure with Retry-After (spec 6.6).
+    workspace_global_ingress_bytes_per_s: int = 8 * 1024 * 1024
+    workspace_global_ingress_burst_bytes: int = 16 * 1024 * 1024
+    # Post-event compaction (spec 6.5) is OFF on the required path; this setting
+    # is the fail-closed environment ceiling for the runtime flag overlay.
+    workspace_compaction_enabled: bool = False
+    # Development-only fault injection for the durability harness (spec 20).
+    # MUST stay False outside development; the endpoint 403s unless this is
+    # True AND environment != production.
+    allow_fault_injection: bool = False
+
 
 @lru_cache
 def get_settings() -> Settings:
