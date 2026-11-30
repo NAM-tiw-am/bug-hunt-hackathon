@@ -232,6 +232,11 @@ def test_edit_renew_refreshes_watermark_then_queue_succeeds(client, practice_env
     challenge_version_id = _register_command(client, ctx["workspace_id"])
     pc = ctx["pc"]
     session_id = _admit(pc, ctx["workspace_id"])
+    # mint the session lease BEFORE the edit: the stale-watermark dispatch
+    # must be observed with the pre-edit lease. Minting AFTER the edit would
+    # refresh the watermark (a fresh session lease tracks the workspace
+    # revision) and make the 422 unreachable.
+    stale_lease = _lease_token(pc, session_id)
     # an autosave bumps the workspace revision after admission
     from app.db import app_session
     from sqlalchemy import text
@@ -243,7 +248,7 @@ def test_edit_renew_refreshes_watermark_then_queue_succeeds(client, practice_env
         )
     stale = pc.post(
         "/v1/execution/practice",
-        json={"session_id": session_id, "challenge_version_id": challenge_version_id, "command_key": "run-public-suite", "lease_token": _lease_token(pc, session_id)},
+        json={"session_id": session_id, "challenge_version_id": challenge_version_id, "command_key": "run-public-suite", "lease_token": stale_lease},
     )
     assert stale.status_code == 422 and "stale watermark" in stale.json()["error"]["details"]["workspace_watermark"], stale.text
     # renew: a fresh session lease refreshes the watermark

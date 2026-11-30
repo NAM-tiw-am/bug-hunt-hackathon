@@ -166,26 +166,51 @@ def record_toolchain_profile(
     # Finding 25: a fresh INSERT must not bind explicit NULLs into the NOT NULL
     # DEFAULT columns (base_image_digest_verified, wall limits) — optional
     # fields are omitted so the DDL defaults apply; the all-optional documented
-    # pre-staging body succeeds. The upsert keeps the COALESCE merge.
+    # pre-staging body succeeds.
+    # Finding (partial update): a static COALESCE(EXCLUDED.x, ...) merge is
+    # wrong for omittable columns — for a column missing from the INSERT list,
+    # EXCLUDED.x is the column DEFAULT (not NULL), so the merge would reset
+    # e.g. base_image_digest_verified to false on every partial update. The
+    # DO UPDATE SET list is built dynamically: only columns the request
+    # actually carries are merged (NULL binds still COALESCE); omitted
+    # columns keep their stored values untouched.
     pairs: list[tuple[str, str]] = [("toolchain_profile_id", "p"), ("toolchain_id", "t")]
     values: dict = {"p": toolchain_profile_id, "t": toolchain_id}
+    set_parts: list[str] = ["toolchain_id = EXCLUDED.toolchain_id"]
     if base_image_digest is not None:
         pairs.append(("base_image_digest", "d"))
         values["d"] = base_image_digest
+        set_parts.append(
+            "base_image_digest = COALESCE(EXCLUDED.base_image_digest, app.toolchain_profiles.base_image_digest)"
+        )
     if digest_verified is not None:
         pairs.append(("base_image_digest_verified", "dv"))
         values["dv"] = bool(digest_verified)
+        set_parts.append(
+            "base_image_digest_verified = COALESCE(EXCLUDED.base_image_digest_verified, "
+            "app.toolchain_profiles.base_image_digest_verified)"
+        )
     if command_template is not None:
         pairs.append(("command_template", "ct"))
         values["ct"] = command_template
+        set_parts.append(
+            "command_template = COALESCE(EXCLUDED.command_template, app.toolchain_profiles.command_template)"
+        )
     pairs.append(("env_allowlist", "ea"))
     values["ea"] = _json.dumps(env_allowlist or [])
+    set_parts.append("env_allowlist = COALESCE(CAST(:ea AS jsonb), app.toolchain_profiles.env_allowlist)")
     if wall_limit_official_s is not None:
         pairs.append(("wall_limit_official_s", "w1"))
         values["w1"] = wall_limit_official_s
+        set_parts.append(
+            "wall_limit_official_s = COALESCE(EXCLUDED.wall_limit_official_s, app.toolchain_profiles.wall_limit_official_s)"
+        )
     if wall_limit_practice_s is not None:
         pairs.append(("wall_limit_practice_s", "w2"))
         values["w2"] = wall_limit_practice_s
+        set_parts.append(
+            "wall_limit_practice_s = COALESCE(EXCLUDED.wall_limit_practice_s, app.toolchain_profiles.wall_limit_practice_s)"
+        )
     pairs.append(("status", "st"))
     values["st"] = "draft"  # a fresh INSERT is draft; readiness is merged below
     pairs.append(("config_digest", "cd"))
@@ -195,21 +220,16 @@ def record_toolchain_profile(
     session.execute(
         text(
             f"INSERT INTO app.toolchain_profiles ({col_sql}) VALUES ({val_sql}) "
-            "ON CONFLICT (toolchain_profile_id) DO UPDATE SET toolchain_id = EXCLUDED.toolchain_id, "
-            "base_image_digest = COALESCE(EXCLUDED.base_image_digest, app.toolchain_profiles.base_image_digest), "
-            "base_image_digest_verified = COALESCE(EXCLUDED.base_image_digest_verified, app.toolchain_profiles.base_image_digest_verified), "
-            "command_template = COALESCE(EXCLUDED.command_template, app.toolchain_profiles.command_template), "
-            "env_allowlist = COALESCE(CAST(:ea AS jsonb), app.toolchain_profiles.env_allowlist), "
-            "wall_limit_official_s = COALESCE(EXCLUDED.wall_limit_official_s, app.toolchain_profiles.wall_limit_official_s), "
-            "wall_limit_practice_s = COALESCE(EXCLUDED.wall_limit_practice_s, app.toolchain_profiles.wall_limit_practice_s), "
-            "config_digest = :cd, updated_at = clock_timestamp()"
+            "ON CONFLICT (toolchain_profile_id) DO UPDATE SET " + ", ".join(set_parts)
+            + ", updated_at = clock_timestamp()"
         ),
         values,
     )
-    # Finding (partial update): completeness is computed from the POST-merge
-    # row (the COALESCE upsert result), never from the request args, so a
+    # Finding (partial update): completeness AND the manifest digest are
+    # computed from the POST-merge row, never from the request args, so a
     # partial update that only changes env_allowlist keeps a ready profile
-    # ready. A quarantined profile is never un-quarantined by an upsert (§16).
+    # ready and keeps the digest that identifies the effective manifest.
+    # A quarantined profile is never un-quarantined by an upsert (§16).
     merged = session.execute(
         text(
             "SELECT base_image_digest, base_image_digest_verified, command_template, status "
@@ -225,11 +245,25 @@ def record_toolchain_profile(
         if str(merged["status"]) == "quarantined"
         else ("ready" if complete else "draft")
     )
-    if str(merged["status"]) != status:
-        session.execute(
-            text("UPDATE app.toolchain_profiles SET status = :s, updated_at = clock_timestamp() WHERE toolchain_profile_id = :p"),
-            {"s": status, "p": toolchain_profile_id},
+    config_digest = sha256_hex(
+        _json.dumps(
+            {
+                "p": toolchain_profile_id,
+                "t": toolchain_id,
+                "d": str(merged["base_image_digest"] or ""),
+                "c": str(merged["command_template"] or ""),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
         )
+    )
+    session.execute(
+        text(
+            "UPDATE app.toolchain_profiles SET status = :s, config_digest = :cd, updated_at = clock_timestamp() "
+            "WHERE toolchain_profile_id = :p"
+        ),
+        {"s": status, "cd": config_digest, "p": toolchain_profile_id},
+    )
     return {"toolchain_profile_id": toolchain_profile_id, "status": status, "config_digest": config_digest}
 
 
