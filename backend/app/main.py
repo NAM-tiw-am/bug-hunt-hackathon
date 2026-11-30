@@ -24,6 +24,7 @@ from .errors import ApiError, api_error_handler, error_response, unhandled_error
 from .routers import (
     admin,
     admin_levels,
+    admin_malpractice,
     announcements,
     auth,
     challenges,
@@ -185,7 +186,7 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=cors_origins(),
         allow_credentials=True,
-        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=[
             "Authorization",
             "Content-Type",
@@ -301,6 +302,7 @@ def create_app() -> FastAPI:
         review.router,
         admin.router,
         admin_levels.router,
+        admin_malpractice.router,
     ):
         app.include_router(router, prefix="/v1")
 

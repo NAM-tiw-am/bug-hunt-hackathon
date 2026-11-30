@@ -33,6 +33,7 @@ from ..db import app_engine, app_session, gt_session, health_probe, uuid7
 from ..deps import Principal, require_organizer, step_up_verified
 from ..errors import ApiError
 from ..jobs import enqueue, stage_release_blockers
+from ..paths import normalize_virtual_path
 from ..scoring import add_ledger_entry
 from ..tenancy import (
     require_challenge_in_tenant,
@@ -1513,10 +1514,8 @@ async def upload_files(
     if len(content) > 512 * 1024:
         raise ApiError("VALIDATION_ERROR", details={"file": "Max 512 KiB per file."})
     path = file.filename or ""
-    import os
-
-    norm = os.path.normpath(path)
-    if norm.startswith("..") or os.path.isabs(norm) or "\x00" in norm:
+    norm = normalize_virtual_path(path)
+    if norm is None:
         raise ApiError("PATH_INVALID")
     text_content = content.decode("utf-8", errors="replace")
     line_count = text_content.count("\n") + 1
