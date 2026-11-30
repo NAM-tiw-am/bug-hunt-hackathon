@@ -24,6 +24,11 @@ def frozen_job_clock(monkeypatch):
             return fixed.astimezone(tz)
 
     monkeypatch.setattr(jobs, "datetime", FrozenDateTime)
+    # Queue time decisions (claim due-check, lease write, backoff run_after,
+    # expiry sweep, completion timestamp) read the database clock through
+    # jobs.db_now; freeze it to the same instant so lease/backoff arithmetic
+    # stays deterministic under the fixture.
+    monkeypatch.setattr(jobs, "db_now", lambda session: fixed)
     return fixed
 
 

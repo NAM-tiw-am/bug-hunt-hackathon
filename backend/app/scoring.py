@@ -53,6 +53,8 @@ def add_ledger_entry(
     actor_id: str | None = None,
     reverses_entry_id: str | None = None,
     note: str | None = None,
+    category: str | None = None,
+    incident_id: str | None = None,
     dedupe_award: bool = False,
 ) -> str | None:
     """Append a ledger row.
@@ -106,6 +108,8 @@ def add_ledger_entry(
         kind=kind,
         points=round(float(points), 2),
         reason_code=reason_code,
+        category=category,
+        incident_id=uuid.UUID(incident_id) if incident_id else None,
         actor_id=uuid.UUID(actor_id) if actor_id else None,
         reverses_entry_id=uuid.UUID(reverses_entry_id) if reverses_entry_id else None,
         note=note,
@@ -123,6 +127,9 @@ def reverse_ledger_entry(session: Session, entry_id: str, actor_id: str | None, 
     (append-only invariant); the reversal mirrors the original's
     tenant/event/stage/team/component/submission/award unit, carries the
     inverse points and is attributed to `actor_id` with `reason` as its note.
+    `category` and `incident_id` are mirrored too, so an incident-scoped
+    query (e.g. a reversed malpractice penalty) still sees the reversal row
+    and the incident ledger nets out to zero.
     """
     existing = session.execute(
         text("SELECT id FROM app.score_ledger_entries WHERE reverses_entry_id = CAST(:id AS uuid) LIMIT 1"),
@@ -133,7 +140,8 @@ def reverse_ledger_entry(session: Session, entry_id: str, actor_id: str | None, 
     original = session.execute(
         text(
             "SELECT tenant_id, event_id, stage_id, team_id, submission_id, award_unit_id, "
-            "component, kind, points FROM app.score_ledger_entries WHERE id = CAST(:id AS uuid)"
+            "component, kind, points, category, incident_id "
+            "FROM app.score_ledger_entries WHERE id = CAST(:id AS uuid)"
         ),
         {"id": entry_id},
     ).first()
@@ -153,6 +161,8 @@ def reverse_ledger_entry(session: Session, entry_id: str, actor_id: str | None, 
         award_unit_id=original.award_unit_id,
         actor_id=actor_id,
         reverses_entry_id=entry_id,
+        category=original.category,
+        incident_id=str(original.incident_id) if original.incident_id else None,
         note=reason,
     )
 

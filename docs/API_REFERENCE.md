@@ -50,7 +50,7 @@ Idempotency: `POST /v1/submissions` requires an `Idempotency-Key` header (8..80 
 | Method, path | Role | Limits | Notes |
 | --- | --- | --- | --- |
 | GET `/v1/assignments` | any authenticated (content gated by team) | 30/min per user | Requires the current stage to be armed/active/paused/ended/evaluating/released/final. Returns `{assignments:[{challenge_id, slug, title, version, instructions_markdown, repo_url, codespace_url, stage_id, stage_status, files:[{path, lang, size_bytes, line_count}]}]}` or `{assignments:[], message}`. File list comes from `app.challenge_files`; the organizer answer key is never seeded into platform storage |
-| GET `/v1/challenges/{challenge_id}/files/content?path=` | participant (+rules accepted) | 120/min per user | Path normalized with `os.path.normpath`; `..` prefixes, absolute paths and NUL bytes raise 400 `PATH_INVALID` (SEC-03). Unassigned/unknown challenge or file -> 404 `FILE_NOT_FOUND` (no existence oracle). Response `{path, lang, content, line_count, sha256}`, files > 512 KiB are refused |
+| GET `/v1/challenges/{challenge_id}/files/content?path=` | participant (+rules accepted) | 120/min per user | Path canonicalized with the shared `normalize_virtual_path` helper (`app/paths.py`, posixpath-based); `..` traversal, absolute paths, Windows drive prefixes, NUL and control characters raise 400 `PATH_INVALID` (SEC-03). Unassigned/unknown challenge or file -> 404 `FILE_NOT_FOUND` (no existence oracle). Response `{path, lang, content, line_count, sha256}`, files > 512 KiB are refused |
 | GET `/v1/challenges/{challenge_id}/search?q=` | participant (+rules accepted) | 30/min per user, `q` 2..100 chars | Server-side bounded `LIKE` search over `app.challenge_file_lines`, max 50 results, text truncated to 200 chars (WS-10). Same 404 discipline as above |
 
 ## 5. Submissions and drafts
@@ -200,7 +200,7 @@ admin boundary.
 | GET `/v1/team` | auth | Team, members with lead badge, per-level statuses, locked option |
 | POST `/v1/team/repo-lock` | participant (lead only) | `{option, confirm:true}` + `Idempotency-Key`; 403 non-lead, 409 `REPO_ALREADY_LOCKED` on conflicting choice, idempotent replay |
 | GET `/v1/team/score` | auth | Cumulative `points` plus per-level `points`, evaluation `score`, `max_points`, and `evaluation_status` (`not_released`, `not_submitted`, `evaluating`, `complete`). REM-009: point-bearing fields (`total`, `points`, `score`, per-level `total`/`points`/`score`, `components`) are `null` until that stage's results are published, never zero. Points include every ledger entry; level score excludes `ctf_bonus`. Legacy `total` remains an alias for points, and `released_total` keeps its existing release-gated meaning |
-| GET `/v1/repo/tree`, GET `/v1/repo/files/{path}` | participant | Read-only delivery of the team's locked option only; path traversal rejected; levels above the pointer are 409 |
+| GET `/v1/repo/tree`, GET `/v1/repo/files/{path}` | participant | Read-only delivery of the team's locked option only; the repo path passes the strict REM-024 segment guard (`_safe_repo_path`) and is canonicalized with the same shared `normalize_virtual_path` helper as challenge file reads, so traversal/backslash/dot-segment keys raise `PATH_INVALID` and the read resolves the same canonical key on every platform; levels above the pointer are 409 |
 | POST `/v1/uploads` | participant | `.zip/.diff/.patch` staging for the current level; central-directory-only ZIP inspection (no extraction in the API process): absolute paths, `..`, duplicate names, symlink/device entries, entry-count and decompression caps rejected |
 | POST `/v1/runs`, GET `/v1/runs/{id}` | participant | Runner disabled (ADR-010): 503 `RUNNER_UNAVAILABLE`; saving and submission continue |
 | POST `/v1/admin/teams/{id}/repo-lock` | organizer + step_up | Audited set/override with reason; `lock_source=admin_override` |
@@ -221,6 +221,27 @@ binding or a server-computed draft diff) into the existing `app.submissions`
 table; evaluation runs through the `evaluate_level_submission` job and the
 same append-only ledger. The v1 `/v1/submissions` surface is unchanged and
 the single-stage endpoints ignore `kind='level'` stages explicitly.
+
+## 11. Malpractice telemetry and incident workflow (added 2026-11-29, migration 0015)
+
+Participant telemetry is silent and best-effort: the client observes
+copy/paste and devtools-shortcut events and POSTs them while the token's
+participant is in a live team; the server derives team/event/stage from the
+authenticated membership (never from the body), ignores `occurred_at`
+(participant clocks are untrusted) and stores the server-observed time.
+
+| Method, path | Role | Limits | Notes |
+| --- | --- | --- | --- |
+| POST `/v1/malpractice/events` | participant (team member of a live event) | 30/min per user | Silent `200 {"ok": true}` ack for any accepted event. Body `{type: clipboard_copy|clipboard_paste|ctrl_c|ctrl_v|ctrl_shift_i|repeated_suspicious_activity|admin_warning|other, detail?, occurred_at? (ignored), metadata?}`. Non-finite metadata values (NaN/Infinity) are rejected with 422 `VALIDATION_ERROR` instead of failing at the jsonb boundary. Repeated same-type events within 10 minutes coalesce into one incident: severity starts `medium` for `ctrl_shift_i` or pastes with `metadata.length >= 200` (otherwise `low`) and escalates to `high` from the third event on. Telemetry never returns incident ids |
+| GET `/v1/admin/malpractice/event-types` | organizer | - | Supported incident types with labels: `{types:[{value,label}]}` |
+| GET `/v1/admin/events/{event_id}/incidents` | organizer | - | Tenant-scoped (`require_event_in_tenant`); filters `type`, `status`, `severity`, `team_id` (UUID), `limit` 1..100, `offset`; newest first. Returns `{incidents, total, limit, offset}` |
+| GET `/v1/admin/incidents/{incident_id}` | organizer | - | Tenant-scoped incident with full timeline (`incident_events`) and investigation notes |
+| PATCH `/v1/admin/incidents/{incident_id}/status` | organizer | - | `{status, severity?}`; state machine `new -> under_review -> confirmed/dismissed` (each status may also reopen to `under_review`, `action_taken` is terminal); illegal transitions 422. Audited (`incident.status_changed`) |
+| POST `/v1/admin/incidents/{incident_id}/notes` | organizer | - | `{body 1..2000}`; appends an investigation note and a `note_added` timeline event. Audited (`incident.note_added`) |
+| POST `/v1/admin/incidents/{incident_id}/warning` | organizer | - | `{body}`; writes `app.warnings`, flags the incident `warning_issued`, appends a `warning_issued` timeline event. Audited (`incident.warning_issued`) |
+| POST `/v1/admin/incidents/{incident_id}/penalty` | admin + step-up | - | Human-confirmed penalty `{amount > 0, <= 2 decimals, reason, confirm:true}`. Requires status `confirmed` and a stage; appends an append-only `MALPRACTICE` ledger row (`category='malpractice'`, `incident_id` set), flips the incident to `action_taken`, sets `penalty_applied`. Duplicate application is idempotent-conflict (409 `IDEMPOTENCY_CONFLICT`); a row lock plus `penalty_applied` guard the append. Audited (`malpractice.penalty_applied`) |
+
+Malformed `event_id`/`incident_id` path parameters are rejected at the boundary with 422 `VALIDATION_ERROR` (not a 500). Every route is tenant-scoped: an organizer/admin of another tenant gets a non-enumerating 404 for foreign events and incidents (REM-001). Telemetry ingestion is audited per event (`malpractice.event_received`).
 
 ## REM-052: Drift status (2026-11-28)
 

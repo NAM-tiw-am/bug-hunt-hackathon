@@ -492,9 +492,65 @@ class ScoreLedgerEntry(AppBase):
     kind: Mapped[str] = mapped_column(String(20), nullable=False)
     points: Mapped[float] = mapped_column(Numeric(10, 2), nullable=False)
     reason_code: Mapped[str] = mapped_column(String(60), nullable=False)
+    category: Mapped[str | None] = mapped_column(String(40))
+    incident_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("app.incidents.id"))
     actor_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("app.users.id"))
     reverses_entry_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("app.score_ledger_entries.id"), index=True)
     note: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = ts()
+
+
+class Incident(AppBase):
+    __tablename__ = "incidents"
+    __table_args__ = {"schema": "app"}
+    id: Mapped[uuid.UUID] = pk()
+    event_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("app.events.id"), nullable=False)
+    stage_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("app.stages.id"))
+    team_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("app.teams.id"), nullable=False)
+    participant_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("app.users.id"))
+    type: Mapped[str] = mapped_column(String(40), nullable=False)
+    severity: Mapped[str] = mapped_column(String(20), default="low", nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="new", nullable=False)
+    warning_issued: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    penalty_applied: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    occurred_at: Mapped[datetime] = ts()
+    detected_at: Mapped[datetime] = ts()
+    source: Mapped[str] = mapped_column(String(40), default="client", nullable=False)
+    details: Mapped[dict] = mapped_column(JSONB, default=dict, server_default=text("'{}'::jsonb"), nullable=False)
+    created_at: Mapped[datetime] = ts()
+
+
+class IncidentEvent(AppBase):
+    __tablename__ = "incident_events"
+    __table_args__ = {"schema": "app"}
+    id: Mapped[uuid.UUID] = pk()
+    incident_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("app.incidents.id", ondelete="CASCADE"), nullable=False)
+    timestamp: Mapped[datetime] = ts()
+    kind: Mapped[str] = mapped_column(String(40), nullable=False)
+    detail: Mapped[str] = mapped_column(Text, nullable=False)
+    actor_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("app.users.id"))
+
+
+class IncidentNote(AppBase):
+    __tablename__ = "incident_notes"
+    __table_args__ = {"schema": "app"}
+    id: Mapped[uuid.UUID] = pk()
+    incident_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("app.incidents.id", ondelete="CASCADE"), nullable=False)
+    timestamp: Mapped[datetime] = ts()
+    admin_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("app.users.id"), nullable=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class Warning(AppBase):
+    __tablename__ = "warnings"
+    __table_args__ = {"schema": "app"}
+    id: Mapped[uuid.UUID] = pk()
+    incident_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("app.incidents.id"))
+    event_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("app.events.id"), nullable=False)
+    team_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("app.teams.id"), nullable=False)
+    participant_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("app.users.id"))
+    admin_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("app.users.id"), nullable=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = ts()
 
 
