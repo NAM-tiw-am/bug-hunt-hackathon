@@ -21,6 +21,7 @@ attempt synchronously and return an :class:`AttemptResult`; cancellation is
 from __future__ import annotations
 
 import contextlib
+import json
 import shutil
 import signal
 import subprocess  # nosec B404 - fixed-arg forms only, never a shell
@@ -33,6 +34,12 @@ from ..errors import ApiError
 
 # Visible truncation marker appended when the output cap is exceeded (§10.5).
 TRUNCATION_MARKER = "\n...[output truncated]...\n"
+
+# Finding (per_test/points contract): optional judge block keys a runner may
+# emit inside its JSON result line. Anything else in that JSON object is
+# ignored; the attempt flags (exit/timeout/cancelled/truncated) always come
+# from the executor itself, never from the block.
+JUDGE_BLOCK_KEYS = ("per_test", "points")
 
 
 @dataclass
@@ -51,6 +58,12 @@ class AttemptRequest:
     output_cap_bytes: int
     env: dict[str, str] = field(default_factory=dict)  # allowlist only (§10.3)
     cwd: str = "/"
+    # Finding (artifact resolver): the RESOLVED host directory of the attempt's
+    # input bundle (files written out of the content-addressed store or the
+    # workspace reconstruction). Logical ``artifact:``/``workspace:`` references
+    # are resolved by the dispatch path (control.resolve_attempt_bundle) and
+    # are NEVER mounted directly.
+    bundle_host_dir: str | None = None
 
 
 @dataclass
@@ -65,6 +78,9 @@ class AttemptResult:
     image_digest: str = ""
     container_config_hash: str = ""
     resource_use: dict = field(default_factory=dict)
+    # Finding (per_test/points contract): the validated judge block parsed from
+    # the runner's JSON result (None = flags-only result).
+    structured_output: dict | None = None
 
 
 # job_id -> running Popen (cancellation registry; §10.4 cancellation bound to
@@ -125,6 +141,54 @@ def _bounded_collect(proc: subprocess.Popen, request: AttemptRequest) -> tuple[b
     return bytes(buf), state["truncated"], state["timed_out"], exit_code
 
 
+def validate_judge_block(block: dict) -> dict | None:
+    """Finding (per_test/points contract): validate the optional judge block a
+    runner may emit in its JSON result.
+
+    ``points`` must be an int >= 0 (bools rejected); ``per_test`` must be a
+    non-empty dict whose values are dicts carrying a non-empty ``verdict``
+    string. An invalid key is DROPPED and the valid ones kept; if nothing
+    validates, None is returned and the attempt stays a flags-only result."""
+    out: dict = {}
+    if "points" in block:
+        pts = block["points"]
+        if isinstance(pts, int) and not isinstance(pts, bool) and pts >= 0:
+            out["points"] = pts
+    if "per_test" in block:
+        pt = block["per_test"]
+        if (
+            isinstance(pt, dict)
+            and pt
+            and all(
+                isinstance(v, dict) and isinstance(v.get("verdict"), str) and v.get("verdict")
+                for v in pt.values()
+            )
+        ):
+            out["per_test"] = pt
+    return out or None
+
+
+def parse_judge_block(output_text: str) -> dict | None:
+    """Finding (per_test/points contract): extract the judge block from the
+    runner output.
+
+    The runner may emit ONE JSON object anywhere in its output (the shipped
+    convention: the last line). Only objects carrying one of the judge keys are
+    considered; a malformed or non-JSON tail is ignored, never fatal - the
+    executor flags are always authoritative."""
+    for line in reversed((output_text or "").splitlines()):
+        line = line.strip()
+        if not (line.startswith("{") and line.endswith("}")):
+            continue
+        try:
+            block = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(block, dict) and any(k in block for k in JUDGE_BLOCK_KEYS):
+            return validate_judge_block(block)
+    return None
+
+
 class Executor:
     """Interface shared by both implementations."""
 
@@ -149,6 +213,20 @@ class PodmanProfile(Executor):
             # §9 step 7: the image is referenced by immutable digest. An
             # unpinned image never runs (no silent environment change, §9).
             raise ApiError("TOOLCHAIN_UNAVAILABLE", details={"reason": "image is not pinned by digest"})
+        # Finding (artifact resolver): the bind source is the RESOLVED host
+        # bundle directory, never a logical reference. A direct host path in
+        # artifact_ref is tolerated as the legacy dev/rehearsal form.
+        source = request.bundle_host_dir
+        if not source:
+            if request.artifact_ref.startswith("/"):
+                source = request.artifact_ref
+            else:
+                raise ApiError(
+                    "VALIDATION_ERROR",
+                    details={
+                        "artifact_ref": "logical artifact reference was not resolved to a host bundle directory"
+                    },
+                )
         return [
             self.binary,
             "run",
@@ -168,7 +246,7 @@ class PodmanProfile(Executor):
             "--cgroups=split",
             # Read-only bind mounts ONLY for verified artifact bytes and the
             # authorized hashed bundle (§11.3). No host repo/home/socket/secret.
-            f"-v={request.artifact_ref}:/workspace:ro",
+            f"-v={source}:/workspace:ro",
             "-e=HOME=/tmp",
             "--ulimit=core=0",  # core dumps disabled
             request.image_ref,
@@ -206,6 +284,7 @@ class PodmanProfile(Executor):
             image_digest=request.image_ref.split("@", 1)[1],
             container_config_hash=_config_hash(request),
             resource_use={"wall_s": round(time.monotonic() - started, 3)},
+            structured_output=parse_judge_block(output),
         )
 
     def cancel(self, job_id: str, *, graceful_s: int = 2) -> bool:
@@ -226,8 +305,6 @@ def _terminate(proc: subprocess.Popen, *, graceful_s: int) -> None:
     try:
         proc.wait(timeout=graceful_s)
     except subprocess.TimeoutExpired:
-        with _REGISTRY_LOCK:
-            pass
         try:
             proc.kill()
             proc.wait(timeout=settings.execution_cleanup_deadline_s)
@@ -263,6 +340,9 @@ class SubprocessSandboxTestDouble(Executor):
 
     def __init__(self, *, python_bin: str | None = None):
         self.python_bin = python_bin or shutil.which("python3") or "python3"
+        # Finding (artifact resolver): the last invocation is recorded so tests
+        # can assert the resolved bundle directory is actually used.
+        self.last_invocation: dict | None = None
 
     def _require_gate(self) -> None:
         if not (settings.allow_insecure_local_runner and settings.environment != "production"):
@@ -274,13 +354,19 @@ class SubprocessSandboxTestDouble(Executor):
     def run_attempt(self, request: AttemptRequest) -> AttemptResult:
         self._require_gate()
         started = time.monotonic()
+        # Finding (artifact resolver): the resolved bundle directory IS the
+        # attempt's working directory (the dev double analog of the read-only
+        # /workspace bind mount in the §11.3 podman profile).
+        cwd = request.bundle_host_dir or None
         proc = subprocess.Popen(  # nosec B603 - argv list, no shell
             request.command,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
-            env={"PATH": "/usr/bin:/bin", **{k: v for k, v in request.env.items() if k == k and v == str(v) and k not in ("LD_PRELOAD",)}},
+            cwd=cwd,
+            env={"PATH": "/usr/bin:/bin", **{k: v for k, v in request.env.items() if isinstance(v, str) and k not in ("LD_PRELOAD",)}},
         )
+        self.last_invocation = {"argv": list(request.command), "cwd": cwd, "bundle_host_dir": request.bundle_host_dir}
         with _REGISTRY_LOCK:
             _ACTIVE_ATTEMPTS[request.job_id] = proc
         try:
@@ -300,6 +386,7 @@ class SubprocessSandboxTestDouble(Executor):
             image_digest="dev-double",
             container_config_hash=_config_hash(request),
             resource_use={"wall_s": round(time.monotonic() - started, 3)},
+            structured_output=parse_judge_block(output),
         )
 
     def cancel(self, job_id: str, *, graceful_s: int = 2) -> bool:

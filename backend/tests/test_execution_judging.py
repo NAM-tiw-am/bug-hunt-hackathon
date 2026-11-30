@@ -271,3 +271,64 @@ def test_run_and_record_dev_double_round_trip(client, judging_env):
         ).mappings().first()
         assert prov is not None and prov["worker_id"] == "fallback-vm"
         assert prov["canonical_result_hash"]
+
+
+# --- review-wave regression tests (official-run signature route, per_test/points) ---
+
+
+def test_official_run_signature_route_releases_feedback(client, monkeypatch, judging_env, organizer_client):
+    """Finding (official-run signature route): the organizer HTTP route writes
+    judging_verdicts.feedback_released; the function still enforces both
+    accepted passes + the finalized verdict."""
+    ctx = _frozen_submission(client)
+    with app_session() as s:
+        judging.ensure_official_judging_jobs(s, submission_id=ctx["submission_id"], artifact_digest=ctx["artifact_sha256"], toolchain_profile_id="node20")
+    route = f"/v1/execution/submissions/{ctx['submission_id']}/official-run-signature"
+    # unauthenticated -> 401/403
+    assert client.post(route, json={}).status_code in (401, 403)
+    out = "PASS\n"
+    _run_pass(monkeypatch, [out])
+    # only pass_a accepted: the route refuses (VALIDATION_ERROR)
+    early = organizer_client.post(route, json={"reviewer_id": "reviewer-1"})
+    assert early.status_code == 422 and early.json()["error"]["code"] == "VALIDATION_ERROR", early.text
+    _run_pass(monkeypatch, [out, out])
+    with app_session() as s:
+        judging.finalize_verdict_if_complete(s, ctx["submission_id"])
+    r = organizer_client.post(route, json={"reviewer_id": "reviewer-1"})
+    assert r.status_code == 200 and r.json()["feedback_released"] is True and r.json()["review_signature"], r.text
+    with app_session() as s:
+        row = s.execute(text("SELECT feedback_released, review_signature FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"), {"s": ctx["submission_id"]}).mappings().first()
+        assert row["feedback_released"] is True and row["review_signature"] == r.json()["review_signature"]
+        audits = s.execute(text("SELECT count(*) FROM audit.entries WHERE action = 'judging.official_run_signed' AND entity_id = :s"), {"s": ctx["submission_id"]}).scalar_one()
+        assert audits == 1
+
+
+def test_per_test_points_flow_to_verdict(client, monkeypatch, judging_env):
+    """Finding (per_test/points contract): a runner judge block flows through
+    run_and_record into the verdict row; a malformed block is dropped and the
+    verdict still records with points 0 / empty per_test."""
+    import json as _json
+
+    ctx = _frozen_submission(client)
+    with app_session() as s:
+        judging.ensure_official_judging_jobs(s, submission_id=ctx["submission_id"], artifact_digest=ctx["artifact_sha256"], toolchain_profile_id="node20")
+    good = "verdict line\n" + _json.dumps({"points": 7, "per_test": {"t1": {"verdict": "pass"}, "t2": {"verdict": "fail"}}})
+    _run_pass(monkeypatch, [good])
+    _run_pass(monkeypatch, [good, good])
+    with app_session() as s:
+        verdict = judging.finalize_verdict_if_complete(s, ctx["submission_id"])
+    assert verdict is not None and verdict["verdict"] == "pass" and verdict["points"] == 7
+    with app_session() as s:
+        row = s.execute(text("SELECT per_test, points FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"), {"s": ctx["submission_id"]}).mappings().first()
+        assert int(row["points"]) == 7 and row["per_test"]["t1"]["verdict"] == "pass"
+
+    # malformed per_test: dropped, verdict still recorded (flags-only points)
+    ctx2 = _frozen_submission(client)
+    with app_session() as s:
+        judging.ensure_official_judging_jobs(s, submission_id=ctx2["submission_id"], artifact_digest=ctx2["artifact_sha256"], toolchain_profile_id="node20")
+    bad = _json.dumps({"points": 5, "per_test": {"t1": "not-a-dict"}})
+    _run_pass(monkeypatch, [bad])
+    _run_pass(monkeypatch, [bad, bad])
+    with app_session() as s:
+        verdict2 = judging.finalize_verdict_if_complete(s, ctx2["submission_id"])
+    assert verdict2 is not None and verdict2["verdict"] == "pass" and verdict2["points"] == 0

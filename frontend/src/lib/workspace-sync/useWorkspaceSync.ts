@@ -14,19 +14,38 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AutosaveEngine } from './autosave'
-import type { AutosaveSnapshot, ChangeAttempt, FileMap, SendOutcome } from './autosave'
+import type { AutosaveSnapshot, ChangeAttempt, ChangeReceipt, FileMap, SendOutcome, ServerDocument } from './autosave'
 import {
   ACKED_KEY,
+  RECEIPTS_KEY,
   SYNC_STATUS_KEY,
   createIdbSyncKV,
   makeHistoryEntry,
+  planReplay,
+  recordReceipt,
 } from './pending-store'
 import type { StoredAckedSnapshot, StoredPendingChange, StoredSyncStatus, SyncKV } from './pending-store'
 import { classifyChangeError, fetchWorkspaceDocument, patchWorkspaceChanges } from '../workspace-api'
 
 const PENDING_PREFIX = 'pending:'
 const HISTORY_PREFIX = 'history:'
-const RECEIPT_PREFIX = 'receipt:'
+
+/**
+ * Pure reconcile gate (6.3 step 9 / 6.4): adopt the server document only when
+ * it advances the local revision AND nothing is in flight or queued. An
+ * adoption racing an in-flight PATCH would guarantee a REVISION_CONFLICT, and
+ * reconcile runs again on the next notification, poll tick or reconnect.
+ */
+export function canAdoptServerDocument(
+  docRevision: number,
+  baseRevision: number,
+  state: { phase: string; attemptInFlight: unknown; unsentCount: number },
+): boolean {
+  if (docRevision <= baseRevision) return false
+  if (state.phase === 'conflict' || state.phase === 'frozen') return false
+  if (state.attemptInFlight !== null) return false
+  return state.unsentCount === 0
+}
 
 export interface UseWorkspaceSyncOptions {
   workspaceId: string | null
@@ -47,6 +66,8 @@ export interface WorkspaceSyncApi {
   reconcileWithServer: () => Promise<void>
   takeServer: () => void
   overwriteWithMine: () => void
+  /** Lease re-authorization arrived: flush a parked re-authorization attempt. */
+  resumeParked: () => void
   /** Level freeze: discard the pre-freeze pending queue (6.4, L4 handoff). */
   markFrozen: () => void
   /** Adoption channel for the editor (bumped when server files arrive). */
@@ -66,6 +87,8 @@ export function useWorkspaceSync(options: UseWorkspaceSyncOptions): WorkspaceSyn
   const [archivedCount, setArchivedCount] = useState(0)
   const baseRevisionRef = useRef(initialRevision)
   const stateHashRef = useRef<string | null>(initialStateHash)
+  /** In-memory mirror of the bounded durable receipt log. */
+  const receiptsRef = useRef<ChangeReceipt[]>([])
 
   const onAdoptRef = useRef(options.onAdoptServerFiles)
   onAdoptRef.current = options.onAdoptServerFiles
@@ -78,6 +101,7 @@ export function useWorkspaceSync(options: UseWorkspaceSyncOptions): WorkspaceSyn
       setSnapshot(null)
       return
     }
+    receiptsRef.current = []
     const engine = new AutosaveEngine({
       workspaceId,
       initialRevision: Math.max(1, initialRevision),
@@ -108,11 +132,9 @@ export function useWorkspaceSync(options: UseWorkspaceSyncOptions): WorkspaceSyn
           }
         }
         if (persist.receipt) {
-          const receipt = persist.receipt
-          void kv.put(`${RECEIPT_PREFIX}${receipt.client_change_id}`, receipt).catch(() => undefined)
           const status: StoredSyncStatus = {
             workspace_id: workspaceId,
-            lastReceipt: receipt,
+            lastReceipt: persist.receipt,
             lastError: null,
             updatedAtMs: Date.now(),
           }
@@ -128,6 +150,23 @@ export function useWorkspaceSync(options: UseWorkspaceSyncOptions): WorkspaceSyn
           }
           baseRevisionRef.current = persist.acked.revision
           void kv.put(ACKED_KEY, acked).catch(() => undefined)
+        }
+        // Bounded receipt log: append the fresh receipt, prune everything the
+        // acked snapshot already covers, cap the log. Receipts exist so a
+        // reload can tell server-saved from local-only work; they must never
+        // grow unboundedly during a long session.
+        if (persist.receipt || persist.acked) {
+          const acked: StoredAckedSnapshot | null = persist.acked
+            ? {
+                workspace_id: workspaceId,
+                revision: persist.acked.revision,
+                state_hash: persist.acked.state_hash,
+                files: persist.acked.files,
+                saved_at_ms: persist.acked.saved_at_ms,
+              }
+            : null
+          receiptsRef.current = recordReceipt(receiptsRef.current, persist.receipt ?? null, acked)
+          void kv.put(RECEIPTS_KEY, receiptsRef.current).catch(() => undefined)
         }
       },
     })
@@ -157,8 +196,33 @@ export function useWorkspaceSync(options: UseWorkspaceSyncOptions): WorkspaceSyn
       try {
         const stored = await kv.get<StoredPendingChange>(PENDING_PREFIX + 'active')
         if (stored && engineRef.current === engine) {
-          // Reconnect replay: same ids, refreshed base_revision (6.4).
-          engine.enqueueReplay([stored])
+          // Reconnect replay (6.4): planReplay refreshes base_revision from
+          // the server's CURRENT document when reachable (the client never
+          // assumes its local state is current) and orders the stored changes;
+          // the engine seals every replayed id so the ORIGINAL bytes are kept
+          // and concurrent edits mint new change ids behind the replay.
+          let serverDocument: ServerDocument | null = null
+          try {
+            const doc = await fetchWorkspaceDocument(workspaceId)
+            serverDocument = {
+              workspace_id: doc.workspace_id,
+              revision: doc.revision,
+              state_hash: doc.state_hash,
+              files: doc.files as FileMap,
+            }
+          } catch {
+            // Server unreachable: replay still runs on the local base revision.
+          }
+          const plan = planReplay(
+            [stored],
+            serverDocument ?? {
+              workspace_id: workspaceId,
+              revision: baseRevisionRef.current,
+              state_hash: stateHashRef.current ?? '',
+              files: {},
+            },
+          )
+          engine.enqueueReplay(plan)
         }
         const status = await kv.get<StoredSyncStatus>(SYNC_STATUS_KEY)
         if (status?.lastReceipt) {
@@ -201,24 +265,23 @@ export function useWorkspaceSync(options: UseWorkspaceSyncOptions): WorkspaceSyn
     try {
       const doc = await fetchWorkspaceDocument(workspaceId)
       stateHashRef.current = doc.state_hash
+      // Adopt only when the document advances the local revision AND nothing
+      // is in flight or queued: an adoption racing an in-flight PATCH would
+      // guarantee a REVISION_CONFLICT. Skipped reconciles re-run on the next
+      // notification, poll tick or reconnect.
       const snap = engine.snapshot()
-      if (snap.phase === 'conflict' || snap.phase === 'frozen') return
-      if (doc.revision > baseRevisionRef.current) {
-        // Newer server content with nothing unsent: adopt it.
-        if (engine.snapshot().unsentCount === 0) {
-          engine.adoptServerDocument({
-            workspace_id: doc.workspace_id,
-            revision: doc.revision,
-            state_hash: doc.state_hash,
-            files: doc.files as FileMap,
-          })
-          baseRevisionRef.current = doc.revision
-          const filesJson = serializeForAdoption(doc.files as FileMap)
-          setAdoptedContent(filesJson)
-          setAdoptToken((token) => token + 1)
-          onAdoptRef.current?.(doc.files as FileMap)
-        }
-      }
+      if (!canAdoptServerDocument(doc.revision, baseRevisionRef.current, snap)) return
+      engine.adoptServerDocument({
+        workspace_id: doc.workspace_id,
+        revision: doc.revision,
+        state_hash: doc.state_hash,
+        files: doc.files as FileMap,
+      })
+      baseRevisionRef.current = doc.revision
+      const filesJson = serializeForAdoption(doc.files as FileMap)
+      setAdoptedContent(filesJson)
+      setAdoptToken((token) => token + 1)
+      onAdoptRef.current?.(doc.files as FileMap)
     } catch {
       // Server unreachable: stay in the current (honest) state.
     }
@@ -241,6 +304,10 @@ export function useWorkspaceSync(options: UseWorkspaceSyncOptions): WorkspaceSyn
     engineRef.current?.overwriteWithMine()
   }, [])
 
+  const resumeParked = useCallback((): void => {
+    engineRef.current?.resumeParked()
+  }, [])
+
   const markFrozen = useCallback((): void => {
     engineRef.current?.discardPendingQueue()
   }, [])
@@ -252,6 +319,7 @@ export function useWorkspaceSync(options: UseWorkspaceSyncOptions): WorkspaceSyn
     reconcileWithServer,
     takeServer,
     overwriteWithMine,
+    resumeParked,
     markFrozen,
     adoptToken,
     adoptedContent,

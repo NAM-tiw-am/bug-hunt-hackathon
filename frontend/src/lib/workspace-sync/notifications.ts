@@ -1,7 +1,7 @@
 // WSS notification client logic (v3.6 sections 6.3 step 8-9 and 6.6).
 //
 // One notification socket per participant. A frame carries ONLY
-// workspace_id / revision / state_hash — never content. The client NEVER
+// workspace_id / revision / state_hash, never content. The client NEVER
 // trusts a frame as content: on notification it fetches the current snapshot
 // plus revisions above its last applied revision. If the socket fails, a
 // bounded poller keeps the same refresh behavior on an interval.
@@ -15,7 +15,7 @@ export interface NotificationFrame {
 /**
  * Build the notification WebSocket URL from the current HTTP origin.
  * Shipped backend contract (routers/workspace.py): WS
- * /v1/workspaces/{id}/notify?token=<lease token> — the workspace lease
+ * /v1/workspaces/{id}/notify?token=<lease token>; the workspace lease
  * authenticates the socket (signature + epoch re-checked at connect).
  */
 export function workspaceNotificationWsUrl(origin: string, workspaceId: string, leaseToken: string): string {
@@ -63,7 +63,7 @@ export const WS_BACKOFF_JITTER_FACTOR = 0.4
 /**
  * Jittered exponential backoff. `rand` is injected so tests are deterministic
  * (Math.random in production). Attempt 1 -> base, attempt n -> base * 2^(n-1),
- * multiplied by (1 + rand * jitter), then capped — the cap bounds the FINAL
+ * multiplied by (1 + rand * jitter), then capped: the cap bounds the FINAL
  * delay, so jitter cannot push a saturated attempt past the envelope.
  */
 export function nextBackoffMs(attempt: number, rand: number, baseMs = WS_BACKOFF_BASE_MS, capMs = WS_BACKOFF_CAP_MS): number {

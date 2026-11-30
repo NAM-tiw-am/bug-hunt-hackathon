@@ -28,6 +28,7 @@ import hmac
 import json
 import shlex
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -162,8 +163,6 @@ def record_toolchain_profile(
             separators=(",", ":"),
         )
     )
-    complete = bool(base_image_digest) and bool(digest_verified) and bool(command_template)
-    status = "ready" if complete else "draft"
     # Finding 25: a fresh INSERT must not bind explicit NULLs into the NOT NULL
     # DEFAULT columns (base_image_digest_verified, wall limits) — optional
     # fields are omitted so the DDL defaults apply; the all-optional documented
@@ -188,7 +187,7 @@ def record_toolchain_profile(
         pairs.append(("wall_limit_practice_s", "w2"))
         values["w2"] = wall_limit_practice_s
     pairs.append(("status", "st"))
-    values["st"] = status
+    values["st"] = "draft"  # a fresh INSERT is draft; readiness is merged below
     pairs.append(("config_digest", "cd"))
     values["cd"] = config_digest
     col_sql = ", ".join(c for c, _ in pairs)
@@ -203,10 +202,34 @@ def record_toolchain_profile(
             "env_allowlist = COALESCE(CAST(:ea AS jsonb), app.toolchain_profiles.env_allowlist), "
             "wall_limit_official_s = COALESCE(EXCLUDED.wall_limit_official_s, app.toolchain_profiles.wall_limit_official_s), "
             "wall_limit_practice_s = COALESCE(EXCLUDED.wall_limit_practice_s, app.toolchain_profiles.wall_limit_practice_s), "
-            "status = :st, config_digest = :cd, updated_at = clock_timestamp()"
+            "config_digest = :cd, updated_at = clock_timestamp()"
         ),
         values,
     )
+    # Finding (partial update): completeness is computed from the POST-merge
+    # row (the COALESCE upsert result), never from the request args, so a
+    # partial update that only changes env_allowlist keeps a ready profile
+    # ready. A quarantined profile is never un-quarantined by an upsert (§16).
+    merged = session.execute(
+        text(
+            "SELECT base_image_digest, base_image_digest_verified, command_template, status "
+            "FROM app.toolchain_profiles WHERE toolchain_profile_id = :p"
+        ),
+        {"p": toolchain_profile_id},
+    ).mappings().first()
+    complete = bool(merged["base_image_digest"]) and bool(merged["base_image_digest_verified"]) and bool(
+        merged["command_template"]
+    )
+    status = (
+        "quarantined"
+        if str(merged["status"]) == "quarantined"
+        else ("ready" if complete else "draft")
+    )
+    if str(merged["status"]) != status:
+        session.execute(
+            text("UPDATE app.toolchain_profiles SET status = :s, updated_at = clock_timestamp() WHERE toolchain_profile_id = :p"),
+            {"s": status, "p": toolchain_profile_id},
+        )
     return {"toolchain_profile_id": toolchain_profile_id, "status": status, "config_digest": config_digest}
 
 
@@ -233,6 +256,119 @@ def _queued_compute_count(session: Session) -> int:
             text("SELECT count(*) FROM app.execution_jobs WHERE status = 'queued' AND priority_class <> 'P0_CORE'")
         ).scalar_one()
     )
+
+
+# --- attempt input bundle resolver (finding: executor mount path) -------------------
+#
+# A dispatch envelope carries LOGICAL references ("artifact:<sha256>",
+# "workspace:<uuid>@<watermark>"). Nothing may mount such a reference: the
+# dispatch path resolves it to a REAL host directory of files before the
+# attempt starts (control.resolve_attempt_bundle), the executors mount/run in
+# THAT directory, and the directory is removed after the attempt is recorded.
+# An unresolvable reference refuses dispatch with a validation error and the
+# job follows the same terminal path as TOOLCHAIN_UNAVAILABLE.
+
+
+_BUNDLE_TEMP_PREFIX = "bh-attempt-"
+
+
+def _bundle_base_dir() -> str | None:
+    base = getattr(settings, "execution_bundle_tmp_dir", "") or None
+    if base:
+        Path(base).mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def _write_bundle_files(files: dict[str, dict]) -> str:
+    """Materialize a validated file map into a fresh bounded temp directory.
+
+    Defensive path re-check (the maps come from validated canonical stores,
+    but the writer never trusts that): no absolute paths, no ``..`` segments,
+    no backslashes. Bounded by the §6.6 workspace caps."""
+    import os
+    import tempfile
+
+    if len(files) > settings.workspace_max_files:
+        raise ApiError("VALIDATION_ERROR", details={"reason": "bundle exceeds the file cap"})
+    total = 0
+    for path, entry in files.items():
+        if not isinstance(path, str) or path.startswith("/") or "\\" in path or ".." in path.split("/"):
+            raise ApiError("PATH_INVALID", details={"path": str(path)[:80]})
+        content = entry.get("content") if isinstance(entry, dict) else None
+        if not isinstance(content, str):
+            raise ApiError("VALIDATION_ERROR", details={"path": str(path)[:80], "content": "text content expected"})
+        total += len(content.encode("utf-8"))
+        if total > settings.workspace_max_bytes:
+            raise ApiError("VALIDATION_ERROR", details={"reason": "bundle exceeds the workspace byte cap"})
+    dirpath = tempfile.mkdtemp(prefix=_BUNDLE_TEMP_PREFIX, dir=_bundle_base_dir())
+    os.chmod(dirpath, 0o700)  # restrictive permissions: the attempt owner only
+    for path, entry in files.items():
+        target = Path(dirpath) / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(entry["content"], encoding="utf-8")
+    return dirpath
+
+
+def resolve_attempt_bundle(
+    session: Session,
+    *,
+    input_reference: str,
+    artifact_digest: str = "",
+    workspace_id: str | None = None,
+    workspace_watermark: int = 0,
+) -> str | None:
+    """Resolve a logical input reference into a host directory (finding).
+
+    - ``artifact:<sha256>``: the content-addressed artifact store row used by
+      artifacts.py; the stored gzip bundle is decompressed and its canonical
+      file map written to a fresh temp dir.
+    - ``workspace:<uuid>@<n>``: the workspace document reconstructed at that
+      revision watermark with the §7.3 helper (hash-verified).
+    - a direct ``/host/path``: returned unchanged (legacy dev/rehearsal form).
+    - empty/unknown: a validation error (dispatch refuses the job).
+    """
+    from .. import artifacts
+    from ..workspace import reconstruct_workspace_state
+
+    ref = str(input_reference or "").strip()
+    if not ref and artifact_digest:
+        ref = f"artifact:{artifact_digest}"
+    if not ref:
+        # No declared input: nothing to materialize (the executor runs without
+        # a bundle); only a PRESENT but unresolvable reference fails dispatch.
+        return None
+    if ref.startswith("/"):
+        return ref  # direct host path: nothing to materialize
+    if ref.startswith("artifact:"):
+        sha = ref.split(":", 1)[1].strip()
+        if not sha:
+            raise ApiError("VALIDATION_ERROR", details={"input_reference": "artifact reference without a digest"})
+        payload = json.loads(artifacts.load_artifact_bytes(session, sha))
+        files = payload.get("files")
+        if not isinstance(files, dict) or not files:
+            raise ApiError("ARTIFACT_INVALID", details={"reason": "artifact bundle carries no file map"})
+        return _write_bundle_files(files)
+    if ref.startswith("workspace:"):
+        body = ref.split(":", 1)[1]
+        ws_id, _, watermark = body.partition("@")
+        if not ws_id:
+            raise ApiError("VALIDATION_ERROR", details={"input_reference": "workspace reference without an id"})
+        state = reconstruct_workspace_state(session, ws_id, upto_revision=int(watermark or workspace_watermark or 0))
+        return _write_bundle_files(state["files"])
+    raise ApiError("VALIDATION_ERROR", details={"input_reference": f"unresolvable reference: {ref[:80]}"})
+
+
+def cleanup_bundle_dir(path: str | None) -> None:
+    """Remove a per-attempt bundle directory (bounded cleanup, §12.4).
+
+    Only directories created by :func:`_write_bundle_files` (our temp prefix)
+    are ever removed; a legacy direct host path is left untouched."""
+    import shutil
+
+    if not path:
+        return
+    if Path(path).name.startswith(_BUNDLE_TEMP_PREFIX):
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def check_practice_bounds(session: Session, team_id: str) -> None:
@@ -315,8 +451,9 @@ def dispatch_one(session: Session, *, now: datetime | None = None) -> dict | Non
         row = session.execute(
             text(
                 "SELECT job_id, toolchain_profile_id, artifact_digest, task_type, command_spec, output_policy, "
-                "team_id, submission_id, workspace_watermark, attempt_count, input_reference, expected_output_schema, "
-                "pass_label FROM app.execution_jobs WHERE status = 'queued' AND priority_class = ANY(:c) "
+                "team_id, submission_id, workspace_id, workspace_watermark, attempt_count, input_reference, "
+                "expected_output_schema, pass_label FROM app.execution_jobs WHERE status = 'queued' "
+                "AND priority_class = ANY(:c) "
                 "AND NOT COALESCE((output_policy->>'held')::boolean, false) "
                 "ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED"
             ),
@@ -340,6 +477,34 @@ def dispatch_one(session: Session, *, now: datetime | None = None) -> dict | Non
                 from . import judging as _judging
 
                 _judging.handle_pass_terminal_failure(session, str(row["job_id"]), "TOOLCHAIN_UNAVAILABLE")
+            continue
+        try:
+            # Finding (artifact resolver): the logical input reference is
+            # resolved to a real host bundle directory BEFORE the lease; an
+            # unresolvable ref follows the TOOLCHAIN_UNAVAILABLE terminal path.
+            bundle_host_dir = resolve_attempt_bundle(
+                session,
+                input_reference=str(row["input_reference"] or ""),
+                artifact_digest=str(row["artifact_digest"] or ""),
+                workspace_id=str(row["workspace_id"]) if row["workspace_id"] else None,
+                workspace_watermark=int(row["workspace_watermark"] or 0),
+            )
+        except ApiError as exc:
+            session.execute(
+                text("UPDATE app.execution_jobs SET status = 'failed', updated_at = :n WHERE job_id = CAST(:j AS uuid)"),
+                {"n": now, "j": str(row["job_id"])},
+            )
+            _job_event(
+                session,
+                str(row["job_id"]),
+                "queued",
+                "failed",
+                {"reason": "UNRESOLVABLE_INPUT", "error_code": exc.code},
+            )
+            if row["pass_label"]:
+                from . import judging as _judging
+
+                _judging.handle_pass_terminal_failure(session, str(row["job_id"]), "UNRESOLVABLE_INPUT")
             continue
         attempt_number = int(row["attempt_count"]) + 1
         if attempt_number > settings.execution_attempt_ceiling:
@@ -397,6 +562,7 @@ def dispatch_one(session: Session, *, now: datetime | None = None) -> dict | Non
             "wall_limit_s": wall,
             "output_cap_bytes": output_cap,
             "input_reference": str(row["input_reference"] or ""),
+            "bundle_host_dir": bundle_host_dir,
             "task_type": task_type,
             "pass_label": str(row["pass_label"] or ""),
             "submission_id": str(row["submission_id"]) if row["submission_id"] else None,
@@ -540,7 +706,11 @@ def submit_result(
         stale_reason = f"lease_{lease['state']}"
     elif now > lease["lease_expires_at"]:
         stale_reason = "lease_acceptance_cutoff_passed"
-    elif str(job["status"]) not in ACTIVE_STATUSES and str(job["status"]) != "result_received":
+    elif str(job["status"]) not in ACTIVE_STATUSES:
+        # NOTE (dead vocabulary): the 0019 CHECK declares ``result_received``
+        # and the results CHECK declares ``rejected`` for forward
+        # compatibility, but nothing in this build sets them (DDL kept for
+        # compat); jobs go dispatched -> accepted/stale/failed/cancelled.
         stale_reason = f"job_status_{job['status']}"
     validation["stale_reason"] = stale_reason
     status = "stale" if stale_reason else "accepted"
@@ -901,6 +1071,9 @@ def _build_attempt_request(envelope: dict) -> AttemptRequest:
         lease_id=envelope["lease_id"],
         nonce=envelope["nonce"],
         artifact_ref=envelope["input_reference"] or f"artifact:{envelope['artifact_digest']}",
+        # Finding (artifact resolver): the executors receive the RESOLVED host
+        # bundle directory; a logical artifact_ref is never mounted.
+        bundle_host_dir=envelope.get("bundle_host_dir"),
         toolchain_profile_id=envelope["toolchain_profile_id"],
         image_ref=envelope["image_ref"],
         command=command,
@@ -938,60 +1111,70 @@ def run_and_record(envelope: dict) -> dict:
     _mark_running(envelope["job_id"])
     request = _build_attempt_request(envelope)
     executor = get_executor()
-    result = executor.run_attempt(request)
-    output = result.output_text
-    result_hash = hashlib.sha256(output.encode("utf-8")).hexdigest()
-    receipt = {
-        "worker_id": "fallback-vm",
-        "certificate_fingerprint": "",
-        "job_id": envelope["job_id"],
-        "attempt_number": envelope["attempt_number"],
-        "lease_id": envelope["lease_id"],
-        "nonce": envelope["nonce"],
-        "artifact_digest": envelope["artifact_digest"],
-        "toolchain_profile_digest": envelope["toolchain_profile_id"],
-        "runtime_image_digest": result.image_digest,
-        "signed_local_cache_manifest_hash": "",
-        "resource_use": result.resource_use,
-        "result_schema_version": "v1",
-    }
-    structured = {
-        "exit_code": result.exit_code,
-        "timed_out": result.timed_out,
-        "cancelled": result.cancelled,
-        "output_truncated": result.output_truncated,
-    }
-    from ..db import app_session
+    try:
+        result = executor.run_attempt(request)
+        output = result.output_text
+        result_hash = hashlib.sha256(output.encode("utf-8")).hexdigest()
+        receipt = {
+            "worker_id": "fallback-vm",
+            "certificate_fingerprint": "",
+            "job_id": envelope["job_id"],
+            "attempt_number": envelope["attempt_number"],
+            "lease_id": envelope["lease_id"],
+            "nonce": envelope["nonce"],
+            "artifact_digest": envelope["artifact_digest"],
+            "toolchain_profile_digest": envelope["toolchain_profile_id"],
+            "runtime_image_digest": result.image_digest,
+            "signed_local_cache_manifest_hash": "",
+            "resource_use": result.resource_use,
+            "result_schema_version": "v1",
+        }
+        structured = {
+            "exit_code": result.exit_code,
+            "timed_out": result.timed_out,
+            "cancelled": result.cancelled,
+            "output_truncated": result.output_truncated,
+        }
+        # Finding (per_test/points contract): the runner's validated judge
+        # block (per_test dict + points int) rides on the executor flags; an
+        # invalid block was already dropped by the executor parser.
+        if result.structured_output:
+            structured.update(result.structured_output)
+        from ..db import app_session
 
-    with app_session() as session:
-        validation = submit_result(
-            session,
-            envelope["job_id"],
-            attempt_number=envelope["attempt_number"],
-            lease_id=envelope["lease_id"],
-            nonce=envelope["nonce"],
-            exit_code=result.exit_code,
-            output_text=output,
-            output_truncated=result.output_truncated,
-            structured_result=structured,
-            result_hash=result_hash,
-            receipt_payload=receipt,
-            timed_out=result.timed_out,
-            provenance={
-                "worker_id": "fallback-vm",
-                "runtime_image_digest": result.image_digest,
-                "container_config_hash": result.container_config_hash,
-                "started_at": None,
-                "ended_at": None,
-                "resource_use": result.resource_use,
-            },
-        )
-        if validation["status"] == "accepted":
-            _route_accepted(session, envelope, validation, result)
-    return validation
+        with app_session() as session:
+            validation = submit_result(
+                session,
+                envelope["job_id"],
+                attempt_number=envelope["attempt_number"],
+                lease_id=envelope["lease_id"],
+                nonce=envelope["nonce"],
+                exit_code=result.exit_code,
+                output_text=output,
+                output_truncated=result.output_truncated,
+                structured_result=structured,
+                result_hash=result_hash,
+                receipt_payload=receipt,
+                timed_out=result.timed_out,
+                provenance={
+                    "worker_id": "fallback-vm",
+                    "runtime_image_digest": result.image_digest,
+                    "container_config_hash": result.container_config_hash,
+                    "started_at": None,
+                    "ended_at": None,
+                    "resource_use": result.resource_use,
+                },
+            )
+            if validation["status"] == "accepted":
+                _route_accepted(session, envelope, validation, result, structured)
+        return validation
+    finally:
+        # Finding (artifact resolver): the per-attempt bundle directory is
+        # bounded cleanup; a crash still removes it after the attempt.
+        cleanup_bundle_dir(envelope.get("bundle_host_dir"))
 
 
-def _route_accepted(session: Session, envelope: dict, validation: dict, result) -> None:
+def _route_accepted(session: Session, envelope: dict, validation: dict, result, structured: dict | None = None) -> None:
     """Route an accepted result to its task-specific completion handler."""
     from . import judging, practice
 
@@ -1003,7 +1186,10 @@ def _route_accepted(session: Session, envelope: dict, validation: dict, result) 
             pass_label=str(envelope.get("pass_label") or ""),
             submission_id=envelope.get("submission_id"),
             exit_code=result.exit_code,
-            structured_result={"exit_code": result.exit_code, "timed_out": result.timed_out},
+            # Finding (per_test/points contract): the FULL structured result
+            # (flags + validated judge block) is what the verdict comparison
+            # and the per-test points read.
+            structured_result=structured or {"exit_code": result.exit_code, "timed_out": result.timed_out},
             output_text=result.output_text,
             image_digest=result.image_digest,
             container_config_hash=result.container_config_hash,

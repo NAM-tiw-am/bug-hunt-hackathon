@@ -29,7 +29,9 @@ router = APIRouter(tags=["workspace"])
 
 
 class LeaseIn(BaseModel):
-    level_no: int = Field(ge=1, le=4)
+    # Finding (lease level gate): only the editable levels carry a workspace
+    # lease; Levels 1-2 are submitted through the levels API, never here.
+    level_no: int = Field(ge=3, le=4)
 
 
 class LeaseRenewIn(BaseModel):
@@ -46,6 +48,10 @@ class ChangeIn(BaseModel):
 
 class WorkspaceSubmitIn(BaseModel):
     confirm: bool  # manual submit ends the level immediately (O12): explicit confirmation required
+    # Finding (expected_epoch surface): the fence service already validates a
+    # caller-supplied epoch; expose it on the HTTP contract so a client that
+    # knows its epoch fails closed instead of racing the fence.
+    expected_epoch: int | None = Field(default=None, ge=0)
 
 
 class FaultIn(BaseModel):
@@ -238,6 +244,7 @@ def submit_workspace(workspace_id: str, body: WorkspaceSubmitIn, request: Reques
         request_id=request.state.request_id,
         tenant_id=p.tenant_id,
         payload_hash=payload_hash,
+        expected_epoch=body.expected_epoch,
     )
     # The API stops issuing leases for the old epoch only after commit; close
     # the old-epoch notification sockets now (§7.2).
@@ -397,7 +404,7 @@ def workspace_state(workspace_id: str, p: Principal = Depends(get_principal)):
 @router.post("/workspaces/{workspace_id}/resolve-conflict", status_code=200)
 def resolve_conflict(workspace_id: str, body: ResolveConflictIn, p: Principal = Depends(get_principal)):
     """Finding 34 (§20.1): explicit conflict resolution. take-server discards
-    the pending client state and returns the CURRENT server revision — no
+    the pending client state and returns the CURRENT server revision - no
     automatic merge, ever (team member only)."""
     if body.resolution != "take-server":
         raise ApiError("VALIDATION_ERROR", details={"resolution": "Only 'take-server' is supported."})
@@ -415,6 +422,224 @@ def resolve_conflict(workspace_id: str, body: ResolveConflictIn, p: Principal = 
     }
 
 
+@router.get("/workspaces/{workspace_id}/revisions", status_code=200)
+def workspace_revisions(workspace_id: str, p: Principal = Depends(get_principal)):
+    """Retained revision list for the owning team (durability harness reads the
+    revisions above a compaction boundary; §20.1). Read-only; server-derived
+    identity; no fault gate (audit surface, not a mutation)."""
+    with app_session() as s:
+        member = _member(s, p)
+        _own_workspace(s, workspace_id, member)
+        rows = s.execute(
+            text(
+                "SELECT revision, client_change_id, base_revision, change_hash, byte_length "
+                "FROM app.workspace_revisions WHERE workspace_id = CAST(:w AS uuid) ORDER BY revision LIMIT 500"
+            ),
+            {"w": str(workspace_id)},
+        ).mappings().all()
+    return {
+        "workspace_id": str(workspace_id),
+        "revisions": [
+            {
+                "revision": int(r["revision"]),
+                "client_change_id": str(r["client_change_id"]),
+                "base_revision": int(r["base_revision"]),
+                "change_hash": r["change_hash"],
+                "byte_length": int(r["byte_length"]),
+            }
+            for r in rows
+        ],
+    }
+
+
+@router.post("/workspaces/{team_ref}/join", status_code=200)
+def team_join(team_ref: str, p: Principal = Depends(get_principal)):
+    """Workspace discovery alias for the §20 rehearsal harness: the signed
+    session resolves the caller's OWN team (the path reference carries no
+    authority) and returns that team's editable workspace. No lease is issued
+    here; the client proceeds through POST /v1/workspaces/lease."""
+    with app_session() as s:
+        member = _member(s, p)
+        row = (
+            s.execute(
+                text(
+                    "SELECT workspace_id, level_no FROM app.workspace_state "
+                    "WHERE team_id = CAST(:t AS uuid) AND level_no >= 3 ORDER BY level_no LIMIT 1"
+                ),
+                {"t": str(member["team_id"])},
+            )
+            .mappings()
+            .first()
+        )
+        if row is None:
+            raise ApiError("WORKSPACE_NOT_READY", message="No editable workspace exists for your team yet.")
+    return {
+        "workspace_id": str(row["workspace_id"]),
+        "team_id": str(member["team_id"]),
+        "level_no": int(row["level_no"]),
+        "joined": True,
+    }
+
+
+# --- §20.1 harness endpoints (same double gate as /v1/testing/faults) -----------
+# Contracts shared with scripts/architecture/durability_kill.py + wifi_rehearsal.py:
+#   POST /v1/testing/lease            {"workspace_id", "ttl_s"} -> {"lease_token", ...}
+#   POST /v1/testing/revoke-membership {"workspace_id", "principal"} -> 200
+#   POST /v1/testing/compaction        {"workspace_id", "boundary_revision"} -> {"committed": bool}
+#   GET  /v1/testing/compaction/status -> {"open_level": bool}
+# All four 403 unless settings.allow_fault_injection is True AND environment
+# != production (default OFF, dev-only drill surface), like every /testing/* route.
+
+
+class TestingLeaseIn(BaseModel):
+    workspace_id: str = Field(max_length=64)
+    ttl_s: float = Field(default=120.0, gt=0, le=3600)
+
+
+class TestingRevokeIn(BaseModel):
+    workspace_id: str = Field(max_length=64)
+    principal: str = Field(default="", max_length=64)
+
+
+class TestingCompactionIn(BaseModel):
+    workspace_id: str = Field(max_length=64)
+    boundary_revision: int = Field(ge=0)
+
+
+def _testing_gate() -> None:
+    if not fault_injection_allowed():
+        raise ApiError("AUTH_FORBIDDEN", message="Testing endpoints are disabled.")
+
+
+def _testing_own_workspace(s, workspace_id: str, p: Principal) -> dict:
+    """Workspace row for the drill endpoints, resolved from the caller's
+    signed session: participants reach only their own team's workspace;
+    organizer/admin drills reach any workspace inside their tenant (the same
+    tenancy rule as the admin revoke/compact routes)."""
+    row = (
+        s.execute(
+            text(
+                "SELECT workspace_id, event_id, team_id, level_no, status, auth_version, write_epoch, deadline "
+                "FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"
+            ),
+            {"w": str(workspace_id)},
+        )
+        .mappings()
+        .first()
+    )
+    if row is None:
+        raise ApiError("NOT_FOUND")
+    ws = dict(row)
+    if p.role in ("organizer", "admin"):
+        require_event_in_tenant(s, str(ws["event_id"]), p.tenant_id)
+        return ws
+    member = _member(s, p)
+    if str(ws["team_id"]) != str(member["team_id"]) or str(ws["event_id"]) != str(member["event_id"]):
+        raise ApiError("NOT_FOUND")
+    return ws
+
+
+@router.post("/testing/lease", status_code=200)
+def testing_lease(body: TestingLeaseIn, request: Request, p: Principal = Depends(get_principal)):
+    """§20.1/§17.2 drill lease: mints a REAL workspace lease for the caller's
+    own team workspace with the drill-controlled TTL (the stale-lease scenario
+    arms ttl_s=0.5 and expects the next change to be rejected)."""
+    _testing_gate()
+    from datetime import timedelta
+
+    with app_session() as s:
+        ws = _testing_own_workspace(s, body.workspace_id, p)
+        if ws["status"] != "open":
+            raise ApiError("LEVEL_ALREADY_SUBMITTED", message="This level is closed; the workspace is fenced.")
+        now = s.execute(text("SELECT clock_timestamp()")).scalar_one()
+        expires = now + timedelta(seconds=float(body.ttl_s))
+        token = workspace.sign_lease(
+            user_id=p.id,
+            event_id=str(ws["event_id"]),
+            team_id=str(ws["team_id"]),
+            workspace_id=str(ws["workspace_id"]),
+            level_no=int(ws["level_no"]),
+            auth_version=int(ws["auth_version"]),
+            write_epoch=int(ws["write_epoch"]),
+            permissions=["read", "write"],
+            issued_at=now,
+            expires_at=expires,
+            write_until=ws["deadline"],
+        )
+    return {
+        "lease_token": token,
+        "workspace_id": str(ws["workspace_id"]),
+        "expires_at": expires.isoformat(),
+        "write_epoch": int(ws["write_epoch"]),
+        "auth_version": int(ws["auth_version"]),
+        "ttl_s": float(body.ttl_s),
+    }
+
+
+@router.post("/testing/revoke-membership", status_code=200)
+def testing_revoke_membership(body: TestingRevokeIn, request: Request, p: Principal = Depends(require_organizer)):
+    """§17.2 drill: revoke membership on the caller's tenant workspace (bumps
+    auth_version under the per-workspace mutex and closes notification
+    sockets); the next change must be rejected with a stale-lease error."""
+    _testing_gate()
+    with app_session() as s:
+        _testing_own_workspace(s, body.workspace_id, p)
+    result = workspace.revoke_workspace_access(
+        workspace_id=str(body.workspace_id),
+        actor_id=p.id,
+        actor_role=p.role,
+        request_id=request.state.request_id,
+        target_user_id=body.principal or None,
+    )
+    return {**result, "revoked": True, "principal": body.principal}
+
+
+@router.get("/testing/compaction/status", status_code=200)
+def testing_compaction_status(p: Principal = Depends(require_organizer)):
+    """§20.1 compaction drill precondition: an OPEN level exists -> the
+    post-event compaction drill must be refused (post-event only)."""
+    _testing_gate()
+    with app_session() as s:
+        row = s.execute(
+            text(
+                "SELECT count(*) FROM app.workspace_state w JOIN app.stages st "
+                "ON st.event_id = w.event_id AND st.kind = 'level' AND st.ordinal = w.level_no "
+                "WHERE w.status = 'open' AND st.status IN ('armed', 'active')"
+            )
+        ).scalar_one()
+    return {"open_level": int(row) > 0}
+
+
+@router.post("/testing/compaction", status_code=200)
+def testing_compaction(body: TestingCompactionIn, request: Request, p: Principal = Depends(require_organizer)):
+    """§20.1 post-event compaction drill driver: runs the §6.5 compaction
+    service for the caller's tenant workspace at the requested boundary. The
+    compaction flag chain (runtime flag + environment ceiling + released stage)
+    is enforced by workspace.compact_workspace itself."""
+    _testing_gate()
+    with app_session() as s:
+        ws = _testing_own_workspace(s, body.workspace_id, p)
+        summary = workspace.document_summary(s, str(ws["workspace_id"]))
+        if int(body.boundary_revision) != int(summary["revision"]):
+            raise ApiError(
+                "VALIDATION_ERROR",
+                details={"boundary_revision": f"current revision is {summary['revision']}; re-read the state first."},
+            )
+    result = workspace.compact_workspace(
+        workspace_id=str(body.workspace_id),
+        actor_id=p.id,
+        actor_role=p.role,
+        request_id=request.state.request_id,
+    )
+    return {
+        "workspace_id": str(body.workspace_id),
+        "committed": True,
+        "compacted": bool(result.get("compacted")),
+        "snapshot_revision": result.get("snapshot_revision"),
+        "state_hash": result.get("state_hash"),
+    }
+
+
 @router.websocket("/workspaces/{workspace_id}/notify")
 async def ws_notify(websocket: WebSocket, workspace_id: str, token: str = Query(min_length=10)):
     try:
@@ -427,14 +652,12 @@ async def ws_notify(websocket: WebSocket, workspace_id: str, token: str = Query(
             return
         # Finding 12 (§10.2): notification sockets ride the same lease as the
         # editor, so a half-expired lease must be refused (checked on the DB
-        # clock below). socket_lease_binding's write_epoch>=1 gate is
-        # deliberately NOT applied as-is: a fresh workspace legitimately sits
-        # at write_epoch 0, so that gate is genuinely wrong for notification
-        # sockets — the editable-level intent is honored by relaxing the we
-        # floor to >= 0 here while keeping the lvl>=3 check.
-        if not workspace_sockets.socket_lease_binding(
-            {**claims, "we": max(int(claims.get("we", 0)), 0), "lvl": max(int(claims.get("lvl", 0)), 3)}
-        ):
+        # clock below). The claims pass to socket_lease_binding UNMODIFIED
+        # (finding: the previous lvl>=3 rewrite made that gate dead): real
+        # leases always carry lvl>=3 and write_epoch>=1 (create_workspace
+        # starts epoch 1), so a lease that fails the gate is genuinely not an
+        # editable-level lease.
+        if not workspace_sockets.socket_lease_binding(claims):
             await websocket.close(code=4403)
             return
         with app_session() as s:

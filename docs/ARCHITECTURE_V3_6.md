@@ -3,10 +3,10 @@ Spec: `v3.6.md` ("Bug Hunt CTF VPS, Remote Execution, and Advisory-Judging Archi
 
 # V3.6 Architecture: Workspace Service, Execution Control Plane, Editor Policy
 
-V3.6 adds exactly the three bounded net-new components named in spec §15.7.2 — the
+V3.6 adds exactly the three bounded net-new components named in spec §15.7.2 - the
 **workspace service** (§6-§7), the **isolated execution and artifact pipeline**
 (§8-§9 plus the bounded command runner of §10.0), and the **editor lifecycle and
-clipboard policy UI** (§5.1, §10.1.1) — on top of the existing FastAPI /
+clipboard policy UI** (§5.1, §10.1.1) - on top of the existing FastAPI /
 PostgreSQL / React primitives. The elastic gaming-laptop tier (O18), the
 interactive terminal (O9), live compaction during the event, the delta chain,
 automatic three-way merge, and the built-in coding agent are all absent; where
@@ -14,7 +14,7 @@ the spec requires a dormant seam (worker registry, advisory queue, terminal
 flags), the code creates it but boots it disabled. Every environment default
 quoted below comes from `backend/app/config.py`; every runtime switch is a
 `flag_*` entry in the `backend/app/feature_flags.py` catalog whose effective
-value is `runtime overlay AND environment ceiling` — a flag can only disable a
+value is `runtime overlay AND environment ceiling` - a flag can only disable a
 capability, never grant one the boot configuration denies.
 
 Everything in this document is verified against the code on this branch. Where
@@ -29,8 +29,8 @@ and where it lives.
 | --- | --- | --- | --- | --- |
 | 1. Workspace service + submission fence | `backend/app/workspace.py`, `workspace_submissions.py`, `workspace_sockets.py`, `backend/app/routers/workspace.py` | `frontend/src/lib/workspace-sync/` (autosave, pending-store, conflict, notifications, useWorkspaceSync, clipboard-policy), `frontend/src/lib/workspace-api.ts`, `frontend/src/components/workspace/editor/` | `0017_workspace_tables.sql`, `0018_submission_fence.sql` | `backend/tests/test_workspace_service.py`, `test_submission_fence.py`; `frontend/tests/workspace_*.test.mjs` |
 | 2. Execution and artifact pipeline | `backend/app/execution/` (`control.py`, `judging.py`, `practice.py`, `advisory.py`, `executors.py`, `health.py`), `backend/app/artifacts.py`, `backend/app/routers/execution.py` | `frontend/src/lib/workspace-sync/command-job.ts`, `frontend/src/components/workspace/editor/CommandPanel.tsx` | `0019_execution_tables.sql` | `backend/tests/test_execution_queue.py`, `test_execution_judging.py`, `test_execution_practice.py`, `test_advisory_governance.py`, `test_artifacts_pipeline.py` |
-| 3. Editor lifecycle and clipboard policy | — (server policy comes from the workspace lease's `level_no`) | `frontend/src/components/workspace/editor/CodeMirrorEditor.tsx`, `WorkspaceEditor.tsx`, `ConflictDialog.tsx`, `SyncStatusBar.tsx`, `ClipboardDisclosure.tsx`, `clipboard-extensions.ts`, `language.ts` | — | `frontend/tests/workspace_clipboard_policy.test.mjs` and the autosave/conflict suites |
-| Evidence harnesses (§20) | `scripts/architecture/durability_kill.py`, `route_measure.py`, `wifi_rehearsal.py`, `judging_drain.py`, `worker_churn.py`, shared `evidence.py` + `README.md` | — | — | `backend/tests/test_architecture_harnesses.py` (44 `test_*` cases across the five harness contracts) |
+| 3. Editor lifecycle and clipboard policy | - (server policy comes from the workspace lease's `level_no`) | `frontend/src/components/workspace/editor/CodeMirrorEditor.tsx`, `WorkspaceEditor.tsx`, `ConflictDialog.tsx`, `SyncStatusBar.tsx`, `ClipboardDisclosure.tsx`, `clipboard-extensions.ts`, `language.ts` | - | `frontend/tests/workspace_clipboard_policy.test.mjs` and the autosave/conflict suites |
+| Evidence harnesses (§20) | `scripts/architecture/durability_kill.py`, `route_measure.py`, `wifi_rehearsal.py`, `judging_drain.py`, `worker_churn.py`, shared `evidence.py` + `README.md` | - | - | `backend/tests/test_architecture_harnesses.py` (44 `test_*` cases across the five harness contracts) |
 
 Dev-only surfaces added for the harnesses (`backend/app/testing_faults.py` and
 the `/v1/testing/*` routes) are documented in `docs/BEYOND_SPEC.md`; they are
@@ -51,7 +51,7 @@ double-gated and default off.
 | §7.3 materialization | `artifacts.materialize_submission` + `scan_materializations` (worker leader cycle, P0_CORE), `workspace_submissions.mark_submission_frozen` second transaction, `workspace.reconstruct_workspace_state` (hash + coverage verification) |
 | §7.4 level continuity | `workspace._initialize_level4_from_frozen` + `verify_base_manifest` (Level 4 opens only from the frozen Level 3 tree; base mismatch raises `WORKSPACE_BASE_MISMATCH`) |
 | §8 artifacts | `artifacts.validate_canonical_file_map` (regular files only, modes `100644`/`100755`, `..`/backslash/NUL/Windows-device/`.git`/case-collision rejections), `build_manifest`, `canonical_tree_hash`, `artifact_bundle_bytes` (deterministic gzip), `store_artifact_object` (content-addressed `app.artifact_objects`), `derive_git_commit` (bare plumbing repo, `git_commit_pending` degradation), `verify_artifact_bundle` (tamper check before judging) |
-| §9 two-pass judging | `execution/judging.py`: `ensure_official_judging_jobs` (pass_a/pass_b, unique per submission), `record_accepted_pass`, `compare_passes` (volatile-field normalization via `VOLATILE_FIELDS`), `finalize_verdict_if_complete` (agreement or `needs_review`, never a preferred pick), `sign_official_run` (review signature releases feedback) |
+| §9 two-pass judging | `execution/judging.py`: `ensure_official_judging_jobs` (pass_a/pass_b, unique per submission), `record_accepted_pass`, `compare_passes` (volatile-field normalization via `VOLATILE_FIELDS`), `finalize_verdict_if_complete` (agreement or `needs_review`, never a preferred pick), `sign_official_run` (review signature releases feedback) mounted at POST `/v1/execution/submissions/{id}/official-run-signature` (organizer, audited) |
 | §10.0 bounded command runner | `execution/practice.py` (`register_challenge_command`, `list_challenge_commands`, `queue_practice_command`, `practice_status`, `cancel_practice`), `routers/execution.py` participant routes; no free-form command string is ever accepted |
 | §10.1.1 clipboard policy | `frontend/src/lib/workspace-sync/clipboard-policy.ts` (`resolveClipboardPolicy`, `policyDecision`, `recheckClipboardPolicy`) + `useClipboardPolicyDom.ts` (DOM events `copy/cut/paste/drop/dragenter/dragover`) + `clipboard-extensions.ts` (CodeMirror keymap bindings `Mod-c/x/v`) |
 | §10.2 command contexts | `app.execution_sessions` (0019) with `uq_execution_sessions_one_per_team` partial unique index; `practice.admit_session`, `destroy_sessions_for_workspace`, `issue_session_lease` (TTL 300 s, separate `bughunt-execution-session` issuer) |
@@ -59,7 +59,7 @@ double-gated and default off.
 | §11.3 executor profile | `execution/executors.py` `PodmanProfile.container_args` (exact §11.3 flag set) vs `SubprocessSandboxTestDouble` (double-gated dev/CI double); selection via `execution_executor` (`podman` default) |
 | §12.2-§12.3 registry/profiles | `app.execution_workers` + `app.execution_worker_capabilities` + `app.toolchain_profiles` (0019); `control.record_toolchain_profile` (digest + template required before `ready`), `control.set_profile_status`; seed rows `node20`/`python312`/`fallback-vm` are draft/unhealthy by default |
 | §12.4-§12.7 queue model | `control.enqueue_execution_job` / `dispatch_one` (P0 > P1 > P2 via `PRIORITY_RANK`, `FOR UPDATE SKIP LOCKED`), `check_practice_bounds`, `submit_result` validation, `preempt_practice_for_official` |
-| §12.8-§12.9 advisory | `execution/advisory.py` (registry, redaction, budgets, circuit breaker, structured-output validation, backoff) — dormant behind `flag_advisory_judging_enabled` (default off, ceiling `advisory_judging_enabled=False`) |
+| §12.8-§12.9 advisory | `execution/advisory.py` (registry, redaction, budgets, circuit breaker, structured-output validation, backoff) - dormant behind `flag_advisory_judging_enabled` (default off, ceiling `advisory_judging_enabled=False`) |
 | §13.1-§13.4 fallback | `app.execution_capacity_state` + `control.evaluate_capacity` / `current_capacity_state` / `fallback_healthy` (two missed 10 s heartbeats ≈ 20 s); single slot `execution_fallback_slots=1` enforced in `dispatch_one` |
 | §15.2-§15.3 pre-staging | 0019 comment + `record_toolchain_profile`: digests are pre-staging inputs, NULL digest profiles are never schedulable; `TOOLCHAIN_UNAVAILABLE` is a stable dispatch-time failure, not an environment substitution |
 | §15.5 health | `execution/health.py` `execution_health` (capacity rows, per-key reserve, queue by priority, oldest job age, fallback slot, drain estimate, workers, advisory health) surfaced at `GET /v1/admin/execution/health` |
@@ -67,7 +67,7 @@ double-gated and default off.
 
 ## 3. Data flow: submission → fence → materialization → artifact → two-pass judging → verdict/review
 
-1. **Editing** — the client autosaves the complete file map with
+1. **Editing** - the client autosaves the complete file map with
    `PATCH /v1/workspaces/{workspace_id}/changes` (`routers/workspace.py`), lease
    in the `X-Workspace-Lease` header. `workspace.accept_change` validates size,
    hash and canonical encoding before the database, then runs the §6.3
@@ -76,7 +76,7 @@ double-gated and default off.
    only after the commit flushed with `synchronous_commit = on`; the revision
    notification (`{workspace_id, revision, state_hash}`) is published after the
    commit via `workspace_sockets.publish`.
-2. **Fence** — `POST /v1/workspaces/{workspace_id}/submit` (manual, explicit
+2. **Fence** - `POST /v1/workspaces/{workspace_id}/submit` (manual, explicit
    `confirm: true`, `Idempotency-Key` header) or `scan_and_submit_fenced` (auto,
    worker leader cycle). `submit_workspace_level` locks stage then workspace,
    reads the clock once, converges on an existing final submission
@@ -86,7 +86,7 @@ double-gated and default off.
    `materializing`, inserts the immutable shell row
    (`kind='level_artifact'`, `freeze_epoch`, `revision_watermark`, trigger
    fields) and closes the team's notification sockets after commit.
-3. **Materialization** — `worker.py` leader cycle calls
+3. **Materialization** - `worker.py` leader cycle calls
    `artifacts.scan_materializations` (gated by `flag_execution_enabled`).
    Per submission: `reconstruct_workspace_state` at the watermark →
    `validate_canonical_file_map` (second canonicalization pass, §11.1 defense
@@ -96,12 +96,12 @@ double-gated and default off.
    is absent) → `_self_check` re-reads and re-hashes the stored bytes →
    `mark_submission_frozen` flips the submission `frozen` and the workspace
    `frozen`. Attempts are audited append-only in `artifact_materializations`.
-4. **Two-pass judging** — freezing `_enqueue_official_judging`s
+4. **Two-pass judging** - freezing `_enqueue_official_judging`s
    `ensure_official_judging_jobs`: two `official_deterministic` jobs
    (`pass_a`/`pass_b`, `P1_OFFICIAL_DETERMINISTIC`) per frozen submission,
    unique per `(submission_id, pass_label)`. `execution_cycle` sweeps leases,
    re-evaluates capacity, dispatches one job onto the single fallback slot
-   (`ORDER BY created_at`, so `pass_a` — inserted first — claims the slot and
+   (`ORDER BY created_at`, so `pass_a` - inserted first - claims the slot and
    `pass_b` waits queued; `_release_pass_b` re-affirms `pass_b`'s queued row
    only after `pass_a` is durably accepted), runs the attempt outside any
    transaction via the selected executor, and `submit_result` validates
@@ -109,64 +109,64 @@ double-gated and default off.
    `finalize_verdict_if_complete` compares the passes (exit code, normalized
    output hash, structured result) and records `pass`/`fail` or
    `needs_review`. `sign_official_run` (reviewer) sets the review signature and
-   `feedback_released` — feedback never leaves early.
-5. **Verdict/review** — `app.judging_verdicts` holds the verdict, per-test
+   `feedback_released` - feedback never leaves early.
+5. **Verdict/review** - `app.judging_verdicts` holds the verdict, per-test
    detail, test-defined points, `agreement`, `feedback_released` and
    `review_signature`; `GET /v1/admin/execution/submissions/{id}/passes`
    returns both passes with `receipt_signature_valid` so an organizer can
    verify receipts read-only.
 
-Every queue-time decision in this chain — lease TTL, expiry sweep, acceptance
-cutoff, frozen timestamps — reads `db_now()` (`SELECT clock_timestamp()`),
+Every queue-time decision in this chain - lease TTL, expiry sweep, acceptance
+cutoff, frozen timestamps - reads `db_now()` (`SELECT clock_timestamp()`),
 never the host clock, following the migration-0012 `jobs` pattern.
 
 ## 4. Execution queue model (§12.4-§12.7, §10.4, §13.3)
 
-- **Priorities** — `PRIORITY_RANK = {"P0_CORE": 0, "P1_OFFICIAL_DETERMINISTIC": 1, "P2_PRACTICE": 2}`.
+- **Priorities** - `PRIORITY_RANK = {"P0_CORE": 0, "P1_OFFICIAL_DETERMINISTIC": 1, "P2_PRACTICE": 2}`.
   `dispatch_one` scans rank 0 → 1 → 2 and claims the oldest eligible row with
   `FOR UPDATE SKIP LOCKED`. Materialization never consumes an execution slot
   (P0_CORE runs on the VPS itself in the materialization scan). External
   advisory work has its own queue (`app.advisory_jobs`) and can never take a
   slot.
-- **Single slot** — `busy >= max(1, execution_fallback_slots)` (default 1)
+- **Single slot** - `busy >= max(1, execution_fallback_slots)` (default 1)
   returns `None`: the 10/18 admitted command contexts queue for one container
   slot; they are not concurrent shells (§12.0).
-- **Leases** — `app.execution_leases` with `uq_execution_leases_one_active`
+- **Leases** - `app.execution_leases` with `uq_execution_leases_one_active`
   (one valid active lease per job). TTL is
   `max(execution_lease_ttl_s=120, 3 × measured p95)` (§12.5). Renewal every
   `execution_lease_renewal_s=10`; `sweep_leases` expires leases on `db_now`,
   requeues the same job identity with the next attempt number, and moves the
   job to `needs_review` when `attempt_count >= execution_attempt_ceiling` (4).
   A late result fails the lease/nonce/attempt match or the acceptance cutoff
-  (`now > lease_expires_at`) and is recorded `stale` — retained audit evidence
+  (`now > lease_expires_at`) and is recorded `stale` - retained audit evidence
   that can never overwrite an accepted result (§12.5/§12.6).
-- **Receipts** — `sign_receipt` HMACs the canonical receipt payload with a key
+- **Receipts** - `sign_receipt` HMACs the canonical receipt payload with a key
   derived from the boot secret (`sha256("bh-execution-receipts-v1:" + jwt_secret)`),
   server-side only. Every transition is audited in `app.execution_job_events`.
-- **Ceilings and bounds** — attempt ceiling 4 (`needs_review`, never an infinite
+- **Ceilings and bounds** - attempt ceiling 4 (`needs_review`, never an infinite
   retry); `check_practice_bounds` enforces one in-flight + one queued practice
   per team and a global queued bound of `execution_queue_bound_cap=72`
   (`execution_queue_bound_preset=18` is the tighter operator value);
   `preempt_practice_for_official` cancels active P2 attempts (grace
   `execution_cancellation_grace_s=2`, then forced) when P1 work is queued, so
   no official job waits behind practice (§12.4).
-- **Fallback state machine with db_now arithmetic** — `evaluate_capacity`
+- **Fallback state machine with db_now arithmetic** - `evaluate_capacity`
   computes `normal | degraded | fallback | unavailable` globally and per ready
   toolchain key. With the laptop tier off (the required path, §13.1),
   `normal` simply means a healthy fallback and the only transition is
   heartbeat-driven: `fallback_healthy` compares `last_heartbeat_at` of the
   `fallback-vm` worker against `now − execution_heartbeat_interval_s(10) ×
-  execution_heartbeat_missed_limit(2)` — about 20 s of missed heartbeats marks
+  execution_heartbeat_missed_limit(2)` - about 20 s of missed heartbeats marks
   capacity `unavailable` and `dispatch_one` stops dispatching (jobs stay
   durably queued). With O18 on, `_state_for_key` compares measured laptop
   capacity against the approved reserve (§12.4):
   `R_key = min(C_key, max(1, ceil(0.8 × C_key)))`. The approved reserve is
   **persisted in `execution_capacity_state.laptop_capacity_slots` at the last
-  `normal` evaluation and survives degradation** — a later partial recovery is
+  `normal` evaluation and survives degradation** - a later partial recovery is
   still measured against it, so one recovered laptop cannot silently reset the
   bar (§13.4 failback keeps the reserve honest). Capacity > 0 but below reserve
   → `degraded`; zero capacity → `fallback` (healthy fallback) or `unavailable`.
-- **Drain arithmetic** — `judging.drain_estimate` implements §13.3 exactly:
+- **Drain arithmetic** - `judging.drain_estimate` implements §13.3 exactly:
   `attempts = submissions × 2`; pure wall `attempts × 60 s`; with the
   provisional `execution_official_overhead_s=15`, `attempts × 75 s`; window
   `execution_judging_window_s=12,600 s`; break-even per attempt
@@ -229,7 +229,7 @@ filenames, not the header comments (see `docs/BEYOND_SPEC.md`).
   the stale and current revision), a frozen workspace
   (`LEVEL_ALREADY_SUBMITTED`), a non-member, and any `command_key` not enabled
   for the challenge (`COMMAND_NOT_ALLOWED`). The participant never submits a
-  command string — only a key into the registry (§10.0).
+  command string - only a key into the registry (§10.0).
 - Output is delivered through capped test-panel semantics
   (`practice_status`): statuses `queued|running|completed|cancelled|failed`
   (a wall-limit hit or non-zero exit maps `completed` → `failed`), at most
@@ -240,7 +240,7 @@ filenames, not the header comments (see `docs/BEYOND_SPEC.md`).
 
 ## 8. Advisory dormancy (§12.8-§12.9)
 
-`execution/advisory.py` implements the full governance mechanics while the
+`execution/advisory.py` implements the full governance mechanics (two-phase scan: claim+lease commit, provider call OUTSIDE any transaction with an explicit timeout, re-validated recording per job) while the
 capability stays off: fixed registry upsert (`register_provider`, HTTPS-only
 base URLs), `enqueue_advisory_job` refuses work until the two-pass verdict row
 exists (§12.8: advisory starts only after the deterministic result), payload
@@ -253,7 +253,7 @@ jitter (`advisory_backoff_base_s=10`), a circuit breaker that opens after
 structured-output validation (`rubric_item`, `evidence_spans` ≤ 50,
 `confidence` ∈ [0,1], `rationale` ≤ 4000 chars), bounded `advisory_max_attempts=4`
 then `needs_human`, and `advisory_health` for the §15.5 view. With no approved
-provider configured the scan parks jobs in `retry_wait` with backoff — work
+provider configured the scan parks jobs in `retry_wait` with backoff - work
 stays durable and nothing is fabricated. Dormancy is enforced at three layers:
 the flag gate (`_require_flag`), the worker skipping the scan, and the default
 `provider_call=None` refusing to invent a provider.
@@ -265,7 +265,7 @@ the flag gate (`_require_flag`), the worker skipping the scan, and the default
   compartments, `minimalSetup` plus explicit extensions (line numbers, active
   line + gutter highlight, folding, bracket matching, indentation, history,
   search, selection match, challenge keymaps). `language.ts` is the fixed
-  allowlist (`javascript`, `jsx`) loaded by direct dynamic import — no eager
+  allowlist (`javascript`, `jsx`) loaded by direct dynamic import - no eager
   barrel, no CDN, no source maps.
 - `clipboard-policy.ts` derives the policy from the server-owned level
   (`resolveClipboardPolicy`): Level 3 allows copy/cut/paste; Levels 1/2 (read-only)
@@ -291,7 +291,7 @@ the flag gate (`_require_flag`), the worker skipping the scan, and the default
   one-socket-per-participant WSS client with strict frame parsing (only
   `workspace_id`/`revision`/`state_hash` are trusted), jittered exponential
   reconnect backoff (1 s base, 30 s cap, 40% jitter) and a 10 s polling
-  fallback after 3 consecutive failures — the polling fallback and its server
+  fallback after 3 consecutive failures - the polling fallback and its server
   endpoint are listed in `docs/BEYOND_SPEC.md`.
 
 ## 10. Worker wiring, pre-staging and health (§15)
@@ -349,7 +349,7 @@ under `docs/architecture-evidence/<run-id>/`) and exits 0 only for
 | `route_measure.py` (§20.2) | `--frontend-dist --manifest --url --browser {chrome,edge,firefox} --cache {cold,warm} --out` (+ `--errors-json`) | editor+language ≤ 250 KiB compressed; cold assets ≤ 2 MiB/client; 100% VPS origins; zero unrequested fetches; zero runtime errors; no in-browser CRDT dependency |
 | `wifi_rehearsal.py` (§20.3) | `--case {preset50,cap72} --clients --teams --command-contexts --ap-profile {4,3,2} --impairment-rtt-ms --loss-pct --jitter-ms --out` | every §14.6 threshold; independently recomputed §14 totals (10,800 MiB terminal bound, 11.25/20.25 MiB replay totals) match recorded inputs; no pass by average alone |
 | `judging_drain.py` (§20.5) | `--case --submissions --passes 2 --slots 1 --wall-limit-s 60 --window-start-s 10800 --window-end-s 23400 --measured-per-attempt-s --out` (+ `--api-url` for live status) | every submission has exactly two accepted passes with matching verdict; `measured_drain ≤ 12,600 s`; recomputed cap bound = 8,640 s; zero duplicate/stale acceptances; feedback after review signature |
-| `worker_churn.py` (§20.4) | `--worker-inventory --churn-schedule --official-jobs --practice-jobs --out` (inputs optional in the O18-disabled default); `--self-test` | O18-conditional: the O18 state comes from the inventory JSON's `o18.enabled`; when the tier is off (the default) it records `not_applicable` and exits 0 — even with inputs supplied; `--self-test` checks every predicate against a synthetic schedule; with O18 enabled it audits placement, lease recovery (25 s detect / 30 s recover), cancellation (2 s) / cleanup (5 s) bounds and zero duplicate acceptances |
+| `worker_churn.py` (§20.4) | `--worker-inventory --churn-schedule --official-jobs --practice-jobs --out` (inputs optional in the O18-disabled default); `--self-test` | O18-conditional: the O18 state comes from the inventory JSON's `o18.enabled`; when the tier is off (the default) it records `not_applicable` and exits 0 - even with inputs supplied; `--self-test` checks every predicate against a synthetic schedule; with O18 enabled it audits placement, lease recovery (25 s detect / 30 s recover), cancellation (2 s) / cleanup (5 s) bounds and zero duplicate acceptances |
 
 Backend coverage: `test_workspace_service.py` (durability + exactly-once,
 conflict payload, lease TTL/signature, revocation, cross-team denials, quota
@@ -372,3 +372,27 @@ rejection, manifest drift, flag-gated scan + two-pass enqueue),
 `test_architecture_harnesses.py` (the five harness contracts plus the §17.1
 evidence schema, threshold registry, §13.3 arithmetic, and the `worker_churn`
 `not_applicable` self-test).
+
+
+### Review-wave corrections (2026-11-30)
+
+- Deadline authority: `workspace_state.deadline` is a display snapshot; the
+  acceptance deadline in `accept_change` and the §7.2 fence is the LIVE stage
+  row (ends_at + event-wide adjustments), and the deadline auto-submit scan
+  qualifies candidates on the live stage end too.
+- Stage/event gate: lease issue and `accept_change` refuse a paused or ended
+  stage and a non-`live` event (the same editable-status set the fence
+  accepts); lease requests are `level_no` 3-4 only.
+- Artifact resolver: dispatch resolves `artifact:`/`workspace:` references
+  into a per-attempt host bundle directory (`AttemptRequest.bundle_host_dir`)
+  and never mounts the logical ref; unresolvable refs fail the job
+  (`UNRESOLVABLE_INPUT`).
+- Backfill scan: `scan_unjudged_artifacts` enqueues the two-pass judging for
+  submissions frozen while `flag_execution_enabled` was off; wired into the
+  worker cycle after `scan_materializations`.
+- Practice sessions: a re-admit replaces the team's context (no 429), a fresh
+  session lease refreshes the workspace watermark, revocation/fence destroy
+  the sessions, and the queue path re-checks the workspace `auth_version`.
+- Organizer routes: POST `/v1/execution/submissions/{id}/official-run-signature`
+  (writes `feedback_released`) and POST `/v1/execution/jobs/{id}/cancel`
+  (queued/held only; in-flight attempts are rejected via stale-result rules).

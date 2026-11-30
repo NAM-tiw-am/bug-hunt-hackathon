@@ -123,6 +123,9 @@ def create_app() -> FastAPI:
             "Content-Type",
             "Idempotency-Key",
             "X-BHCTF-Client",
+            # v3.6 §6.3: the workspace lease travels in this header on every
+            # autosave request, so it must survive the CORS preflight.
+            "X-Workspace-Lease",
             # REM-075: the SPA sends its build version on every /v1 request;
             # the header must survive CORS preflight for the gate to work.
             settings.client_version_header,

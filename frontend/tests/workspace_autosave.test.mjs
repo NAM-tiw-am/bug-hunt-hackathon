@@ -162,10 +162,12 @@ test('lost response: retried with the SAME client_change_id and never appends tw
     await micro()
     assert.equal(sendLog.length, 1)
     assert.equal(engine.snapshot().phase, 'debouncing')
-    clock.advance(1600)
+    // Retry 1 rides the jittered backoff (1.5 s base + up to 40 percent).
+    clock.advance(mod.NETWORK_RETRY_BASE_MS * (1 + mod.NETWORK_RETRY_JITTER_FACTOR) + 100)
     await micro()
     assert.equal(sendLog.length, 2)
     assert.equal(sendLog[1].client_change_id, sendLog[0].client_change_id, 'same idempotency key on retry')
+    assert.equal(sendLog[1].change_bytes, sendLog[0].change_bytes, 'the retry carries the SAME sealed bytes')
     assert.equal(engine.snapshot().phase, 'saved')
     assert.equal(engine.snapshot().lastReceipt.revision, 8)
   })
@@ -315,14 +317,196 @@ test('describeSyncPhase gives each protocol state one honest label', async () =>
       conflict: null,
       online: true,
       lastError: null,
+      parkedReauth: false,
     }
     assert.equal(mod.describeSyncPhase({ ...base, phase: 'saved' }).label, 'Server-saved')
     assert.equal(mod.describeSyncPhase({ ...base, phase: 'saved' }).serverSaved, true)
     const local = mod.describeSyncPhase({ ...base, phase: 'local-only', online: false })
     assert.equal(local.label, 'local only, not server-saved')
     assert.equal(local.serverSaved, false)
-    assert.equal(mod.describeSyncPhase({ ...base, phase: 'conflict' }).label, 'Conflict — choose a version')
+    assert.equal(mod.describeSyncPhase({ ...base, phase: 'conflict' }).label, 'Conflict: choose a version')
     assert.equal(mod.describeSyncPhase({ ...base, phase: 'frozen' }).label, 'Level frozen')
     assert.equal(mod.describeSyncPhase({ ...base, phase: 'sending' }).tone, 'info')
+    assert.equal(mod.describeSyncPhase({ ...base, phase: 'error' }).label, 'Save failed')
+    assert.equal(mod.describeSyncPhase({ ...base, phase: 'error', parkedReauth: true }).label, 'Reauthorization required')
+    assert.equal(mod.describeSyncPhase({ ...base, phase: 'error', parkedReauth: true }).tone, 'warn')
+  })
+})
+
+/* ---------- MAJOR 1: sealed parked/replayed attempts ---------- */
+
+test('MAJOR 1: a parked lost-response attempt is sealed; typing mints a NEW id and the retry keeps the ORIGINAL bytes', async () => {
+  await withAutosaveModule(async (mod) => {
+    const { engine, clock, sendLog, responses, micro } = makeHarness(mod)
+    // Attempt 1 goes out and the response is lost; the attempt parks (sealed).
+    responses.push(async () => ({ ok: false, kind: 'network', message: 'lost response' }))
+    engine.docChanged({ f: 'original\n' })
+    clock.advance(1600)
+    await micro()
+    assert.equal(sendLog.length, 1)
+    const originalId = sendLog[0].client_change_id
+    const originalBytes = sendLog[0].change_bytes
+
+    // Typing continues while the attempt is parked: it must NOT mutate the
+    // parked id; a new queued change carries the new content.
+    engine.docChanged({ f: 'original+typed\n' })
+    assert.equal(engine.snapshot().unsentCount, 2, 'parked head + new change')
+
+    // The retry sends the SEALED ORIGINAL bytes under the ORIGINAL id.
+    responses.push(async (attempt) => ({ ok: true, receipt: receiptFor(attempt, 8) }))
+    responses.push(async (attempt) => ({ ok: true, receipt: receiptFor(attempt, 9) }))
+    clock.advance(mod.NETWORK_RETRY_CAP_MS)
+    await micro()
+    await micro()
+    assert.equal(sendLog.length, 3)
+    assert.equal(sendLog[1].client_change_id, originalId, 'replay keeps the same idempotency key')
+    assert.equal(sendLog[1].change_bytes, originalBytes, 'replay sends the ORIGINAL sealed bytes, not the newer content')
+    assert.notEqual(sendLog[2].client_change_id, originalId, 'the new content travels under a NEW id')
+    assert.equal(sendLog[2].change_bytes, mod.serializeFileMap({ f: 'original+typed\n' }), 'the new content rides its own id')
+    assert.equal(engine.snapshot().phase, 'saved')
+    assert.equal(engine.snapshot().baseRevision, 9)
+  })
+})
+
+test('MAJOR 1: replayed pending entries are sealed; concurrent edits mint new ids behind them', async () => {
+  await withAutosaveModule(async (mod) => {
+    const { engine, clock, sendLog, responses, micro } = makeHarness(mod)
+    // A stored pending change replays under its original id (6.4).
+    responses.push(async (attempt) => ({ ok: true, receipt: receiptFor(attempt, 21) }))
+    responses.push(async (attempt) => ({ ok: true, receipt: receiptFor(attempt, 22) }))
+    engine.enqueueReplay([{ client_change_id: 'stored-1', files: SMALL, queued_at_ms: 0 }])
+    await micro()
+    assert.equal(sendLog.length, 1)
+    assert.equal(sendLog[0].client_change_id, 'stored-1')
+    const storedBytes = sendLog[0].change_bytes
+
+    // Typing during the replay debounce must not mutate the sealed entry.
+    engine.docChanged({ 'src/app.py': 'print(2)\n' })
+    clock.advance(mod.NETWORK_RETRY_CAP_MS)
+    await micro()
+    await micro()
+    assert.equal(sendLog.length, 2)
+    assert.equal(sendLog[1].client_change_id !== 'stored-1', true, 'the new edit got a fresh id')
+    assert.equal(sendLog[1].change_bytes, mod.serializeFileMap({ 'src/app.py': 'print(2)\n' }))
+    assert.equal(sendLog[0].change_bytes, storedBytes, 'the replay kept its original bytes')
+  })
+})
+
+/* ---------- MAJOR 2: network retry backoff + error phase ---------- */
+
+test('MAJOR 2: network retries back off exponentially (intervals grow)', async () => {
+  await withAutosaveModule(async (mod) => {
+    const { engine, clock, sendLog, responses, micro } = makeHarness(mod)
+    responses.push(async () => ({ ok: false, kind: 'network', message: 'lost 1' }))
+    responses.push(async () => ({ ok: false, kind: 'network', message: 'lost 2' }))
+    responses.push(async (attempt) => ({ ok: true, receipt: receiptFor(attempt, 8) }))
+    engine.docChanged(SMALL)
+    clock.advance(1600)
+    await micro()
+    assert.equal(sendLog.length, 1, 'first send out')
+    // Retry 1 arrives within [1.5, 2.1] s: not at 1.4 s, present by 2.2 s.
+    clock.advance(1400)
+    await micro()
+    assert.equal(sendLog.length, 1, 'backoff delay 1 is at least the 1.5 s base')
+    clock.advance(800)
+    await micro()
+    assert.equal(sendLog.length, 2, 'retry 1 fired inside the jittered envelope')
+    // Retry 2 is attempt 2: at least 3.0 s (2x base). Not at 2.9 s, on by 4.3 s.
+    clock.advance(2900)
+    await micro()
+    assert.equal(sendLog.length, 2, 'backoff delay 2 grows past 2x base')
+    clock.advance(1400)
+    await micro()
+    assert.equal(sendLog.length, 3, 'retry 2 fired')
+    assert.equal(sendLog[2].client_change_id, sendLog[1].client_change_id, 'backoff retries keep the same id')
+  })
+})
+
+test('MAJOR 2: the retry budget is capped; the engine parks in the error phase and flushNow restarts it', async () => {
+  await withAutosaveModule(async (mod) => {
+    const { engine, clock, sendLog, responses, micro } = makeHarness(mod)
+    for (let i = 0; i < mod.MAX_NETWORK_RETRY_ATTEMPTS; i++) {
+      responses.push(async () => ({ ok: false, kind: 'network', message: `lost ${i + 1}` }))
+    }
+    engine.docChanged(SMALL)
+    clock.advance(1600)
+    await micro()
+    // Drain the whole retry budget: advance far past every backoff step.
+    for (let i = 1; i < mod.MAX_NETWORK_RETRY_ATTEMPTS; i++) {
+      clock.advance(mod.NETWORK_RETRY_CAP_MS)
+      await micro()
+    }
+    assert.equal(sendLog.length, mod.MAX_NETWORK_RETRY_ATTEMPTS, 'one initial send + retries, then silence')
+    assert.equal(engine.snapshot().phase, 'error', 'the budget exhausted -> error phase')
+    assert.notEqual(engine.snapshot().lastError, null)
+    assert.equal(engine.snapshot().parkedReauth, false, 'a network stall is not a reauthorization state')
+    // No hot retry after the cap: time keeps passing, nothing sends.
+    clock.advance(mod.NETWORK_RETRY_CAP_MS * 4)
+    await micro()
+    assert.equal(sendLog.length, mod.MAX_NETWORK_RETRY_ATTEMPTS, 'no timer is armed after the cap')
+    // An explicit save restarts the budget.
+    responses.push(async (attempt) => ({ ok: true, receipt: receiptFor(attempt, 8) }))
+    engine.flushNow()
+    await micro()
+    assert.equal(sendLog.length, mod.MAX_NETWORK_RETRY_ATTEMPTS + 1)
+    assert.equal(engine.snapshot().phase, 'saved')
+    assert.equal(engine.snapshot().lastError, null)
+  })
+})
+
+/* ---------- BLOCKER: stable rejections park instead of hot-retrying ---------- */
+
+test('stable rejection (lease expired) parks with no timer; re-authorization resumes it with the same id', async () => {
+  await withAutosaveModule(async (mod) => {
+    const { engine, clock, sendLog, responses, micro } = makeHarness(mod)
+    responses.push(async () => ({ ok: false, kind: 'rejected', code: 'WORKSPACE_LEASE_EXPIRED', message: 'lease expired; reauthorize' }))
+    engine.docChanged(SMALL)
+    clock.advance(1600)
+    await micro()
+    assert.equal(sendLog.length, 1)
+    const parkedId = sendLog[0].client_change_id
+    const parkedBytes = sendLog[0].change_bytes
+    assert.equal(engine.snapshot().phase, 'error')
+    assert.equal(engine.snapshot().parkedReauth, true, 'the explicit waiting-for-reauthorization state')
+    assert.notEqual(engine.snapshot().lastError, null)
+    // No hot retry: time passes, nothing is sent.
+    clock.advance(60000)
+    await micro()
+    assert.equal(sendLog.length, 1, 'a stable rejection must never hot-retry')
+    // Typing keeps working and does not mutate the parked attempt.
+    engine.docChanged({ f: 'typed\n' })
+    clock.advance(60000)
+    await micro()
+    assert.equal(sendLog.length, 1, 'still parked: typing does not un-park a lease rejection')
+    // Lease re-authorization arrives: the parked attempt is flushed with the
+    // SAME id and ORIGINAL bytes; the typed edit follows under its own id.
+    responses.push(async (attempt) => ({ ok: true, receipt: receiptFor(attempt, 8) }))
+    responses.push(async (attempt) => ({ ok: true, receipt: receiptFor(attempt, 9) }))
+    engine.resumeParked()
+    await micro()
+    await micro()
+    assert.equal(sendLog.length, 3)
+    assert.equal(sendLog[1].client_change_id, parkedId)
+    assert.equal(sendLog[1].change_bytes, parkedBytes, 'the parked attempt replays its sealed bytes')
+    assert.equal(sendLog[2].change_bytes, mod.serializeFileMap({ f: 'typed\n' }), 'the typed edit saved after the parked one')
+    assert.equal(engine.snapshot().phase, 'saved')
+    assert.equal(engine.snapshot().parkedReauth, false)
+  })
+})
+
+test('a stable non-lease rejection parks as an error and waits for user action, not a timer', async () => {
+  await withAutosaveModule(async (mod) => {
+    const { engine, clock, sendLog, responses, micro } = makeHarness(mod)
+    responses.push(async () => ({ ok: false, kind: 'idempotency', code: 'IDEMPOTENCY_CONFLICT', message: 'bytes differ for this id' }))
+    engine.docChanged(SMALL)
+    clock.advance(1600)
+    await micro()
+    assert.equal(sendLog.length, 1)
+    assert.equal(engine.snapshot().phase, 'error')
+    assert.equal(engine.snapshot().parkedReauth, false, 'an idempotency conflict is not recoverable by re-auth')
+    clock.advance(60000)
+    await micro()
+    assert.equal(sendLog.length, 1, 'no hot retry on a replay-dead pair')
+    assert.match(engine.snapshot().lastError, /IDEMPOTENCY_CONFLICT/)
   })
 })

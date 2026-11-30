@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import uuid
 
+import pytest
 from app.config import settings
 from app.security import sha256_hex
 from app.workspace import encode_document, reset_admission_state
@@ -532,3 +533,280 @@ def test_admission_controls_bound_autosave_rate(client):
     r = _send_change(pc, data, {"docs/notes.md": "edit 10"}, base_revision=base)
     assert r.status_code == 429 and r.json()["error"]["code"] == "WORKSPACE_QUOTA_EXCEEDED", r.text
     assert r.json()["error"]["details"]["reason"] == "burst", r.text
+
+
+# --- review-wave regression tests (lease level gate, stage/event gate, live
+# --- deadline, replay ordering, WS negatives, drill endpoints) ------------------
+
+
+def _plant_level2_workspace(client: TestClient, data: dict) -> str:
+    """A Level 2 workspace row for the caller's team (levels 1-2 are submitted
+    through the levels API; the fence must refuse them)."""
+    from app.db import app_session
+    from sqlalchemy import text
+
+    with app_session() as s:
+        s.execute(
+            text(
+                "INSERT INTO app.workspace_state (workspace_id, event_id, team_id, level_no, auth_version, "
+                "write_epoch, status, deadline, revision, snapshot_revision) "
+                "SELECT gen_random_uuid(), event_id, team_id, 2, auth_version, write_epoch, 'open', deadline, 0, 0 "
+                "FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"
+            ),
+            {"w": data["workspace_id"]},
+        )
+        return str(
+            s.execute(
+                text(
+                    "SELECT workspace_id FROM app.workspace_state WHERE team_id = "
+                    "(SELECT team_id FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)) AND level_no = 2"
+                ),
+                {"w": data["workspace_id"]},
+            ).scalar_one()
+        )
+
+
+def test_lease_and_fence_reject_non_editable_levels(client):
+    """Finding (lease level gate): Levels 1-2 carry no workspace lease and can
+    never be fenced through the workspace submission path - server-owned
+    progression cannot be bypassed with a forged level_no."""
+    from app.db import app_session
+    from app.workspace_submissions import submit_workspace_level
+    from sqlalchemy import text
+
+    reset_admission_state()
+    pc, data = _ready_level3_workspace(client)
+    # HTTP contract: the request model refuses the non-editable levels outright
+    r = pc.post("/v1/workspaces/lease", json={"level_no": 1})
+    assert r.status_code == 422, r.text
+    # service gate: a direct call with level_no=1 is AUTH_FORBIDDEN, mirroring
+    # accept_change's "no editable workspace" rejection
+    import app.workspace as ws_service
+    from app.errors import ApiError
+
+    user_id = pc.get("/v1/me").json()["id"]
+    with pytest.raises(ApiError) as exc:
+        ws_service.issue_workspace_lease(
+            principal_id=user_id, tenant_id=None, level_no=1, request_id="test"
+        )
+    assert exc.value.code == "AUTH_FORBIDDEN"
+
+    # the fence refuses a planted Level 2 workspace row; no submission row, no
+    # fence side effects
+    l2 = _plant_level2_workspace(client, data)
+    with pytest.raises(ApiError) as exc2:
+        submit_workspace_level(
+            workspace_id=l2,
+            trigger="manual",
+            actor_id=user_id,
+            actor_role="participant",
+            idempotency_key="l2-fence-attempt-key-0001",
+            request_id="test",
+        )
+    assert exc2.value.code == "AUTH_FORBIDDEN"
+    with app_session() as s:
+        assert s.execute(
+            text("SELECT count(*) FROM app.submissions WHERE workspace_id = CAST(:w AS uuid)"), {"w": l2}
+        ).scalar_one() == 0
+        row = s.execute(
+            text("SELECT status, write_epoch, revision FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"),
+            {"w": l2},
+        ).mappings().first()
+        assert row["status"] == "open" and int(row["write_epoch"]) == 1 and int(row["revision"]) == 0
+
+
+def test_accept_change_rejected_while_stage_paused(client):
+    """Finding (stage/event status gate): edits are refused while the stage is
+    paused; the same gate guards the lease issue path."""
+    reset_admission_state()
+    pc, data = _ready_level3_workspace(client)
+    db_exec("UPDATE app.stages SET status = 'paused' WHERE kind = 'level' AND ordinal = 3")
+    r = _send_change(pc, data, {"docs/paused.md": "edit while paused"})
+    assert r.status_code == 409 and r.json()["error"]["code"] == "ROUND_PAUSED", r.text
+    # lease issue is gated the same way
+    r2 = pc.post("/v1/workspaces/lease", json={"level_no": 3})
+    assert r2.status_code == 409 and r2.json()["error"]["code"] == "ROUND_PAUSED", r2.text
+    db_exec("UPDATE app.stages SET status = 'active', ends_at = now() + interval '30 minutes' WHERE kind = 'level' AND ordinal = 3")
+    assert _send_change(pc, data, {"docs/resumed.md": "after resume"}).status_code == 200
+
+
+def test_lease_rejected_while_event_not_live(client):
+    """Finding (stage/event status gate): the event status selected by the lease
+    query is actually enforced now - a non-live event cannot issue leases."""
+    from app.db import app_session
+    from sqlalchemy import text
+
+    reset_admission_state()
+    pc, data = _ready_level3_workspace(client)
+    with app_session() as s:
+        event_id = str(
+            s.execute(
+                text("SELECT event_id FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"),
+                {"w": data["workspace_id"]},
+            ).scalar_one()
+        )
+    try:
+        db_exec("UPDATE app.events SET status = 'ready' WHERE id = CAST(:e AS uuid)", {"e": event_id})
+        r = pc.post("/v1/workspaces/lease", json={"level_no": 3})
+        assert r.status_code == 409 and r.json()["error"]["code"] == "LEVEL_NOT_OPEN", r.text
+    finally:
+        db_exec("UPDATE app.events SET status = 'live' WHERE id = CAST(:e AS uuid)", {"e": event_id})
+    assert pc.post("/v1/workspaces/lease", json={"level_no": 3}).status_code == 200
+
+
+def test_accept_change_uses_live_stage_deadline(client):
+    """Finding (deadline authority): the acceptance deadline is the LIVE stage
+    ends_at; a workspace whose frozen display deadline lies in the past still
+    accepts while the stage window is open, and a stage window moved into the
+    past fences even though the frozen snapshot lies in the future."""
+    reset_admission_state()
+    pc, data = _ready_level3_workspace(client)
+    # frozen display deadline in the past, live stage window open -> accepted
+    db_exec(
+        "UPDATE app.workspace_state SET deadline = now() - interval '1 minute' WHERE workspace_id = CAST(:w AS uuid)",
+        {"w": data["workspace_id"]},
+    )
+    ok = _send_change(pc, data, {"docs/live-deadline.md": "accepted under the live window"})
+    assert ok.status_code == 200, ok.text
+    # stage window moved into the past -> fenced, frozen display deadline or not
+    db_exec("UPDATE app.stages SET ends_at = now() - interval '1 minute' WHERE kind = 'level' AND ordinal = 3")
+    closed = _send_change(pc, data, {"docs/after-window.md": "must be fenced"})
+    assert closed.status_code == 409 and closed.json()["error"]["code"] == "LEVEL_ALREADY_SUBMITTED", closed.text
+
+
+def test_replay_after_fence_returns_original_receipt(client):
+    """Finding (idempotency ordering): a replayed client_change_id after the
+    fence returns the promised original receipt, never LEVEL_ALREADY_SUBMITTED."""
+    from app.db import app_session
+    from sqlalchemy import text
+
+    reset_admission_state()
+    pc, data = _ready_level3_workspace(client)
+    cid = str(uuid.uuid4())
+    body = _client_doc(pc, data["workspace_id"], {"docs/replay.md": "the original change"})
+    digest = sha256_hex(body)
+    payload = {
+        "client_change_id": cid,
+        "base_revision": 0,
+        "change_bytes": body,
+        "change_hash": digest,
+        "recovery": len(body.encode("utf-8")) > settings.workspace_normal_admission_bytes,
+    }
+    first = pc.patch(
+        f"/v1/workspaces/{data['workspace_id']}/changes", json=payload, headers={"X-Workspace-Lease": data["lease_token"]}
+    )
+    assert first.status_code == 200, first.text
+    receipt = first.json()
+    assert receipt["replay"] is False
+    # fence the workspace (ends the level)
+    submit = pc.post(
+        f"/v1/workspaces/{data['workspace_id']}/submit",
+        json={"confirm": True},
+        headers={"Idempotency-Key": "replay-after-fence-key1"},
+    )
+    assert submit.status_code == 202, submit.text
+    # replay the SAME key: the original receipt wins over the fence
+    replay = pc.patch(
+        f"/v1/workspaces/{data['workspace_id']}/changes", json=payload, headers={"X-Workspace-Lease": data["lease_token"]}
+    )
+    assert replay.status_code == 200, replay.text
+    body_json = replay.json()
+    assert body_json["replay"] is True
+    assert body_json["client_change_id"] == cid
+    assert body_json["revision"] == receipt["revision"]
+    assert body_json["change_hash"] == receipt["change_hash"]
+    with app_session() as s:
+        assert s.execute(
+            text("SELECT count(*) FROM app.workspace_revisions WHERE workspace_id = CAST(:w AS uuid)"),
+            {"w": data["workspace_id"]},
+        ).scalar_one() == 1
+
+
+def test_wss_rejects_garbage_and_foreign_lease(client):
+    """Finding (WS gate): claims pass to the socket binding unmodified - a
+    garbage token and a valid lease bound to a different workspace are closed
+    with 4403."""
+    from starlette.websockets import WebSocketDisconnect
+
+    reset_admission_state()
+    _pc, data = _ready_level3_workspace(client)
+    with pytest.raises(WebSocketDisconnect) as exc:
+        with client.websocket_connect(f"/v1/workspaces/{data['workspace_id']}/notify?token=not-a-lease-token"):
+            pass
+    assert exc.value.code == 4403
+    with pytest.raises(WebSocketDisconnect) as exc2:
+        with client.websocket_connect(
+            f"/v1/workspaces/{uuid.uuid4()}/notify?token={data['lease_token']}"
+        ):
+            pass
+    assert exc2.value.code == 4403
+
+
+def test_drill_endpoints_double_gated_and_contracts(client, monkeypatch):
+    """Finding (harness endpoints): POST /v1/testing/lease,
+    POST /v1/testing/revoke-membership, POST /v1/testing/compaction and
+    GET /v1/testing/compaction/status exist behind the same double gate as
+    /v1/testing/faults, with the durability-harness response shapes."""
+    from app.workspace import decode_lease
+
+    reset_admission_state()
+    pc, data = _ready_level3_workspace(client)
+    org = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": STAFF_PW}).json()
+    oc = TestClient(client.app)
+    oc.headers.update({"Authorization": f"Bearer {org['access_token']}"})
+
+    # gated off -> 403 for every drill surface (default)
+    assert pc.post("/v1/testing/lease", json={"workspace_id": data["workspace_id"], "ttl_s": 60}).status_code == 403
+    assert oc.post("/v1/testing/lease", json={"workspace_id": data["workspace_id"], "ttl_s": 60}).status_code == 403
+    assert oc.post("/v1/testing/revoke-membership", json={"workspace_id": data["workspace_id"]}).status_code == 403
+    assert oc.get("/v1/testing/compaction/status").status_code == 403
+    assert oc.post(
+        "/v1/testing/compaction", json={"workspace_id": data["workspace_id"], "boundary_revision": 0}
+    ).status_code == 403
+
+    monkeypatch.setattr(settings, "allow_fault_injection", True)
+    # drill lease: a real workspace lease the autosave accepts
+    r = pc.post("/v1/testing/lease", json={"workspace_id": data["workspace_id"], "ttl_s": 60})
+    assert r.status_code == 200, r.text
+    lease = r.json()
+    assert lease["lease_token"] and lease["workspace_id"] == data["workspace_id"]
+    claims = decode_lease(lease["lease_token"])
+    assert claims["wid"] == data["workspace_id"]
+    changed = _send_change(pc, {**data, "lease_token": lease["lease_token"]}, {"docs/drill.md": "drill lease write"})
+    assert changed.status_code == 200, changed.text
+    # the stale-lease scenario: a 0.5 s drill lease expires and the next write is refused
+    short = pc.post("/v1/testing/lease", json={"workspace_id": data["workspace_id"], "ttl_s": 0.5}).json()
+    import time as _time
+
+    _time.sleep(1.1)
+    stale = _send_change(pc, {**data, "lease_token": short["lease_token"]}, {"docs/stale.md": "after expiry"})
+    assert stale.status_code in (401, 403), stale.text
+
+    # compaction status: an open level exists while the L3 window is live
+    status = oc.get("/v1/testing/compaction/status")
+    assert status.status_code == 200 and status.json()["open_level"] is True
+    # compaction POST respects the §6.5 flag chain even when the gate is on
+    rev = pc.get(f"/v1/workspaces/{data['workspace_id']}/revisions/current").json()["revision"]
+    comp = oc.post("/v1/testing/compaction", json={"workspace_id": data["workspace_id"], "boundary_revision": rev})
+    assert comp.status_code == 409 and comp.json()["error"]["code"] == "COMPACT_BLOCKED", comp.text
+    # wrong boundary is a validation error, never a silent mismatch
+    comp2 = oc.post("/v1/testing/compaction", json={"workspace_id": data["workspace_id"], "boundary_revision": 999})
+    assert comp2.status_code == 422, comp2.text
+
+    # revoked-membership drill: auth_version bumps and the stale lease dies
+    revoked = oc.post("/v1/testing/revoke-membership", json={"workspace_id": data["workspace_id"], "principal": "rehearsal-client"})
+    assert revoked.status_code == 200 and revoked.json()["revoked"] is True, revoked.text
+    assert int(revoked.json()["auth_version"]) == int(data["auth_version"]) + 1
+    dead = _send_change(pc, data, {"docs/after-revoke.md": "rejected"})
+    assert dead.status_code == 401 and dead.json()["error"]["code"] == "WORKSPACE_LEASE_EXPIRED", dead.text
+    monkeypatch.setattr(settings, "allow_fault_injection", False)
+    assert pc.post("/v1/testing/lease", json={"workspace_id": data["workspace_id"], "ttl_s": 60}).status_code == 403
+
+    # revisions audit list + team-join discovery alias (no fault gate)
+    revs = pc.get(f"/v1/workspaces/{data['workspace_id']}/revisions")
+    assert revs.status_code == 200 and len(revs.json()["revisions"]) >= 1, revs.text
+    join = pc.post("/v1/workspaces/team-1/join", json={})
+    assert join.status_code == 200 and join.json()["workspace_id"] == data["workspace_id"], join.text
+    outsider = flow_client(client, TEAM2[0])
+    assert outsider.post("/v1/workspaces/team-1/join", json={}).status_code in (404, 409)
+    assert outsider.get(f"/v1/workspaces/{data['workspace_id']}/revisions").status_code == 404

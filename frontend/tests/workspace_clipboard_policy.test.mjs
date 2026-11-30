@@ -130,3 +130,19 @@ test('blocked actions get participant-facing explanations per level kind', async
     assert.match(label, /deterrence policy, not a security boundary/)
   })
 })
+
+test('MAJOR 5: the restrictive pre-server policy blocks everything and never widens', async () => {
+  await withPolicyModule((p) => {
+    const restrictive = p.restrictiveClipboardPolicy()
+    for (const action of ['copy', 'cut', 'paste', 'drop']) {
+      assert.equal(restrictive[action], false, `${action} is blocked before the server level arrives`)
+    }
+    assert.equal(restrictive.readOnly, true)
+    assert.equal(restrictive.suppressContextMenu, true)
+    assert.equal(p.policyDecision(restrictive, 'copy'), 'blocked-readonly-level')
+    // The route level is never a policy input: resolveClipboardPolicy is only
+    // called with the server-owned level once the workspace response lands.
+    assert.equal(p.resolveClipboardPolicy(3).copy, true)
+    assert.equal(p.resolveClipboardPolicy(4).copy, false)
+  })
+})

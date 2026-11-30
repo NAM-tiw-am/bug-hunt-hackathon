@@ -325,3 +325,40 @@ def test_budget_counters_reset_per_window(advisory_env):
             {"a": PROVIDER},
         ).first()
     assert tuple(row) == (0, 0, 0, 0)
+
+
+def test_provider_crash_after_claim_leaves_job_running_with_lease(advisory_env, monkeypatch):
+    """Finding (two-phase scan): a provider crash AFTER the phase-1 commit
+    leaves the job running with a lease that expires; a later scan re-claims
+    it, and the scan itself never blocks (all exceptions are contained)."""
+    monkeypatch.setattr(settings, "advisory_judging_enabled", True)
+    submission_id = _frozen_submission_with_verdict()
+    with app_session() as s:
+        advisory.enqueue_advisory_job(s, submission_id=submission_id, provider_account_id=PROVIDER, payload={"diff": "d"})
+
+    class WorkerCrash(BaseException):
+        pass
+
+    def crashing_call(request):
+        raise WorkerCrash("provider hung and the worker died")
+
+    with app_session() as s:
+        summary = advisory.scan_advisory(s, provider_call=crashing_call, timeout=20.0)
+    assert summary["attempted"] == 1  # claimed before the crash
+    with app_session() as s:
+        row = s.execute(text("SELECT state, lease_expires_at, attempt_number FROM app.advisory_jobs WHERE submission_id = CAST(:s AS uuid)"), {"s": submission_id}).mappings().first()
+        assert row["state"] == "running" and row["lease_expires_at"] is not None
+        lease = row["lease_expires_at"]
+    # the lease is still fresh: an immediate scan does NOT re-claim
+    with app_session() as s:
+        again = advisory.scan_advisory(s, provider_call=crashing_call)
+    assert again["attempted"] == 0
+    # the lease expires: a later scan re-claims the job (retryable recovery)
+    with app_session() as s:
+        s.execute(text("UPDATE app.advisory_jobs SET lease_expires_at = clock_timestamp() - interval '1 second'"))
+        retry = advisory.scan_advisory(s, provider_call=lambda request: (500, {"error": "down"}))
+    assert retry["attempted"] == 1 and retry["retry_wait"] == 1
+    with app_session() as s:
+        row = s.execute(text("SELECT state FROM app.advisory_jobs WHERE submission_id = CAST(:s AS uuid)"), {"s": submission_id}).first()
+        assert row[0] == "retry_wait"
+    assert lease is not None

@@ -58,8 +58,28 @@ export function isWorkspaceLevel(value: number): value is WorkspaceLevel {
 }
 
 /**
+ * The MOST restrictive policy, used until the server-owned level arrives
+ * (the route level is client-controlled and must never widen the policy).
+ * Everything is blocked and the editor is read-only; the first server
+ * workspace response replaces it with resolveClipboardPolicy(server level).
+ */
+export function restrictiveClipboardPolicy(): ClipboardPolicy {
+  return {
+    level: 1,
+    readOnly: true,
+    copy: false,
+    cut: false,
+    paste: false,
+    drop: false,
+    suppressContextMenu: true,
+  }
+}
+
+/**
  * Resolve the policy from server-owned level state. This is the ONLY policy
- * producer; callers must not branch on client state before calling it.
+ * producer; callers must not branch on client state before calling it, and
+ * callers that render before the server payload exists must hold
+ * restrictiveClipboardPolicy() instead of resolving from a route parameter.
  */
 export function resolveClipboardPolicy(serverLevel: number): ClipboardPolicy {
   if (serverLevel === 3) {

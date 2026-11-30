@@ -1,7 +1,7 @@
 // Workspace sync + bounded command runner API client (v3.6 component 3).
 //
 // SHIPPED BACKEND CONTRACT (verified against backend/app/workspace.py,
-// routers/workspace.py and routers/execution.py — source of truth):
+// routers/workspace.py and routers/execution.py, the source of truth):
 //
 //   PATCH /v1/workspaces/{workspace_id}/changes          (§6.3)
 //     header: X-Workspace-Lease: <lease token>
@@ -11,7 +11,7 @@
 //     change_bytes = the canonical FULL-DOCUMENT string produced by
 //       workspace.encode_document: json.dumps({"files": files}, sort_keys=True,
 //       separators=(",", ":"), ensure_ascii=False) with entries
-//       {content, mode:"100644"} — the client mirrors this exactly via
+//       {content, mode:"100644"}; the client mirrors this exactly via
 //       serializeFileMap() in ./workspace-sync/autosave.
 //     change_hash = SHA-256 hex over EXACTLY those bytes (the server re-computes
 //       sha256(change_bytes) and rejects any mismatch, and additionally rejects
@@ -58,14 +58,70 @@ let activeWorkspaceLease: string | null = null
  * The page (or auth layer) installs the CURRENT workspace lease token here as
  * soon as POST /v1/workspaces/lease (or lease/renew) returns it; every autosave
  * PATCH and the notification socket read it from here. A null/empty token makes
- * the server reject writes with WORKSPACE_LEASE_EXPIRED — honest failure.
+ * the server reject writes with WORKSPACE_LEASE_EXPIRED (honest failure).
  */
 export function setActiveWorkspaceLease(token: string | null): void {
   activeWorkspaceLease = token
+  if (token === null) activeWorkspaceLeaseRecord = null
 }
 
 export function getActiveWorkspaceLease(): string | null {
   return activeWorkspaceLease
+}
+
+/* ---------- workspace lease client (v3.6 section 6.2, shipped contract) ---------- */
+
+/**
+ * POST /v1/workspaces/lease and /v1/workspaces/{id}/lease/renew response
+ * (workspace.py issue_workspace_lease / renew_workspace_lease): the signed
+ * lease dict merged with document_summary and the workspace identity.
+ */
+export interface WorkspaceLease {
+  lease_token: string
+  /** ISO instant the lease expires (server clock). */
+  lease_expires_at: string
+  write_epoch: number
+  auth_version: number
+  write_until: string | null
+  status: string
+  level_no: number
+  /** document_summary: durable revision + hash + snapshot revision. */
+  revision: number
+  state_hash: string
+  snapshot_revision: number
+  workspace_id: string
+}
+
+/** GET /v1/workspaces entry (routers/workspace.py my_workspaces). */
+export interface WorkspaceDescriptor {
+  workspace_id: string
+  level_no: number
+  status: string
+  revision: number
+  snapshot_revision: number
+  write_epoch: number
+  auth_version: number
+  deadline: string | null
+  base_commit: string | null
+}
+
+/** The full lease record behind the active token (null when cleared). */
+let activeWorkspaceLeaseRecord: WorkspaceLease | null = null
+
+/**
+ * Install the FULL lease record returned by POST /v1/workspaces/lease (or
+ * /lease/renew): the token feeds the X-Workspace-Lease header and the notify
+ * socket, and the record's workspace_id/revision/state_hash are the sync
+ * descriptor source (the levels workspace response never carries them).
+ */
+export function storeActiveWorkspaceLease(lease: WorkspaceLease): void {
+  activeWorkspaceLeaseRecord = lease
+  activeWorkspaceLease = lease.lease_token
+}
+
+/** The full active lease record, or null when no lease is installed. */
+export function getActiveWorkspaceLeaseRecord(): WorkspaceLease | null {
+  return activeWorkspaceLeaseRecord
 }
 
 export interface LeaseState {
@@ -74,7 +130,10 @@ export interface LeaseState {
   expires_at: string
 }
 
-/** Server-owned v3.6 workspace state; all fields optional until backend ships. */
+/**
+ * Server-owned v3.6 workspace document state (GET /v1/workspaces/{id}/document
+ * and the REVISION_CONFLICT recovery payload).
+ */
 export interface WorkspaceV36State {
   workspace_id: string
   revision: number
@@ -82,6 +141,24 @@ export interface WorkspaceV36State {
   files: Record<string, unknown>
   lease: LeaseState | null
   frozen: boolean
+}
+
+/** GET /v1/workspaces: this team's workspace descriptors (bearer auth). */
+export function fetchWorkspaces(): Promise<{ workspaces: WorkspaceDescriptor[] }> {
+  return api<{ workspaces: WorkspaceDescriptor[] }>('/v1/workspaces')
+}
+
+/** POST /v1/workspaces/lease {level_no}: issue (or re-issue) the write lease. */
+export function issueWorkspaceLease(levelNo: number): Promise<WorkspaceLease> {
+  return api<WorkspaceLease>('/v1/workspaces/lease', { method: 'POST', body: { level_no: levelNo } })
+}
+
+/** POST /v1/workspaces/{id}/lease/renew {lease_token}: refresh the same lease. */
+export function renewWorkspaceLease(workspaceId: string, leaseToken: string): Promise<WorkspaceLease> {
+  return api<WorkspaceLease>(`/v1/workspaces/${encodeURIComponent(workspaceId)}/lease/renew`, {
+    method: 'POST',
+    body: { lease_token: leaseToken },
+  })
 }
 
 /**
@@ -154,15 +231,17 @@ export interface CommandJob {
 /** Map an API failure into the engine's SendOutcome taxonomy. */
 export function classifyChangeError(err: unknown): {
   kind: 'network' | 'conflict' | 'idempotency' | 'quota' | 'rejected'
+  /** Server error envelope code when the failure came from an HTTP response. */
+  code?: string
   serverDocument?: ServerDocument
   retryAfterMs?: number
   message?: string
 } {
   if (err instanceof ApiRequestError) {
-    if (err.network) return { kind: 'network', message: err.serverMessage }
+    if (err.network) return { kind: 'network', code: err.code, message: err.serverMessage }
     if (err.code === 'REVISION_CONFLICT') {
       // Shipped detail keys (workspace.accept_change):
-      // { current_revision, state_hash, document } — document is the server
+      // { current_revision, state_hash, document }; document is the server
       // full file map ({path: {content, mode}}); narrowed below.
       const details = err.details ?? {}
       const revision = typeof details['current_revision'] === 'number' ? (details['current_revision'] as number) : 0
@@ -178,19 +257,22 @@ export function classifyChangeError(err: unknown): {
         message: err.serverMessage,
       }
     }
-    if (err.code === 'IDEMPOTENCY_CONFLICT') return { kind: 'idempotency', message: err.serverMessage }
+    if (err.code === 'IDEMPOTENCY_CONFLICT') return { kind: 'idempotency', code: err.code, message: err.serverMessage }
     if (err.code === 'WORKSPACE_LEASE_EXPIRED' || err.code === 'AUTH_FORBIDDEN') {
-      return { kind: 'rejected', message: err.serverMessage || 'workspace lease expired; reauthorize' }
+      return { kind: 'rejected', code: err.code, message: err.serverMessage || 'workspace lease expired; reauthorize' }
     }
     if (err.code === 'WORKSPACE_BACKPRESSURE' || err.code === 'WORKSPACE_QUOTA_EXCEEDED') {
       const raw = (err.details ?? {})['retry_after_s']
       const retryAfterMs = typeof raw === 'number' && Number.isFinite(raw) ? raw * 1000 : 1500
-      return { kind: 'quota', retryAfterMs, message: err.serverMessage }
+      return { kind: 'quota', code: err.code, retryAfterMs, message: err.serverMessage }
     }
     if (err.code.includes('QUOTA') || err.code === 'TOO_LARGE' || err.status === 413 || err.status === 429) {
-      return { kind: 'quota', retryAfterMs: 1500, message: err.serverMessage }
+      return { kind: 'quota', code: err.code, retryAfterMs: 1500, message: err.serverMessage }
     }
-    return { kind: 'rejected', message: err.serverMessage }
+    // Stable 4xx rejections (LEVEL_ALREADY_SUBMITTED, PATH_INVALID,
+    // VALIDATION_ERROR, ...): retrying the same body cannot help, so the
+    // engine parks these instead of hot-retrying.
+    return { kind: 'rejected', code: err.code, message: err.serverMessage }
   }
   return { kind: 'network', message: err instanceof Error ? err.message : 'unknown send failure' }
 }
@@ -205,7 +287,7 @@ export interface PatchChangesBody {
   recovery?: boolean
 }
 
-/** PATCH /workspaces/{id}/changes — the §6.3 write protocol, client side. */
+/** PATCH /workspaces/{id}/changes: the §6.3 write protocol, client side. */
 export async function patchWorkspaceChanges(workspaceId: string, body: PatchChangesBody, leaseToken?: string): Promise<ChangeReceipt> {
   const token = leaseToken ?? getActiveWorkspaceLease() ?? ''
   return api<ChangeReceipt>(`/v1/workspaces/${encodeURIComponent(workspaceId)}/changes`, {
@@ -215,7 +297,7 @@ export async function patchWorkspaceChanges(workspaceId: string, body: PatchChan
   })
 }
 
-/** GET /workspaces/{id}/document — server full document for conflict/outage recovery. */
+/** GET /workspaces/{id}/document: server full document for conflict/outage recovery. */
 export async function fetchWorkspaceDocument(workspaceId: string): Promise<WorkspaceV36State> {
   const doc = await api<WorkspaceV36State>(`/v1/workspaces/${encodeURIComponent(workspaceId)}/document`)
   return { ...doc, files: serverFilesToFileMap(doc.files) as unknown as Record<string, unknown> }
@@ -229,7 +311,7 @@ export interface ExecutionSession {
   level_no: number
 }
 
-/** POST /v1/execution/sessions — admit the ONE bounded command context. */
+/** POST /v1/execution/sessions: admit the ONE bounded command context. */
 export function admitExecutionSession(workspaceId: string, levelNo: number): Promise<ExecutionSession> {
   return api<ExecutionSession>('/v1/execution/sessions', {
     method: 'POST',
@@ -237,7 +319,7 @@ export function admitExecutionSession(workspaceId: string, levelNo: number): Pro
   })
 }
 
-/** POST /v1/execution/sessions/lease — 300 s session lease. */
+/** POST /v1/execution/sessions/lease: 300 s session lease. */
 export function issueSessionLease(sessionId: string): Promise<{ lease_token: string; ttl_s: number }> {
   return api<{ lease_token: string; ttl_s: number }>('/v1/execution/sessions/lease', {
     method: 'POST',
@@ -245,7 +327,7 @@ export function issueSessionLease(sessionId: string): Promise<{ lease_token: str
   })
 }
 
-/** GET /v1/execution/challenges/{challenge_version_id}/commands — the allowlist. */
+/** GET /v1/execution/challenges/{challenge_version_id}/commands: the allowlist. */
 export function fetchWorkspaceCommands(challengeVersionId: string): Promise<{ commands: WorkspaceCommandSpec[] }> {
   return api<{ commands: WorkspaceCommandSpec[] }>(
     `/v1/execution/challenges/${encodeURIComponent(challengeVersionId)}/commands`,
@@ -258,7 +340,7 @@ export interface PracticeDispatch {
   command_key: string
 }
 
-/** POST /v1/execution/practice — dispatch ONE bounded pre-defined command (202). */
+/** POST /v1/execution/practice: dispatch ONE bounded pre-defined command (202). */
 export function dispatchPracticeCommand(body: {
   session_id: string
   challenge_version_id: string
@@ -276,12 +358,12 @@ export interface PracticeJobStatus {
   output_truncated: boolean
 }
 
-/** GET /v1/execution/practice/{job_id} — capped status + output. */
+/** GET /v1/execution/practice/{job_id}: capped status + output. */
 export function fetchPracticeJob(jobId: string): Promise<PracticeJobStatus> {
   return api<PracticeJobStatus>(`/v1/execution/practice/${encodeURIComponent(jobId)}`)
 }
 
-/** POST /v1/execution/practice/{job_id}/cancel — §10.4 cancellation. */
+/** POST /v1/execution/practice/{job_id}/cancel: §10.4 cancellation. */
 export function cancelPracticeJob(jobId: string): Promise<{ job_id: string; cancelled: boolean; reason?: string }> {
   return api<{ job_id: string; cancelled: boolean; reason?: string }>(
     `/v1/execution/practice/${encodeURIComponent(jobId)}/cancel`,

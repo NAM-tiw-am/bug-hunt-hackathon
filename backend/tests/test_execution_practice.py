@@ -13,6 +13,7 @@ from app.config import settings
 from app.db import app_session
 from app.execution import control
 from app.workspace import encode_document, reset_admission_state
+from conftest import STAFF_PW
 from fastapi.testclient import TestClient
 from flow_helpers import TEAM1, advance_team, flow_client, go_live, open_level_window
 from sqlalchemy import text
@@ -79,7 +80,7 @@ def _workspace_with_revision(client: TestClient) -> dict:
 
 
 def _register_command(client: TestClient, workspace_id: str, command_key: str = "run-public-suite", template: str = "python3 -c \"print('public suite ok')\"") -> str:
-    oc = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": "Dev-only!Passw0rd!"}).json()
+    oc = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": STAFF_PW}).json()
     with app_session() as s:
         challenge_version_id = str(
             s.execute(
@@ -197,13 +198,80 @@ def test_session_lease_binds_team_and_stale_watermark_rejected(client, practice_
 
 def test_one_command_context_per_team(client, practice_env):
     """§3/§10.2: at most one admitted command context per team (partial unique
-    index), and a second admission replaces nothing."""
+    index); a re-admit REPLACES the context (finding: session lifecycle) instead
+    of 429 forever after any autosave bumps the revision."""
     ctx = _workspace_with_revision(client)
     pc = ctx["pc"]
-    _admit(pc, ctx["workspace_id"])
+    first = _admit(pc, ctx["workspace_id"])
     r = pc.post("/v1/execution/sessions", json={"workspace_id": ctx["workspace_id"], "level_no": 3})
-    assert r.status_code == 429
-    assert r.json()["error"]["code"] == "SESSION_LIMIT_REACHED"
+    assert r.status_code == 200, r.text
+    second = r.json()["session_id"]
+    assert second and second != first
+    from app.db import app_session
+    from sqlalchemy import text
+
+    with app_session() as s:
+        states = {
+            str(r[0]): str(r[1])
+            for r in s.execute(
+                text(
+                    "SELECT session_id, state FROM app.execution_sessions "
+                    "WHERE session_id = CAST(:a AS uuid) OR session_id = CAST(:b AS uuid)"
+                ),
+                {"a": first, "b": second},
+            ).all()
+        }
+    assert states[first] == "destroyed" and states[second] == "active"
+
+
+def test_edit_renew_refreshes_watermark_then_queue_succeeds(client, practice_env):
+    """Finding (session lifecycle): edit -> watermark bump -> renew (a fresh
+    session lease refreshes the session watermark) -> queue succeeds; the
+    stale-watermark dispatch error is retryable-friendly."""
+    ctx = _workspace_with_revision(client)
+    challenge_version_id = _register_command(client, ctx["workspace_id"])
+    pc = ctx["pc"]
+    session_id = _admit(pc, ctx["workspace_id"])
+    # an autosave bumps the workspace revision after admission
+    from app.db import app_session
+    from sqlalchemy import text
+
+    with app_session() as s:
+        s.execute(
+            text("UPDATE app.workspace_state SET revision = revision + 1 WHERE workspace_id = CAST(:w AS uuid)"),
+            {"w": ctx["workspace_id"]},
+        )
+    stale = pc.post(
+        "/v1/execution/practice",
+        json={"session_id": session_id, "challenge_version_id": challenge_version_id, "command_key": "run-public-suite", "lease_token": _lease_token(pc, session_id)},
+    )
+    assert stale.status_code == 422 and "stale watermark" in stale.json()["error"]["details"]["workspace_watermark"], stale.text
+    # renew: a fresh session lease refreshes the watermark
+    _lease_token(pc, session_id)
+    ok = pc.post(
+        "/v1/execution/practice",
+        json={"session_id": session_id, "challenge_version_id": challenge_version_id, "command_key": "run-public-suite", "lease_token": _lease_token(pc, session_id)},
+    )
+    assert ok.status_code == 202, ok.text
+    assert ok.json()["status"] == "queued"
+
+
+def test_session_lease_refused_after_auth_version_change(client, practice_env):
+    """Finding (auth_version re-check): the queue/lease path re-checks the
+    workspace's CURRENT auth_version and refuses on mismatch."""
+    ctx = _workspace_with_revision(client)
+    pc = ctx["pc"]
+    session_id = _admit(pc, ctx["workspace_id"])
+    from app.db import app_session
+    from sqlalchemy import text
+
+    with app_session() as s:
+        s.execute(
+            text("UPDATE app.workspace_state SET auth_version = auth_version + 1 WHERE workspace_id = CAST(:w AS uuid)"),
+            {"w": ctx["workspace_id"]},
+        )
+    r = pc.post("/v1/execution/sessions/lease", json={"session_id": session_id})
+    assert r.status_code == 403 and r.json()["error"]["code"] == "AUTH_FORBIDDEN", r.text
 
 
 def test_practice_wall_limit_produces_failed_status(client, practice_env):
@@ -238,7 +306,7 @@ def test_practice_wall_limit_produces_failed_status(client, practice_env):
 def test_testing_endpoints_double_gated(client):
     """The harness endpoints share the testing_faults double gate: 403 unless
     allow_fault_injection AND environment != production."""
-    oc = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": "Dev-only!Passw0rd!"}).json()
+    oc = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": STAFF_PW}).json()
     organizer = TestClient(client.app)
     organizer.headers.update({"Authorization": f"Bearer {oc['access_token']}"})
     assert organizer.get("/v1/testing/official-jobs").status_code == 403
@@ -256,7 +324,7 @@ def test_testing_official_jobs_and_queue_state_contract(client, practice_env, mo
     ctx = _frozen_submission(client)
     with app_session() as s:
         judging.ensure_official_judging_jobs(s, submission_id=ctx["submission_id"], artifact_digest=ctx["artifact_sha256"], toolchain_profile_id="node20")
-    oc = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": "Dev-only!Passw0rd!"}).json()
+    oc = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": STAFF_PW}).json()
     organizer = TestClient(client.app)
     organizer.headers.update({"Authorization": f"Bearer {oc['access_token']}"})
     r = organizer.get("/v1/testing/official-jobs")

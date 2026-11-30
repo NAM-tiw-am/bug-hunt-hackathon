@@ -115,12 +115,12 @@ def test_fence_race_manual_vs_auto_single_submission(client):
 
     pc, data = _fenced_workspace(client)
 
-    # manual wins; deadline passes; the auto scan must not create a second submission
+    # manual wins; deadline passes (the LIVE stage ends_at is the acceptance
+    # authority); the auto scan must not create a second submission
     manual = _submit(pc, data["workspace_id"], "race-manual-key-0001")
     assert manual.status_code == 202, manual.text
     db_exec(
-        "UPDATE app.workspace_state SET deadline = now() - interval '1 minute' WHERE workspace_id = CAST(:w AS uuid)",
-        {"w": data["workspace_id"]},
+        "UPDATE app.stages SET ends_at = now() - interval '1 minute' WHERE kind = 'level' AND ordinal = 3",
     )
     from app.workspace_submissions import scan_and_submit_fenced
 
@@ -135,10 +135,15 @@ def test_fence_race_manual_vs_auto_single_submission(client):
     # reverse race (independent team): auto wins at the deadline; a later manual
     # submit returns the same submission + the losing-race attempt audit
     pc2, data2 = _fenced_workspace(client, emails=__import__("flow_helpers").TEAM2)
+    # _fenced_workspace re-opens the L3 window, so the LIVE stage deadline is
+    # moved past again for the reverse race; the frozen ws.deadline display
+    # snapshot stays in the future to prove the live stage read is the
+    # acceptance authority (finding: deadline live-read).
     db_exec(
-        "UPDATE app.workspace_state SET deadline = now() - interval '1 minute' WHERE workspace_id = CAST(:w AS uuid)",
+        "UPDATE app.workspace_state SET deadline = now() + interval '30 minutes' WHERE workspace_id = CAST(:w AS uuid)",
         {"w": data2["workspace_id"]},
     )
+    db_exec("UPDATE app.stages SET ends_at = now() - interval '1 minute' WHERE kind = 'level' AND ordinal = 3")
     auto = scan_and_submit_fenced()
     assert auto == 1
     manual2 = _submit(pc2, data2["workspace_id"], "race-manual-key-0002")
@@ -282,14 +287,18 @@ def test_manual_submit_requires_explicit_confirmation(client):
     assert r.status_code == 422, r.text
 
 
-def test_deadline_enforcement_uses_workspace_deadline(client):
-    """§7.1: the single captured server timestamp is compared with the
-    workspace deadline; a manual submit past it is not accepted."""
+def test_deadline_enforcement_uses_live_stage_deadline(client):
+    """§7.1 (finding: deadline authority): the acceptance deadline is the LIVE
+    stage ends_at; a manual submit past it is refused even though the frozen
+    workspace_state.deadline display snapshot still lies in the future."""
     from flow_helpers import db_exec
 
     pc, data = _fenced_workspace(client)
-    db_exec("UPDATE app.workspace_state SET deadline = now() - interval '1 minute' WHERE workspace_id = CAST(:w AS uuid)",
-            {"w": data["workspace_id"]})
+    db_exec(
+        "UPDATE app.workspace_state SET deadline = now() + interval '30 minutes' WHERE workspace_id = CAST(:w AS uuid)",
+        {"w": data["workspace_id"]},
+    )
+    db_exec("UPDATE app.stages SET ends_at = now() - interval '1 minute' WHERE kind = 'level' AND ordinal = 3")
     r = _submit(pc, data["workspace_id"], "past-deadline-key-001")
     assert r.status_code == 409 and r.json()["error"]["code"] == "ROUND_ENDED", r.text
 

@@ -110,9 +110,12 @@ export interface WorkspaceResponse {
   ends_at_effective: string | null
   grace_seconds: number
   limits: WorkspaceLimits
-  /* v3.6 additive fields (component 3): optional until the backend ships the
-     workspace sync endpoints; the frontend degrades to honest local-only
-     status when they are absent. See lib/workspace-api.ts for the contract. */
+  /* v3.6 sync descriptor fields: the shipped workspace sync contract lives in
+     /v1/workspaces + /v1/workspaces/lease (+ /lease/renew), and the levels
+     router does NOT send these fields. The participant page gets its sync
+     descriptor (workspace_id/revision/state_hash) from the lease record via
+     useWorkspaceLease; these optionals stay only as a legacy fallback. See
+     lib/workspace-api.ts for the contract. */
   workspace_id?: string
   revision?: number
   state_hash?: string

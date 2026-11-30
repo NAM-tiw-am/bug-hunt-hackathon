@@ -8,7 +8,7 @@
 // the sync chips come from the engine snapshot, and the command selector is
 // populated only from the server allowlist.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef } from 'react'
 import type { JSX } from 'react'
 import { CodeMirrorEditor } from './CodeMirrorEditor'
 import { SyncStatusBar } from './SyncStatusBar'
@@ -26,8 +26,6 @@ import type { WorkspaceCommandSpec } from '../../../lib/workspace-api'
 import { getActiveWorkspaceLease } from '../../../lib/workspace-api'
 import { EmptyState, useNowTick } from '../../../ui/components'
 
-const POLICY_RECHECK_INTERVAL_MS = 30000
-
 export interface WorkspaceEditorProps {
   /** SERVER-owned level (workspace response), never a route-local value. */
   serverLevel: number
@@ -40,6 +38,8 @@ export interface WorkspaceEditorProps {
   /** Full file map known to the client (loaded files + local edits). */
   fileMap: FileMap
   lease: LeaseSnapshot | null
+  /** The CURRENT workspace lease token; a change reconnects the notify socket. */
+  leaseToken?: string | null
   deadlineMs: number | null
   frozen: boolean
   allowedCommands: WorkspaceCommandSpec[] | null
@@ -64,6 +64,7 @@ export function WorkspaceEditor(props: WorkspaceEditorProps): JSX.Element {
     activeContent,
     fileMap,
     lease,
+    leaseToken = null,
     deadlineMs,
     frozen,
     allowedCommands,
@@ -74,20 +75,12 @@ export function WorkspaceEditor(props: WorkspaceEditorProps): JSX.Element {
     onAdoptServerFiles,
   } = props
 
-  // Policy: resolved from server-owned level state on initial render and
-  // re-resolved whenever the server level or lease changes; a periodic
-  // re-check keeps a stale client from ever widening its own policy.
-  const [policyNonce, setPolicyNonce] = useState(0)
-  const policy = useMemo(() => {
-    void policyNonce
-    return resolveClipboardPolicy(serverLevel)
-  }, [serverLevel, policyNonce])
-
-  useEffect(() => {
-    if (serverLevel === 3) return
-    const id = window.setInterval(() => setPolicyNonce((n) => n + 1), POLICY_RECHECK_INTERVAL_MS)
-    return () => window.clearInterval(id)
-  }, [serverLevel])
+  // Policy: resolved ONLY from the server-owned level. The prop is the
+  // gate-validated level_no of the workspace response; the memo re-resolves
+  // whenever the server state changes, which is the only input that exists.
+  // The former 30 s policyNonce re-check was removed honestly: it re-read
+  // the same prop, so it could never observe anything new.
+  const policy = useMemo(() => resolveClipboardPolicy(serverLevel), [serverLevel])
 
   const onAdoptRef = useRef(onAdoptServerFiles)
   onAdoptRef.current = onAdoptServerFiles
@@ -120,6 +113,16 @@ export function WorkspaceEditor(props: WorkspaceEditorProps): JSX.Element {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [frozen])
 
+  // Lease re-authorization: a freshly issued/renewed lease token flushes an
+  // attempt parked on WORKSPACE_LEASE_EXPIRED (same id, original bytes).
+  const leaseTokenRef = useRef<string | null>(leaseToken)
+  useEffect(() => {
+    const previous = leaseTokenRef.current
+    leaseTokenRef.current = leaseToken
+    if (leaseToken && previous !== leaseToken) sync.resumeParked()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [leaseToken])
+
   // Editor change sink: keep the durable map current and forward to the page.
   const handleDocChange = useCallback(
     (path: string, content: string): void => {
@@ -132,9 +135,13 @@ export function WorkspaceEditor(props: WorkspaceEditorProps): JSX.Element {
 
   // WSS notifications: frames are never content; every relevant frame (or a
   // polling tick when the socket is degraded) triggers a server reconcile.
+  // The real workspace lease token rides the ?token= query param (the empty
+  // token gets the socket closed by the server) and a token change recreates
+  // the socket with the fresh lease.
   useWorkspaceNotifications({
     workspaceId,
     enabled: workspaceId !== null,
+    leaseToken,
     getLocalState: () => ({
       revision: sync.snapshot?.baseRevision ?? revision ?? 0,
       stateHash,
@@ -176,7 +183,6 @@ export function WorkspaceEditor(props: WorkspaceEditorProps): JSX.Element {
           serverDocument={sync.snapshot.conflict.serverDocument}
           localFiles={sync.snapshot.conflict.localFiles}
           failedChangeId={sync.snapshot.conflict.failedChangeId}
-          applying={false}
           onTakeServer={sync.takeServer}
           onOverwriteWithMine={sync.overwriteWithMine}
           archivedCount={sync.archivedCount}

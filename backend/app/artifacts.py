@@ -540,20 +540,25 @@ def _resolve_toolchain_profile(session: Session, challenge_version_id: str | Non
     The challenge's toolchain key is matched against the profile registry
     (app.toolchain_profiles.toolchain_id); the seeded profile for that key is
     the fallback, so auto-enqueued official jobs never carry a None profile
-    (a job without one only fails stably at dispatch, §12.3)."""
+    (a job without one only fails stably at dispatch, §12.3). The lookup
+    selects exactly the challenge-version columns it needs (finding: no
+    ``SELECT *`` column-name sniffing)."""
     if not challenge_version_id:
         return None
     row = session.execute(
-        text("SELECT * FROM app.challenge_versions WHERE id = CAST(:c AS uuid)"),
+        text("SELECT participant_manifest FROM app.challenge_versions WHERE id = CAST(:c AS uuid)"),
         {"c": challenge_version_id},
     ).mappings().first()
     if row is None:
         return None
+    manifest = row["participant_manifest"] or {}
     key = None
-    for column, value in row.items():
-        if "toolchain" in str(column).lower() and isinstance(value, str) and value:
-            key = value
-            break
+    if isinstance(manifest, dict):
+        for name in ("toolchain", "toolchain_id", "toolchain_key"):
+            value = manifest.get(name)
+            if isinstance(value, str) and value:
+                key = value
+                break
     if not key:
         return None
     profiles = session.execute(
@@ -592,6 +597,53 @@ def _enqueue_official_judging(session: Session, submission_id: str, artifact_sha
         artifact_digest=artifact_sha256,
         toolchain_profile_id=profile_id,
     )
+
+
+def scan_unjudged_artifacts(limit: int = 20) -> int:
+    """Finding (backfill scan): enqueue official judging for frozen submissions
+    that were frozen while ``flag_execution_enabled`` was OFF.
+
+    ``scan_materializations`` enqueues the two-pass judging only at the freeze
+    moment, so a submission frozen before the flag flipped stayed unjudged
+    forever. This bounded scan mirrors ``scan_materializations``: frozen
+    submissions carrying a completed materialization manifest but NO
+    judging_passes rows and NO execution_jobs for their submission are passed
+    to the same idempotent ``_enqueue_official_judging`` (unique per
+    submission + pass_label). Per-target isolation: one poison submission can
+    never abort the scan."""
+    from .feature_flags import is_enabled as flag_enabled
+
+    if not flag_enabled("flag_execution_enabled"):
+        return 0
+    with app_session() as session:
+        rows = session.execute(
+            text(
+                "SELECT m.submission_id, m.artifact_sha256 FROM app.artifact_manifests m "
+                "JOIN app.submissions s ON s.id = m.submission_id "
+                "WHERE s.materialization_state = 'frozen' AND s.workspace_id IS NOT NULL "
+                "AND NOT EXISTS (SELECT 1 FROM app.judging_passes jp WHERE jp.submission_id = s.id) "
+                "AND NOT EXISTS (SELECT 1 FROM app.execution_jobs ej WHERE ej.submission_id = s.id) "
+                "ORDER BY s.frozen_at LIMIT :n"
+            ),
+            {"n": limit},
+        ).all()
+        targets = [(str(r[0]), str(r[1] or "")) for r in rows]
+        if not targets:
+            return 0
+    enqueued = 0
+    for submission_id, artifact_sha256 in targets:
+        try:
+            with app_session() as s:
+                _enqueue_official_judging(s, submission_id, artifact_sha256)
+                jobs = s.execute(
+                    text("SELECT count(*) FROM app.execution_jobs WHERE submission_id = CAST(:s AS uuid)"),
+                    {"s": submission_id},
+                ).scalar_one()
+            if int(jobs):
+                enqueued += 1
+        except Exception as exc:  # noqa: BLE001 - finding 26: one bad target never stops the scan
+            logger.error("judging backfill failed for %s: %s", submission_id, str(exc)[:2000])
+    return enqueued
 
 
 def backfill_git_commits(limit: int = 5) -> int:

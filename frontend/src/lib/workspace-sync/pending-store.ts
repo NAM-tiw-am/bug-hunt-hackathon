@@ -45,6 +45,8 @@ export interface StoredSyncStatus {
 
 export const SYNC_STATUS_KEY = 'sync-status'
 export const ACKED_KEY = 'acked-snapshot'
+/** Single bounded key holding the pruned receipt log (never per-receipt keys). */
+export const RECEIPTS_KEY = 'receipts'
 
 export interface SyncKV {
   get<T>(key: string): Promise<T | null>
@@ -149,17 +151,21 @@ export function createIdbSyncKV(): SyncKV {
  * idempotency keys with base_revision refreshed to the server's current
  * revision. The send loop then advances the base after each receipt, so
  * replays chain correctly without assuming the local state is current.
+ * The output feeds AutosaveEngine.enqueueReplay directly: entries carry the
+ * original queued_at_ms (order + debounce timing) and the refreshed
+ * base_revision, and every replayed id is SEALED by the engine.
  */
 export function planReplay(
   pending: StoredPendingChange[],
   serverDocument: ServerDocument,
-): Array<{ client_change_id: string; files: FileMap; base_revision: number; attempts: number }> {
+): Array<{ client_change_id: string; files: FileMap; queued_at_ms: number; base_revision: number; attempts: number }> {
   return pending
     .slice()
     .sort((a, b) => a.queued_at_ms - b.queued_at_ms)
     .map((entry) => ({
       client_change_id: entry.client_change_id,
       files: entry.files,
+      queued_at_ms: entry.queued_at_ms,
       base_revision: serverDocument.revision,
       attempts: entry.attempts + 1,
     }))
@@ -188,7 +194,23 @@ export function pruneAckedReceipts(receipts: ChangeReceipt[], acked: StoredAcked
   return receipts.filter((receipt) => receipt.revision > acked.revision)
 }
 
-/** Local-only check: a change is server-saved only when a receipt exists. */
-export function isServerSaved(clientChangeId: string, receipts: ChangeReceipt[]): boolean {
-  return receipts.some((receipt) => receipt.client_change_id === clientChangeId)
+/**
+ * Bounded receipt log (wired into the autosave ack path): append the fresh
+ * receipt, prune everything the acked snapshot covers, and cap the log so a
+ * long session cannot grow it unboundedly. The React binding persists the
+ * returned array under the single RECEIPTS_KEY.
+ */
+export const MAX_DURABLE_RECEIPTS = 50
+
+export function recordReceipt(
+  receipts: ChangeReceipt[],
+  receipt: ChangeReceipt | null,
+  acked: StoredAckedSnapshot | null,
+): ChangeReceipt[] {
+  let next = receipt ? [...receipts, receipt] : receipts.slice()
+  if (acked) next = pruneAckedReceipts(next, acked)
+  if (next.length > MAX_DURABLE_RECEIPTS) {
+    next = next.slice(next.length - MAX_DURABLE_RECEIPTS)
+  }
+  return next
 }

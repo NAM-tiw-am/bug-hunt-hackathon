@@ -76,6 +76,14 @@ export function SyncStatusBar(props: {
         )}
       </div>
 
+      {/* MAJOR 2: the engine's last failure is rendered where the sync state
+          surfaces, so a parked or errored save is never invisible. */}
+      {snapshot?.lastError && (
+        <div className="small" role="alert" style={{ color: 'var(--danger)' }}>
+          {`Last save problem: ${snapshot.lastError}${snapshot.parkedReauth ? ' - waiting for lease re-authorization; saving resumes automatically.' : ''}`}
+        </div>
+      )}
+
       {leaseState === 'lease-expired' && !frozen && (
         <div className="banner banner-tone-warn" role="alert">
           <span className="banner-title">Write lease expired</span>

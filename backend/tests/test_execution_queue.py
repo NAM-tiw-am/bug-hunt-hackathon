@@ -14,6 +14,7 @@ from app.config import settings
 from app.db import app_session, db_now
 from app.execution import control, executors
 from app.execution.executors import AttemptRequest, SubprocessSandboxTestDouble
+from conftest import STAFF_PW
 from sqlalchemy import text
 
 EVENT_ID_SQL = "SELECT id FROM app.events LIMIT 1"
@@ -551,7 +552,7 @@ def test_subprocess_double_wall_limit(monkeypatch):
 def test_admin_health_view_fields(exec_env, client):
     """§15.5: the organizer dashboard exposes capacity state, queue age, drain
     estimate, fallback slot status and advisory health."""
-    oc = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": "Dev-only!Passw0rd!"}).json()
+    oc = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": STAFF_PW}).json()
     organizer = client.app
     from fastapi.testclient import TestClient
 
@@ -566,3 +567,133 @@ def test_admin_health_view_fields(exec_env, client):
     # the fallback heartbeat drill endpoint records on the DB clock
     r = oclient.post("/v1/admin/execution/fallback/heartbeat")
     assert r.status_code == 200 and r.json()["heartbeat"] == "recorded"
+
+
+# --- review-wave regression tests (resolver, judge block, merged profile status, cancel) ---
+
+
+def test_resolver_materializes_artifact_bundle(exec_env):
+    """Finding (artifact resolver): an artifact:<sha256> reference resolves to a
+    fresh host directory holding the stored bundle's file map."""
+    import os
+    import tempfile
+
+    from app import artifacts
+
+    files = {"src/a.py": {"content": "print(1)\n", "mode": "100644"}, "docs/readme.md": {"content": "hi", "mode": "100644"}}
+    manifest = artifacts.build_manifest(artifacts.validate_canonical_file_map(files))
+    with app_session() as s:
+        digest, _len = artifacts.store_artifact_object(s, artifacts.artifact_bundle_bytes(files, manifest))
+        base = tempfile.mkdtemp(prefix="resolver-test-")
+        import app.config as cfg
+
+        cfg.settings.execution_bundle_tmp_dir = base
+        try:
+            resolved = control.resolve_attempt_bundle(s, input_reference=f"artifact:{digest}")
+            assert resolved and os.path.isdir(resolved)
+            assert (os.path.basename(resolved)).startswith("bh-attempt-")
+            with open(os.path.join(resolved, "src/a.py")) as fh:
+                assert fh.read() == "print(1)\n"
+            with open(os.path.join(resolved, "docs/readme.md")) as fh:
+                assert fh.read() == "hi"
+            control.cleanup_bundle_dir(resolved)
+            assert not os.path.exists(resolved)
+        finally:
+            cfg.settings.execution_bundle_tmp_dir = ""
+
+
+def test_dispatch_rejects_unresolvable_reference(exec_env):
+    """Finding (artifact resolver): an unresolvable input reference refuses
+    dispatch and follows the TOOLCHAIN_UNAVAILABLE terminal path."""
+    from app.db import app_session
+    from sqlalchemy import text
+
+    with app_session() as s:
+        event_id = str(s.execute(text(EVENT_ID_SQL)).first()[0])
+        job_id = control.enqueue_execution_job(
+            s, event_id=event_id, task_type="official_deterministic", priority_class="P1_OFFICIAL_DETERMINISTIC",
+            toolchain_profile_id="node20", command_spec={"command": ["python3", "-c", "print(1)"]},
+            input_reference="artifact:" + "f" * 64,
+        )
+    _ready()
+    assert _dispatch() is None
+    assert _job(job_id)["status"] == "failed"
+    with app_session() as s:
+        events = s.execute(text("SELECT to_status, detail FROM app.execution_job_events WHERE job_id = CAST(:j AS uuid)"), {"j": job_id}).all()
+        assert any(st == "failed" and d.get("reason") == "UNRESOLVABLE_INPUT" for st, d in events)
+
+
+def test_dev_double_runs_in_resolved_bundle_dir(monkeypatch):
+    """Finding (artifact resolver): the dev double mounts the resolved dir as
+    the attempt working directory (its /workspace bind analog)."""
+    import tempfile
+
+    monkeypatch.setattr(settings, "allow_insecure_local_runner", True)
+    bundle = tempfile.mkdtemp(prefix="bh-attempt-test-")
+    double = SubprocessSandboxTestDouble()
+    request = AttemptRequest(
+        job_id=str(uuidlib.uuid4()), attempt_number=1, lease_id="l", nonce="n", artifact_ref="artifact:x",
+        bundle_host_dir=bundle, toolchain_profile_id="p", image_ref="dev",
+        command=["python3", "-c", "import os; print(os.getcwd())"], wall_limit_s=10, output_cap_bytes=4096,
+    )
+    result = double.run_attempt(request)
+    assert result.structured_output is None
+    assert double.last_invocation["cwd"] == bundle
+    assert result.output_text.strip() == bundle
+
+
+def test_judge_block_contract_validation():
+    """Finding (per_test/points contract): points must be int >= 0 (no bools),
+    per_test values must be dicts with a verdict string; invalid keys are
+    dropped, valid ones kept, and a non-JSON tail is ignored."""
+    from app.execution.executors import parse_judge_block, validate_judge_block
+
+    assert validate_judge_block({"points": 7, "per_test": {"t1": {"verdict": "pass"}}}) == {"points": 7, "per_test": {"t1": {"verdict": "pass"}}}
+    assert validate_judge_block({"points": True}) is None
+    assert validate_judge_block({"points": -1}) is None
+    assert validate_judge_block({"per_test": {"t1": {"verdict": ""}}}) is None
+    assert validate_judge_block({"per_test": {"t1": "pass"}}) is None
+    assert validate_judge_block({"per_test": {}}) is None
+    assert parse_judge_block("noise\n" + __import__("json").dumps({"points": 3, "per_test": {"t1": {"verdict": "fail"}}})) == {"points": 3, "per_test": {"t1": {"verdict": "fail"}}}
+    assert parse_judge_block("plain output") is None
+    assert parse_judge_block(__import__("json").dumps({"exit_code": 0})) is None  # no judge keys -> None
+
+
+def test_toolchain_partial_update_stays_ready(exec_env):
+    """Finding (partial update): completeness is computed from the POST-merge
+    row; a partial update (only env_allowlist) keeps a ready profile ready."""
+    from app.db import app_session
+
+    with app_session() as s:
+        control.record_toolchain_profile(
+            s, toolchain_profile_id="tc-partial", toolchain_id="node20",
+            base_image_digest="localhost/x@" + FRESH_DIGEST, digest_verified=True,
+            command_template="python3 -c print(1)",
+        )
+        out = control.record_toolchain_profile(s, toolchain_profile_id="tc-partial", toolchain_id="node20", env_allowlist=["PATH"])
+        assert out["status"] == "ready", out
+        row = s.execute(text("SELECT status, env_allowlist, base_image_digest FROM app.toolchain_profiles WHERE toolchain_profile_id = 'tc-partial'")).mappings().first()
+        assert row["status"] == "ready"
+        assert row["base_image_digest"] == "localhost/x@" + FRESH_DIGEST
+
+
+def test_cancel_route_refuses_queued_job(exec_env, client, monkeypatch):
+    """Finding (cancellation route): an organizer cancel marks a queued job
+    cancelled and dispatch refuses it; running attempts are not killed
+    in-process (stale-result rejection enforces cancellation logically)."""
+    from fastapi.testclient import TestClient
+
+    oc = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": STAFF_PW}).json()
+    oclient = TestClient(client.app)
+    oclient.headers.update({"Authorization": f"Bearer {oc['access_token']}"})
+    # no token -> 401/403
+    assert client.post(f"/v1/execution/jobs/{uuidlib.uuid4()}/cancel", json={}).status_code in (401, 403)
+    job = _enqueue("practice_command", "P2_PRACTICE")
+    r = oclient.post(f"/v1/execution/jobs/{job}/cancel", json={"reason": "drill-cancel"})
+    assert r.status_code == 200 and r.json()["cancelled"] is True, r.text
+    assert _job(job)["status"] == "cancelled"
+    _ready()
+    assert _dispatch() is None  # the cancelled job is never dispatched
+    # already-terminal cancel is a no-op answer
+    r2 = oclient.post(f"/v1/execution/jobs/{job}/cancel", json={})
+    assert r2.status_code == 200 and r2.json()["cancelled"] is False

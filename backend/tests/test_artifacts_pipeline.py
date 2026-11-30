@@ -285,3 +285,30 @@ def test_scan_gated_by_flag_and_enqueues_two_pass_jobs(client, monkeypatch):
     assert artifacts.scan_materializations() == 0
     with app_session() as s:
         assert int(s.execute(text("SELECT count(*) FROM app.execution_jobs WHERE submission_id = CAST(:s AS uuid)"), {"s": ctx["submission_id"]}).scalar_one()) == 2
+
+
+def test_scan_unjudged_artifacts_backfills_after_flag_flip(client, monkeypatch):
+    """Finding (backfill scan): a submission frozen while flag_execution_enabled
+    was OFF gets its two-pass judging enqueued by scan_unjudged_artifacts once
+    the flag flips on."""
+    monkeypatch.setattr(settings, "execution_enabled", False)  # freeze while the flag is OFF
+    ctx = _fenced_submission(client)
+    with app_session() as s:
+        result = artifacts.materialize_submission(s, ctx["submission_id"])
+    assert result["outcome"] == "frozen", result
+    with app_session() as s:
+        assert s.execute(
+            text("SELECT count(*) FROM app.execution_jobs WHERE submission_id = CAST(:s AS uuid)"), {"s": ctx["submission_id"]}
+        ).scalar_one() == 0
+        # flag off -> the scan is dormant
+        assert artifacts.scan_unjudged_artifacts() == 0
+    monkeypatch.setattr(settings, "execution_enabled", True)
+    assert artifacts.scan_unjudged_artifacts() == 1
+    with app_session() as s:
+        jobs = s.execute(
+            text("SELECT count(*) FROM app.execution_jobs WHERE submission_id = CAST(:s AS uuid)"), {"s": ctx["submission_id"]}
+        ).scalar_one()
+        labels = {str(r[0]) for r in s.execute(text("SELECT pass_label FROM app.execution_jobs WHERE submission_id = CAST(:s AS uuid)")).all()}
+    assert int(jobs) == 2 and labels == {"pass_a", "pass_b"}
+    # idempotent: a second scan enqueues nothing
+    assert artifacts.scan_unjudged_artifacts() == 0

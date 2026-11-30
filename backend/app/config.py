@@ -107,9 +107,9 @@ class Settings(BaseSettings):
     frontend_origin: str = "http://localhost:5173"  # exact CORS allow-list entry; comma-separated for more
 
     # --- v3.6: workspace service (spec 6.6 defaults; do not relax without a new load review) ---
-    # Lease TTL 120s, renewed by the client after 90s over HTTPS (spec 6.2).
+    # Lease TTL 120s; the client renews over HTTPS at ~90 s (spec 6.2; the
+    # renew-after cadence is client behavior, not a server-enforced constant).
     workspace_lease_ttl_s: int = 120
-    workspace_lease_renew_after_s: int = 90
     # Workspace logical size / file caps enforced pre-append (spec 6.6).
     workspace_max_bytes: int = 8 * 1024 * 1024  # 8 MiB workspace logical size
     workspace_max_files: int = 200
@@ -118,10 +118,10 @@ class Settings(BaseSettings):
     # larger full document (up to the file/workspace caps) is a cache-miss or
     # recovery event admitted only through the separate recovery window.
     workspace_normal_admission_bytes: int = 32 * 1024
-    # Client autosave cadence (1.5 s idle / 5 s max interval, one in flight);
-    # the server side derives its per-client bucket refill from the same value.
+    # Client autosave cadence (1.5 s idle; the 5 s max interval is client-side
+    # behavior); the server side derives its per-client bucket refill from the
+    # idle value.
     workspace_autosave_idle_s: float = 1.5
-    workspace_autosave_max_interval_s: float = 5.0
     # Burst per client: 10 changes in one second (bucket capacity), refilled at
     # the autosave cadence; sustained team content rate 100 changes/second.
     workspace_burst_per_client: int = 10
@@ -181,6 +181,10 @@ class Settings(BaseSettings):
     execution_cleanup_deadline_s: int = 5
     # The required fallback provisions exactly ONE slot (§13.1).
     execution_fallback_slots: int = 1
+    # Finding (artifact resolver): base directory for per-attempt input bundle
+    # temp dirs (empty = the system temp dir); each dir is created fresh per
+    # attempt with 0o700 permissions and removed after the attempt is recorded.
+    execution_bundle_tmp_dir: str = ""
     # §13.3 drain arithmetic constants (O19 approved window). The break-even
     # per-attempt budget is 12600 / 144 = 87.5 s (cap) / 12600 / 80 = 157.5 s
     # (preset); the 75 s effective budget is the 60 s wall + 15 s overhead.

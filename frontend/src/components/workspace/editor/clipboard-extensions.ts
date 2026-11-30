@@ -5,7 +5,7 @@
 // shortcuts; the editor context menu is suppressed because its items are
 // clipboard actions; and the drag/drop guards reject text insertion.
 //
-// The application NEVER invokes clipboard APIs on the participant's behalf —
+// The application NEVER invokes clipboard APIs on the participant's behalf:
 // there is no navigator.clipboard.writeText anywhere in this path. Level 3
 // simply installs nothing and lets the browser behave normally. Line
 // selection, keyboard focus and screen-reader workflows are NOT touched in

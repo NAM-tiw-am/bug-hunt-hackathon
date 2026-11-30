@@ -311,140 +311,192 @@ def _backoff_seconds(attempt_number: int) -> float:
     return base * (2 ** max(0, attempt_number - 1)) + random.uniform(0, base)
 
 
-def scan_advisory(session: Session, *, now: datetime | None = None, provider_call=None) -> dict:
+def scan_advisory(session: Session, *, now: datetime | None = None, provider_call=None, timeout: float = 20.0) -> dict:
     """The advisory worker scan: durable dispatch, budget + circuit governance,
     structured-output validation, bounded retries, human fallback.
+
+    Two-phase (finding: advisory scan txn): phase 1 claims due jobs
+    (``FOR UPDATE SKIP LOCKED``), marks them ``running`` with a lease and
+    COMMITS before any provider I/O; phase 2 calls the provider OUTSIDE any
+    transaction with the explicit ``timeout`` (seconds) carried on the request
+    for the real HTTPS client path - a hung provider call can no longer hold
+    row locks or stall the worker loop; phase 3 re-validates the lease in a
+    fresh transaction (a lost/expired lease is skipped, a later scan re-claims
+    the job) and records the outcome with the same governance code paths.
 
     ``provider_call(request: dict) -> tuple[int, dict]`` is injectable so the
     governance mechanics are testable without a real provider; the production
     default issues the HTTPS request from the VPS only (§12.9). Dormant while
     the advisory gate is off.
     """
+    from ..db import app_session
+
     _require_flag()
     now = now or db_now(session)
-    processed = {"attempted": 0, "accepted": 0, "retry_wait": 0, "needs_human": 0, "skipped_budget": 0, "skipped_circuit": 0}
-    rows = session.execute(
-        text(
-            "SELECT a.advisory_job_id, a.attempt_number, a.payload_hash, a.provider_account_id, a.input_bytes "
-            "FROM app.advisory_jobs a WHERE a.state IN ('queued','retry_wait') "
-            "AND (a.next_attempt_at IS NULL OR a.next_attempt_at <= :n) ORDER BY a.created_at LIMIT 5 FOR UPDATE OF a"
-        ),
-        {"n": now},
-    ).mappings().all()
-    for row in rows:
-        job_id = str(row["advisory_job_id"])
-        provider = _registry_row(session, str(row["provider_account_id"]))
-        if _circuit_state(session, provider["provider_account_id"]) == "open":
-            processed["skipped_circuit"] += 1
-            continue
-        if not _check_budget(session, provider):
-            processed["skipped_budget"] += 1
-            continue
-        attempt = int(row["attempt_number"]) + 1
-        if attempt > settings.advisory_max_attempts:
-            session.execute(
-                text("UPDATE app.advisory_jobs SET state = 'needs_human', updated_at = :n WHERE advisory_job_id = CAST(:i AS uuid)"),
-                {"n": now, "i": job_id},
-            )
-            processed["needs_human"] += 1
-            continue
-        # The URL ALWAYS comes from the fixed registry row (§12.9): jobs carry
-        # no endpoint data and participant-supplied URLs cannot be injected.
-        request = {
-            "url": provider["base_url"],
-            "model": provider["model"],
-            "api_version": provider["api_version"],
-            "payload_hash": str(row["payload_hash"]),
-            "prompt_template_hash": "",
-            "output_schema_version": "v1",
-        }
-        if provider_call is None:
-            # Finding 30: with no provider registered/configured the job keeps
-            # its queue position WITHOUT consuming an attempt or escalating to
-            # needs_human; the bounded next-lookup delay keeps the scan cheap.
-            import logging
+    processed = {
+        "attempted": 0,
+        "accepted": 0,
+        "retry_wait": 0,
+        "needs_human": 0,
+        "skipped_budget": 0,
+        "skipped_circuit": 0,
+        "lost_lease": 0,
+    }
 
-            logging.getLogger(__name__).warning("advisory scan: no provider configured; job %s left queued", job_id)
-            session.execute(
+    # --- phase 1: claim + mark running (one transaction, committed below) ---
+    claimed: list[dict] = []
+    with app_session() as claim:
+        rows = claim.execute(
+            text(
+                "SELECT a.advisory_job_id, a.attempt_number, a.payload_hash, a.provider_account_id, a.input_bytes "
+                "FROM app.advisory_jobs a WHERE (a.state IN ('queued','retry_wait') "
+                "AND (a.next_attempt_at IS NULL OR a.next_attempt_at <= :n)) "
+                "OR (a.state = 'running' AND a.lease_expires_at IS NOT NULL AND a.lease_expires_at < :n) "
+                "ORDER BY a.created_at LIMIT 5 FOR UPDATE OF a SKIP LOCKED"
+            ),
+            {"n": now},
+        ).mappings().all()
+        for row in rows:
+            job_id = str(row["advisory_job_id"])
+            provider = _registry_row(claim, str(row["provider_account_id"]))
+            if _circuit_state(claim, provider["provider_account_id"]) == "open":
+                processed["skipped_circuit"] += 1
+                continue
+            if not _check_budget(claim, provider):
+                processed["skipped_budget"] += 1
+                continue
+            attempt = int(row["attempt_number"]) + 1
+            if attempt > settings.advisory_max_attempts:
+                claim.execute(
+                    text("UPDATE app.advisory_jobs SET state = 'needs_human', updated_at = :n WHERE advisory_job_id = CAST(:i AS uuid)"),
+                    {"n": now, "i": job_id},
+                )
+                processed["needs_human"] += 1
+                continue
+            # The URL ALWAYS comes from the fixed registry row (§12.9): jobs
+            # carry no endpoint data and participant URLs cannot be injected.
+            request = {
+                "url": provider["base_url"],
+                "model": provider["model"],
+                "api_version": provider["api_version"],
+                "payload_hash": str(row["payload_hash"]),
+                "prompt_template_hash": "",
+                "output_schema_version": "v1",
+                "timeout_s": timeout,
+            }
+            if provider_call is None:
+                # Finding 30: with no provider registered/configured the job
+                # keeps its queue position WITHOUT consuming an attempt or
+                # escalating to needs_human.
+                import logging
+
+                logging.getLogger(__name__).warning("advisory scan: no provider configured; job %s left queued", job_id)
+                claim.execute(
+                    text(
+                        "UPDATE app.advisory_jobs SET next_attempt_at = :na, updated_at = :n "
+                        "WHERE advisory_job_id = CAST(:i AS uuid)"
+                    ),
+                    {"na": now + timedelta(seconds=_backoff_seconds(1)), "n": now, "i": job_id},
+                )
+                processed["skipped_no_provider"] = processed.get("skipped_no_provider", 0) + 1
+                continue
+            processed["attempted"] += 1
+            claim.execute(
                 text(
-                    "UPDATE app.advisory_jobs SET next_attempt_at = :na, updated_at = :n "
+                    "UPDATE app.advisory_jobs SET state = 'running', attempt_number = :at, lease_expires_at = :le, updated_at = :n "
                     "WHERE advisory_job_id = CAST(:i AS uuid)"
                 ),
-                {"na": now + timedelta(seconds=_backoff_seconds(1)), "n": now, "i": job_id},
+                {"at": attempt, "le": now + timedelta(seconds=120), "n": now, "i": job_id},
             )
-            processed["skipped_no_provider"] = processed.get("skipped_no_provider", 0) + 1
-            continue
-        processed["attempted"] += 1
-        session.execute(
-            text(
-                "UPDATE app.advisory_jobs SET state = 'running', attempt_number = :at, lease_expires_at = :le, updated_at = :n "
-                "WHERE advisory_job_id = CAST(:i AS uuid)"
-            ),
-            {"at": attempt, "le": now + timedelta(seconds=120), "n": now, "i": job_id},
-        )
+            claimed.append({"job_id": job_id, "attempt": attempt, "provider": provider, "request": request})
+        # COMMIT: the running marks + leases are durable before any provider I/O.
+
+    # --- phase 2: provider calls with NO open transaction -------------------
+    outcomes = []
+    for job in claimed:
         try:
-            status_code, body = provider_call(request)
+            status_code, body = provider_call(job["request"])
         except Exception as exc:  # noqa: BLE001 - transport failures are retryable, never fatal
             status_code, body = 599, {"error": type(exc).__name__}
-        # §12.9: local RPM/RPD/TPM/TPD counters count REQUESTS sent to the
-        # provider (success or failure) — quota accounting never lags attempts.
-        _bump_budget(session, provider["provider_account_id"], tokens=int(body.get("tokens", 0)) if isinstance(body, dict) else 0)
-        if 200 <= status_code < 300:
-            validated = _validate_structured_output(body)
-            _record_provider_outcome(session, provider["provider_account_id"], success=True)
-            if validated is None:
-                # One same-profile reformat retry is allowed; repeated invalid
-                # output goes to a human (§12.9).
+        outcomes.append((job, status_code, body))
+
+    # --- phase 3: re-validate + record (fresh transaction per job) -----------
+    for job, status_code, body in outcomes:
+        job_id = job["job_id"]
+        attempt = job["attempt"]
+        provider = job["provider"]
+        with app_session() as rec:
+            row = rec.execute(
+                text(
+                    "SELECT state, lease_expires_at FROM app.advisory_jobs "
+                    "WHERE advisory_job_id = CAST(:i AS uuid)"
+                ),
+                {"i": job_id},
+            ).mappings().first()
+            if row is None or str(row["state"]) != "running" or row["lease_expires_at"] is None or db_now(rec) > row["lease_expires_at"]:
+                # lost lease: the job expired (or was re-claimed) while the
+                # provider call was in flight; a later scan retries it.
+                processed["lost_lease"] += 1
+                continue
+            # §12.9: local RPM/RPD/TPM/TPD counters count REQUESTS sent to the
+            # provider (success or failure) - quota accounting never lags.
+            _bump_budget(rec, provider["provider_account_id"], tokens=int(body.get("tokens", 0)) if isinstance(body, dict) else 0)
+            if 200 <= status_code < 300:
+                validated = _validate_structured_output(body)
+                _record_provider_outcome(rec, provider["provider_account_id"], success=True)
+                if validated is None:
+                    # One same-profile reformat retry is allowed; repeated
+                    # invalid output goes to a human (§12.9).
+                    next_state = "retry_wait"
+                    if attempt >= settings.advisory_max_attempts:
+                        next_state = "needs_human"
+                    rec.execute(
+                        text(
+                            "UPDATE app.advisory_jobs SET state = :st, next_attempt_at = :na, actual_model_response = :r, updated_at = :n "
+                            "WHERE advisory_job_id = CAST(:i AS uuid)"
+                        ),
+                        {"st": next_state, "na": now + timedelta(seconds=_backoff_seconds(attempt)), "r": json.dumps(body)[:2000], "n": now, "i": job_id},
+                    )
+                    if next_state == "needs_human":
+                        processed["needs_human"] += 1
+                    else:
+                        processed["retry_wait"] += 1
+                else:
+                    rec.execute(
+                        text(
+                            "UPDATE app.advisory_jobs SET state = 'accepted_advisory', accepted_result_hash = :h, "
+                            "actual_model_response = :r, output_bytes = :ob, review_state = 'pending_review', updated_at = :n "
+                            "WHERE advisory_job_id = CAST(:i AS uuid)"
+                        ),
+                        {"h": sha256_hex(json.dumps(validated, sort_keys=True)), "r": json.dumps(body)[:2000], "ob": len(json.dumps(validated)), "n": now, "i": job_id},
+                    )
+                    processed["accepted"] += 1
+            elif status_code in (429,) or status_code >= 500:
+                _record_provider_outcome(rec, provider["provider_account_id"], success=False)
                 next_state = "retry_wait"
                 if attempt >= settings.advisory_max_attempts:
                     next_state = "needs_human"
-                session.execute(
+                rec.execute(
                     text(
-                        "UPDATE app.advisory_jobs SET state = :st, next_attempt_at = :na, actual_model_response = :r, updated_at = :n "
+                        "UPDATE app.advisory_jobs SET state = :st, next_attempt_at = :na, updated_at = :n "
                         "WHERE advisory_job_id = CAST(:i AS uuid)"
                     ),
-                    {"st": next_state, "na": now + timedelta(seconds=_backoff_seconds(attempt)), "r": json.dumps(body)[:2000], "n": now, "i": job_id},
+                    {"st": next_state, "na": now + timedelta(seconds=_backoff_seconds(attempt)), "n": now, "i": job_id},
                 )
                 if next_state == "needs_human":
                     processed["needs_human"] += 1
                 else:
                     processed["retry_wait"] += 1
             else:
-                session.execute(
+                # 4xx (non-429): deterministic rejection of THIS payload; the
+                # provider stays healthy (§12.9).
+                rec.execute(
                     text(
-                        "UPDATE app.advisory_jobs SET state = 'accepted_advisory', accepted_result_hash = :h, "
-                        "actual_model_response = :r, output_bytes = :ob, review_state = 'pending_review', updated_at = :n "
+                        "UPDATE app.advisory_jobs SET state = 'rejected', actual_model_response = :r, updated_at = :n "
                         "WHERE advisory_job_id = CAST(:i AS uuid)"
                     ),
-                    {"h": sha256_hex(json.dumps(validated, sort_keys=True)), "r": json.dumps(body)[:2000], "ob": len(json.dumps(validated)), "n": now, "i": job_id},
+                    {"r": json.dumps(body)[:2000], "n": now, "i": job_id},
                 )
-                processed["accepted"] += 1
-        elif status_code in (429,) or status_code >= 500:
-            _record_provider_outcome(session, provider["provider_account_id"], success=False)
-            next_state = "retry_wait"
-            if attempt >= settings.advisory_max_attempts:
-                next_state = "needs_human"
-            session.execute(
-                text(
-                    "UPDATE app.advisory_jobs SET state = :st, next_attempt_at = :na, updated_at = :n "
-                    "WHERE advisory_job_id = CAST(:i AS uuid)"
-                ),
-                {"st": next_state, "na": now + timedelta(seconds=_backoff_seconds(attempt)), "n": now, "i": job_id},
-            )
-            if next_state == "needs_human":
-                processed["needs_human"] += 1
-            else:
-                processed["retry_wait"] += 1
-        else:
-            # 4xx (non-429): deterministic rejection of THIS payload; the
-            # provider stays healthy (§12.9).
-            session.execute(
-                text(
-                    "UPDATE app.advisory_jobs SET state = 'rejected', actual_model_response = :r, updated_at = :n "
-                    "WHERE advisory_job_id = CAST(:i AS uuid)"
-                ),
-                {"r": json.dumps(body)[:2000], "n": now, "i": job_id},
-            )
     return processed
 
 

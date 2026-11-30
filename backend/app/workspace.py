@@ -280,6 +280,42 @@ def get_team_workspace(session: Session, event_id: str, team_id: str, level_no: 
     return dict(row) if row else None
 
 
+# Stage status vocabulary for live editing (finding: stage/event status gate).
+# The fence (app.workspace_submissions) accepts "armed"/"active" and refuses
+# "paused" plus the ended vocabulary; the edit path uses the SAME gate so the
+# two regimes never diverge.
+ENDED_STAGE_STATUSES = ("ended", "evaluating", "released", "final")
+
+
+def check_stage_open_for_editing(session: Session, stage: dict | None) -> None:
+    """Finding (stage/event status gate): shared stage status gate for live
+    workspace edits (accept_change and lease issue).
+
+    A paused stage stops the clock AND the edits (ROUND_PAUSED); a stage in the
+    ended vocabulary can no longer accept work. The editable set is the same one
+    the submission fence accepts (draft/armed/active), so a pre-start stage
+    behaves identically on the edit path and the fence path."""
+    if stage is None:
+        return
+    status = str(stage.get("status") or "")
+    if status == "paused":
+        raise ApiError("ROUND_PAUSED")
+    if status in ENDED_STAGE_STATUSES:
+        raise ApiError("LEVEL_ALREADY_SUBMITTED", message="This level has ended; the workspace is fenced.")
+
+
+def live_stage_deadline(session: Session, stage: dict | None) -> datetime | None:
+    """Finding (deadline authority): the LIVE stage deadline for acceptance.
+
+    ``workspace_state.deadline`` stays a display snapshot written at creation;
+    the acceptance authority re-reads the stage row (ends_at + event-wide
+    adjustments, exactly the ``_workspace_deadline`` semantics) so any operator
+    shift of ``stages.ends_at`` immediately shifts the acceptance deadline."""
+    if stage is None:
+        return None
+    return _workspace_deadline(session, stage)
+
+
 def _workspace_deadline(session: Session, stage: dict) -> datetime | None:
     """Server-owned level deadline: stage end + event-wide time adjustments.
 
@@ -437,9 +473,18 @@ def issue_workspace_lease(*, principal_id: str, tenant_id: str, level_no: int, r
     Creates the workspace on first touch (Level 3: from the team's locked repo
     choice; Level 4: only from the frozen Level 3 tree, §7.4). Everything is
     resolved server-side inside one transaction.
+
+    Findings (lease level + stage/event status gate): only the editable levels
+    (3-4) carry a workspace lease - Levels 1-2 are submitted through the levels
+    API, never through the workspace service; the event must be live and the
+    stage must be in the fence's editable status set before any lease is issued.
     """
     from . import flow
 
+    if int(level_no) < 3:
+        # Server-owned progression: levels 1-2 have no editable workspace, so a
+        # forged lease request can never open one (or fence one) here.
+        raise ApiError("AUTH_FORBIDDEN", message="This level has no editable workspace.")
     with app_session() as s:
         member = (
             s.execute(
@@ -456,11 +501,16 @@ def issue_workspace_lease(*, principal_id: str, tenant_id: str, level_no: int, r
         )
         if member is None:
             raise ApiError("AUTH_FORBIDDEN", message="You are not assigned to a team for this event.")
+        if str(member["event_status"]) != "live":
+            # Finding (stage/event status gate): the event status was selected
+            # here and never used; editing leases are a live-event surface only.
+            raise ApiError("LEVEL_NOT_OPEN")
         event_id = str(member["event_id"])
         team_id = str(member["team_id"])
         stage = flow.level_stage(s, event_id, level_no)
         if stage is None:
             raise ApiError("LEVEL_NOT_OPEN")
+        check_stage_open_for_editing(s, stage)
         ws = get_team_workspace(s, event_id, team_id, level_no)
         if ws is None:
             if level_no == 4:
@@ -744,6 +794,12 @@ def accept_change(
     The receipt is returned only AFTER the commit flushed with
     ``synchronous_commit = on`` (the caller is outside the session block by
     then). Any failure path returns NO receipt and appends nothing.
+
+    Findings: the exactly-once replay check runs BEFORE the fence/status and
+    deadline checks (a replayed ``client_change_id`` always returns the original
+    receipt, even after the workspace was fenced); the stage status gate and the
+    LIVE stage deadline are evaluated inside the transaction after the workspace
+    row lock.
     """
     from .testing_faults import maybe_fault
 
@@ -780,7 +836,7 @@ def accept_change(
             "WORKSPACE_QUOTA_EXCEEDED",
             details={"reason": "admission", "limit_bytes": settings.workspace_max_bytes, "bytes": byte_length},
         )
-    # §6.6: frequency + byte admission authority (finding 3 — admit_change had
+    # §6.6: frequency + byte admission authority (finding 3 - admit_change had
     # zero callers, so a client-declared recovery body of workspace_max_bytes
     # was bounded only by the router rate limit). Recovery bodies still pay
     # full admission here: the per-client burst, team sustained rate and the
@@ -801,7 +857,11 @@ def accept_change(
         lock_workspace_mutex(s, workspace_id)  # per-workspace mutex (§6.3)
         ws = lock_workspace_row(s, workspace_id)
         now = s.execute(text("SELECT clock_timestamp()")).scalar_one()  # the ONLY clock read
-        if tenant_id is not None and str(ws["event_id"]) != "":
+        if tenant_id is not None:
+            # finding (dead tenant condition): the tenant check evaluated
+            # unconditionally - the previous ``str(event_id) != ""`` guard made
+            # a tenant-scoped caller skip the check whenever the workspace had
+            # an event row (which is every workspace).
             ev_tenant = s.execute(
                 text("SELECT tenant_id FROM app.events WHERE id = CAST(:e AS uuid)"), {"e": str(ws["event_id"])}
             ).scalar_one()
@@ -816,17 +876,18 @@ def accept_change(
         ).first()
         if member is None:
             raise ApiError("AUTH_FORBIDDEN", message="You are not a member of this team.")
-        if ws["status"] != "open":
-            raise ApiError("LEVEL_ALREADY_SUBMITTED", message="This level is closed; the workspace is fenced.")
-        _check_lease_against_row(s, claims, ws, member_user_id=actor_id)
-        if ws["deadline"] is not None and now >= ws["deadline"]:
-            raise ApiError("LEVEL_ALREADY_SUBMITTED", message="The deadline passed; the workspace is fenced.")
-        if now >= datetime.fromtimestamp(int(claims["exp"]), tz=UTC):
-            # expired lease rejected even if its notification socket is open (§6.2)
-            raise ApiError("WORKSPACE_LEASE_EXPIRED")
-        # exactly-once idempotency: replay wins over the base_revision check so
-        # a retried lost response with the original key returns the original
-        # receipt and never appends twice (§6.3 steps 5 and 10).
+        # Findings (stage status gate + live deadline): the stage row is read
+        # LIVE inside the transaction; a paused stage stops the edits and the
+        # acceptance deadline is the stage's live ends_at (+ event-wide
+        # adjustments), never the frozen ws.deadline display snapshot alone.
+        from . import flow
+
+        stage = flow.level_stage(s, str(ws["event_id"]), int(ws["level_no"]))
+        check_stage_open_for_editing(s, stage)
+        # exactly-once idempotency: replay wins over the fence/status/deadline
+        # checks so a retried lost response with the original key returns the
+        # original receipt even after the workspace was fenced (finding:
+        # idempotency ordering; §6.3 steps 5 and 10).
         existing = s.execute(
             text(
                 "SELECT client_change_id, workspace_id, revision, actor_id, change_hash, committed_at "
@@ -839,9 +900,19 @@ def accept_change(
             if str(existing["workspace_id"]) != str(workspace_id) or str(existing["change_hash"]) != change_hash:
                 # client_change_id is globally unique (0017 PK): reuse in or
                 # planted from another workspace must never replay a foreign
-                # receipt — the caller has to mint a fresh key (§6.3 step 5).
+                # receipt - the caller has to mint a fresh key (§6.3 step 5).
                 raise ApiError("IDEMPOTENCY_CONFLICT", details={"client_change_id": client_change_id})
             return _receipt_from(existing, replay=True)
+        if ws["status"] != "open":
+            raise ApiError("LEVEL_ALREADY_SUBMITTED", message="This level is closed; the workspace is fenced.")
+        _check_lease_against_row(s, claims, ws, member_user_id=actor_id)
+        live_deadline = live_stage_deadline(s, stage)
+        deadline = live_deadline if live_deadline is not None else ws["deadline"]
+        if deadline is not None and now >= deadline:
+            raise ApiError("LEVEL_ALREADY_SUBMITTED", message="The deadline passed; the workspace is fenced.")
+        if now >= datetime.fromtimestamp(int(claims["exp"]), tz=UTC):
+            # expired lease rejected even if its notification socket is open (§6.2)
+            raise ApiError("WORKSPACE_LEASE_EXPIRED")
         if int(base_revision) != int(ws["revision"]):
             doc = load_workspace_document(s, workspace_id)
             raise ApiError(
@@ -953,6 +1024,12 @@ def revoke_workspace_access(
             details={"target_user_id": target_user_id, "event_id": str(ws["event_id"])},
             event_scope=f"event:{ws['event_id']}",
         )
+        # Finding (session lifecycle): revocation closes the execution
+        # sessions bound to this workspace as well (a command context is never
+        # authoritative, §10.2).
+        from .execution.practice import destroy_sessions_for_workspace
+
+        destroy_sessions_for_workspace(s, str(workspace_id), reason="membership_revoked")
         auth_version = int(ws["auth_version"]) + 1
         str(ws["event_id"])
     closed = close_workspace_sockets(str(workspace_id), user_id=target_user_id)

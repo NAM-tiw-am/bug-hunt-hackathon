@@ -44,9 +44,12 @@ from .db import app_session, uuid7
 from .errors import ApiError
 from .jobs import enqueue
 from .testing_faults import maybe_fault
-from .workspace import lock_workspace_mutex, lock_workspace_row
+from .workspace import _workspace_deadline, lock_workspace_mutex, lock_workspace_row
 
 FINAL_SUBMISSION_INDEX = "uq_submissions_workspace_final"
+# Finding (IntegrityError convergence): the (author_id, idempotency_key)
+# duplicate (0011 UNIQUE constraint) converges like the final-submission race.
+SUBMISSION_IDEMPOTENCY_KEY_INDEX = "submissions_author_id_idempotency_key_key"
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +104,23 @@ def _final_submission(session: Session, workspace_id: str) -> dict | None:
     return dict(row) if row else None
 
 
+def _submission_by_idempotency_key(session: Session, author_id: str, idempotency_key: str) -> dict | None:
+    """Finding (IntegrityError convergence): the winner of an (author_id,
+    idempotency_key) race, read back with the winner-receipt fields."""
+    row = (
+        session.execute(
+            text(
+                "SELECT id, receipt_code, received_at, status, payload_hash, revision_watermark, freeze_epoch "
+                "FROM app.submissions WHERE author_id = CAST(:u AS uuid) AND idempotency_key = :k LIMIT 1"
+            ),
+            {"u": author_id, "k": idempotency_key},
+        )
+        .mappings()
+        .first()
+    )
+    return dict(row) if row else None
+
+
 def submit_workspace_level(
     *,
     workspace_id: str,
@@ -137,6 +157,11 @@ def submit_workspace_level(
         if ws_pre is None:
             raise ApiError("NOT_FOUND")
         level_no = int(ws_pre["level_no"])
+        if level_no < 3:
+            # Finding (lease level gate): Levels 1-2 are submitted through the
+            # levels API, never through the workspace fence; a planted or
+            # forged Level 1/2 workspace row can never be fenced here.
+            raise ApiError("AUTH_FORBIDDEN", message="This level has no editable workspace.")
         if str(ws_pre["team_id"]) != team_id or str(ws_pre["event_id"]) != event_id:
             # non-enumerating: another team's workspace is not visible here
             raise ApiError("NOT_FOUND")
@@ -176,7 +201,7 @@ def submit_workspace_level(
         if trigger == "manual":
             flow.init_participant_flow(s, event_id, actor_id)
         stage_row = s.execute(
-            text("SELECT id, status FROM app.stages WHERE id = CAST(:s AS uuid) FOR UPDATE"),
+            text("SELECT id, status, ends_at FROM app.stages WHERE id = CAST(:s AS uuid) FOR UPDATE"),
             {"s": str(stage["id"])},
         ).mappings().first()
         if stage_row is None:
@@ -237,12 +262,23 @@ def submit_workspace_level(
             # genuine attempt with a stale epoch: the fence already moved
             raise ApiError("WORKSPACE_NOT_OPEN", message="The workspace epoch advanced; the level was fenced.")
 
+        # Deadline authority (finding: deadline live-read): the acceptance
+        # deadline is the LIVE stage row (ends_at + event-wide adjustments,
+        # identical semantics to _workspace_deadline) re-read under the stage
+        # lock; the frozen ws.deadline stays only as a display snapshot and as
+        # the fallback for a stage without a window.
+        effective_deadline = _workspace_deadline(
+            s, {"id": str(stage_row["id"]), "ends_at": stage_row["ends_at"]}
+        )
+        if effective_deadline is None:
+            effective_deadline = ws["deadline"]
+
         # Deadline auto-submit only fires at/after the deadline (§7.2).
-        if trigger == "auto" and ws["deadline"] is not None and now < ws["deadline"]:
-            raise ApiError("NOT_DUE", details={"deadline": ws["deadline"].isoformat()})
+        if trigger == "auto" and effective_deadline is not None and now < effective_deadline:
+            raise ApiError("NOT_DUE", details={"deadline": effective_deadline.isoformat()})
 
         require_workspace_open(s, ws)
-        if ws["deadline"] is not None and now >= ws["deadline"] and trigger == "manual":
+        if effective_deadline is not None and now >= effective_deadline and trigger == "manual":
             raise ApiError("ROUND_ENDED")
 
         # --- fence advance + immutable shell -----------------------------------
@@ -308,9 +344,21 @@ def submit_workspace_level(
         except IntegrityError as exc:
             # A concurrent fence committed first (manual-vs-auto race): converge
             # on the winner's receipt instead of surfacing the unique violation.
-            if FINAL_SUBMISSION_INDEX not in str(exc.orig):
+            # Finding (IntegrityError convergence): the (author_id,
+            # idempotency_key) duplicate violation converges with the same
+            # winner-receipt semantics - a replayed key that raced its own first
+            # commit returns the winner's receipt instead of a 500.
+            err = str(getattr(exc, "orig", "") or exc)
+            if FINAL_SUBMISSION_INDEX in err:
+                raced = _final_submission(s, str(workspace_id))
+            elif SUBMISSION_IDEMPOTENCY_KEY_INDEX in err:
+                raced = _submission_by_idempotency_key(s, author_id, idempotency_key)
+                if raced is not None and str(raced.get("payload_hash")) != str(payload_hash):
+                    # same contract as the reservation check: a reused key with
+                    # a different payload is a conflict, never a replay
+                    raise ApiError("IDEMPOTENCY_CONFLICT") from exc
+            else:
                 raise
-            raced = _final_submission(s, str(workspace_id))
             if raced is None:
                 raise
             return {
@@ -329,6 +377,11 @@ def submit_workspace_level(
             ),
             {"e": new_epoch, "now": now, "w": str(workspace_id)},
         )
+        # Finding (session lifecycle): the fence closes every execution session
+        # bound to this workspace - commands are closed once the level fences.
+        from .execution.practice import destroy_sessions_for_workspace
+
+        destroy_sessions_for_workspace(s, str(workspace_id), reason="workspace_fenced")
         enqueue(s, "evaluate_level_submission", {"submission_id": submission_id, "level_no": level_no})
         enqueue(s, "refresh_leaderboard", {"stage_id": str(stage["id"])})
         s.execute(
@@ -511,14 +564,12 @@ def mark_submission_frozen(
             {"at": now, "w": str(workspace_id)},
         )
         # Finding 12 (§10.2): the fence closes every execution session bound to
-        # this workspace — commands are closed once the level is frozen.
-        session.execute(
-            text(
-                "UPDATE app.execution_sessions SET state = 'destroyed', last_activity_at = :at "
-                "WHERE workspace_id = CAST(:w AS uuid) AND state <> 'destroyed'"
-            ),
-            {"at": now, "w": str(workspace_id)},
-        )
+        # this workspace - commands are closed once the level is frozen.
+        # Finding (session lifecycle): destruction goes through the §10.2
+        # helper (row-locked, state-guarded) instead of a bare UPDATE.
+        from .execution.practice import destroy_sessions_for_workspace
+
+        destroy_sessions_for_workspace(session, str(workspace_id), reason="submission_frozen")
         event_id = str(ws["event_id"])
     else:
         event_id = str(row["event_id"])
@@ -563,6 +614,10 @@ def scan_and_submit_fenced() -> int:
         return 0
     count = 0
     with app_session() as session:
+        # Deadline authority (finding: deadline live-read): candidates qualify
+        # on EITHER the frozen display deadline OR the live stage ends_at plus
+        # event-wide adjustments, so an operator shift of stages.ends_at is
+        # honored by the scanner the same way the fence honors it.
         rows = (
             session.execute(
                 text(
@@ -571,8 +626,14 @@ def scan_and_submit_fenced() -> int:
                     " ORDER BY tm.is_lead DESC, tm.joined_at ASC LIMIT 1) AS actor_id "
                     "FROM app.workspace_state w "
                     "JOIN app.events e ON e.id = w.event_id "
-                    "WHERE w.status = 'open' AND w.deadline IS NOT NULL AND w.deadline <= clock_timestamp() "
-                    "AND e.status IN ('live', 'closed') AND NOT EXISTS ("
+                    "JOIN app.stages st ON st.event_id = w.event_id AND st.kind = 'level' "
+                    "AND st.ordinal = w.level_no "
+                    "WHERE w.status = 'open' AND e.status IN ('live', 'closed') AND ("
+                    "(w.deadline IS NOT NULL AND w.deadline <= clock_timestamp()) OR "
+                    "(st.ends_at IS NOT NULL AND st.ends_at + make_interval(secs => ("
+                    "  SELECT COALESCE(SUM(ta.delta_seconds), 0) FROM app.time_adjustments ta "
+                    "  WHERE ta.stage_id = st.id AND ta.user_id IS NULL)) <= clock_timestamp())) "
+                    "AND NOT EXISTS ("
                     "  SELECT 1 FROM app.submissions sub WHERE sub.workspace_id = w.workspace_id)"
                 )
             )
@@ -601,20 +662,3 @@ def scan_and_submit_fenced() -> int:
             logger.error("workspace auto-submit failed for %s: %s", target["workspace_id"], str(exc)[:2000])
             continue
     return count
-
-
-def _system_actor(session: Session, team_id: str) -> str:
-    row = (
-        session.execute(
-            text(
-                "SELECT tm.user_id FROM app.team_members tm JOIN app.teams t ON t.id = tm.team_id "
-                "WHERE tm.team_id = CAST(:t AS uuid) ORDER BY tm.is_lead DESC, tm.joined_at ASC LIMIT 1"
-            ),
-            {"t": team_id},
-        )
-        .mappings()
-        .first()
-    )
-    if row is None:
-        raise ApiError("AUTH_FORBIDDEN")
-    return str(row[0])

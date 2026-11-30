@@ -180,7 +180,58 @@ def cancel_practice(job_id: str, p: Principal = Depends(get_principal)):
         return practice.cancel_practice(s, _uuid(job_id, "job_id"), team_id=str(member["team_id"]), actor_id=p.id)
 
 
+class OfficialRunSignatureIn(BaseModel):
+    reviewer_id: str | None = Field(default=None, max_length=64)
+
+
+class JobCancelIn(BaseModel):
+    reason: str = Field(default="organizer_cancel", max_length=120)
+
+
 # --- organizer surfaces (§12.3 / §15.5) ---------------------------------------------
+
+
+@router.post("/execution/submissions/{submission_id}/official-run-signature", status_code=200)
+def official_run_signature(submission_id: str, body: OfficialRunSignatureIn | None = None, p: Principal = Depends(require_organizer)):
+    """§13.3 (finding: official-run signature route): the organizer/admin
+    signature that releases feedback. ``judging.sign_official_run`` enforces
+    BOTH accepted passes and the finalized runtime verdict; the signature is
+    audited like every organizer transition. ``reviewer_id`` defaults to the
+    authenticated principal."""
+    sid = _uuid(submission_id, "submission_id")
+    reviewer = body.reviewer_id if body and body.reviewer_id else p.id
+    from ..audit import audit_write
+
+    with app_session() as s:
+        result = judging.sign_official_run(s, sid, reviewer_id=reviewer)
+        event_id = s.execute(
+            text("SELECT event_id FROM app.submissions WHERE id = CAST(:s AS uuid)"), {"s": sid}
+        ).scalar_one()
+        audit_write(
+            s,
+            actor_id=p.id,
+            actor_role=p.role,
+            action="judging.official_run_signed",
+            entity_type="submission",
+            entity_id=sid,
+            request_id="-",
+            details={"reviewer_id": reviewer, "feedback_released": True},
+            event_scope=f"event:{event_id}" if event_id else None,
+        )
+    return result
+
+
+@router.post("/execution/jobs/{job_id}/cancel", status_code=200)
+def cancel_execution_job(job_id: str, body: JobCancelIn | None = None, p: Principal = Depends(require_organizer)):
+    """Organizer cancellation (finding: cancellation route). A queued/held job
+    is marked ``cancelled`` immediately. An in-flight attempt is NOT killed
+    in-process: its lease is revoked, so cancellation for running attempts is
+    logically enforced via stale-result rejection - any late result records
+    ``stale`` and can never overwrite an accepted one (§12.5/§12.6)."""
+    with app_session() as s:
+        return control.cancel_job(
+            s, _uuid(job_id, "job_id"), actor_id=p.id, reason=body.reason if body else "organizer_cancel"
+        )
 
 
 @router.post("/admin/execution/jobs/{job_id}/requeue", status_code=200)

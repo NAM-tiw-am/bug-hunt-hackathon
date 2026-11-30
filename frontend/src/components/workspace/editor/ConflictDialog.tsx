@@ -26,16 +26,15 @@ export function ConflictDialog(props: {
   localFiles: FileMap
   /** Change id whose attempt hit the conflict. */
   failedChangeId: string
-  applying: boolean
   onTakeServer: () => void
   onOverwriteWithMine: () => void
   /** Number of documents already archived locally (honest accounting). */
   archivedCount: number
 }): JSX.Element {
-  const { serverDocument, localFiles, failedChangeId, applying, onTakeServer, onOverwriteWithMine, archivedCount } = props
+  const { serverDocument, localFiles, failedChangeId, onTakeServer, onOverwriteWithMine, archivedCount } = props
 
   // The dialog drives the pure choice state machine so the two-choice guard
-  // (exactly these actions, one at a time, apply-then-resolve) is real code,
+  // (exactly these actions, one at a time, apply-then-unmount) is real code,
   // not UI convention.
   const initialState = useMemo<ConflictState>(
     () =>
@@ -51,7 +50,7 @@ export function ConflictDialog(props: {
   const [state, dispatch] = useReducer(reduceConflict, initialState)
 
   const choose = (choice: ConflictChoice): void => {
-    if (state.phase !== 'detected' && state.phase !== 'failed') return
+    if (state.phase !== 'detected') return
     dispatch({ type: 'choose', choice })
     if (choice === 'take-server') onTakeServer()
     else onOverwriteWithMine()
@@ -69,7 +68,7 @@ export function ConflictDialog(props: {
             <Button
               size="sm"
               variant={choice === 'take-server' ? 'primary' : 'ghost'}
-              disabled={applying || (state.phase !== 'detected' && state.phase !== 'failed')}
+              disabled={state.phase !== 'detected'}
               onClick={() => choose(choice)}
               ariaLabel={choiceLabel(choice)}
             >

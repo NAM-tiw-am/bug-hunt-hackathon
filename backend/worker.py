@@ -161,6 +161,15 @@ def _run_auto_submit_scan_if_leader() -> None:
             log.warning("materialized %d submission artifact(s)", frozen)
     except Exception:
         log.exception("artifact materialization scan failed")
+    # finding (backfill scan): submissions frozen while the execution flag
+    # was OFF get their two-pass judging enqueued by this bounded scan once the
+    # flag is on; per-target isolation mirrors scan_materializations.
+    try:
+        backfilled_jobs = artifacts.scan_unjudged_artifacts()
+        if backfilled_jobs:
+            log.info("backfilled judging jobs for %d unjudged submission(s)", backfilled_jobs)
+    except Exception:
+        log.exception("unjudged artifact scan failed")
     # finding 33: bounded backfill so hosts that gain git later complete the
     # §8 derived history without blocking the manifest-only receipt path.
     try:

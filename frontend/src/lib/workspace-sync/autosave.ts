@@ -10,6 +10,17 @@
 //     sent; a LOST RESPONSE retries with the SAME id (the server's unique key
 //     returns the original receipt and never appends twice). A deliberate
 //     overwrite choice after REVISION_CONFLICT is a NEW change id.
+//   - Sealed attempts: once an attempt is parked (response lost) or replayed
+//     from the durable store, its id keeps its ORIGINAL bytes. Concurrent
+//     edits mint NEW queued changes; the same id is never reused with
+//     different bytes (that pair is a guaranteed IDEMPOTENCY_CONFLICT).
+//   - Network failures retry with jittered exponential backoff (1.5 s base,
+//     x2, 30 s cap) and stop after MAX_NETWORK_RETRY_ATTEMPTS consecutive
+//     failures; the engine then parks in the error phase with the last error
+//     surfaced. flushNow() restarts the budget on an explicit user save.
+//   - STABLE rejections (lease expired/forbidden, closed level, replay-dead
+//     idempotency pair) never hot-retry: the attempt parks and the engine
+//     waits for lease re-authorization (resumeParked) or a user action.
 //   - Full-document revisions: each attempt serializes the complete file map;
 //     change_bytes/change_hash describe the whole map, never a delta.
 //   - The client marks a change server-saved ONLY after the matching receipt.
@@ -27,7 +38,7 @@ export interface ChangeAttempt {
   client_change_id: string
   base_revision: number
   /**
-   * The canonical FULL-DOCUMENT string (serializeFileMap output) — exactly the
+   * The canonical FULL-DOCUMENT string (serializeFileMap output), exactly the
    * bytes the server stores and re-hashes; never a byte count.
    */
   change_bytes: string
@@ -58,6 +69,8 @@ export type SendOutcome =
   | {
       ok: false
       kind: 'network' | 'conflict' | 'idempotency' | 'quota' | 'rejected'
+      /** Server error envelope code when the failure came from an HTTP response. */
+      code?: string
       /** Server full document, required by the protocol on REVISION_CONFLICT. */
       serverDocument?: ServerDocument
       /** Retry-After backpressure hint in ms when the server provides one. */
@@ -86,6 +99,11 @@ export interface AutosaveSnapshot {
   conflict: ConflictInfo | null
   online: boolean
   lastError: string | null
+  /**
+   * True when the queue head was stably rejected (lease expired / forbidden)
+   * and saving waits for lease re-authorization instead of hot-retrying.
+   */
+  parkedReauth: boolean
 }
 
 export interface ConflictInfo {
@@ -101,9 +119,32 @@ export const MAX_INTERVAL_MS = 5000
 /** 6.6: a single client change up to 32 KiB rides the normal autosave path. */
 export const NORMAL_CHANGE_ADMISSION_BYTES = 32 * 1024
 
+/* ---------- network retry policy (MAJOR 2) ---------- */
+
+export const NETWORK_RETRY_BASE_MS = 1500
+export const NETWORK_RETRY_FACTOR = 2
+export const NETWORK_RETRY_CAP_MS = 30000
+/** Up to 40 percent additive jitter, mirroring the WSS backoff envelope. */
+export const NETWORK_RETRY_JITTER_FACTOR = 0.4
+/** Consecutive network failures allowed before the engine stops and errors. */
+export const MAX_NETWORK_RETRY_ATTEMPTS = 5
+
+/**
+ * Exponential backoff for a lost response: attempt n waits base * 2^(n-1),
+ * multiplied by (1 + rand * jitter), then capped. `rand` is injected so tests
+ * are deterministic (Math.random in production).
+ */
+export function nextNetworkRetryMs(attempt: number, rand: number): number {
+  const safeAttempt = Math.max(1, Math.floor(attempt))
+  const clampedRand = Math.min(1, Math.max(0, rand))
+  const exponential = NETWORK_RETRY_BASE_MS * Math.pow(NETWORK_RETRY_FACTOR, safeAttempt - 1)
+  const jittered = exponential * (1 + clampedRand * NETWORK_RETRY_JITTER_FACTOR)
+  return Math.round(Math.min(NETWORK_RETRY_CAP_MS, jittered))
+}
+
 /* ---------- full-document serialization ---------- */
 
-/** Code-point key order — mirrors Python's sort_keys (not UTF-16 order). */
+/** Code-point key order: mirrors Python's sort_keys (not UTF-16 order). */
 function codePointKeyOrder(a: string, b: string): number {
   const ca = Array.from(a)
   const cb = Array.from(b)
@@ -115,7 +156,7 @@ function codePointKeyOrder(a: string, b: string): number {
 }
 
 /**
- * Canonical full-document serialization — byte-for-byte the backend's
+ * Canonical full-document serialization: byte-for-byte the backend's
  * workspace.encode_document: json.dumps({"files": files}, sort_keys=True,
  * separators=(",", ":"), ensure_ascii=False) with entries {content, mode}.
  * The server rejects anything not canonically encoded, so the client MUST
@@ -220,6 +261,13 @@ export class AutosaveEngine {
   private inFlight: ChangeAttempt | null = null
   /** Set when the in-flight attempt's outcome must be dropped (freeze). */
   private discardInFlightId: string | null = null
+  /**
+   * Change ids whose bytes are SEALED: parked after a lost response, replayed
+   * from the durable store, or otherwise already sent under that id. docChanged
+   * must never mutate a sealed queue entry (same id + different bytes is the
+   * exact recipe for a guaranteed IDEMPOTENCY_CONFLICT); it mints a new change.
+   */
+  private sealedIds = new Set<string>()
 
   private baseRevision: number
   private lastReceipt: ChangeReceipt | null = null
@@ -227,6 +275,12 @@ export class AutosaveEngine {
   private online = true
   private frozen = false
   private lastError: string | null = null
+  /** Consecutive network failures on the current head (drives the backoff). */
+  private networkRetries = 0
+  /** True when saving stopped: retry budget exhausted or a stable rejection. */
+  private errored = false
+  /** True when the parked head waits for lease re-authorization, not editing. */
+  private parkedReauth = false
   private listeners = new Set<(snapshot: AutosaveSnapshot) => void>()
 
   constructor(cfg: AutosaveEngineConfig) {
@@ -266,12 +320,14 @@ export class AutosaveEngine {
       conflict: this.conflict,
       online: this.online,
       lastError: this.lastError,
+      parkedReauth: this.parkedReauth,
     }
   }
 
   private phase(): SyncPhase {
     if (this.frozen) return 'frozen'
     if (this.conflict) return 'conflict'
+    if (this.errored) return 'error'
     if (!this.online) return 'local-only'
     if (this.inFlight) return 'sending'
     if (this.queue.length > 0) return 'debouncing'
@@ -293,6 +349,9 @@ export class AutosaveEngine {
     if (this.timer !== null || this.frozen || this.conflict) return
     if (!this.online) return
     if (this.inFlight) return
+    // Parked states wait for re-authorization or an explicit user action; a
+    // debounce tick must never turn them into a hot retry loop.
+    if (this.errored) return
     if (this.queue.length === 0) return
     const nowMs = this.now()
     const head = this.queue[0]
@@ -317,11 +376,15 @@ export class AutosaveEngine {
     if (this.frozen || this.conflict) return
     const nowMs = this.now()
     const existing = this.queue[this.queue.length - 1]
-    if (existing) {
+    if (existing && !this.sealedIds.has(existing.client_change_id)) {
       existing.files = files
       existing.lastEditAtMs = nowMs
       // Same change continues: the queued id was never sent, so it stays.
     } else {
+      // No open tail change, or the tail is SEALED (parked after a lost
+      // response, or replayed from the durable store): mint a NEW queued
+      // change. Reusing the sealed id with new bytes would guarantee an
+      // IDEMPOTENCY_CONFLICT on the next send and wedge the queue.
       this.queue.push({
         client_change_id: this.uuid(),
         files,
@@ -329,8 +392,14 @@ export class AutosaveEngine {
         lastEditAtMs: nowMs,
       })
     }
+    // Durable pending mirrors the queue HEAD with its own files: the head id
+    // and head bytes always travel together, on screen and in IndexedDB.
     this.cfg.onPersist?.({
-      pending: { client_change_id: this.queue[0].client_change_id, files, queued_at_ms: this.queue[0].queuedAtMs },
+      pending: {
+        client_change_id: this.queue[0].client_change_id,
+        files: this.queue[0].files,
+        queued_at_ms: this.queue[0].queuedAtMs,
+      },
     })
     this.clearTimer()
     this.armTimer()
@@ -340,6 +409,10 @@ export class AutosaveEngine {
   /** Explicit save (Ctrl+S, hide, submit): bypass the idle wait. */
   flushNow(): void {
     this.clearTimer()
+    // A deliberate save is a user action: the retry budget restarts so a
+    // parked error state gets one clean attempt instead of staying wedged.
+    this.networkRetries = 0
+    this.errored = false
     void this.flushQueue()
   }
 
@@ -358,12 +431,21 @@ export class AutosaveEngine {
    * Reconnect replay (6.4): pending changes are pushed back with their
    * ORIGINAL client_change_id values and replayed immediately; the send loop
    * advances the revision after each receipt. The client does not assume its
-   * local state is current — each replay rides the refreshed base_revision.
+   * local state is current: each replay rides the refreshed base_revision.
+   * Entries MAY carry base_revision (the planReplay output): the first entry's
+   * server revision becomes the replay base so the stored bytes apply on top
+   * of the server's current state instead of the stale pre-outage revision.
+   * Replayed entries are SEALED: their ids keep their original bytes and
+   * concurrent edits mint fresh change ids behind them.
    */
-  enqueueReplay(entries: Array<{ client_change_id: string; files: FileMap; queued_at_ms: number }>): void {
+  enqueueReplay(entries: Array<{ client_change_id: string; files: FileMap; queued_at_ms: number; base_revision?: number }>): void {
     if (this.frozen) return
     const nowMs = this.now()
     for (const entry of entries) {
+      if (typeof entry.base_revision === 'number' && entry.base_revision > this.baseRevision) {
+        this.baseRevision = entry.base_revision
+      }
+      this.sealedIds.add(entry.client_change_id)
       this.queue.push({
         client_change_id: entry.client_change_id,
         files: entry.files,
@@ -389,6 +471,22 @@ export class AutosaveEngine {
   }
 
   /**
+   * Lease re-authorization happened (the workspace lease was re-issued or
+   * renewed): a parked attempt waiting for re-authorization is flushed again
+   * with the SAME id and its ORIGINAL sealed bytes. Other parked states stay
+   * parked until the user acts.
+   */
+  resumeParked(): void {
+    if (this.frozen || this.conflict) return
+    if (!this.parkedReauth) return
+    this.parkedReauth = false
+    this.errored = false
+    this.networkRetries = 0
+    this.clearTimer()
+    void this.flushQueue()
+  }
+
+  /**
    * Level 4 freeze: discard the pre-freeze pending queue. Unacknowledged
    * pre-freeze edits cannot ride into Level 4 (6.4); the losing content is
    * archived locally, never silently deleted.
@@ -408,7 +506,7 @@ export class AutosaveEngine {
   /* ---------- conflict resolution (6.3 step 11) ---------- */
 
   /**
-   * Choice 1: "take server" — discard the local draft and adopt the server
+   * Choice 1: "take server": discard the local draft and adopt the server
    * revision. The losing local document is archived, not deleted.
    */
   takeServer(): void {
@@ -420,12 +518,15 @@ export class AutosaveEngine {
     this.queue = []
     this.clearTimer()
     this.conflict = null
+    this.errored = false
+    this.parkedReauth = false
+    this.networkRetries = 0
     this.cfg.onPersist?.({ pending: null })
     this.emit()
   }
 
   /**
-   * Choice 2: "overwrite with mine" — submit the local full document as a NEW
+   * Choice 2: "overwrite with mine": submit the local full document as a NEW
    * revision against the server's CURRENT base_revision. A fresh
    * client_change_id marks it as a deliberate new submission (the losing
    * server-side attempt id stays in history via the conflict record).
@@ -473,7 +574,7 @@ export class AutosaveEngine {
       files,
       recovery: utf8ByteLength(canonical) > NORMAL_CHANGE_ADMISSION_BYTES,
     }
-    // F18: set inFlight BEFORE the first await — a concurrent flushNow or
+    // F18: set inFlight BEFORE the first await: a concurrent flushNow or
     // enqueueReplay during hash computation must never double-send.
     this.inFlight = attempt
     this.lastError = null
@@ -515,6 +616,12 @@ export class AutosaveEngine {
 
     if (outcome.ok) {
       const receipt = outcome.receipt
+      // A durable acknowledgment ends every stall: unseal the change and
+      // clear the parked flags.
+      this.sealedIds.delete(attempt.client_change_id)
+      this.networkRetries = 0
+      this.errored = false
+      this.parkedReauth = false
       // Receipts only count when they match the attempt (unique key returns
       // the ORIGINAL receipt on replay, which still matches by id).
       if (receipt.client_change_id !== attempt.client_change_id) {
@@ -550,36 +657,42 @@ export class AutosaveEngine {
       this.emit()
       return
     } else if (outcome.kind === 'network') {
-      // Lost response: retry with the SAME id; if offline, park the attempt.
+      // Lost response: the attempt parks at the head with its id SEALED so
+      // the retry (or the reconnect replay) reuses the SAME id with the
+      // ORIGINAL bytes; concurrent edits mint new ids behind it.
       this.lastError = outcome.message ?? 'lost response'
-      if (!this.online) {
-        // Park at the head so reconnect replay reuses the same id first.
-        this.queue.unshift({
-          client_change_id: attempt.client_change_id,
-          files: attempt.files,
-          queuedAtMs: this.now(),
-          lastEditAtMs: this.now(),
-        })
-        this.emit()
-        return
-      }
+      this.sealedIds.add(attempt.client_change_id)
       this.queue.unshift({
         client_change_id: attempt.client_change_id,
         files: attempt.files,
         queuedAtMs: this.now(),
         lastEditAtMs: this.now(),
       })
-      const delay = this.cfg.retryDelayMs ?? IDLE_DEBOUNCE_MS
+      if (!this.online) {
+        // Offline park: setOnline(true) on reconnect re-arms the send loop.
+        this.emit()
+        return
+      }
+      this.networkRetries += 1
+      if (this.networkRetries >= MAX_NETWORK_RETRY_ATTEMPTS) {
+        // Retry budget exhausted: stop, park, and surface the error phase
+        // with the last failure. flushNow() (Save now) restarts the budget.
+        this.errored = true
+        this.clearTimer()
+        this.emit()
+        return
+      }
+      const delay = nextNetworkRetryMs(this.networkRetries, Math.random())
       this.timer = this.timers.setTimeout(() => {
         this.timer = null
         void this.flushQueue()
       }, delay)
       this.emit()
       return
-    } else {
-      // idempotency / quota / rejected: surface and park (quota retains the
-      // change in IndexedDB per 6.6; a stable rejection must not loop hot).
-      this.lastError = `${outcome.kind}${outcome.message ? `: ${outcome.message}` : ''}`
+    } else if (outcome.kind === 'quota') {
+      // Server-driven backpressure: the server asked to retry, so keep the
+      // change queued and ride the provided hint (6.6 durable retention).
+      this.lastError = `quota${outcome.code ? ` (${outcome.code})` : ''}${outcome.message ? `: ${outcome.message}` : ''}`
       this.queue.unshift({
         client_change_id: attempt.client_change_id,
         files: attempt.files,
@@ -591,6 +704,25 @@ export class AutosaveEngine {
         this.timer = null
         void this.flushQueue()
       }, delay)
+      this.emit()
+      return
+    } else {
+      // idempotency / rejected: STABLE rejections. Sending the identical
+      // attempt again cannot succeed (expired lease, closed level, replay-dead
+      // idempotency pair), so park at the head with NO timer instead of hot-
+      // retrying every 1.5 s, and surface the explicit waiting state. Lease
+      // re-authorization (resumeParked) or an explicit save restarts it.
+      this.lastError = `${outcome.kind}${outcome.code ? ` (${outcome.code})` : ''}${outcome.message ? `: ${outcome.message}` : ''}`
+      this.sealedIds.add(attempt.client_change_id)
+      this.queue.unshift({
+        client_change_id: attempt.client_change_id,
+        files: attempt.files,
+        queuedAtMs: this.now(),
+        lastEditAtMs: this.now(),
+      })
+      this.errored = true
+      this.parkedReauth = outcome.code === 'WORKSPACE_LEASE_EXPIRED' || outcome.code === 'AUTH_FORBIDDEN'
+      this.clearTimer()
       this.emit()
       return
     }
@@ -618,13 +750,16 @@ export function describeSyncPhase(snapshot: AutosaveSnapshot): {
   serverSaved: boolean
 } {
   if (snapshot.phase === 'frozen') return { label: 'Level frozen', tone: 'info', serverSaved: false }
-  if (snapshot.phase === 'conflict') return { label: 'Conflict — choose a version', tone: 'danger', serverSaved: false }
+  if (snapshot.phase === 'conflict') return { label: 'Conflict: choose a version', tone: 'danger', serverSaved: false }
+  if (snapshot.phase === 'error') {
+    if (snapshot.parkedReauth) return { label: 'Reauthorization required', tone: 'warn', serverSaved: false }
+    return { label: 'Save failed', tone: 'danger', serverSaved: false }
+  }
   if (!snapshot.online || snapshot.phase === 'local-only') {
     return { label: 'local only, not server-saved', tone: 'warn', serverSaved: false }
   }
   if (snapshot.phase === 'sending') return { label: 'Saving to server…', tone: 'info', serverSaved: false }
   if (snapshot.phase === 'debouncing') return { label: 'Changes queued', tone: 'info', serverSaved: false }
   if (snapshot.phase === 'saved') return { label: 'Server-saved', tone: 'ok', serverSaved: true }
-  if (snapshot.phase === 'error') return { label: 'Save retrying', tone: 'warn', serverSaved: false }
   return { label: 'In sync', tone: 'muted', serverSaved: false }
 }

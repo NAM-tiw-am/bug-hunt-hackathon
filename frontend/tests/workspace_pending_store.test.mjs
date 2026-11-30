@@ -1,7 +1,7 @@
 // Unit tests for src/lib/workspace-sync/pending-store.ts — the durable
 // queue helpers (6.4): reconnect replay plans keep the SAME idempotency keys
-// with refreshed base_revision values; history entries are append-only;
-// receipts only count when they exist (server-saved definition).
+// with refreshed base_revision values; history entries are append-only; the
+// receipt log is bounded and pruned on every acknowledgment.
 
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
@@ -50,6 +50,7 @@ test('planReplay replays pending changes under the SAME ids with refreshed base_
       assert.equal(entry.base_revision, 20, 'base_revision refreshed to the server revision')
       assert.notEqual(entry.files, undefined)
     }
+    assert.equal(plan[0].queued_at_ms, 100, 'queued_at_ms rides the plan (engine debounce timing)')
     assert.equal(plan[0].attempts, 2, 'attempt counter advances on replay')
     assert.equal(plan[1].attempts, 1)
   })
@@ -81,13 +82,27 @@ test('pruneAckedReceipts drops receipts covered by the acked snapshot', async ()
   })
 })
 
-test('isServerSaved is true only when the matching durable receipt exists', async () => {
+test('recordReceipt prunes on ack and keeps the log bounded', async () => {
   await withStoreModule((mod) => {
-    const receipts = [
-      { client_change_id: 'acked', workspace_id: 'ws-1', revision: 7, change_hash: 'h', committed_at: '' },
-    ]
-    assert.equal(mod.isServerSaved('acked', receipts), true)
-    assert.equal(mod.isServerSaved('pending-locally', receipts), false)
-    assert.equal(mod.isServerSaved('pending-locally', []), false)
+    const receipt = (id, revision) => ({ client_change_id: id, workspace_id: 'ws-1', revision, change_hash: `h${revision}`, committed_at: '' })
+    const acked = (revision) => ({ workspace_id: 'ws-1', revision, state_hash: 'h', files: {}, saved_at_ms: 0 })
+
+    // Prune-on-ack: a receipt covered by the acked snapshot does not linger.
+    let log = mod.recordReceipt([], receipt('r1', 5), null)
+    assert.equal(log.length, 1)
+    log = mod.recordReceipt(log, receipt('r2', 6), acked(5))
+    assert.deepEqual(log.map((r) => r.client_change_id), ['r2'], 'receipts at or below the acked revision are pruned')
+
+    // Bounded: a long session cannot grow the log past the cap.
+    let grown = []
+    for (let revision = 1; revision <= 200; revision++) {
+      grown = mod.recordReceipt(grown, receipt(`r${revision}`, revision), null)
+    }
+    assert.equal(grown.length, mod.MAX_DURABLE_RECEIPTS, 'the receipt log is capped')
+    assert.equal(grown[0].client_change_id, `r${200 - mod.MAX_DURABLE_RECEIPTS + 1}`, 'the cap keeps the most recent receipts')
+
+    // Ack + fresh receipt in the same persist: prune first, log stays honest.
+    const pruned = mod.recordReceipt(grown, receipt('fresh', 201), acked(201))
+    assert.deepEqual(pruned.map((r) => r.revision), [], 'everything covered by the ack is dropped')
   })
 })

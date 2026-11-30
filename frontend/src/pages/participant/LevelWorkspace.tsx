@@ -46,7 +46,9 @@ import { FlagPanel } from '../../components/workspace/FlagPanel'
 import type { FlagSelection } from '../../components/workspace/FlagPanel'
 import { CodeViewer, FileTree } from '../../components/workspace/CodeViewer'
 import { WorkspaceEditor } from '../../components/workspace/editor/WorkspaceEditor'
-import { resolveClipboardPolicy } from '../../lib/workspace-sync/clipboard-policy'
+import { resolveClipboardPolicy, restrictiveClipboardPolicy } from '../../lib/workspace-sync/clipboard-policy'
+import type { LeaseSnapshot } from '../../lib/workspace-sync/clipboard-policy'
+import { useWorkspaceLease } from '../../lib/workspace-sync/useWorkspaceLease'
 import { BuildPanel } from '../../components/workspace/BuildPanel'
 import { UploadDialog } from '../../components/workspace/UploadDialog'
 import type { StagedArtifact } from '../../components/workspace/UploadDialog'
@@ -475,13 +477,40 @@ export default function LevelWorkspace() {
     setEditedFiles((prev) => ({ ...prev, [activePath]: next }))
   }
 
-  // v3.6: clipboard policy resolved from SERVER-owned level state
-  // (workspace response level_no) on every render; a tampered route cannot
-  // widen it. Re-checked on workspace/lease refetches.
-  const policy = useMemo(() => resolveClipboardPolicy(ws?.level_no ?? n), [ws, n])
+  // v3.6: clipboard policy resolves ONLY from the SERVER-owned workspace
+  // response (gate-validated level_no). Until that payload arrives the MOST
+  // restrictive policy applies; a tampered route cannot widen it, and the
+  // route level is never used as a policy input.
+  const policy = useMemo(() => (ws ? resolveClipboardPolicy(ws.level_no) : restrictiveClipboardPolicy()), [ws])
   const wsLease = ws?.lease ?? null
   const wsFrozen = ws?.frozen ?? false
   const fullFileMap = useMemo(() => ({ ...baseFiles, ...editedFiles }), [baseFiles, editedFiles])
+
+  /* ---------- workspace lease lifecycle (v3.6 section 6.2) ---------- */
+
+  // On workspace entry: GET /v1/workspaces for this level's descriptor, then
+  // POST /v1/workspaces/lease. The stored lease feeds the autosave
+  // X-Workspace-Lease header and the notify ?token=, and its
+  // workspace_id/revision/state_hash are the sync descriptor source (the
+  // levels response never carries those fields). Renewal rides ~60% of the
+  // lease TTL; a refused renewal re-issues; unmount/revocation clears it.
+  const leaseCtl = useWorkspaceLease({
+    levelNo: ws && editable ? ws.level_no : null,
+    enabled: Boolean(ws) && editable,
+  })
+  const activeLease = leaseCtl.lease
+  // Sync descriptor: the lease record first, the listed workspace descriptor
+  // as fallback, then (only if both are absent) the optional levels fields.
+  const syncWorkspaceId = activeLease?.workspace_id ?? leaseCtl.descriptor?.workspace_id ?? ws?.workspace_id ?? null
+  const syncRevision = activeLease?.revision ?? leaseCtl.descriptor?.revision ?? ws?.revision ?? null
+  const syncStateHash = activeLease?.state_hash ?? ws?.state_hash ?? null
+  const leaseSnapshot: LeaseSnapshot | null = activeLease
+    ? {
+        write_epoch: activeLease.write_epoch,
+        auth_version: activeLease.auth_version,
+        expires_at: activeLease.lease_expires_at,
+      }
+    : wsLease
 
   // "Take server" adoption: the server document becomes the base; files that
   // match the (new) base stop counting as local edits.
@@ -742,17 +771,21 @@ export default function LevelWorkspace() {
                       command runner. doc state lives in CodeMirror; the page
                       keeps its diff/submit flow through onDocChange. */}
                   <WorkspaceEditor
-                    serverLevel={ws?.level_no ?? n}
-                    workspaceId={ws?.workspace_id ?? null}
-                    revision={ws?.revision ?? null}
-                    stateHash={ws?.state_hash ?? null}
+                    serverLevel={ws.level_no}
+                    workspaceId={syncWorkspaceId}
+                    revision={syncRevision}
+                    stateHash={syncStateHash}
                     activePath={activePath}
                     activeContent={displayContent}
                     fileMap={fullFileMap}
-                    lease={wsLease}
+                    lease={leaseSnapshot}
+                    leaseToken={activeLease?.lease_token ?? null}
                     deadlineMs={ws?.ends_at_effective ? Date.parse(ws.ends_at_effective) : null}
                     frozen={wsFrozen}
                     allowedCommands={ws?.allowed_commands ?? null}
+                    /* The server challenge_version_id keys the execution
+                       allowlist + practice dispatch (CommandPanel). */
+                    challengeVersionId={ws.challenge_id}
                     degraded={runState === 'unavailable'}
                     onDocChange={(path, content) => {
                       if (path === activePath) onEdit(content)

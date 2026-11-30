@@ -1,6 +1,6 @@
 // Fixed language allowlist for the participant editor (v3.6 section 5.1).
 //
-// Language packages load through DIRECT dynamic imports from this module —
+// Language packages load through DIRECT dynamic imports from this module:
 // no eager language barrel, no CDN, no source maps, no telemetry. Each entry
 // is a tiny loader function so the bundler emits one lazy chunk per language
 // and the editor route bundle stays lean. Anything not in the allowlist
@@ -12,7 +12,7 @@ export type LanguageLoader = () => Promise<LanguageSupport | null>
 
 /**
  * The allowlist. Adding a language later means adding exactly one entry here
- * (plus its pinned npm package) — no other file changes.
+ * (plus its pinned npm package); no other file changes.
  */
 const LANGUAGE_ALLOWLIST: Record<string, LanguageLoader> = {
   javascript: async () => {

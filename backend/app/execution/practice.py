@@ -147,6 +147,12 @@ def admit_session(
     if int(ws["auth_version"]) != int(auth_version):
         raise ApiError("WORKSPACE_LEASE_EXPIRED", message="The workspace authorization changed; reopen the level.")
     state = "active"
+    # Finding (session lifecycle): a re-admit REPLACES the team's existing
+    # session (upsert semantics within the 0019 one-per-team unique index)
+    # instead of 429 forever after any autosave bumps the workspace revision;
+    # the replaced context is destroyed first so the partial unique index
+    # accepts the new row.
+    replaced = destroy_sessions_for_workspace(session, workspace_id, reason="session_replaced")
     try:
         session.execute(
             text(
@@ -161,7 +167,7 @@ def admit_session(
         # §3/§10.2: at most ONE admitted command context per team (partial
         # unique index from migration 0019).
         raise ApiError("SESSION_LIMIT_REACHED") from None
-    return {"admitted": True, "level_no": level_no}
+    return {"admitted": True, "level_no": level_no, "replaced_sessions": replaced}
 
 
 def destroy_sessions_for_workspace(session: Session, workspace_id: str, *, reason: str) -> int:
@@ -191,15 +197,33 @@ def issue_session_lease(session: Session, session_id: str, *, user_id: str, team
     """§10.2: a short-lived lease bound to user, team, workspace, level,
     session, auth_version and expiry. Every request is reauthorized; the
     level is read from the server-owned session row (never the request)."""
+    # Finding (session lifecycle): leasing a still-valid session REFRESHES
+    # its workspace watermark to the workspace's current revision, so an
+    # autosave that bumped the revision between admit and lease recovers by
+    # renewing (the stale-watermark dispatch error becomes retryable-friendly).
+    session.execute(
+        text(
+            "UPDATE app.execution_sessions s SET workspace_watermark = w.revision, last_activity_at = clock_timestamp() "
+            "FROM app.workspace_state w WHERE w.workspace_id = s.workspace_id "
+            "AND s.session_id = CAST(:s AS uuid) AND s.state = 'active'"
+        ),
+        {"s": session_id},
+    )
     row = session.execute(
         text(
-            "SELECT team_id, workspace_id, level_no, auth_version, write_epoch, state FROM app.execution_sessions "
-            "WHERE session_id = CAST(:s AS uuid)"
+            "SELECT s.team_id, s.workspace_id, s.level_no, s.auth_version, s.write_epoch, s.state, "
+            "w.auth_version AS ws_auth_version FROM app.execution_sessions s "
+            "JOIN app.workspace_state w ON w.workspace_id = s.workspace_id "
+            "WHERE s.session_id = CAST(:s AS uuid)"
         ),
         {"s": session_id},
     ).mappings().first()
     if row is None or str(row["state"]) != "active" or str(row["team_id"]) != team_id:
         raise ApiError("SESSION_NOT_ADMITTED")
+    if int(row["auth_version"]) != int(row["ws_auth_version"]):
+        # finding (auth_version re-check): the workspace authorization moved
+        # (revocation) after the context was admitted; the lease is refused.
+        raise ApiError("AUTH_FORBIDDEN", message="The workspace authorization changed; reopen the level.")
     # Expiry arithmetic on the PostgreSQL clock (same rule as every other
     # lease in the execution plane).
     now = now or db_now(session)
@@ -256,7 +280,8 @@ def queue_practice_command(
     session_row = session.execute(
         text(
             "SELECT s.session_id, s.team_id, s.event_id, s.level_no, s.workspace_id, s.state, "
-            "s.workspace_watermark, s.toolchain_profile_id, w.revision AS ws_revision, w.status AS ws_status "
+            "s.workspace_watermark, s.auth_version, s.toolchain_profile_id, w.revision AS ws_revision, "
+            "w.status AS ws_status, w.auth_version AS ws_auth_version "
             "FROM app.execution_sessions s JOIN app.workspace_state w ON w.workspace_id = s.workspace_id "
             "WHERE s.session_id = CAST(:s AS uuid) FOR UPDATE OF s"
         ),
@@ -278,7 +303,14 @@ def queue_practice_command(
         raise ApiError("AUTH_FORBIDDEN", message="Session lease expired.")
     if str(session_row["ws_status"]) != "open":
         raise ApiError("LEVEL_ALREADY_SUBMITTED", message="The workspace is frozen; commands are closed.")
-    # Workspace watermark: the command must run on the acknowledged view.
+    if int(session_row["auth_version"]) != int(session_row["ws_auth_version"]):
+        # finding (auth_version re-check): the queue path re-checks the
+        # workspace's CURRENT auth_version, not just the admit-time one.
+        raise ApiError("AUTH_FORBIDDEN", message="The workspace authorization changed; reopen the level.")
+    # Workspace watermark: the command must run on the acknowledged view. The
+    # error is retryable-friendly (finding: session lifecycle): requesting a
+    # fresh session lease refreshes the session watermark, so the retry
+    # succeeds without re-admitting.
     watermark = int(session_row["workspace_watermark"] or 0)
     current = int(session_row["ws_revision"] or 0)
     if watermark != current:

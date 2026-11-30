@@ -15,7 +15,7 @@
 // The command selector is populated ONLY from the server's per-challenge
 // allowlist; the API validates allowlist membership again server-side. Output
 // renders as PLAIN TEXT nodes, or through the repository's safe markdown
-// renderer when the server says the output is markdown — never as HTML. There
+// renderer when the server says the output is markdown, never as HTML. There
 // is no terminal emulator here: output arrives through this capped panel.
 // Degrade-to-local applies only while the network is genuinely absent
 // (navigator.onLine === false); a backend rejection is surfaced, never faked.
