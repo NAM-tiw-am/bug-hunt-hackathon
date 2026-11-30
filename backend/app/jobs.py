@@ -6,6 +6,11 @@
   and claim tables enforce exactly-once business outcomes).
 - Bounded retries with backoff; after max attempts the job goes to dead state
   and is surfaced in the admin health view.
+- Every queue time decision (claim due-check, lease expiry sweep, retry
+  backoff, completion timestamp) reads the PostgreSQL clock via db_now()
+  (clock_timestamp()), never the host clock, so host/database clock skew
+  cannot corrupt lease or retry arithmetic (run_after defaults to the same
+  database clock at enqueue time).
 """
 
 from __future__ import annotations
@@ -14,12 +19,12 @@ import os
 import platform
 import traceback
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from .db import app_session, uuid7
+from .db import app_session, db_now, uuid7
 
 RETRY_BACKOFF_S = [10, 60, 300, 900]
 
@@ -145,7 +150,10 @@ def claim_next(
     kinds: list[str] | None = None,
     now: datetime | None = None,
 ) -> dict | None:
-    now = now or datetime.now(UTC)
+    # run_after and lease_until live on the database clock (db_now); compare
+    # against that same clock so host/DB skew cannot leave a due job
+    # unclaimable or a live lease re-claimed early.
+    now = now or db_now(session)
     kind_filter = "AND kind = ANY(:kinds)" if kinds else ""
     params: dict = {"now": now, "lease": lease_s, "worker": WORKER_ID}
     if kinds:
@@ -186,19 +194,24 @@ def claim_next_for_kind(session: Session, kind: str, *, lease_s: int = 120) -> d
     return claim_next(session, lease_s=lease_s, kinds=[kind])
 
 
-def complete(session: Session, job_id: str) -> None:
+def complete(session: Session, job_id: str, *, now: datetime | None = None) -> None:
     # REM-070: status flip to 'done' clears lease_until, releasing the lease so
     # requeue_expired_leases cannot reclaim a finished job; lease_owner is
-    # cleared too (NULL when pending/done, per migration 0012).
+    # cleared too (NULL when pending/done, per migration 0012). The timestamp
+    # reads the database clock to stay comparable with lease_until.
+    now = now or db_now(session)
     session.execute(
         text("UPDATE app.jobs SET status='done', lease_until=NULL, lease_owner=NULL, updated_at=:now WHERE id=:id"),
-        {"now": datetime.now(UTC), "id": job_id},
+        {"now": now, "id": job_id},
     )
 
 
-def fail(session: Session, job_id: str, error: str) -> None:
+def fail(session: Session, job_id: str, error: str, *, now: datetime | None = None) -> None:
     # REM-070: both branches clear lease_until (status 'dead' or re-queued with a
     # backoff run_after), releasing the lease for the next attempt/worker.
+    # Backoff run_after is computed from the database clock so a re-queued job
+    # stays comparable with the claim path's db_now-based due-check.
+    now = now or db_now(session)
     row = session.execute(
         text("SELECT attempts, max_attempts, payload, kind FROM app.jobs WHERE id=:id FOR UPDATE"),
         {"id": job_id},
@@ -211,7 +224,7 @@ def fail(session: Session, job_id: str, error: str) -> None:
             text(
                 "UPDATE app.jobs SET status='dead', last_error=:e, lease_until=NULL, lease_owner=NULL, updated_at=:now WHERE id=:id"
             ),
-            {"e": error[:2000], "now": datetime.now(UTC), "id": job_id},
+            {"e": error[:2000], "now": now, "id": job_id},
         )
     else:
         backoff = RETRY_BACKOFF_S[min(attempts - 1, len(RETRY_BACKOFF_S) - 1)]
@@ -221,21 +234,29 @@ def fail(session: Session, job_id: str, error: str) -> None:
             ),
             {
                 "e": error[:2000],
-                "ra": datetime.now(UTC) + timedelta(seconds=backoff),
-                "now": datetime.now(UTC),
+                "ra": now + timedelta(seconds=backoff),
+                "now": now,
                 "id": job_id,
             },
         )
 
 
-def requeue_expired_leases(session: Session) -> int:
-    """Worker crash recovery: jobs whose lease expired go back to queued."""
+def requeue_expired_leases(session: Session, *, now: datetime | None = None) -> int:
+    """Worker crash recovery: jobs whose lease expired go back to queued.
+
+    The lease_until column is written on the database clock (db_now at claim
+    time), so the expiry comparison must read that same clock too: comparing
+    against the host clock could requeue a live lease early (double execution
+    of an at-least-once job) or linger expired leases when the host clock
+    drifts the other way.
+    """
+    now = now or db_now(session)
     res = session.execute(
         text(
             "UPDATE app.jobs SET status='queued', lease_until=NULL, lease_owner=NULL, updated_at=:now "
             "WHERE status='running' AND lease_until < :now"
         ),
-        {"now": datetime.now(UTC)},
+        {"now": now},
     )
     return res.rowcount or 0
 
@@ -260,7 +281,7 @@ def run_one_job() -> bool:
         # Job rows default run_after using PostgreSQL's clock. Compare against
         # that same clock so small host/database clock skew cannot leave a new
         # queued job temporarily unclaimable.
-        now = session.execute(text("SELECT clock_timestamp()")).scalar_one()
+        now = db_now(session)
         job = claim_next(session, now=now)
         if not job:
             return False
