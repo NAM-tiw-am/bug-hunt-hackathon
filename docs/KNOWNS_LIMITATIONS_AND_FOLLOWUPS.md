@@ -34,7 +34,7 @@ L-13 Account profile page is minimal (activation, identity, sessions only). Prio
 
 L-14 Load test 50-user gate UNRUN. `scripts/load_test.py` exists and has never produced accepted numbers. Priority P0. Follow-up: execute LOAD_TEST_REPORT.md procedure before raising `max_participants` (ADR-011).
 
-L-15 CI run UNVERIFIED. `.github/workflows/ci.yml` is written and locally replicable, but the first real GitHub Actions run has no evidence yet. Priority P0. Follow-up: push, watch the first run, record the run URL in CI_CD_PIPELINE.md.
+L-15 CI run UNVERIFIED. `.github/workflows/ci.yml` is written and locally replicable, but the first real GitHub Actions run has no evidence yet. The advisory `.github/workflows/codeql.yml` is also UNVERIFIED until its first GitHub run. Priority P0. Follow-up: push, watch both first runs, record the run URLs in CI_CD_PIPELINE.md.
 
 L-16 Backup/restore rehearsal not performed. BACKUP_AND_RECOVERY.md documents the procedure only. Priority P0. Follow-up: rehearse pg_dump + restore into a scratch database before the event.
 

@@ -49,7 +49,7 @@ Login with a seeded organizer account to reach admin views; seeded participant a
 - Backend: `cd backend && python -m pytest tests/ -q` (auth, authorization, gt isolation, idempotency, matching, scoring).
 - E2E: `python scripts/e2e_journey.py` (across organizer, participant, reviewer, release, flags, audit).
 - Frontend: `cd frontend && npm run build` (must stay clean; CI also greps for TODO/Lorem/XXX).
-- CI parity: `.github/workflows/ci.yml` has seven logical jobs (secret scan, backend quality, six backend test shards, the backend coverage gate, backend e2e, frontend quality, source hygiene). Upstream `main` had a verified six-job run, but this branch's run is UNVERIFIED (L-15).
+- CI parity: `.github/workflows/ci.yml` has seven logical jobs (secret scan, backend quality, six backend test shards, the backend coverage gate, backend e2e, frontend quality, source hygiene). Upstream `main` had a verified six-job run, but this branch's run is UNVERIFIED (L-15). `.github/workflows/codeql.yml` is a separate advisory scan that is never a required check; its first GitHub run is also UNVERIFIED.
 
 ## How to make a safe change
 

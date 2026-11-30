@@ -1,0 +1,61 @@
+name: CodeQL (advisory)
+
+# Advisory static analysis only. This workflow is deliberately non-blocking:
+# the analysis job uses continue-on-error and its check names are not part of
+# branch protection. Results are published as code scanning alerts in the
+# repository Security tab for anyone who wants the feedback. GitHub downgrades
+# the token for forked pull requests, so those runs may not upload alerts.
+# A failed scan never gates a merge.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '23 4 * * 1' # weekly, Monday 04:23 UTC
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Feedback only: a scan failure shows a failed step in the Actions UI and
+    # leaves the workflow green, so this check is never a merge requirement.
+    continue-on-error: true
+    # security-events: write publishes SARIF results. The read permissions let
+    # CodeQL read source and workflow files. No private CodeQL packs are used,
+    # so packages: read is intentionally omitted (least privilege).
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: actions
+            build-mode: none
+          - language: javascript-typescript
+            build-mode: none
+          - language: python
+            build-mode: none
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (actions/checkout)
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5 (github/codeql-action)
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+      - name: Perform CodeQL analysis
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5 (github/codeql-action)
+        with:
+          category: "/language:${{ matrix.language }}"
