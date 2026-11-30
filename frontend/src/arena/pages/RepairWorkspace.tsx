@@ -35,6 +35,7 @@ export default function RepairWorkspace({ level }: { level: number }) {
   const [aiInput, setAiInput] = useState('')
   const [aiContext, setAiContext] = useState('')
   const [asking, setAsking] = useState(false)
+  const [repoLoadFailed, setRepoLoadFailed] = useState(false)
   const [submitOpen, setSubmitOpen] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [summary, setSummary] = useState('')
@@ -54,9 +55,13 @@ export default function RepairWorkspace({ level }: { level: number }) {
 
   useEffect(() => {
     let active = true
-    void repositoryForLevel(level).then((assigned) => {
-      if (active) setRepo(assigned)
-    })
+    void repositoryForLevel(level)
+      .then((assigned) => {
+        if (active) setRepo(assigned)
+      })
+      .catch(() => {
+        if (active) setRepoLoadFailed(true)
+      })
     return () => {
       active = false
     }
@@ -71,6 +76,13 @@ export default function RepairWorkspace({ level }: { level: number }) {
     setDrafts(Object.fromEntries(repo.files.map((file) => [file.path, file.content])))
   }, [repo])
 
+  if (repoLoadFailed) {
+    return (
+      <div className="ar-page" role="alert">
+        <p>Could not load the assigned repository. Refresh the page to try again.</p>
+      </div>
+    )
+  }
   if (!repo || !activeFile) return <div className="ar-page"><p>Loading repository...</p></div>
 
   const openFile = (path: string) => {

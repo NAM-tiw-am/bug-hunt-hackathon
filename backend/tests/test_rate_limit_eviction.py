@@ -80,6 +80,45 @@ def test_cap_sweeps_window_stale_keys_before_failing_open(_clear_rate_limits, mo
     assert set(deps._bucket) == {"second", "third"}
 
 
+def test_large_map_sweep_is_throttled_and_still_frees_capacity(_clear_rate_limits, monkeypatch):
+    """Large maps sweep on the interval budget only; stale keys still free slots."""
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(deps.time, "monotonic", lambda: clock.now)
+    monkeypatch.setattr(deps, "_SWEEP_FULL_MAP_KEYS", 1)
+    monkeypatch.setattr(deps, "_SWEEP_MIN_INTERVAL_S", 1000.0)
+    monkeypatch.setattr(deps, "_MAX_BUCKET_KEYS", 2)
+
+    deps.rate_limit("first", limit=2, window_s=60)
+    deps.rate_limit("second", limit=2, window_s=60)
+    assert set(deps._bucket) == {"first", "second"}
+
+    # At the cap inside the throttle interval: no O(map) sweep runs and the
+    # new key is served untracked (fail open) instead of being rejected.
+    clock.now = 100.5
+    deps.rate_limit("third", limit=2, window_s=60)
+    assert set(deps._bucket) == {"first", "second"}
+
+    # After the interval the sweep runs again and window-stale keys free up.
+    clock.now = 1100.0
+    deps.rate_limit("fourth", limit=2, window_s=60)
+    assert set(deps._bucket) == {"fourth"}
+
+
+def test_limiter_above_sixty_trips(_clear_rate_limits, monkeypatch):
+    """Hits are kept up to max(limit, 60): a limit=120 limiter must trip."""
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(deps.time, "monotonic", lambda: clock.now)
+
+    for _ in range(120):
+        deps.rate_limit("wide", limit=120, window_s=60)
+    assert len(deps._bucket["wide"][0]) == 120
+
+    with pytest.raises(ApiError) as caught:
+        deps.rate_limit("wide", limit=120, window_s=60)
+    assert caught.value.code == "AUTH_RATE_LIMITED"
+    assert caught.value.details["retry_after_s"] == 60
+
+
 def test_expired_keys_release_capacity(_clear_rate_limits, monkeypatch):
     clock = SimpleNamespace(now=100.0)
     monkeypatch.setattr(deps.time, "monotonic", lambda: clock.now)

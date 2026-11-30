@@ -34,12 +34,17 @@ export default function IssueWorkspace({ level }: { level: number }) {
   const [errors, setErrors] = useState<Errors>({})
   const [sending, setSending] = useState(false)
   const [detail, setDetail] = useState<Issue | null>(null)
+  const [repoLoadFailed, setRepoLoadFailed] = useState(false)
 
   useEffect(() => {
     let active = true
-    void repositoryForLevel(level).then((assigned) => {
-      if (active) setRepo(assigned)
-    })
+    void repositoryForLevel(level)
+      .then((assigned) => {
+        if (active) setRepo(assigned)
+      })
+      .catch(() => {
+        if (active) setRepoLoadFailed(true)
+      })
     return () => {
       active = false
     }
@@ -60,6 +65,13 @@ export default function IssueWorkspace({ level }: { level: number }) {
     setTab('report')
   }, [location.state])
 
+  if (repoLoadFailed) {
+    return (
+      <div className="ar-page" role="alert">
+        <p>Could not load the assigned repository. Refresh the page to try again.</p>
+      </div>
+    )
+  }
   if (!repo || !file) return <div className="ar-page"><p>Loading repository...</p></div>
 
   const set = (key: FormKey, value: string) => {

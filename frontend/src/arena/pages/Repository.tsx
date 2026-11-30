@@ -16,12 +16,19 @@ export default function Repository() {
   const requestedPath = (location.state as { path?: string } | null)?.path
   const [activePath, setActivePath] = useState(requestedPath ?? '')
   const [reference, setReference] = useState<number | null>(null)
+  const [repoLoadFailed, setRepoLoadFailed] = useState(false)
 
   useEffect(() => {
     let active = true
-    void repositoryForLevel(currentLevel).then((assigned) => {
-      if (active) setRepo(assigned)
-    })
+    setRepo(null)
+    setRepoLoadFailed(false)
+    void repositoryForLevel(currentLevel)
+      .then((assigned) => {
+        if (active) setRepo(assigned)
+      })
+      .catch(() => {
+        if (active) setRepoLoadFailed(true)
+      })
     return () => {
       active = false
     }
@@ -35,6 +42,13 @@ export default function Repository() {
     setActivePath(repo.recentPaths[0] ?? repo.files[0]?.path ?? '')
   }, [repo, activePath])
 
+  if (repoLoadFailed) {
+    return (
+      <div className="ar-page" role="alert">
+        <p>Could not load the assigned repository. Refresh the page to try again.</p>
+      </div>
+    )
+  }
   if (!repo || !file) return <div className="ar-page"><p>Loading repository...</p></div>
 
   const report = () => {

@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { AI_NOTICE, LEVEL_POLICY } from '../config'
 import { dataProvider, type IssueDraft, type SubmitResult } from '../services'
 import type {
@@ -57,6 +57,8 @@ interface ArenaValue {
   restrictionNotice: string | null
   warnRestriction: (label: string) => void
   clearRestrictionNotice: () => void
+  /** Re-runs the provider load after a failure (rendered by the Shell error state). */
+  retryLoad: () => void
   sidebarCollapsed: boolean
   setSidebarCollapsed: (collapsed: boolean) => void
 }
@@ -86,39 +88,52 @@ export function ArenaProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([])
   const [restrictionNotice, setRestrictionNotice] = useState<string | null>(null)
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
+  const mounted = useRef(true)
 
   useEffect(() => {
-    let active = true
-    const load = async () => {
-      try {
-        const [
-          nextUser, nextTeam, nextTeams, nextLevels, nextQuestions, nextRepos,
-          nextIssues, nextQuests, nextNotices, nextMessages, nextActivity,
-          nextTests, nextTerminal,
-        ] = await Promise.all([
-          dataProvider.getCurrentUser(), dataProvider.getTeam(), dataProvider.getTeams(),
-          dataProvider.getLevels(), dataProvider.getQuestions(), dataProvider.getRepositories(),
-          dataProvider.getIssues(), dataProvider.getCtfQuests(), dataProvider.getNotifications(),
-          dataProvider.getAiConversation(), dataProvider.getActivity(), dataProvider.getTestResults(),
-          dataProvider.getTerminalLines(),
-        ])
-        if (!active) return
-        setUser(nextUser); setTeam(nextTeam); setTeams(nextTeams); setLevels(nextLevels)
-        setQuestions(nextQuestions); setRepositories(nextRepos); setIssues(nextIssues)
-        setQuests(nextQuests); setNotices(nextNotices); setMessages(nextMessages)
-        setActivity(nextActivity); setTestResults(nextTests); setTerminalLines(nextTerminal)
-        setLoading(false)
-      } catch {
-        // A rejecting provider (or offline API) must surface as an error state,
-        // not a stuck loading screen with unhandled rejections.
-        if (!active) return
-        setError('Could not load arena data. Refresh the page to try again.')
-        setLoading(false)
-      }
+    mounted.current = true
+    return () => {
+      mounted.current = false
     }
-    void load()
-    return () => { active = false }
   }, [])
+
+  const loadData = useCallback(async () => {
+    setLoading(true)
+    setError(null)
+    try {
+      const [
+        nextUser, nextTeam, nextTeams, nextLevels, nextQuestions, nextRepos,
+        nextIssues, nextQuests, nextNotices, nextMessages, nextActivity,
+        nextTests, nextTerminal,
+      ] = await Promise.all([
+        dataProvider.getCurrentUser(), dataProvider.getTeam(), dataProvider.getTeams(),
+        dataProvider.getLevels(), dataProvider.getQuestions(), dataProvider.getRepositories(),
+        dataProvider.getIssues(), dataProvider.getCtfQuests(), dataProvider.getNotifications(),
+        dataProvider.getAiConversation(), dataProvider.getActivity(), dataProvider.getTestResults(),
+        dataProvider.getTerminalLines(),
+      ])
+      if (!mounted.current) return
+      setUser(nextUser); setTeam(nextTeam); setTeams(nextTeams); setLevels(nextLevels)
+      setQuestions(nextQuestions); setRepositories(nextRepos); setIssues(nextIssues)
+      setQuests(nextQuests); setNotices(nextNotices); setMessages(nextMessages)
+      setActivity(nextActivity); setTestResults(nextTests); setTerminalLines(nextTerminal)
+      setLoading(false)
+    } catch {
+      // A rejecting provider (or offline API) must surface as an error state,
+      // not a stuck loading screen with unhandled rejections.
+      if (!mounted.current) return
+      setError('Could not load arena data. Refresh the page to try again.')
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadData()
+  }, [loadData])
+
+  const retryLoad = useCallback(() => {
+    void loadData()
+  }, [loadData])
 
   const pushToast = useCallback((message: string, tone: Tone = 'info') => {
     const id = Date.now() + Math.random()
@@ -221,7 +236,7 @@ export function ArenaProvider({ children }: { children: ReactNode }) {
     repositoryForLevel, submitIssue, submitFlag, submitRepair, askAssistant,
     notificationsOpen, setNotificationsOpen, markAllRead, markRead, unreadCount,
     toasts, pushToast, dismissToast,
-    restrictionNotice, warnRestriction, clearRestrictionNotice,
+    restrictionNotice, warnRestriction, clearRestrictionNotice, retryLoad,
     sidebarCollapsed, setSidebarCollapsed,
   }), [
     loading, error, user, team, teams, levels, questions, repositories, issues, quests, notices,
@@ -229,7 +244,7 @@ export function ArenaProvider({ children }: { children: ReactNode }) {
     requestLevel, confirmLevel, cancelLevel, repositoryForLevel, submitIssue, submitFlag,
     submitRepair, askAssistant, notificationsOpen, markAllRead, markRead, unreadCount, toasts,
     pushToast, dismissToast, restrictionNotice, warnRestriction, clearRestrictionNotice,
-    sidebarCollapsed,
+    retryLoad, sidebarCollapsed,
   ])
 
   return <ArenaContext.Provider value={value}>{children}</ArenaContext.Provider>

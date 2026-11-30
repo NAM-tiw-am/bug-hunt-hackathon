@@ -121,7 +121,7 @@ const NAV: Record<string, { to: string; label: string; roles: string[] }[]> = {
   '/app': [
     // Demo builds land on the arena prototype; production builds on the real
     // server-driven dashboard. Never route participants into sample data.
-    { to: DEMO_MODE ? '/arena/overview' : '/dashboard', label: 'Workspace', roles: ['participant'] },
+    { to: DEMO_MODE ? '/arena/overview' : '/dashboard', label: DEMO_MODE ? 'Workspace' : 'Dashboard', roles: ['participant'] },
     { to: '/app/submissions', label: 'Submissions', roles: ['participant'] },
     { to: '/app/results', label: 'Results', roles: ['participant'] },
     { to: '/app/leaderboard', label: 'Leaderboard', roles: ['participant'] },

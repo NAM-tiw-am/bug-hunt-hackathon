@@ -95,8 +95,11 @@ class BodySizeLimitMiddleware:
         try:
             await self.app(scope, counting_receive, send)
         except _BodyTooLarge:
-            # The app was still reading the body, so no response has started
-            # yet and we can emit the catalogued envelope ourselves.
+            # Invariant: the app had not started a response (it was still
+            # reading the body), so emitting the envelope here is a legal ASGI
+            # sequence. No current route streams a response while reading the
+            # body; a route that ever does must drain the body first, or this
+            # catch must grow a response-started guard.
             await error_response("PAYLOAD_TOO_LARGE", request_id)(scope, receive, send)
 
 

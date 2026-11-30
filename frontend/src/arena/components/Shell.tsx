@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Link, NavLink, Outlet, useNavigate } from 'react-router-dom'
-import { AI_NOTICE, EVENT, LEVEL_POLICY } from '../config'
+import { AI_NOTICE, DEMO_BANNER, EVENT, LEVEL_POLICY } from '../config'
 import { useArena } from '../state/ArenaProvider'
 import { Icon, type IconName } from '../ui/Icons'
 import { Button, Chip, Modal } from '../ui/primitives'
@@ -206,7 +206,7 @@ function Overlays() {
             <ul>
               <li><Icon name="chat" size={14} /> AI assistance is removed and no AI controls remain in the workspace.</li>
               <li><Icon name="shield" size={14} /> Copy, paste and browser developer tools are restricted again.</li>
-              <li><Icon name="repo" size={14} /> Your Level 3 workspace state stays intact.</li>
+              <li><Icon name="repo" size={14} /> The level 4 repository opens in a fresh workspace; your recorded findings stay on the scoreboard.</li>
             </ul>
             <div className="ar-transition__notice">{AI_NOTICE}</div>
           </div>
@@ -217,7 +217,7 @@ function Overlays() {
 }
 
 export default function Shell() {
-  const { isDemo, error, currentLevel, warnRestriction } = useArena()
+  const { isDemo, error, retryLoad, currentLevel, warnRestriction } = useArena()
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -236,7 +236,7 @@ export default function Shell() {
   return (
     <div className="ar-shell">
       <Topbar />
-      {isDemo && <div className="ar-demo-strip"><Icon name="warning" size={13} /> DEMO ENVIRONMENT - SAMPLE DATA <span>All scores, teams and repositories here are illustrative.</span></div>}
+      {isDemo && <div className="ar-demo-strip"><Icon name="warning" size={13} /> {DEMO_BANNER} <span>All scores, teams and repositories here are illustrative.</span></div>}
       <div className="ar-shell__body">
         <Sidebar />
         <main className="ar-main">
@@ -244,6 +244,7 @@ export default function Shell() {
             <div className="ar-page" role="alert">
               <h1>Something went wrong</h1>
               <p className="ar-muted">{error}</p>
+              <Button variant="primary" onClick={retryLoad}>Try again</Button>
             </div>
           ) : (
             <Outlet />

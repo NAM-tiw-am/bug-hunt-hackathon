@@ -7,6 +7,7 @@ and again in the service queries (SEC-02 / IDOR defense in depth).
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 import uuid
@@ -21,6 +22,8 @@ from . import security
 from .config import cors_origins
 from .db import app_session
 from .errors import ApiError
+
+log = logging.getLogger(__name__)
 
 _bearer = HTTPBearer(auto_error=False)
 
@@ -38,8 +41,11 @@ _bucket_lock = threading.Lock()
 _BUCKET_KEY_TTL_S = 3600.0
 _MAX_BUCKET_KEYS = 10000
 # Largest window_s any rate_limit call site passes (step-up uses 300s). Hits
-# older than this can never count toward any window again.
+# older than this can never count toward any window again. rate_limit logs a
+# warning if a call site ever passes a larger window: eviction above would
+# silently weaken such a limit, so the constant must be widened with it.
 _MAX_WINDOW_S = 300.0
+_oversized_windows: set[float] = set()
 # The eviction sweep walks the whole map; small maps sweep on every call and
 # stay deterministic, large maps sweep at most once per second.
 _SWEEP_FULL_MAP_KEYS = 512
@@ -72,6 +78,14 @@ def rate_limit(key: str, limit: int, window_s: float) -> None:
     can honour ``Retry-After`` instead of guessing.
     """
     now = time.monotonic()
+    if window_s > _MAX_WINDOW_S and window_s not in _oversized_windows:
+        _oversized_windows.add(window_s)
+        log.warning(
+            "rate_limit window_s=%s exceeds _MAX_WINDOW_S=%s; window-based eviction "
+            "would drop hits that still count - widen _MAX_WINDOW_S with this call site",
+            window_s,
+            _MAX_WINDOW_S,
+        )
     global _sweep_last
     with _bucket_lock:
         # Throttle the O(map-size) sweep once the map grows past the threshold.
@@ -85,10 +99,12 @@ def rate_limit(key: str, limit: int, window_s: float) -> None:
             _bucket[key] = (hits[-max(limit, 60) :], now)
             retry_after = max(1, round(hits[0] + window_s - now))
             raise ApiError("AUTH_RATE_LIMITED", details={"n": int(window_s), "retry_after_s": retry_after})
-        if not known and len(_bucket) >= _MAX_BUCKET_KEYS:
-            # Last-resort sweep before giving up on tracking; the window-based
-            # eviction above normally frees capacity long before this point.
+        if not known and len(_bucket) >= _MAX_BUCKET_KEYS and now - _sweep_last >= _SWEEP_MIN_INTERVAL_S:
+            # Last-resort sweep, on the same 1s budget as the routine
+            # sweep: an attacker pinning the map full must not turn every
+            # new-key check into an O(map) scan under the global lock.
             _evict_expired(now)
+            _sweep_last = now
         if not known and len(_bucket) >= _MAX_BUCKET_KEYS:
             # Fail OPEN: the cap is full of attacker-chosen pre-auth keys
             # (login emails, source IPs). Rejecting a brand-new identity here

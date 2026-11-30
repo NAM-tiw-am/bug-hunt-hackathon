@@ -34,10 +34,12 @@ export default function AdminAccounts() {
         // The API accepted the request but did not return the token: it is
         // delivered out of band. Never render a locally fabricated value in a
         // security-sensitive flow - the server has never seen it.
+        setResetFor(null)
         setDeliveredOutOfBand(acct)
         toast.push({ kind: 'info', title: 'Reset requested', body: 'The platform delivered the one-time token out of band.' })
       }
     } catch {
+      setResetFor(null)
       toast.push({
         kind: 'critical',
         title: 'Reset request failed',
