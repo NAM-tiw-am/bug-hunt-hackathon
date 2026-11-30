@@ -64,6 +64,20 @@ class PenaltyIn(BaseModel):
     confirm: bool
 
 
+def _require_uuid(value: str, field: str) -> str:
+    """Validate a raw path parameter before it reaches a SQL CAST (F-SEC-09).
+
+    A malformed UUID would otherwise fail inside ``CAST(:id AS uuid)`` and
+    surface as INTERNAL_ERROR (500) for what is a client-input problem; this
+    keeps the boundary at a 422 VALIDATION_ERROR. The same guard applies to
+    ``event_id`` path parameters (list_incidents) and every incident route.
+    """
+    try:
+        return str(uuid.UUID(value))
+    except (ValueError, AttributeError, TypeError):
+        raise ApiError("VALIDATION_ERROR", details={field: "Must be a valid UUID."}) from None
+
+
 def _incident_row(s, incident_id: str, tenant_id: str):
     row = (
         s.execute(
@@ -146,6 +160,14 @@ def ingest(body: TelemetryIn, request: Request, p: Principal = Depends(get_princ
         )
         metadata = {k: v for k, v in body.metadata.items() if isinstance(k, str)}
         details = {"detail": body.detail, "metadata": metadata}
+        # jsonb rejects bare NaN/Infinity tokens at the database boundary; a
+        # non-finite float accepted by the JSON parser would otherwise surface
+        # as INTERNAL_ERROR. Serialize once with allow_nan=False (the same
+        # pattern as admin.py) and reject it as a 422 at this boundary.
+        try:
+            details_json = json.dumps(details, allow_nan=False)
+        except ValueError:
+            raise ApiError("VALIDATION_ERROR", details={"metadata": "Metadata must be finite JSON values."}) from None
         try:
             paste_length = max(0, int(metadata.get("length", 0) or 0))
         except (TypeError, ValueError, OverflowError):
@@ -178,7 +200,7 @@ def ingest(body: TelemetryIn, request: Request, p: Principal = Depends(get_princ
                 text(
                     "UPDATE app.incidents SET details=details || CAST(:d AS jsonb), detected_at=:now WHERE id=CAST(:id AS uuid)"
                 ),
-                {"d": json.dumps(details), "now": now, "id": str(incident_id)},
+                {"d": details_json, "now": now, "id": str(incident_id)},
             )
             kind = "telemetry_appended"
         else:
@@ -196,7 +218,7 @@ def ingest(body: TelemetryIn, request: Request, p: Principal = Depends(get_princ
                     "severity": severity,
                     "occurred": occurred,
                     "now": now,
-                    "details": json.dumps(details),
+                    "details": details_json,
                 },
             )
             kind = "telemetry_received"
@@ -252,6 +274,7 @@ def list_incidents(
     limit: int = 50,
     offset: int = 0,
 ):
+    event_id = _require_uuid(event_id, "event_id")
     if (
         not 1 <= limit <= 100
         or offset < 0
@@ -312,6 +335,7 @@ def list_incidents(
 
 @router.get("/admin/incidents/{incident_id}")
 def get_incident(incident_id: str, p: Principal = Depends(require_organizer)):
+    incident_id = _require_uuid(incident_id, "incident_id")
     with app_session() as s:
         row = _incident_row(s, incident_id, p.tenant_id)
         events = (
@@ -358,6 +382,7 @@ def get_incident(incident_id: str, p: Principal = Depends(require_organizer)):
 
 @router.patch("/admin/incidents/{incident_id}/status")
 def set_status(incident_id: str, body: StatusIn, request: Request, p: Principal = Depends(require_organizer)):
+    incident_id = _require_uuid(incident_id, "incident_id")
     with app_session() as s:
         row = _incident_row(s, incident_id, p.tenant_id)
         if body.status not in STATUS_TRANSITIONS[row["status"]]:
@@ -395,6 +420,7 @@ def set_status(incident_id: str, body: StatusIn, request: Request, p: Principal 
 
 @router.post("/admin/incidents/{incident_id}/notes")
 def add_note(incident_id: str, body: NoteIn, request: Request, p: Principal = Depends(require_organizer)):
+    incident_id = _require_uuid(incident_id, "incident_id")
     text_body = body.body.strip()
     if not text_body:
         raise ApiError("VALIDATION_ERROR")
@@ -427,6 +453,7 @@ def add_note(incident_id: str, body: NoteIn, request: Request, p: Principal = De
 
 @router.post("/admin/incidents/{incident_id}/warning")
 def issue_warning(incident_id: str, body: NoteIn, request: Request, p: Principal = Depends(require_organizer)):
+    incident_id = _require_uuid(incident_id, "incident_id")
     text_body = body.body.strip()
     if not text_body:
         raise ApiError("VALIDATION_ERROR")
@@ -468,6 +495,7 @@ def issue_warning(incident_id: str, body: NoteIn, request: Request, p: Principal
 
 @router.post("/admin/incidents/{incident_id}/penalty")
 def apply_penalty(incident_id: str, body: PenaltyIn, request: Request, p: Principal = Depends(require_admin)):
+    incident_id = _require_uuid(incident_id, "incident_id")
     step_up_verified(request, p)
     reason = body.reason.strip()
     if (
