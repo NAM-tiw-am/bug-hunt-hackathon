@@ -10,7 +10,7 @@ The pyramid as actually implemented:
 - Frontend type-check, build, lint, and server-rendered security regression tests.
 - The gt-isolation tests that assert the database boundary itself.
 
-The committed workflow is `.github/workflows/ci.yml`.
+The required workflow is `.github/workflows/ci.yml`. The advisory CodeQL workflow at `.github/workflows/codeql.yml` publishes code scanning feedback and is not a required check.
 
 ## 1. Backend pytest suite
 

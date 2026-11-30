@@ -1,8 +1,8 @@
-Status: sharded backend test workflow on 2026-11-28; upstream `main` run [#95](https://github.com/architgore050/bug-hunt-hackathon/actions/runs/46141529709) was green on the previous six-job workflow at `05796da64df844e8156dea4ad2b740397dd4e4b8`. This branch's run is pending.
+Status: sharded backend test workflow on 2026-11-28; upstream `main` run [#95](https://github.com/architgore050/bug-hunt-hackathon/actions/runs/46141529709) was green on the previous six-job workflow at `05796da64df844e8156dea4ad2b740397dd4e4b8`. This branch's run is pending. Advisory CodeQL workflow added on 2026-11-30; it has no GitHub run evidence yet.
 
 # CI/CD Pipeline
 
-Ownership note: the CI workflow is owned by the orchestrator track. This document describes the workflow that is committed at `.github/workflows/ci.yml`.
+Ownership note: the CI workflow is owned by the orchestrator track. This document describes the required workflow at `.github/workflows/ci.yml` and the advisory CodeQL workflow at `.github/workflows/codeql.yml`.
 
 Deployment reality (verified 2026-11-28 from the repository only):
 
@@ -61,9 +61,15 @@ Greps for em dashes in frontend source and for TODO/Lorem/XXX in platform code. 
 
 The e2e journey needs the API, worker and a seeded database; Job 5 provides them. Treat its 46 checks as a required gate before event readiness. It currently exercises the v1 journey; the four-level flow is not yet in the journey script.
 
+### Advisory CodeQL workflow: `.github/workflows/codeql.yml`
+
+CodeQL lives in a separate workflow so it can never block a merge. It runs on pushes and pull requests to `main` and on a weekly Monday schedule. A three-entry matrix analyzes `actions`, `javascript-typescript` and `python` with `build-mode: none`. The `Analyze (...)` job requests `security-events: write` to publish results as code scanning alerts in the repository Security tab, and sets `continue-on-error: true`: a scan failure appears as a failed step in the Actions UI and produces alerts, but the workflow stays green. It is intentionally not in the required check list in Section 4. Anyone who wants the feedback reads the Security tab; nobody has to act on it before merging. GitHub downgrades the token on pull requests from forks, so those runs may execute without uploading alerts; the scan still remains non-blocking.
+
+Actions are pinned to full commit SHAs with version comments, matching `ci.yml`: `actions/checkout` v7.0.1 and `github/codeql-action` v4.39.5 (v4 is the latest major release; v3 is deprecated in December 2026). UNVERIFIED: this workflow has not run on GitHub yet. Its non-blocking behavior and alert upload must be observed on the first Actions run before treating any of it as evidence.
+
 ## 2. Secrets needed
 
-- No repository secrets are required by the seven jobs. The secret scan reads the automatically provided `GITHUB_TOKEN`; backend test shards use the conftest-provided test secret and dev role credentials scoped to their own throwaway service database; frontend jobs need nothing.
+- No repository secrets are required by the seven required jobs or the advisory CodeQL workflow. The secret scan and CodeQL read the automatically provided `GITHUB_TOKEN`; backend test shards use the conftest-provided test secret and dev role credentials scoped to their own throwaway service database; frontend jobs need nothing.
 - If deployment automation is added later (image build/push, Pages deploy, SSH to the VM), introduce exactly the tokens those steps need (`GH_TOKEN`/deploy key, Cloudflare API token, registry credentials) as GitHub Actions secrets, least-privilege, and never echo them.
 - Secret hygiene (SEC-04 area): no production JWT secret in CI; the production `JWT_SECRET` lives only in the VM env file.
 
@@ -83,7 +89,7 @@ The first real CI run MUST be verified on GitHub, not assumed from the committed
    - Common first-run failures to expect and fix: service-container health timing, Node/Python version mismatches, linter strictness differences, missing `psql` in the backend jobs, coverage artifacts not uploaded or not combining.
 3. Record the green run URL and date in the readiness evidence alongside `runbooks`.
    - The master docs' rule applies: the live event must never be the first full run of any pipeline.
-4. Branch protection: once green, require all seven logical jobs (secret scan, backend quality, the six backend test shards, the backend coverage gate, backend e2e, frontend quality and source hygiene) before merging to main, so the event branch cannot regress silently. The sharded runners are separate check names; the coverage gate keeps the original backend tests check name.
+4. Branch protection: once green, require all seven logical jobs (secret scan, backend quality, the six backend test shards, the backend coverage gate, backend e2e, frontend quality and source hygiene) before merging to main, so the event branch cannot regress silently. The sharded runners are separate check names; the coverage gate keeps the original backend tests check name. Do not add the three advisory `CodeQL (advisory) / Analyze (...)` checks to the required list.
 
 ## 5. Release flow (manual, documented)
 
