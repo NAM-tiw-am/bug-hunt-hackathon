@@ -27,6 +27,7 @@ from .routers import (
     announcements,
     auth,
     challenges,
+    execution,
     leaderboard,
     levels,
     public,
@@ -249,6 +250,8 @@ def create_app() -> FastAPI:
         # --- v3.6: workspace service routes ---
         workspace.router,
         admin_malpractice.router,
+        # --- v3.6: execution control plane routes ---
+        execution.router,
     ):
         app.include_router(router, prefix="/v1")
 

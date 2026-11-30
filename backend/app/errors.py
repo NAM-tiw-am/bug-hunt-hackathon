@@ -79,6 +79,20 @@ CATALOG: dict[str, tuple[int, str]] = {
     "WORKSPACE_STATE_CORRUPT": (500, "The workspace history failed verification. Reference: {request_id}."),
     "NOT_DUE": (409, "The deadline has not passed; auto-submit did not run."),
     "COMPACT_BLOCKED": (409, "Compaction is not allowed right now."),
+    # --- v3.6 execution control plane (spec 10-13) ---
+    "EXECUTION_DISABLED": (503, "Remote execution is unavailable right now. Your work is saved."),
+    "EXECUTION_QUEUE_FULL": (429, "The execution queue is full. Please try again shortly."),
+    "EXECUTION_ALREADY_QUEUED": (429, "You already have a command queued or running."),
+    "EXECUTION_UNAVAILABLE": (503, "Execution capacity is unavailable; your command stays queued."),
+    "TOOLCHAIN_UNAVAILABLE": (503, "This toolchain is not available right now."),
+    "COMMAND_NOT_ALLOWED": (422, "This command is not in the approved list for this challenge."),
+    "SESSION_NOT_ADMITTED": (409, "No active command context for this level. Admit one first."),
+    "SESSION_LIMIT_REACHED": (429, "Your team already has an admitted command context."),
+    "LEASE_MISMATCH": (409, "This execution lease is not valid for the current attempt."),
+    "RESULT_STALE": (409, "This result arrived after its lease expired; it is retained as audit evidence."),
+    "ARTIFACT_VERIFICATION_FAILED": (409, "Artifact verification failed before execution."),
+    "PROVIDER_NOT_APPROVED": (422, "This advisory provider is not in the approved registry."),
+    "ADVISORY_DISABLED": (503, "Advisory judging is disabled."),
 }
 
 

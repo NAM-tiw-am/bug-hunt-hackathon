@@ -21,6 +21,7 @@ import time
 from types import FrameType
 
 from app import (
+    artifacts,
     auto_submit,
     evaluator,  # noqa: F401  (registers all handlers)
     evaluator_level,  # noqa: F401  (registers the level evaluation handler)
@@ -148,6 +149,44 @@ def _run_auto_submit_scan_if_leader() -> None:
             log.warning("fenced auto-submitted %d workspace(s) at level deadline", fenced)
     except Exception:  # noqa: BLE001 - the scan must never kill the worker loop
         log.exception("workspace fence auto-submit scan failed")
+    # v3.6 §7.3/§8: artifact materialization (P0_CORE, performed on the VPS
+    # without execution slots) runs in the same singleton leader cycle; the
+    # scan is idempotent per submission and drives the §9 two-pass judging
+    # enqueue on freeze. Flag-gated (flag_execution_enabled) inside the scan.
+    try:
+        frozen = artifacts.scan_materializations()
+        if frozen:
+            log.warning("materialized %d submission artifact(s)", frozen)
+    except Exception:  # noqa: BLE001 - the scan must never kill the worker loop
+        log.exception("artifact materialization scan failed")
+    # v3.6 §12/§13: execution dispatch cycle (lease sweep, capacity state
+    # machine, single-slot dispatch, attempt execution + result validation).
+    # Flag-gated inside execution.execution_cycle; heavy attempts run
+    # synchronously here on the leader (the fallback slot is serial anyway).
+    try:
+        from app.execution import control as execution_control
+
+        summary = execution_control.execution_cycle()
+        if summary.get("dispatched"):
+            log.info("execution dispatch: job %s -> %s", summary["dispatched"], summary.get("result", {}).get("status"))
+    except Exception:  # noqa: BLE001 - the scan must never kill the worker loop
+        log.exception("execution dispatch cycle failed")
+    # v3.6 §12.9: the advisory queue scan is entirely dormant while
+    # flag_advisory_judging_enabled is off (the default): it never consumes an
+    # execution slot and never touches deterministic results.
+    try:
+        from app.feature_flags import is_enabled as flag_enabled
+
+        if flag_enabled("flag_advisory_judging_enabled"):
+            from app.db import app_session
+            from app.execution import advisory as execution_advisory
+
+            with app_session() as s:
+                advisory_summary = execution_advisory.scan_advisory(s)
+            if advisory_summary["attempted"] or advisory_summary["needs_human"]:
+                log.info("advisory scan: %s", advisory_summary)
+    except Exception:  # noqa: BLE001 - the scan must never kill the worker loop
+        log.exception("advisory scan failed")
 
 
 def main() -> None:

@@ -354,6 +354,26 @@ def main(reset: bool) -> None:
     if reset:
         with app_session() as s:
             for stmt in (
+                # v3.6 execution plane (migration 0019): clear volatile
+                # execution/artifact/advisory state so suites are isolated
+                # (artifact_objects is content-addressed; a leaked tampered row
+                # would otherwise poison every later run of the same digest),
+                # then re-provision the seeded reference rows.
+                "TRUNCATE app.challenge_commands, app.execution_sessions, app.execution_jobs, "
+                "app.execution_leases, app.execution_results, app.execution_job_events, "
+                "app.execution_provenance, app.execution_output_index, app.artifact_objects, "
+                "app.artifact_manifests, app.artifact_materializations, app.judging_passes, "
+                "app.judging_verdicts, app.execution_capacity_state, app.advisory_jobs, "
+                "app.advisory_budget, app.advisory_provider_registry, "
+                "app.execution_worker_capabilities, app.toolchain_profiles CASCADE",
+                "DELETE FROM app.execution_workers",
+                "INSERT INTO app.execution_workers (worker_id, vm_role, compute_state, execution_slots, no_inference_attested) "
+                "VALUES ('fallback-vm', 'fallback', 'enrolled', 1, true) "
+                "ON CONFLICT (worker_id) DO NOTHING",
+                "INSERT INTO app.toolchain_profiles (toolchain_profile_id, toolchain_id, architecture, hardware_class, status, config_digest) "
+                "VALUES ('node20', 'node20', 'x86_64', 'fallback-vm', 'draft', ''), "
+                "('python312', 'python312', 'x86_64', 'fallback-vm', 'draft', '') "
+                "ON CONFLICT (toolchain_profile_id) DO NOTHING",
                 # v3.6 workspace tables reference teams/events/submissions and
                 # must clear before them (migration 0015/0016). TRUNCATE, not
                 # DELETE: workspace_receipts/workspace_revisions are append-only
