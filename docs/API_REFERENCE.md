@@ -1,4 +1,4 @@
-Status: describes the implementation as of 2026-11-29
+Status: describes the implementation as of 2026-11-30 (v3.6 sections added 2026-11-30, migrations 0017-0019)
 
 # API Reference
 
@@ -174,6 +174,8 @@ The API uses the following stable response codes:
 - Runner and service: `RUN_RATE_LIMITED` (429), `RUN_LANGUAGE_UNSUPPORTED` (422), `RUNNER_UNAVAILABLE` (503), `KEY_NOT_AVAILABLE` (425), `SERVICE_DEGRADED` (503), `HIDDEN_TESTS_UNAVAILABLE` (501).
 - Ground-truth and flags: `GROUND_TRUTH_LOCKED` (409), `FLAG_INVALID` (422), `FLAG_ALREADY_SUBMITTED` (409).
 - Feature flags and kill switches: `FEATURE_FLAG_INVALID` (422), `SUBMISSIONS_DISABLED` (503), `DISPUTES_DISABLED` (503).
+- Workspace (v3.6): `WORKSPACE_LEASE_EXPIRED` (401), `WORKSPACE_NOT_OPEN` (409), `WORKSPACE_QUOTA_EXCEEDED` (429), `WORKSPACE_BACKPRESSURE` (429, `Retry-After`), `WORKSPACE_NOT_READY` (409), `WORKSPACE_BASE_MISMATCH` (409), `WORKSPACE_STATE_CORRUPT` (500), `REVISION_CONFLICT` (409, details carry `current_revision`, `state_hash` and the server full document), `NOT_DUE` (409), `COMPACT_BLOCKED` (409).
+- Execution (v3.6): `EXECUTION_DISABLED` (503), `EXECUTION_QUEUE_FULL` (429), `EXECUTION_ALREADY_QUEUED` (429), `EXECUTION_UNAVAILABLE` (503), `TOOLCHAIN_UNAVAILABLE` (503), `COMMAND_NOT_ALLOWED` (422), `SESSION_NOT_ADMITTED` (409), `SESSION_LIMIT_REACHED` (429), `LEASE_MISMATCH` (409), `PROVIDER_NOT_APPROVED` (422), `ADVISORY_DISABLED` (503).
 - Internal: `INTERNAL_ERROR` (500).
 
 The four-level flow codes above are raised by the corresponding server-side repository, gate, submit, and artifact validations. `RUNNER_UNAVAILABLE` is raised by the disabled runner endpoints; `SERVICE_DEGRADED` is raised by artifact-storage failure handling. `KEY_NOT_AVAILABLE` is raised by challenge-file reads while a stage is armed or active before its `starts_at` (armed/pre-start reads are 425 so a cached SPA does not mislead during setup); `RUN_RATE_LIMITED`, `RUN_LANGUAGE_UNSUPPORTED`, `FLAG_INVALID`, and `FLAG_ALREADY_SUBMITTED` remain compatibility codes not raised by current routes. CTF flag submissions use the generic submission path and return the ordinary submission receipt; invalid/duplicate outcomes are represented in evaluator state and remain hidden until publication. CTF flag intake shares the report caps and cooldown configuration (`max_flags_per_round` falls back to `max_reports_per_round`; REM-058).
@@ -242,6 +244,81 @@ authenticated membership (never from the body), ignores `occurred_at`
 | POST `/v1/admin/incidents/{incident_id}/penalty` | admin + step-up | - | Human-confirmed penalty `{amount > 0, <= 2 decimals, reason, confirm:true}`. Requires status `confirmed` and a stage; appends an append-only `MALPRACTICE` ledger row (`category='malpractice'`, `incident_id` set), flips the incident to `action_taken`, sets `penalty_applied`. Duplicate application is idempotent-conflict (409 `IDEMPOTENCY_CONFLICT`); a row lock plus `penalty_applied` guard the append. Audited (`malpractice.penalty_applied`) |
 
 Malformed `event_id`/`incident_id` path parameters are rejected at the boundary with 422 `VALIDATION_ERROR` (not a 500). Every route is tenant-scoped: an organizer/admin of another tenant gets a non-enumerating 404 for foreign events and incidents (REM-001). Telemetry ingestion is audited per event (`malpractice.event_received`).
+
+## 12. Live team workspace (added 2026-11-30, migrations 0017/0018; spec v3.6 §6/§7)
+
+One server-owned workspace per team and editable level (Levels 3-4). The
+workspace identity is always derived from the authenticated session's team
+membership; a client cannot select another team's workspace by changing an
+identifier (non-enumerating 404). Architecture and semantics:
+`docs/ARCHITECTURE_V3_6.md`.
+
+| Method, path | Role | Limits | Notes |
+| --- | --- | --- | --- |
+| GET `/v1/workspaces` | participant (team member) | - | The caller's team workspaces: `{workspaces:[{workspace_id, level_no, status, revision, snapshot_revision, write_epoch, auth_version, deadline, base_commit}]}` |
+| POST `/v1/workspaces/lease` | participant (+rules accepted) | 30/min per user; exact-origin check | Body `{level_no: 1..4}`. Derives event/team/workspace server-side (creates the Level 3 workspace from the locked repo choice, Level 4 only from the frozen Level 3 tree, else 409 `WORKSPACE_NOT_READY`); issues an HS256 lease (TTL 120 s, renewed after 90 s) bound to `auth_version`/`write_epoch`; returns `{lease_token, lease_expires_at, write_epoch, auth_version, write_until (display only), status, level_no, revision, state_hash, snapshot_revision, workspace_id}`. Errors: 403 `AUTH_FORBIDDEN` (no team / not a member / bad level), 409 `LEVEL_NOT_OPEN`, `REPO_NOT_LOCKED`, `LEVEL_ALREADY_SUBMITTED` |
+| POST `/v1/workspaces/{workspace_id}/lease/renew` | participant | 60/min per user | Body `{lease_token}`; token's `wid` must equal the path workspace. Re-validates membership + row state and reissues in the SAME epoch. 401 `WORKSPACE_LEASE_EXPIRED` when `auth_version`/`write_epoch` no longer match the row (revocation/fence) |
+| PATCH `/v1/workspaces/{workspace_id}/changes` | participant (+rules accepted) | 120/min per user; exact-origin check; per-client burst 10, team 100/s, global ingress 8 MiB/s + 16 MiB burst | The §6.3 write protocol. Lease travels in the `X-Workspace-Lease` header. Body `{client_change_id (UUID), base_revision, change_bytes, change_hash (sha256 hex), recovery?}` where `change_bytes` is the COMPLETE canonical file map (`{"files": {path: {content, mode}}}`) and `change_hash` its SHA-256; normal-path admission is 32 KiB (`recovery: true` admits cache-miss/recovery documents up to the 8 MiB workspace cap). One PostgreSQL transaction with `synchronous_commit = on`, per-workspace advisory mutex, row lock and ONE `clock_timestamp()` read. Returns the durable receipt `{client_change_id, workspace_id, revision, change_hash, committed_at, replay}` only after the commit flushed; the revision notification `{workspace_id, revision, state_hash}` is published after the commit. Replay of the same `client_change_id` + hash returns the original receipt (`replay: true`); same id + different hash -> 409 `IDEMPOTENCY_CONFLICT`; stale `base_revision` -> 409 `REVISION_CONFLICT` with `details.{current_revision, state_hash, document}` (the server full document) and no append; quota/backpressure codes preserve prior durable state |
+| GET `/v1/workspaces/{workspace_id}/document` | participant (own team) | 120/min per user | Server full document `{workspace_id, revision, state_hash, files, manifest}` (reconstructed from snapshot + retained revisions with hash verification). Teammate fetch on notification, conflict resolution, bootstrap |
+| GET `/v1/workspaces/{workspace_id}/revisions/current` | participant (own team) | 240/min per user | Polling fallback for degraded WSS: `{workspace_id, revision, state_hash, snapshot_revision}` only |
+| POST `/v1/workspaces/{workspace_id}/submit` | participant (+rules accepted) | 10/min per user | Headers: `Idempotency-Key` (8-80 chars). Body `{confirm: true}` (manual submit ends the level immediately; the server refuses without explicit confirmation). The §7.2 fence: stage row then workspace row lock, ONE `clock_timestamp()` read, converge on an existing final submission (replay), `NOT_DUE` for early auto-submit, then epoch advance + `materializing` + immutable shell. 202 returns `{submission_id, receipt_code, received_at, status, revision_watermark, freeze_epoch, write_epoch, workspace_id, level_no, replay}`. Old-epoch notification sockets are closed after commit |
+| POST `/v1/admin/workspaces/{workspace_id}/revoke` | organizer | - | Membership revocation: bumps `auth_version` under the per-workspace mutex, audits (`workspace.revoked`), closes the affected notification sockets. Returns `{workspace_id, auth_version, sockets_closed}` |
+| POST `/v1/admin/workspaces/{workspace_id}/compact` | organizer | - | Post-event compaction (§6.5); fail-closed chain: `flag_workspace_compaction_enabled` AND environment ceiling AND stage released/event closed AND workspace `frozen`. Atomic snapshot boundary at `S = revision`; the DB trigger rejects deletes above the boundary; reconstructed hash verified in-transaction. 409 `COMPACT_BLOCKED` otherwise |
+| GET `/v1/admin/workspaces` | organizer | - | Tenant-scoped inventory (latest 200) with status/revision/epoch/deadline per workspace |
+| WS `/v1/workspaces/{workspace_id}/notify?token=<lease>` | participant (lease holder) | one socket per participant per workspace | Authenticated revision notifications: exact-origin allowlist; lease signature + workspace/team/level/epoch mapping re-checked against PostgreSQL at connect (close codes 4401 stale epoch, 4403 forbidden, 4404 missing). Frames carry ONLY `{workspace_id, revision, state_hash}`; content is fetched over HTTPS. Client pings keep the socket alive; server frames flow one way |
+| POST `/v1/testing/faults` | organizer + dev-only double gate | - | Arms a one-shot fault `{point, workspace_id}` for `durability_kill.py` (§20.1). 403 unless `allow_fault_injection` is True AND `environment != "production"` (default OFF). Kill points terminate the API process (`os._exit(70)`) at the named commit boundary; conflict points raise the deterministic conflict once |
+
+The workspace deadline is the server-owned level deadline (stage end + event-wide
+time adjustments); per-participant accommodations do not widen the shared
+workspace deadline. Membership revocation and the submission fence close
+notification sockets after their commit; bytes already in a client buffer are
+not recalled (the client converges via fetch, §6.2).
+
+## 13. Execution control plane (added 2026-11-30, migration 0019; spec v3.6 §8-§13, §15.5)
+
+Participant surface = the bounded pre-defined command runner only (§10.0); the
+interactive terminal (O9) is not implemented. Every dispatch-capable route and
+the materialization scan are gated by `flag_execution_enabled` (ceiling
+`execution_enabled=False`) -> 503 `EXECUTION_DISABLED` when off. Official
+judging has no participant surface: verdicts live behind the existing feedback
+release gates. Architecture: `docs/ARCHITECTURE_V3_6.md`.
+
+| Method, path | Role | Limits | Notes |
+| --- | --- | --- | --- |
+| POST `/v1/execution/sessions` | participant (team member) | flag gate | Body `{workspace_id, level_no}`. Admits the ONE bounded command context per team (partial unique index -> 429 `SESSION_LIMIT_REACHED`); the context holds no execution capacity while idle. Frozen workspace -> 409 `LEVEL_ALREADY_SUBMITTED`. Returns `{session_id, admitted, level_no}` |
+| POST `/v1/execution/sessions/lease` | participant | flag gate | Body `{session_id}`; issues a 300 s HS256 session lease (`iss=bughunt-execution`) bound to user/team/workspace/level/auth_version. 409 `SESSION_NOT_ADMITTED` when the context is not active |
+| GET `/v1/execution/challenges/{challenge_version_id}/commands` | participant | - | Enabled allowlist entries `{commands:[{command_id, command_key, display_name, command_template, toolchain_profile_id, cwd, enabled}]}` — preview only; the server validates allowlist membership at dispatch |
+| POST `/v1/execution/practice` | participant | flag gate | Body `{session_id, challenge_version_id, command_key, lease_token}`. Validates session/team/level/lease/membership, open workspace, CURRENT workspace watermark (stale -> 422 with stale and current revision), allowlist membership (else 422 `COMMAND_NOT_ALLOWED`), per-team bounds (one in-flight + one queued -> 429 `EXECUTION_ALREADY_QUEUED`) and the global queued bound (72 -> 429 `EXECUTION_QUEUE_FULL`); enqueues ONE `P2_PRACTICE` job. 202 `{job_id, status: "queued", command_key}` |
+| GET `/v1/execution/practice/{job_id}` | participant (own team) | - | Capped panel semantics: `{job_id, status: queued|running|completed|cancelled|failed, exit_code, output, output_truncated}`. A wall-limit hit or non-zero exit maps `completed` -> `failed`; output replay is capped at 256 KiB with a visible `...[output truncated]...` marker; no internal error detail |
+| POST `/v1/execution/practice/{job_id}/cancel` | participant (own team) | flag gate | Cancels own team's non-terminal job (graceful 2 s, then forced); already-terminal jobs return `cancelled: false` with the reason |
+| GET `/v1/admin/execution/health` | organizer | - | §15.5 view: global/per-key capacity states with reasons, `official_reserve` per key, queue depth by priority class, oldest queued age, active fallback slot with lease expiry, official two-pass drain estimate (`attempts`, `pure_wall_s`, `with_overhead_s`, `window_s` 12,600, `breakeven_per_attempt_s` 87.5 at the cap), worker inventory with heartbeats, advisory health |
+| GET `/v1/admin/execution/toolchains` | organizer | - | Profile registry; `pre_staging_input: true` while `base_image_digest` is NULL (digests are pre-staging inputs, never invented) |
+| POST `/v1/admin/execution/toolchains/{toolchain_profile_id}` | organizer | - | Upsert `{toolchain_id, base_image_digest?, digest_verified?, command_template?, env_allowlist?, wall_limit_official_s?, wall_limit_practice_s?}`. Status flips to `ready` only with digest + verified + template; otherwise stays `draft` (unschedulable) |
+| POST `/v1/admin/execution/toolchains/{toolchain_profile_id}/status` | organizer | - | `{status: ready|draft|quarantined}` (§16 quarantine row) |
+| POST `/v1/admin/execution/challenges/{challenge_version_id}/commands` | organizer | - | Register/refresh one allowlisted command `{command_key, command_template (<=500), display_name?, toolchain_profile_id?, cwd?, enabled?}`; `UNIQUE (challenge_version_id, command_key)` |
+| GET `/v1/admin/execution/challenges/{challenge_version_id}/commands` | organizer | - | Full registry including disabled entries |
+| POST `/v1/admin/execution/fallback/heartbeat` | organizer | - | The fallback VM runner heartbeat (§13.2): two missed 10 s heartbeats (~20 s) mark capacity `unavailable` and stop dispatch |
+| GET `/v1/admin/execution/submissions/{submission_id}/passes` | organizer | - | Read-only judging verification: both passes with `output_hash`, image/bundle digests, container config hash, `receipt_signature` + `receipt_signature_valid`, and the verdict row (`agreement`, `points`, `review_signature`, `feedback_released`) |
+| GET `/v1/testing/official-jobs` | organizer + dev-only double gate | - | `durability_kill`/`judging_drain` harness view (§20.5): official jobs with per-attempt dispatch/accept timestamps, result status, exit codes and the verdict block. 403 unless `allow_fault_injection` AND non-production (default OFF) |
+| GET `/v1/testing/queue-state` | organizer + dev-only double gate | - | The §15.5 health view plus the server `clock_timestamp()` reading, for queue-age and drain measurement during drills. Same double gate |
+
+Dispatch semantics (for operators): the queue is
+`queued -> dispatched -> running -> result_received -> accepted | stale |
+failed | cancelled | needs_review` with every transition audited
+(`execution_job_events`); priorities `P0_CORE` (VPS-side materialization, never
+a slot) > `P1_OFFICIAL_DETERMINISTIC` > `P2_PRACTICE`; the required path
+provisions exactly ONE fallback slot (§13.1) so admitted command contexts
+serialize; leases allow ONE active lease per job, renew every 10 s, and expire
+on the PostgreSQL clock — expired attempts requeue with a new attempt number up
+to the ceiling of four, then `needs_review`. A result is accepted only when
+job/attempt/lease/nonce match an active lease before the acceptance cutoff;
+late or mismatched results are recorded `stale` and never overwrite an accepted
+one. Official judging runs exactly two passes per frozen submission
+(`pass_a`/`pass_b`) and records a verdict only when they agree exactly; any
+mismatch is `needs_review`, never a preferred pick. Advisory judging is fully
+implemented and dormant (`flag_advisory_judging_enabled` off): no participant
+or organizer HTTP surface exists for it in this build beyond the internal
+health counters exposed by `/v1/admin/execution/health`.
 
 ## REM-052: Drift status (2026-11-28)
 

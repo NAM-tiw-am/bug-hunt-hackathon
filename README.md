@@ -88,7 +88,10 @@ Start here: `docs/ONBOARDING_GUIDE.md`, `docs/SYSTEM_ARCHITECTURE.md`,
 privacy notice and terms. Engineering: `docs/API_REFERENCE.md`,
 `docs/DATA_MODEL.md`, `docs/SECURITY_ARCHITECTURE.md`,
 `docs/GROUND_TRUTH_ISOLATION.md`, `docs/TESTING_STRATEGY.md`,
-`docs/PERFORMANCE_AND_CAPACITY.md`. Traceability:
+`docs/PERFORMANCE_AND_CAPACITY.md`, `docs/ARCHITECTURE_V3_6.md` (v3.6 workspace
+service, submission fence, execution control plane and evidence harnesses),
+`docs/BEYOND_SPEC.md` (what the v3.6 build implements beyond the strict spec).
+Traceability:
 `docs/SOURCE_OF_TRUTH_AND_TRACEABILITY.md`,
 `docs/AUTONOMOUS_DECISION_LOG.md`, `docs/ONE_SHOT_ACCEPTANCE_CRITERIA.md`,
 `docs/KNOWNS_LIMITATIONS_AND_FOLLOWUPS.md`. Design:
