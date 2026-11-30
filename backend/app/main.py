@@ -46,6 +46,10 @@ def _header_value(headers, name: bytes) -> str | None:
     return None
 
 
+class _BodyTooLarge(Exception):
+    """Raised by the counting receive when the streamed body exceeds the cap."""
+
+
 class BodySizeLimitMiddleware:
     def __init__(self, app):
         self.app = app
@@ -69,24 +73,31 @@ class BodySizeLimitMiddleware:
             if declared_bytes > limit:
                 await error_response("PAYLOAD_TOO_LARGE", request_id)(scope, receive, send)
                 return
-        body = bytearray()
-        while True:
+        # Stream bodies through instead of buffering them (REM-083): chunks are
+        # forwarded to the app as they arrive and only the running byte total
+        # is kept, so an over-limit body is rejected without ever holding it in
+        # memory. The previous implementation replayed a fully buffered copy,
+        # which pinned ~max_upload_bytes per in-flight request and turned the
+        # artifact-upload burst at event start into an OOM-shaped hazard.
+        transferred = 0
+
+        async def counting_receive():
+            nonlocal transferred
             message = await receive()
-            if message["type"] == "http.disconnect":
-                return
-            chunk = message.get("body", b"")
-            if len(body) + len(chunk) > limit:
-                await error_response("PAYLOAD_TOO_LARGE", request_id)(scope, receive, send)
-                return
-            body.extend(chunk)
-            if not message.get("more_body", False):
-                break
-        payload = bytes(body)
+            if message["type"] == "http.request":
+                chunk = message.get("body", b"")
+                if chunk:
+                    transferred += len(chunk)
+                    if transferred > limit:
+                        raise _BodyTooLarge
+            return message
 
-        async def replay_receive():
-            return {"type": "http.request", "body": payload, "more_body": False}
-
-        await self.app(scope, replay_receive, send)
+        try:
+            await self.app(scope, counting_receive, send)
+        except _BodyTooLarge:
+            # The app was still reading the body, so no response has started
+            # yet and we can emit the catalogued envelope ourselves.
+            await error_response("PAYLOAD_TOO_LARGE", request_id)(scope, receive, send)
 
 
 async def data_error_handler(request: Request, _: DataError) -> JSONResponse:

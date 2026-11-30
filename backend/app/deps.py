@@ -27,23 +27,38 @@ _bearer = HTTPBearer(auto_error=False)
 # In-process token bucket keyed by identity (identity-based limits, NET-01).
 # PostgreSQL/DB-backed quotas remain authoritative for submission caps; this
 # bucket only sheds abusive request volume before they hit the transaction.
-# Keys expire after idle TTL and the map is bounded; active keys are never
-# evicted to make room, so correctness is preserved over availability.
+# Keys are dropped once their newest hit is older than the widest window in
+# use: a key with no live hits behaves exactly like a fresh key, so eviction
+# is lossless and an attacker cannot pin stale keys alive with 429 traffic
+# (REM-082). At the map cap we sweep, and if the cap still binds a brand-new
+# key is served untracked (fail open) instead of locking every new identity
+# out of the platform for an hour.
 _bucket: dict[str, tuple[list[float], float]] = {}
 _bucket_lock = threading.Lock()
 _BUCKET_KEY_TTL_S = 3600.0
 _MAX_BUCKET_KEYS = 10000
+# Largest window_s any rate_limit call site passes (step-up uses 300s). Hits
+# older than this can never count toward any window again.
+_MAX_WINDOW_S = 300.0
+# The eviction sweep walks the whole map; small maps sweep on every call and
+# stay deterministic, large maps sweep at most once per second.
+_SWEEP_FULL_MAP_KEYS = 512
+_SWEEP_MIN_INTERVAL_S = 1.0
+_sweep_last = 0.0
 
 
 def _evict_expired(now: float) -> None:
     for key, (hits, last_seen) in list(_bucket.items()):
-        live = [t for t in hits if now - t < _BUCKET_KEY_TTL_S]
-        if live:
-            _bucket[key] = (live, last_seen)
-        elif now - last_seen >= _BUCKET_KEY_TTL_S:
+        if hits and now - hits[-1] >= _MAX_WINDOW_S:
             del _bucket[key]
-        else:
-            _bucket[key] = ([], last_seen)
+            continue
+        live = [t for t in hits if now - t < _BUCKET_KEY_TTL_S]
+        if not live:
+            # An entry with no live hits carries no state; keeping it would
+            # only occupy a slot in the bounded map.
+            del _bucket[key]
+        elif len(live) != len(hits):
+            _bucket[key] = (live, last_seen)
 
 
 def rate_limit(key: str, limit: int, window_s: float) -> None:
@@ -57,19 +72,32 @@ def rate_limit(key: str, limit: int, window_s: float) -> None:
     can honour ``Retry-After`` instead of guessing.
     """
     now = time.monotonic()
+    global _sweep_last
     with _bucket_lock:
-        _evict_expired(now)
+        # Throttle the O(map-size) sweep once the map grows past the threshold.
+        if len(_bucket) < _SWEEP_FULL_MAP_KEYS or now - _sweep_last >= _SWEEP_MIN_INTERVAL_S:
+            _evict_expired(now)
+            _sweep_last = now
         known = key in _bucket
         hits = list(_bucket[key][0]) if known else []
         hits = [t for t in hits if now - t < window_s]
         if len(hits) >= limit:
-            _bucket[key] = (hits[-60:], now)
+            _bucket[key] = (hits[-max(limit, 60) :], now)
             retry_after = max(1, round(hits[0] + window_s - now))
             raise ApiError("AUTH_RATE_LIMITED", details={"n": int(window_s), "retry_after_s": retry_after})
         if not known and len(_bucket) >= _MAX_BUCKET_KEYS:
-            raise ApiError("AUTH_RATE_LIMITED", details={"n": int(window_s), "retry_after_s": int(window_s)})
+            # Last-resort sweep before giving up on tracking; the window-based
+            # eviction above normally frees capacity long before this point.
+            _evict_expired(now)
+        if not known and len(_bucket) >= _MAX_BUCKET_KEYS:
+            # Fail OPEN: the cap is full of attacker-chosen pre-auth keys
+            # (login emails, source IPs). Rejecting a brand-new identity here
+            # turns a 10k-request flood into a platform-wide lockout, so we
+            # serve the request untracked instead; tracked keys keep their
+            # limits and the attacker cannot pin stale keys (REM-082).
+            return
         hits.append(now)
-        _bucket[key] = (hits[-60:], now)
+        _bucket[key] = (hits[-max(limit, 60) :], now)
 
 
 _UUID_PATH_PARAMS = {

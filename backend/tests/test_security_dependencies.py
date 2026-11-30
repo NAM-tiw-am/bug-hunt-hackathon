@@ -138,6 +138,9 @@ def test_rate_limit_http_failure_uses_error_envelope_without_creating_auth_state
     error = _assert_error(denied, 429, "AUTH_RATE_LIMITED")
     assert error["details"]["n"] == 60 and error["details"].get("retry_after_s") == 60
     assert "60 seconds" in error["message"]
+    # Documented client contract (API_REFERENCE): the 429 mirrors the retry
+    # hint as a Retry-After response header.
+    assert denied.headers["Retry-After"] == "60"
     assert _state_counts() == before
 
 

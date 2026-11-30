@@ -236,18 +236,6 @@ def create_submission(
             ).first()
             if f is None:
                 raise ApiError("FILE_NOT_FOUND")
-        else:
-            # CTF flag: challenge binding same as reports
-            ch = s.execute(
-                text(
-                    "SELECT a.challenge_version_id FROM app.assignments a WHERE a.stage_id = CAST(:s AS uuid) "
-                    "AND (a.team_id IS NULL OR a.team_id = CAST(:t AS uuid)) LIMIT 1"
-                ),
-                {"s": str(stage["id"]), "t": team_id},
-            ).first()
-            if ch is None:
-                raise ApiError("SUBMISSION_INVALID", details={"challenge": "No challenge assigned to your team."})
-            challenge_id = str(ch[0])
 
         if body.kind == "bug_report":
             # caps + cooldown (INT-01/INT-05)

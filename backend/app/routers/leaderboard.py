@@ -79,9 +79,6 @@ def leaderboard(
                 return {"visible": False, "message": "Results have not been released yet."}
         cfg = stage["config"] or {}
         mode = cfg.get("leaderboard_mode", "hidden")
-        released = stage["status"] in ("released", "final")
-        if is_participant and not released:
-            return {"visible": False, "message": "The leaderboard is hidden for this round."}
         delay_s = int(cfg.get("leaderboard_delay_s", 600))
         cutoff = datetime.now(UTC) - timedelta(seconds=delay_s if mode == "frozen" else 0)
         query = (
