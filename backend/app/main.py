@@ -23,6 +23,7 @@ from .errors import ApiError, api_error_handler, unhandled_error_handler
 from .routers import (
     admin,
     admin_levels,
+    admin_malpractice,
     announcements,
     auth,
     challenges,
@@ -115,7 +116,7 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=cors_origins(),
         allow_credentials=True,
-        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=[
             "Authorization",
             "Content-Type",
@@ -247,6 +248,7 @@ def create_app() -> FastAPI:
         admin_levels.router,
         # --- v3.6: workspace service routes ---
         workspace.router,
+        admin_malpractice.router,
     ):
         app.include_router(router, prefix="/v1")
 

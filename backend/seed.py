@@ -385,6 +385,8 @@ def main(reset: bool) -> None:
                 "DELETE FROM app.challenge_files",
                 "DELETE FROM app.stage_transitions",
                 "DELETE FROM app.time_adjustments",
+                "DELETE FROM app.warnings",
+                "DELETE FROM app.incidents",
                 "DELETE FROM app.stages",
                 "DELETE FROM app.team_members",
                 "DELETE FROM app.teams",
