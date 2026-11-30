@@ -882,7 +882,8 @@ def test_judging_input_validation_and_missing_evidence(tmp_path):
 
 
 def test_judging_timestamp_parsing():
-    assert judging.parse_timestamp("2026-11-30T00:00:00Z") == judging.parse_timestamp(1764451200)
+    # 1795996800 = 2026-11-30T00:00:00Z (verified against datetime)
+    assert judging.parse_timestamp("2026-11-30T00:00:00Z") == judging.parse_timestamp(1795996800)
     iso = judging.parse_timestamp("2026-11-30T00:00:00Z")
     epoch = judging.parse_timestamp(iso)
     assert epoch == iso

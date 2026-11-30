@@ -5,6 +5,7 @@ manifest + content-addressed store, git plumbing, materialization idempotency
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 
@@ -25,14 +26,19 @@ def _exec_enabled(monkeypatch):
     yield
 
 
-def _fenced_submission(client: TestClient) -> dict:
+def _fenced_submission(client: TestClient, team: list[str] = TEAM1) -> dict:
     """A Level 3 workspace with one acknowledged revision, fenced into a
-    ``materializing`` submission shell (the Component-1 contract)."""
+    ``materializing`` submission shell (the Component-1 contract). ``team``
+    selects the participants so a test can hold more than one submission
+    (repo-lock choices are final per team, spec 7.1)."""
     reset_admission_state()
     go_live(client)
-    advance_team(client, TEAM1, upto_level=2)
+    advance_team(client, team, upto_level=2)
     open_level_window(3)
-    pc = flow_client(client, TEAM1[0])
+    pc = flow_client(client, team[0])
+    # the change id is unique per team (client_change_id uniqueness is not
+    # workspace-scoped), derived deterministically from the team's lead email
+    change_id = "00000000-0000-7000-8000-" + hashlib.sha256(team[0].encode("utf-8")).hexdigest()[:12]
     enter = pc.post("/v1/workspaces/lease", json={"level_no": 3})
     assert enter.status_code == 200, enter.text
     data = enter.json()
@@ -44,7 +50,7 @@ def _fenced_submission(client: TestClient) -> dict:
     r = pc.patch(
         f"/v1/workspaces/{data['workspace_id']}/changes",
         json={
-            "client_change_id": "00000000-0000-7000-8000-00000000abcd",
+            "client_change_id": change_id,
             "base_revision": 0,
             "change_bytes": body,
             "change_hash": digest,
@@ -308,7 +314,7 @@ def test_scan_unjudged_artifacts_backfills_after_flag_flip(client, monkeypatch):
         jobs = s.execute(
             text("SELECT count(*) FROM app.execution_jobs WHERE submission_id = CAST(:s AS uuid)"), {"s": ctx["submission_id"]}
         ).scalar_one()
-        labels = {str(r[0]) for r in s.execute(text("SELECT pass_label FROM app.execution_jobs WHERE submission_id = CAST(:s AS uuid)")).all()}
+        labels = {str(r[0]) for r in s.execute(text("SELECT pass_label FROM app.execution_jobs WHERE submission_id = CAST(:s AS uuid)"), {"s": ctx["submission_id"]}).all()}
     assert int(jobs) == 2 and labels == {"pass_a", "pass_b"}
     # idempotent: a second scan enqueues nothing
     assert artifacts.scan_unjudged_artifacts() == 0

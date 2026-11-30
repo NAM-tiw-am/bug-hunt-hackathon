@@ -11,7 +11,9 @@ from app import artifacts
 from app.config import settings
 from app.db import app_session
 from app.execution import control, judging
-from app.execution.executors import AttemptRequest, AttemptResult
+from app.execution.executors import AttemptRequest, AttemptResult, parse_judge_block
+from conftest import organizer_client
+from flow_helpers import TEAM1, TEAM2
 from sqlalchemy import text
 from tests.test_artifacts_pipeline import _fenced_submission
 
@@ -36,8 +38,8 @@ def judging_env(monkeypatch, seeded_db):
         control.evaluate_capacity(s)
 
 
-def _frozen_submission(client) -> dict:
-    ctx = _fenced_submission(client)
+def _frozen_submission(client, team=TEAM1) -> dict:
+    ctx = _fenced_submission(client, team=team)
     with app_session() as s:
         result = artifacts.materialize_submission(s, ctx["submission_id"])
     assert result["outcome"] == "frozen", result
@@ -64,6 +66,9 @@ class StubExecutor:
             image_digest="localhost/bh-test@sha256:" + "0" * 64,
             container_config_hash="cc" * 16,
             resource_use={"wall_s": 0.1},
+            # the real executors parse the runner's judge block (§13.3); the
+            # stub mirrors that so sr flows through run_and_record identically
+            structured_output=parse_judge_block(self.outputs[i]),
         )
 
     def cancel(self, job_id: str, *, graceful_s: int = 2) -> bool:
@@ -276,10 +281,11 @@ def test_run_and_record_dev_double_round_trip(client, judging_env):
 # --- review-wave regression tests (official-run signature route, per_test/points) ---
 
 
-def test_official_run_signature_route_releases_feedback(client, monkeypatch, judging_env, organizer_client):
+def test_official_run_signature_route_releases_feedback(client, monkeypatch, judging_env):
     """Finding (official-run signature route): the organizer HTTP route writes
     judging_verdicts.feedback_released; the function still enforces both
     accepted passes + the finalized verdict."""
+    organizer = organizer_client(client)
     ctx = _frozen_submission(client)
     with app_session() as s:
         judging.ensure_official_judging_jobs(s, submission_id=ctx["submission_id"], artifact_digest=ctx["artifact_sha256"], toolchain_profile_id="node20")
@@ -289,12 +295,12 @@ def test_official_run_signature_route_releases_feedback(client, monkeypatch, jud
     out = "PASS\n"
     _run_pass(monkeypatch, [out])
     # only pass_a accepted: the route refuses (VALIDATION_ERROR)
-    early = organizer_client.post(route, json={"reviewer_id": "reviewer-1"})
+    early = organizer.post(route, json={"reviewer_id": "reviewer-1"})
     assert early.status_code == 422 and early.json()["error"]["code"] == "VALIDATION_ERROR", early.text
     _run_pass(monkeypatch, [out, out])
     with app_session() as s:
         judging.finalize_verdict_if_complete(s, ctx["submission_id"])
-    r = organizer_client.post(route, json={"reviewer_id": "reviewer-1"})
+    r = organizer.post(route, json={"reviewer_id": "reviewer-1"})
     assert r.status_code == 200 and r.json()["feedback_released"] is True and r.json()["review_signature"], r.text
     with app_session() as s:
         row = s.execute(text("SELECT feedback_released, review_signature FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"), {"s": ctx["submission_id"]}).mappings().first()
@@ -305,8 +311,9 @@ def test_official_run_signature_route_releases_feedback(client, monkeypatch, jud
 
 def test_per_test_points_flow_to_verdict(client, monkeypatch, judging_env):
     """Finding (per_test/points contract): a runner judge block flows through
-    run_and_record into the verdict row; a malformed block is dropped and the
-    verdict still records with points 0 / empty per_test."""
+    run_and_record into the verdict row; a malformed per_test key is dropped
+    while valid keys are kept (executors.validate_judge_block), so the
+    verdict records the points with an empty per_test map."""
     import json as _json
 
     ctx = _frozen_submission(client)
@@ -322,8 +329,9 @@ def test_per_test_points_flow_to_verdict(client, monkeypatch, judging_env):
         row = s.execute(text("SELECT per_test, points FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"), {"s": ctx["submission_id"]}).mappings().first()
         assert int(row["points"]) == 7 and row["per_test"]["t1"]["verdict"] == "pass"
 
-    # malformed per_test: dropped, verdict still recorded (flags-only points)
-    ctx2 = _frozen_submission(client)
+    # malformed per_test key: dropped, valid points kept (validate_judge_block
+    # contract); a second team because a team's repo-lock choice is final (spec 7.1)
+    ctx2 = _frozen_submission(client, team=TEAM2)
     with app_session() as s:
         judging.ensure_official_judging_jobs(s, submission_id=ctx2["submission_id"], artifact_digest=ctx2["artifact_sha256"], toolchain_profile_id="node20")
     bad = _json.dumps({"points": 5, "per_test": {"t1": "not-a-dict"}})
@@ -331,4 +339,7 @@ def test_per_test_points_flow_to_verdict(client, monkeypatch, judging_env):
     _run_pass(monkeypatch, [bad, bad])
     with app_session() as s:
         verdict2 = judging.finalize_verdict_if_complete(s, ctx2["submission_id"])
-    assert verdict2 is not None and verdict2["verdict"] == "pass" and verdict2["points"] == 0
+    assert verdict2 is not None and verdict2["verdict"] == "pass" and verdict2["points"] == 5
+    with app_session() as s:
+        row2 = s.execute(text("SELECT per_test, points FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"), {"s": ctx2["submission_id"]}).mappings().first()
+        assert int(row2["points"]) == 5 and row2["per_test"] == {}
