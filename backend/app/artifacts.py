@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import logging
 import shutil
 import subprocess  # nosec B404 - fixed-argument git plumbing only
 import tempfile
@@ -42,6 +43,8 @@ from .errors import ApiError
 from .security import sha256_hex
 from .workspace import APPROVED_MODES, reconstruct_workspace_state
 from .workspace_submissions import mark_submission_frozen
+
+logger = logging.getLogger(__name__)
 
 # §8 rejection matrix segments: Windows reserved device names (case-insensitive,
 # with or without an extension).
@@ -463,12 +466,17 @@ def scan_materializations(limit: int = 20) -> int:
     """Worker scan: freeze every ``materializing`` submission (P0_CORE work).
 
     Runs on the VPS itself (§12.4: P0_CORE is performed on the VPS without
-    execution slots). Idempotent: frozen submissions are skipped, failures are
-    recorded per attempt and retried on the next scan.
+    execution slots). Finding 4: gated by flag_submissions_enabled — this is
+    §7.2 VPS-core work with NO execution dependency; only the official-judging
+    enqueue stays behind flag_execution_enabled. Idempotent: frozen submissions
+    are skipped. Finding 26: per-target isolation — one poison submission can
+    never abort the scan; finding 7: repeated failures hit the terminal
+    failure ceiling and flip the submission to ``failed`` so the LIMIT-bounded
+    scan head cannot starve.
     """
     from .feature_flags import is_enabled as flag_enabled
 
-    if not flag_enabled("flag_execution_enabled"):
+    if not flag_enabled("flag_submissions_enabled"):
         return 0
     with app_session() as session:
         rows = session.execute(
@@ -485,21 +493,143 @@ def scan_materializations(limit: int = 20) -> int:
     for submission_id in ids:
         # One transaction per submission: a crash between the artifact write
         # and the status flip re-derives the same digest (idempotent, §8).
-        with app_session() as s:
-            outcome = materialize_submission(s, submission_id)
-            if outcome["outcome"] == "frozen" and not outcome.get("idempotent"):
-                frozen += 1
-                _enqueue_official_judging(s, submission_id, outcome.get("artifact_sha256", ""))
+        try:
+            with app_session() as s:
+                outcome = materialize_submission(s, submission_id)
+                if outcome["outcome"] == "frozen" and not outcome.get("idempotent"):
+                    frozen += 1
+                    _enqueue_official_judging(s, submission_id, outcome.get("artifact_sha256", ""))
+                elif outcome["outcome"] == "failed":
+                    _record_terminal_failure_if_exhausted(submission_id)
+        except Exception as exc:  # noqa: BLE001 - finding 26: one bad submission never stops the scan
+            logger.error("materialization failed for %s: %s", submission_id, str(exc)[:2000])
+            _record_terminal_failure_if_exhausted(submission_id)
     return frozen
+
+
+MATERIALIZATION_FAILURE_CEILING = 5
+
+
+def _record_terminal_failure_if_exhausted(submission_id: str) -> None:
+    """Finding 7: a submission whose materialization keeps failing flips to the
+    terminal ``failed`` state (the 0018 CHECK allows it) once the attempt
+    ceiling is exhausted, so the bounded scan head cannot starve behind it."""
+    with app_session() as session:
+        attempts = session.execute(
+            text(
+                "SELECT count(*) FROM app.artifact_materializations "
+                "WHERE submission_id = CAST(:s AS uuid) AND outcome = 'failed'"
+            ),
+            {"s": submission_id},
+        ).scalar_one()
+        if int(attempts) < MATERIALIZATION_FAILURE_CEILING:
+            return
+        session.execute(
+            text(
+                "UPDATE app.submissions SET materialization_state = 'failed' "
+                "WHERE id = CAST(:s AS uuid) AND materialization_state = 'materializing'"
+            ),
+            {"s": submission_id},
+        )
+        logger.error("submission %s hit the materialization failure ceiling; terminal 'failed'", submission_id)
+
+
+def _resolve_toolchain_profile(session: Session, challenge_version_id: str | None) -> str | None:
+    """Finding 5a: resolve the declared toolchain profile for a submission.
+
+    The challenge's toolchain key is matched against the profile registry
+    (app.toolchain_profiles.toolchain_id); the seeded profile for that key is
+    the fallback, so auto-enqueued official jobs never carry a None profile
+    (a job without one only fails stably at dispatch, §12.3)."""
+    if not challenge_version_id:
+        return None
+    row = session.execute(
+        text("SELECT * FROM app.challenge_versions WHERE id = CAST(:c AS uuid)"),
+        {"c": challenge_version_id},
+    ).mappings().first()
+    if row is None:
+        return None
+    key = None
+    for column, value in row.items():
+        if "toolchain" in str(column).lower() and isinstance(value, str) and value:
+            key = value
+            break
+    if not key:
+        return None
+    profiles = session.execute(
+        text(
+            "SELECT toolchain_profile_id FROM app.toolchain_profiles WHERE toolchain_id = :k "
+            "ORDER BY (status = 'ready') DESC, updated_at DESC LIMIT 1"
+        ),
+        {"k": key},
+    ).first()
+    return str(profiles[0]) if profiles else None
 
 
 def _enqueue_official_judging(session: Session, submission_id: str, artifact_sha256: str) -> None:
     """§9: a frozen submission is judged twice on the isolated fallback.
 
     Two deterministic passes (pass_a/pass_b), each a fresh container; the
-    single fallback slot serializes them (§13.3). Dormant while the execution
-    gate is off (the caller already checked flag_execution_enabled).
+    single fallback slot serializes them (§13.3). Finding 5a: the challenge's
+    toolchain profile is resolved here (registry match, seeded-profile
+    fallback) and passed to ensure_official_judging_jobs — never None for
+    auto-enqueued jobs. Dormant while the execution gate is off (dispatch is
+    gated; finding 4 keeps materialization itself on flag_submissions_enabled).
     """
     from .execution.judging import ensure_official_judging_jobs
+    from .feature_flags import is_enabled as flag_enabled
 
-    ensure_official_judging_jobs(session, submission_id=submission_id, artifact_digest=artifact_sha256)
+    if not flag_enabled("flag_execution_enabled"):
+        return
+    cv = session.execute(
+        text("SELECT challenge_version_id FROM app.submissions WHERE id = CAST(:s AS uuid)"),
+        {"s": submission_id},
+    ).first()
+    profile_id = _resolve_toolchain_profile(session, str(cv[0]) if cv and cv[0] else None)
+    ensure_official_judging_jobs(
+        session,
+        submission_id=submission_id,
+        artifact_digest=artifact_sha256,
+        toolchain_profile_id=profile_id,
+    )
+
+
+def backfill_git_commits(limit: int = 5) -> int:
+    """Finding 33: bounded backfill pass for ``git_commit_pending`` manifests.
+
+    Hosts that gain the git binary later re-derive the commit for a small
+    LIMIT-bounded batch so derived history completes; manifest-only receipts
+    stay valid meanwhile (§8)."""
+    if not _git_available():
+        return 0
+    with app_session() as session:
+        rows = session.execute(
+            text(
+                "SELECT m.submission_id, m.manifest, m.artifact_sha256, s.base_commit "
+                "FROM app.artifact_manifests m JOIN app.submissions s ON s.id = m.submission_id "
+                "WHERE m.git_commit_pending AND s.materialization_state = 'frozen' LIMIT :n"
+            ),
+            {"n": limit},
+        ).mappings().all()
+        done = 0
+        for row in rows:
+            try:
+                payload = json.loads(load_artifact_bytes(session, str(row["artifact_sha256"])))
+                files = validate_canonical_file_map(payload["files"])
+                manifest = build_manifest(files)
+                if manifest["files"] != row["manifest"]["files"]:
+                    continue  # drift: never invent history over drifted bytes
+                git = derive_git_commit(files, manifest, base_commit=str(row["base_commit"] or ""))
+                if git["git_commit_pending"]:
+                    continue
+                session.execute(
+                    text(
+                        "UPDATE app.artifact_manifests SET git_tree_sha = :gt, git_commit_sha = :gc, "
+                        "git_commit_pending = false WHERE submission_id = CAST(:s AS uuid)"
+                    ),
+                    {"gt": git["git_tree_sha"], "gc": git["git_commit_sha"], "s": str(row["submission_id"])},
+                )
+                done += 1
+            except Exception:  # noqa: BLE001 - backfill is best-effort (finding 33)
+                logger.error("git backfill failed for %s", row["submission_id"])
+        return done

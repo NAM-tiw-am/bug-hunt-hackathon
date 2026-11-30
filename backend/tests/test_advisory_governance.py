@@ -293,3 +293,35 @@ def test_advisory_health_view(advisory_env, monkeypatch):
     assert PROVIDER in health["providers"]
     assert health["providers"][PROVIDER]["circuit_state"] == "closed"
     assert health["oldest_queued_age_s"] is not None
+
+
+def test_budget_counters_reset_per_window(advisory_env):
+    """Finding 10: counters are window-scoped — a stale window_reset_at resets
+    request/minute and daily counters instead of permanently exhausting the
+    account after its first window (§12.9 budget governance is real)."""
+    with app_session() as s:
+        s.execute(
+            text(
+                "UPDATE app.advisory_budget SET rpm_counter = 9999, rpd_counter = 9999, "
+                "tpm_counter = 999999, tpd_counter = 999999, "
+                "window_reset_at = clock_timestamp() - interval '25 hours' "
+                "WHERE provider_account_id = :a"
+            ),
+            {"a": PROVIDER},
+        )
+        provider = {
+            "provider_account_id": PROVIDER,
+            "max_rpm": 1000,
+            "max_rpd": 10000,
+            "max_tpm": 100000,
+            "max_tpd": 1000000,
+        }
+        assert advisory._check_budget(s, provider) is True
+        row = s.execute(
+            text(
+                "SELECT rpm_counter, rpd_counter, tpm_counter, tpd_counter "
+                "FROM app.advisory_budget WHERE provider_account_id = :a"
+            ),
+            {"a": PROVIDER},
+        ).first()
+    assert tuple(row) == (0, 0, 0, 0)

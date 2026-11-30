@@ -20,6 +20,7 @@ attempt synchronously and return an :class:`AttemptResult`; cancellation is
 
 from __future__ import annotations
 
+import contextlib
 import shutil
 import signal
 import subprocess  # nosec B404 - fixed-arg forms only, never a shell
@@ -79,6 +80,49 @@ def _cap_output(raw: bytes, cap_bytes: int) -> tuple[str, bool]:
     if truncated:
         text = text + TRUNCATION_MARKER
     return text, truncated
+
+
+def _bounded_collect(proc: subprocess.Popen, request: AttemptRequest) -> tuple[bytes, bool, bool, int | None]:
+    """Finding 6: bounded streaming read — NEVER an unbounded communicate().
+
+    Reads at most output_cap_bytes + 1 bytes; on overflow the process is
+    killed and reading STOPS (a fast producer cannot balloon the buffer). The
+    wall limit is enforced by a watchdog thread that force-kills the process
+    at the deadline, so a slow-drip producer cannot hold the read past the
+    wall limit either. Returns (raw, truncated, timed_out, exit_code); the
+    §10.5 truncation-marker semantics are unchanged."""
+    limit = max(0, int(request.output_cap_bytes))
+    cap_plus = limit + 1
+    buf = bytearray()
+    state = {"timed_out": False, "truncated": False}
+
+    def _wall_kill() -> None:
+        state["timed_out"] = True
+        _terminate(proc, graceful_s=0)
+
+    watchdog = threading.Timer(max(1, int(request.wall_limit_s)), _wall_kill)
+    watchdog.start()
+    try:
+        while not state["timed_out"]:
+            remaining = cap_plus - len(buf)
+            if remaining <= 0:
+                # cap+1 bytes seen: overflow — kill and stop reading.
+                state["truncated"] = True
+                _terminate(proc, graceful_s=0)
+                break
+            chunk = proc.stdout.read(min(65536, remaining))
+            if not chunk:
+                break
+            buf.extend(chunk)
+    finally:
+        watchdog.cancel()
+        try:
+            proc.wait(timeout=settings.execution_cleanup_deadline_s)
+        except (subprocess.TimeoutExpired, ProcessLookupError, ValueError):
+            with contextlib.suppress(Exception):
+                proc.kill()
+    exit_code = None if state["timed_out"] else proc.returncode
+    return bytes(buf), state["truncated"], state["timed_out"], exit_code
 
 
 class Executor:
@@ -146,19 +190,12 @@ class PodmanProfile(Executor):
         with _REGISTRY_LOCK:
             _ACTIVE_ATTEMPTS[request.job_id] = proc
         try:
-            try:
-                raw, _ = proc.communicate(timeout=request.wall_limit_s)
-                timed_out = False
-                exit_code = proc.returncode
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                _terminate(proc, graceful_s=0)
-                raw, _ = proc.communicate()
-                exit_code = None
+            # finding 6: bounded streaming read; never an unbounded buffer.
+            raw, truncated, timed_out, exit_code = _bounded_collect(proc, request)
         finally:
             with _REGISTRY_LOCK:
                 _ACTIVE_ATTEMPTS.pop(request.job_id, None)
-        output, truncated = _cap_output(raw or b"", request.output_cap_bytes)
+        output = _cap_output(raw, request.output_cap_bytes)[0]
         return AttemptResult(
             exit_code=exit_code,
             output_text=output,
@@ -247,19 +284,12 @@ class SubprocessSandboxTestDouble(Executor):
         with _REGISTRY_LOCK:
             _ACTIVE_ATTEMPTS[request.job_id] = proc
         try:
-            try:
-                raw, _ = proc.communicate(timeout=request.wall_limit_s)
-                timed_out = False
-                exit_code = proc.returncode
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                _terminate(proc, graceful_s=0)
-                raw, _ = proc.communicate()
-                exit_code = None
+            # finding 6: bounded streaming read; never an unbounded buffer.
+            raw, truncated, timed_out, exit_code = _bounded_collect(proc, request)
         finally:
             with _REGISTRY_LOCK:
                 _ACTIVE_ATTEMPTS.pop(request.job_id, None)
-        output, truncated = _cap_output(raw or b"", request.output_cap_bytes)
+        output = _cap_output(raw, request.output_cap_bytes)[0]
         return AttemptResult(
             exit_code=exit_code,
             output_text=output,

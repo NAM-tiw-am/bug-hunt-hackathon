@@ -270,6 +270,12 @@ def queue_practice_command(
     level_no = int(session_row["level_no"])
     if int(lease_claims["lvl"]) != level_no:
         raise ApiError("AUTH_FORBIDDEN")
+    # Finding 11: session-lease expiry is verified against the PostgreSQL
+    # clock inside this request transaction (consistent with workspace lease
+    # discipline, §10.2/§6.2) — the JWT decode remains a host-clock pre-filter.
+    exp = lease_claims.get("exp")
+    if exp is not None and now.timestamp() >= float(exp):
+        raise ApiError("AUTH_FORBIDDEN", message="Session lease expired.")
     if str(session_row["ws_status"]) != "open":
         raise ApiError("LEVEL_ALREADY_SUBMITTED", message="The workspace is frozen; commands are closed.")
     # Workspace watermark: the command must run on the acknowledged view.

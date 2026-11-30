@@ -466,3 +466,69 @@ def test_compaction_gated_and_never_deletes_above_boundary(client):
         assert state2["state_hash"] == state["state_hash"] and state2["revision"] == 2
     feature_flags.invalidate_cache()
     settings.workspace_compaction_enabled = False
+
+
+def test_idempotency_key_reuse_across_workspaces_is_conflict(client):
+    """Finding 17: client_change_id is globally unique (0017 PK); a key replayed
+    against (or planted from) another workspace must NOT replay the foreign
+    receipt — stable IDEMPOTENCY_CONFLICT and no append on this workspace."""
+    reset_admission_state()
+    pc, data = _ready_level3_workspace(client)
+    cid = str(uuid.uuid4())
+
+    from app.db import app_session
+    from sqlalchemy import text
+
+    with app_session() as s:
+        # plant the same key under a DIFFERENT real workspace (same team, L4 slot)
+        s.execute(
+            text(
+                "INSERT INTO app.workspace_state (workspace_id, event_id, team_id, level_no) "
+                "SELECT gen_random_uuid(), event_id, team_id, 4 FROM app.workspace_state "
+                "WHERE workspace_id = CAST(:w AS uuid)"
+            ),
+            {"w": data["workspace_id"]},
+        )
+        foreign = s.execute(
+            text(
+                "SELECT ws.workspace_id FROM app.workspace_state ws "
+                "WHERE ws.team_id = (SELECT team_id FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)) "
+                "AND ws.level_no = 4"
+            ),
+            {"w": data["workspace_id"]},
+        ).scalar_one()
+        s.execute(
+            text(
+                "INSERT INTO app.workspace_receipts (client_change_id, workspace_id, revision, actor_id, change_hash) "
+                "VALUES (CAST(:c AS uuid), CAST(:f AS uuid), 7, "
+                "(SELECT id FROM app.users WHERE role = 'participant' LIMIT 1), :h)"
+            ),
+            {"c": cid, "f": str(foreign), "h": "f" * 64},
+        )
+
+    r = _send_change(pc, data, {"docs/notes.md": "first edit"}, client_change_id=cid)
+    assert r.status_code == 409 and r.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT", r.text
+
+    # the real workspace appended nothing
+    with app_session() as s:
+        revisions = s.execute(
+            text("SELECT count(*) FROM app.workspace_revisions WHERE workspace_id = CAST(:w AS uuid)"),
+            {"w": data["workspace_id"]},
+        ).scalar_one()
+    assert revisions == 0
+
+
+def test_admission_controls_bound_autosave_rate(client):
+    """Finding 3: the §6.6 admission authority is actually invoked on the
+    append path — the 11th rapid autosave from one client must wait for the
+    burst refill instead of appending unbounded."""
+    reset_admission_state()
+    pc, data = _ready_level3_workspace(client)
+    base = 0
+    for i in range(10):
+        r = _send_change(pc, data, {"docs/notes.md": f"edit {i}"}, base_revision=base)
+        assert r.status_code == 200, r.text
+        base = r.json()["revision"]
+    r = _send_change(pc, data, {"docs/notes.md": "edit 10"}, base_revision=base)
+    assert r.status_code == 429 and r.json()["error"]["code"] == "WORKSPACE_QUOTA_EXCEEDED", r.text
+    assert r.json()["error"]["details"]["reason"] == "burst", r.text

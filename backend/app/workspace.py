@@ -501,6 +501,13 @@ def renew_workspace_lease(*, principal_id: str, tenant_id: str, lease_token: str
     if claims["sub"] != principal_id:
         raise ApiError("AUTH_FORBIDDEN")
     with app_session() as s:
+        # Finding 15: expiry is verified against the PostgreSQL clock (the
+        # lease JWT decodes with verify_exp disabled so the DB clock stays the
+        # only acceptance authority); an expired lease cannot renew.
+        now = s.execute(text("SELECT clock_timestamp()")).scalar_one()
+        exp = claims.get("exp")
+        if exp is not None and now.timestamp() >= float(exp):
+            raise ApiError("AUTH_FORBIDDEN", message="Workspace lease expired; issue a new lease.")
         member = (
             s.execute(
                 text(
@@ -749,7 +756,14 @@ def accept_change(
         raise ApiError("AUTH_FORBIDDEN")
     if int(claims.get("lvl", 0)) < 3:
         raise ApiError("AUTH_FORBIDDEN", message="This level has no editable workspace.")
-    byte_length = len(change_bytes.encode("utf-8"))
+    try:
+        byte_length = len(change_bytes.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        # Finding 32: lone-surrogate content is rejected with the stable
+        # validation envelope instead of an unexpected 500.
+        raise ApiError(
+            "VALIDATION_ERROR", details={"change_bytes": "Text must be valid UTF-8 (no lone surrogates)."}
+        ) from exc
     # §6.3 step 2 + §6.6: size, frequency, path limits and byte admission all
     # validated BEFORE touching the database.
     if not recovery and byte_length > settings.workspace_normal_admission_bytes:
@@ -766,6 +780,13 @@ def accept_change(
             "WORKSPACE_QUOTA_EXCEEDED",
             details={"reason": "admission", "limit_bytes": settings.workspace_max_bytes, "bytes": byte_length},
         )
+    # §6.6: frequency + byte admission authority (finding 3 — admit_change had
+    # zero callers, so a client-declared recovery body of workspace_max_bytes
+    # was bounded only by the router rate limit). Recovery bodies still pay
+    # full admission here: the per-client burst, team sustained rate and the
+    # global ingress bucket bound an 8 MiB recovery flood to the documented
+    # budgets even though the per-document size check above admits it.
+    admit_change(actor_id, str(claims["tid"]), byte_length)
     decoded = decode_document(change_bytes)
     recomputed = sha256_hex(change_bytes)
     if recomputed != change_hash:
@@ -815,7 +836,10 @@ def accept_change(
         ).mappings().first()
         maybe_fault("replay_conflict", workspace_id)
         if existing is not None:
-            if str(existing["change_hash"]) != change_hash:
+            if str(existing["workspace_id"]) != str(workspace_id) or str(existing["change_hash"]) != change_hash:
+                # client_change_id is globally unique (0017 PK): reuse in or
+                # planted from another workspace must never replay a foreign
+                # receipt — the caller has to mint a fresh key (§6.3 step 5).
                 raise ApiError("IDEMPOTENCY_CONFLICT", details={"client_change_id": client_change_id})
             return _receipt_from(existing, replay=True)
         if int(base_revision) != int(ws["revision"]):

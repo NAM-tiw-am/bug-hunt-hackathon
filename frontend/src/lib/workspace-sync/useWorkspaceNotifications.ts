@@ -41,6 +41,13 @@ export interface UseWorkspaceNotificationsOptions {
   workspaceId: string | null
   /** Current durable revision + hash for the frameRequiresFetch check. */
   getLocalState: () => { revision: number; stateHash: string | null }
+  /**
+   * The CURRENT workspace lease token (shipped contract: the socket
+   * authenticates with WS /notify?token=<lease token>). An empty/missing
+   * token makes the server close the socket and the client degrades to the
+   * bounded poller — honest, never faked.
+   */
+  getLeaseToken?: () => string | null
   /** Called for every frame that requires a snapshot fetch. */
   onNotification: (frame: NotificationFrame) => void
   /** Polling fallback tick; also called once when degrading to polling. */
@@ -135,7 +142,8 @@ export function useWorkspaceNotifications(options: UseWorkspaceNotificationsOpti
 
     const connect = (): void => {
       if (disposed) return
-      socket = factoryRef.current(workspaceNotificationWsUrl(window.location.origin, workspaceId))
+      const token = callbacksRef.current.getLeaseToken?.() ?? ''
+      socket = factoryRef.current(workspaceNotificationWsUrl(window.location.origin, workspaceId, token))
       socket.addEventListener('open', openHandler)
       socket.addEventListener('message', messageHandler)
       socket.addEventListener('error', errorHandler)

@@ -188,3 +188,58 @@ Recovery actions, in order:
 - A dead-lettered scoring job blocks release by design. Confirm the handler state (the failure is visible in `/v1/admin/system/health` job counts and the live-ops dead-letter list), then requeue it with the step-up-protected `POST /v1/admin/jobs/{job_id}/requeue`. The job id comes from the live-ops dead-letter list (`job_queue.dead_letter_jobs`, the ten most recent dead jobs); if it is older than that window, query the `app.jobs` table (`SELECT id, kind, last_error FROM app.jobs WHERE status = 'dead'`). The endpoint resets the attempt budget, clears `last_error`, and writes an audit entry. Never edit `app.jobs` rows by hand.
 - Unpublished legacy released stages stay workable: reviewer claims and decisions and organizer test-result recording are refused only after the publication marker is set, so the backlog that blocks a legacy stage's re-release can be cleared through the normal console workflow.
 - If the publication transaction committed but the public leaderboard snapshot is missing (participants see "No results published yet"), repeat the Release action: the idempotent `already_published` response re-arms the public snapshot refresh when no post-publication snapshot exists.
+
+## 5. v3.6 execution-plane operations (flags, gates, recovery)
+
+The v3.6 execution plane boots fully disabled and is brought up in stages
+(`backend/app/config.py` ceilings + `backend/app/feature_flags.py` runtime
+overlay; the overlay can only disable, never grant, a capability the
+environment ceiling denies).
+
+Runtime flags and their environment ceilings (all default `false`):
+
+| Runtime flag | Environment ceiling | Meaning |
+| --- | --- | --- |
+| `flag_execution_enabled` | `EXECUTION_ENABLED=false` | Execution control plane (fallback runner + judging, §10-13) |
+| `flag_workspace_compaction_enabled` | `WORKSPACE_COMPACTION_ENABLED=false` | Post-event workspace revision compaction (§6.5) |
+| `flag_advisory_judging_enabled` | `ADVISORY_JUDGING_ENABLED=false` | External advisory judging (§12.9, advisory only) |
+| `flag_laptop_tier_enabled` | `LAPTOP_TIER_ENABLED=false` | Elastic gaming-laptop execution tier (O18) |
+| `flag_interactive_terminal_enabled` | `INTERACTIVE_TERMINAL_ENABLED=false` | Interactive terminal (O9, deferred) |
+
+§15.3 gate-enable order (each stage only after the previous one is healthy):
+
+1. Provision the fallback VM runner; it must heartbeat
+   `POST /v1/admin/execution/fallback/heartbeat` every 10 s. **The heartbeat
+   endpoint is organizer-only (`require_organizer`): the heartbeat agent needs
+   an organizer JWT. Without it the heartbeat is never recorded, two missed
+   intervals (~20 s) mark capacity `unavailable`, and no job is ever dispatched
+   — capacity stays unavailable.**
+2. Register toolchain profiles
+   (`POST /v1/admin/execution/toolchains/{id}`): a profile is schedulable only
+   with `base_image_digest` + `digest_verified` + `command_template` (status
+   `ready`; unpinned/digest-unverified images are refused). Effective wall
+   limits come from the `toolchain_profiles` DDL defaults (60 s official /
+   10 s practice) unless overridden per profile.
+3. Register the per-challenge command allowlist
+   (`POST /v1/admin/execution/challenges/{challenge_version_id}/commands`).
+4. Flip `flag_execution_enabled` on (admin overlay, step-up + reason): practice
+   command dispatch (P2_PRACTICE) goes live for participants.
+5. Practice first, then official: verify a practice round-trip end to end
+   (session admit -> lease -> `POST /v1/execution/practice` -> status/output ->
+   cancel) before official judging traffic relies on the same capacity.
+6. Post-event only: compaction after feedback release
+   (`flag_workspace_compaction_enabled` + frozen workspaces + released stage).
+
+Monitoring and recovery:
+
+- `GET /v1/admin/execution/health` (organizer): capacity states with reasons,
+  per-key reserves, queue depth by priority, oldest queued age, active fallback
+  slot with lease expiry, drain estimate, worker heartbeats.
+- Job states end in `needs_review` after the attempt ceiling (4) or a judging
+  disagreement. Recover with the new organizer endpoint
+  `POST /v1/admin/execution/jobs/{job_id}/requeue` (resets the attempt budget
+  and re-queues the job; audited). Never edit `app.execution_jobs` rows by hand.
+- The dev-only testing surface (`GET /v1/testing/health`,
+  `GET /v1/testing/append-counts`, `GET /v1/testing/official-jobs`,
+  `GET /v1/testing/queue-state`, `POST /v1/testing/faults`) is double-gated
+  (`allow_fault_injection` AND non-production) and refuses with 403 elsewhere.

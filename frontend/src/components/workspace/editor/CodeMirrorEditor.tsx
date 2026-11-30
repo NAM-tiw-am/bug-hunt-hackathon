@@ -50,11 +50,23 @@ export interface CodeMirrorEditorProps {
   adoptToken: number
   adoptContent: string | null
   fontSize?: number
+  /**
+   * True while the sync phase forbids edits (conflict dialog open, level
+   * frozen): keystrokes are BLOCKED at the editor boundary, not silently
+   * dropped after the fact (F19). Driven by the sync phase, never local state.
+   */
+  readOnly?: boolean
 }
 
 interface EditorCompartments {
   policy: Compartment
   language: Compartment
+  editable: Compartment
+}
+
+/** Facet set that makes the CodeMirror view read-only (blocks keystrokes). */
+function editableExtensions(readOnly: boolean): Extension[] {
+  return [EditorView.editable.of(!readOnly), EditorState.readOnly.of(readOnly)]
 }
 
 export function CodeMirrorEditor(props: CodeMirrorEditorProps): JSX.Element {
@@ -68,6 +80,7 @@ export function CodeMirrorEditor(props: CodeMirrorEditorProps): JSX.Element {
     adoptToken,
     adoptContent,
     fontSize = 14,
+    readOnly = false,
   } = props
 
   const hostRef = useRef<HTMLDivElement | null>(null)
@@ -85,7 +98,7 @@ export function CodeMirrorEditor(props: CodeMirrorEditorProps): JSX.Element {
   initialContentRef.current = initialContent
 
   const buildExtensions = (): Extension[] => {
-    const compartments = compartmentsRef.current ?? (compartmentsRef.current = { policy: new Compartment(), language: new Compartment() })
+    const compartments = compartmentsRef.current ?? (compartmentsRef.current = { policy: new Compartment(), language: new Compartment(), editable: new Compartment() })
     return [
       minimalSetup,
       // Explicit extras on top of minimalSetup (history already included).
@@ -112,6 +125,7 @@ export function CodeMirrorEditor(props: CodeMirrorEditorProps): JSX.Element {
       ),
       compartments.language.of([]),
       compartments.policy.of(clipboardPolicyExtensions(policy)),
+      compartments.editable.of(editableExtensions(readOnly)),
       EditorView.updateListener.of((update) => {
         if (!update.docChanged) return
         if (suppressChangeRef.current) {
@@ -167,7 +181,7 @@ export function CodeMirrorEditor(props: CodeMirrorEditorProps): JSX.Element {
     if (pathRef.current === path && view.state.doc.toString() === initialContent) return
     pathRef.current = path
     // Fresh state (and fresh compartments) for a new document identity.
-    const compartments = { policy: new Compartment(), language: new Compartment() }
+    const compartments = { policy: new Compartment(), language: new Compartment(), editable: new Compartment() }
     compartmentsRef.current = compartments
     const state = EditorState.create({ doc: initialContent, extensions: buildExtensions() })
     view.setState(state)
@@ -196,6 +210,19 @@ export function CodeMirrorEditor(props: CodeMirrorEditorProps): JSX.Element {
     if (prev.level === policy.level && prev.readOnly === policy.readOnly) return
     view.dispatch({ effects: compartments.policy.reconfigure(clipboardPolicyExtensions(policy)) })
   }, [policy])
+
+  /* ---------- read-only sync phase reconfiguration (conflict / freeze) ---------- */
+
+  const prevReadOnlyRef = useRef(readOnly)
+  useEffect(() => {
+    const prev = prevReadOnlyRef.current
+    prevReadOnlyRef.current = readOnly
+    const view = viewRef.current
+    const compartments = compartmentsRef.current
+    if (!view || !compartments) return
+    if (prev === readOnly) return
+    view.dispatch({ effects: compartments.editable.reconfigure(editableExtensions(readOnly)) })
+  }, [readOnly])
 
   /* ---------- external content adoption (server doc / conflict winner) ---------- */
 

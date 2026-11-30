@@ -133,12 +133,16 @@ export function useWorkspaceSync(options: UseWorkspaceSyncOptions): WorkspaceSyn
     })
     engine.setSender(async (attempt: ChangeAttempt): Promise<SendOutcome> => {
       try {
+        // Shipped contract (workspace.accept_change): change_bytes is the
+        // canonical full-document string, change_hash its SHA-256, and the
+        // workspace lease travels in the X-Workspace-Lease header
+        // (workspace-api reads the active lease store).
         const receipt = await patchWorkspaceChanges(workspaceId, {
           client_change_id: attempt.client_change_id,
           base_revision: attempt.base_revision,
           change_bytes: attempt.change_bytes,
           change_hash: attempt.change_hash,
-          files: attempt.files,
+          recovery: attempt.recovery,
         })
         return { ok: true, receipt }
       } catch (err) {
@@ -202,12 +206,17 @@ export function useWorkspaceSync(options: UseWorkspaceSyncOptions): WorkspaceSyn
       if (doc.revision > baseRevisionRef.current) {
         // Newer server content with nothing unsent: adopt it.
         if (engine.snapshot().unsentCount === 0) {
-          engine.adoptServerDocument(doc)
+          engine.adoptServerDocument({
+            workspace_id: doc.workspace_id,
+            revision: doc.revision,
+            state_hash: doc.state_hash,
+            files: doc.files as FileMap,
+          })
           baseRevisionRef.current = doc.revision
-          const filesJson = serializeForAdoption(doc.files)
+          const filesJson = serializeForAdoption(doc.files as FileMap)
           setAdoptedContent(filesJson)
           setAdoptToken((token) => token + 1)
-          onAdoptRef.current?.(doc.files)
+          onAdoptRef.current?.(doc.files as FileMap)
         }
       }
     } catch {

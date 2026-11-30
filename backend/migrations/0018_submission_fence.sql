@@ -1,4 +1,4 @@
--- 0016_submission_fence.sql: v3.6 §7.2 expand/contract migration. Adds the
+-- 0018_submission_fence.sql: v3.6 §7.2 expand/contract migration. Adds the
 -- workspace deadline-fence fields to the EXISTING immutable submission record.
 -- The submission UUID/PK, its idempotency contract and the existing lock order
 -- (stage row FOR UPDATE BEFORE workspace row FOR UPDATE, one clock_timestamp()

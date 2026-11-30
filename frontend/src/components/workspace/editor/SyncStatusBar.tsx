@@ -1,8 +1,8 @@
 // Sync / deadline / lease status UI (v3.6 component 3, sections 6.3, 6.4,
 // 10.1). Shows the honest sync state (server-saved vs local-only vs
 // conflict), the deadline countdown with a pre-deadline warning, the
-// lease-expiry warning, the degraded remote-execution banner, and — at
-// freeze — the last durable revision while local-only work is excluded.
+// lease-expiry warning, the degraded remote-execution banner, and - at
+// freeze - the last durable revision while local-only work is excluded.
 
 import { useMemo } from 'react'
 import type { JSX } from 'react'
@@ -71,7 +71,7 @@ export function SyncStatusBar(props: {
         </button>
         {deadlineMs !== null && (
           <span className="small muted" style={{ marginLeft: 'auto' }}>
-            {`level deadline ${fmtDateTime(new Date(deadlineMs).toISOString())} — ${fmtCountdown(msLeft)} left`}
+            {`level deadline ${fmtDateTime(new Date(deadlineMs).toISOString())} - ${fmtCountdown(msLeft)} left`}
           </span>
         )}
       </div>

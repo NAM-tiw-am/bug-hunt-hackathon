@@ -132,6 +132,8 @@ def _release_leader_lock() -> None:
 
 def _run_auto_submit_scan_if_leader() -> None:
     """REM-021: only the advisory-lock leader runs the singleton deadline scan."""
+    if _shutdown.is_set():
+        return  # finding 17: never start new scans once drain begins
     if not _try_acquire_leader_lock():
         log.debug("auto-submit scan skipped: another worker holds the scheduler lock")
         return
@@ -147,7 +149,7 @@ def _run_auto_submit_scan_if_leader() -> None:
         fenced = workspace_submissions.scan_and_submit_fenced()
         if fenced:
             log.warning("fenced auto-submitted %d workspace(s) at level deadline", fenced)
-    except Exception:  # noqa: BLE001 - the scan must never kill the worker loop
+    except Exception:
         log.exception("workspace fence auto-submit scan failed")
     # v3.6 §7.3/§8: artifact materialization (P0_CORE, performed on the VPS
     # without execution slots) runs in the same singleton leader cycle; the
@@ -157,8 +159,16 @@ def _run_auto_submit_scan_if_leader() -> None:
         frozen = artifacts.scan_materializations()
         if frozen:
             log.warning("materialized %d submission artifact(s)", frozen)
-    except Exception:  # noqa: BLE001 - the scan must never kill the worker loop
+    except Exception:
         log.exception("artifact materialization scan failed")
+    # finding 33: bounded backfill so hosts that gain git later complete the
+    # §8 derived history without blocking the manifest-only receipt path.
+    try:
+        backfilled = artifacts.backfill_git_commits()
+        if backfilled:
+            log.info("backfilled %d pending git commit(s)", backfilled)
+    except Exception:
+        log.exception("git commit backfill failed")
     # v3.6 §12/§13: execution dispatch cycle (lease sweep, capacity state
     # machine, single-slot dispatch, attempt execution + result validation).
     # Flag-gated inside execution.execution_cycle; heavy attempts run
@@ -166,10 +176,21 @@ def _run_auto_submit_scan_if_leader() -> None:
     try:
         from app.execution import control as execution_control
 
-        summary = execution_control.execution_cycle()
+        # finding 17: attempts are tracked in the in-flight counter so a
+        # signal during an attempt is reported on shutdown; the attempt loop
+        # stays SYNCHRONOUS on the leader — the tradeoff is that a long
+        # attempt delays the poll loop, accepted because §13.1 mandates a
+        # single serial fallback slot anyway.
+        _enter_flight()
+        try:
+            summary = execution_control.execution_cycle()
+        finally:
+            _leave_flight()
         if summary.get("dispatched"):
             log.info("execution dispatch: job %s -> %s", summary["dispatched"], summary.get("result", {}).get("status"))
-    except Exception:  # noqa: BLE001 - the scan must never kill the worker loop
+        if summary.get("preempted_practice"):
+            log.info("pre-empted %d practice attempt(s) for official demand", summary["preempted_practice"])
+    except Exception:
         log.exception("execution dispatch cycle failed")
     # v3.6 §12.9: the advisory queue scan is entirely dormant while
     # flag_advisory_judging_enabled is off (the default): it never consumes an
@@ -185,7 +206,7 @@ def _run_auto_submit_scan_if_leader() -> None:
                 advisory_summary = execution_advisory.scan_advisory(s)
             if advisory_summary["attempted"] or advisory_summary["needs_human"]:
                 log.info("advisory scan: %s", advisory_summary)
-    except Exception:  # noqa: BLE001 - the scan must never kill the worker loop
+    except Exception:
         log.exception("advisory scan failed")
 
 

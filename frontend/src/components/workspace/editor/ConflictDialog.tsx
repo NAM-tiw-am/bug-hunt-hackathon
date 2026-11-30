@@ -1,7 +1,7 @@
 // REVISION_CONFLICT dialog (v3.6 section 6.3, step 11).
 //
-// Presents EXACTLY two explicit choices — "take server" and "overwrite with
-// mine" — with no automatic merge and no implicit winner. The choice is a
+// Presents EXACTLY two explicit choices - "take server" and "overwrite with
+// mine" - with no automatic merge and no implicit winner. The choice is a
 // deliberate participant action; the losing document is never silently
 // deleted (it stays as an append-only prior revision on the server and in
 // this browser's local history).
@@ -83,8 +83,8 @@ export function ConflictDialog(props: {
       </div>
       <div className="small muted" style={{ marginTop: 8 }}>
         {archivedCount > 0
-          ? `${archivedCount} earlier document${archivedCount === 1 ? '' : 's'} from this session ${archivedCount === 1 ? 'is' : 'are'} kept in this browser's history — nothing is silently deleted.`
-          : 'The losing document is kept in this browser history and on the server as an append-only prior revision — nothing is silently deleted.'}
+          ? `${archivedCount} earlier document${archivedCount === 1 ? '' : 's'} from this session ${archivedCount === 1 ? 'is' : 'are'} kept in this browser's history - nothing is silently deleted.`
+          : 'The losing document is kept in this browser history and on the server as an append-only prior revision - nothing is silently deleted.'}
       </div>
     </div>
   )

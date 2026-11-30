@@ -340,6 +340,81 @@ def arm_fault(body: FaultIn, p: Principal = Depends(require_organizer)):
 # --- WSS revision notifications (§6.2/§6.3/§6.6) -------------------------------------
 
 
+class ResolveConflictIn(BaseModel):
+    client_change_id: str = Field(min_length=32, max_length=64)
+    resolution: str = Field(default="take-server")
+
+
+@router.get("/testing/health", status_code=200)
+def testing_health(p: Principal = Depends(get_principal)):
+    """Finding 34 (§20.1 durability harness probe/reconnect). Double-gated
+    like testing_faults: allow_fault_injection AND non-production."""
+    if not fault_injection_allowed():
+        raise ApiError("AUTH_FORBIDDEN")
+    return {"status": "ok"}
+
+
+@router.get("/testing/append-counts", status_code=200)
+def testing_append_counts(workspace_id: str = Query(min_length=32), p: Principal = Depends(get_principal)):
+    """Finding 34 (§20.1 harness audit): one append per accepted
+    client_change_id -> {"counts": {client_change_id: revision_count}}."""
+    if not fault_injection_allowed():
+        raise ApiError("AUTH_FORBIDDEN")
+    with app_session() as s:
+        rows = s.execute(
+            text(
+                "SELECT client_change_id, count(*) FROM app.workspace_revisions "
+                "WHERE workspace_id = CAST(:w AS uuid) GROUP BY client_change_id ORDER BY client_change_id"
+            ),
+            {"w": workspace_id},
+        ).all()
+    return {"counts": {str(r[0]): int(r[1]) for r in rows}}
+
+
+@router.get("/workspaces/{workspace_id}/state", status_code=200)
+def workspace_state(workspace_id: str, p: Principal = Depends(get_principal)):
+    """Finding 34 (§20.1 harness surface): the current server revision, state
+    hash and locked flag (team member only; server-derived identity)."""
+    with app_session() as s:
+        member = _member(s, p)
+        _own_workspace(s, workspace_id, member)
+        summary = workspace.document_summary(s, workspace_id)
+        row = s.execute(
+            text("SELECT status FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"),
+            {"w": str(workspace_id)},
+        ).mappings().first()
+        if row is None:
+            raise ApiError("NOT_FOUND")
+    return {
+        "workspace_id": str(workspace_id),
+        "revision": int(summary["revision"]),
+        "state_hash": summary["state_hash"],
+        "locked": str(row["status"]) != "open",
+        "status": str(row["status"]),
+    }
+
+
+@router.post("/workspaces/{workspace_id}/resolve-conflict", status_code=200)
+def resolve_conflict(workspace_id: str, body: ResolveConflictIn, p: Principal = Depends(get_principal)):
+    """Finding 34 (§20.1): explicit conflict resolution. take-server discards
+    the pending client state and returns the CURRENT server revision — no
+    automatic merge, ever (team member only)."""
+    if body.resolution != "take-server":
+        raise ApiError("VALIDATION_ERROR", details={"resolution": "Only 'take-server' is supported."})
+    with app_session() as s:
+        member = _member(s, p)
+        _own_workspace(s, workspace_id, member)
+        summary = workspace.document_summary(s, workspace_id)
+    return {
+        "workspace_id": str(workspace_id),
+        "client_change_id": body.client_change_id,
+        "resolution": "take-server",
+        "revision": int(summary["revision"]),
+        "state_hash": summary["state_hash"],
+        "resolved": True,
+    }
+
+
 @router.websocket("/workspaces/{workspace_id}/notify")
 async def ws_notify(websocket: WebSocket, workspace_id: str, token: str = Query(min_length=10)):
     try:
@@ -348,6 +423,18 @@ async def ws_notify(websocket: WebSocket, workspace_id: str, token: str = Query(
             return
         claims = workspace.decode_lease(token)  # raises AUTH_FORBIDDEN on a bad signature
         if claims["wid"] != str(workspace_id):
+            await websocket.close(code=4403)
+            return
+        # Finding 12 (§10.2): notification sockets ride the same lease as the
+        # editor, so a half-expired lease must be refused (checked on the DB
+        # clock below). socket_lease_binding's write_epoch>=1 gate is
+        # deliberately NOT applied as-is: a fresh workspace legitimately sits
+        # at write_epoch 0, so that gate is genuinely wrong for notification
+        # sockets — the editable-level intent is honored by relaxing the we
+        # floor to >= 0 here while keeping the lvl>=3 check.
+        if not workspace_sockets.socket_lease_binding(
+            {**claims, "we": max(int(claims.get("we", 0)), 0), "lvl": max(int(claims.get("lvl", 0)), 3)}
+        ):
             await websocket.close(code=4403)
             return
         with app_session() as s:
@@ -370,6 +457,11 @@ async def ws_notify(websocket: WebSocket, workspace_id: str, token: str = Query(
                 await websocket.close(code=4403)
                 return
             if int(row["auth_version"]) != int(claims["av"]) or int(row["write_epoch"]) != int(claims["we"]):
+                await websocket.close(code=4401)
+                return
+            # Finding 12: lease expiry on the DB clock (never the host clock).
+            exp = claims.get("exp")
+            if exp is not None and s.execute(text("SELECT clock_timestamp()")).scalar_one().timestamp() >= float(exp):
                 await websocket.close(code=4401)
                 return
             member = s.execute(

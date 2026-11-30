@@ -12,10 +12,16 @@ export interface NotificationFrame {
   state_hash: string
 }
 
-/** Build the notification WebSocket URL from the current HTTP origin. */
-export function workspaceNotificationWsUrl(origin: string, workspaceId: string): string {
+/**
+ * Build the notification WebSocket URL from the current HTTP origin.
+ * Shipped backend contract (routers/workspace.py): WS
+ * /v1/workspaces/{id}/notify?token=<lease token> — the workspace lease
+ * authenticates the socket (signature + epoch re-checked at connect).
+ */
+export function workspaceNotificationWsUrl(origin: string, workspaceId: string, leaseToken: string): string {
   const wsOrigin = origin.replace(/^http:/, 'ws:').replace(/^https:/, 'wss:')
-  return `${wsOrigin}/v1/workspaces/${encodeURIComponent(workspaceId)}/notifications/ws`
+  const token = encodeURIComponent(leaseToken)
+  return `${wsOrigin}/v1/workspaces/${encodeURIComponent(workspaceId)}/notify?token=${token}`
 }
 
 /**

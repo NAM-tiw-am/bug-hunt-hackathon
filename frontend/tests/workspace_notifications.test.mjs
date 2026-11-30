@@ -112,15 +112,15 @@ test('polling cadence: first tick immediate, then one per interval', async () =>
   })
 })
 
-test('the notification URL is same-origin ws(s) with the workspace id encoded', async () => {
+test('the notification URL is same-origin ws(s) with the lease token in the query (shipped /notify contract)', async () => {
   await withNotificationsModule((mod) => {
     assert.equal(
-      mod.workspaceNotificationWsUrl('https://vps.example.com', 'ws 1'),
-      'wss://vps.example.com/v1/workspaces/ws%201/notifications/ws',
+      mod.workspaceNotificationWsUrl('https://vps.example.com', 'ws 1', 'lease-tok'),
+      'wss://vps.example.com/v1/workspaces/ws%201/notify?token=lease-tok',
     )
     assert.equal(
-      mod.workspaceNotificationWsUrl('http://127.0.0.1:8100', 'ws-9'),
-      'ws://127.0.0.1:8100/v1/workspaces/ws-9/notifications/ws',
+      mod.workspaceNotificationWsUrl('http://127.0.0.1:8100', 'ws-9', ''),
+      'ws://127.0.0.1:8100/v1/workspaces/ws-9/notify?token=',
     )
   })
 })

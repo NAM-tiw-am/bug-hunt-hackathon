@@ -37,7 +37,7 @@ register behind a development flag:
 
 ```
 POST /v1/testing/faults  {"point": "post_commit", "workspace_id": "<id>"}
--> 202 {"armed": true, "point": "post_commit"}
+-> 200 {"armed": true, "point": "post_commit", "workspace_id": "<id>"}
 ```
 
 - `point` ∈ `post_commit | before_commit | compaction_boundary`.
@@ -52,12 +52,13 @@ Endpoints the durability harness drives:
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /v1/testing/faults` | arm the one-shot kill (above) |
+| `POST /v1/testing/faults` | arm the one-shot kill (above); `200 {"armed": true, ...}` |
 | `GET /v1/testing/health` | probe + reconnect polling |
-| `GET /v1/testing/append-counts?workspace_id=…` | dev-only append audit: `{client_change_id: n}` |
-| `POST /v1/workspaces/{id}/changes` | `{client_change_id, base_revision, document_b64}` → `200 {revision, receipt_hash, state_hash}` / `409 IDEMPOTENCY_CONFLICT` / `409 REVISION_CONFLICT + server_document` |
-| `GET /v1/workspaces/{id}/state` | `{revision, state_hash, document}` |
+| `GET /v1/testing/append-counts?workspace_id=…` | dev-only append audit: `{"counts": {client_change_id: n}}` |
+| `PATCH /v1/workspaces/{id}/changes` | header `X-Workspace-Lease: <lease token>`; body `{client_change_id (UUID), base_revision, change_bytes, change_hash, recovery?}` where `change_bytes` is the canonical full-document string `json.dumps({"files": {path: {content, mode}}}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)` and `change_hash` its SHA-256 hex (mirrors `app.workspace.encode_document`) → `200 {client_change_id, workspace_id, revision, change_hash, committed_at, replay}` / `409 IDEMPOTENCY_CONFLICT` / `409 REVISION_CONFLICT` with `error.details.{current_revision, state_hash, document}` |
+| `GET /v1/workspaces/{id}/state` | current durable state: `{workspace_id, revision, snapshot_revision, state_hash, ...}` |
 | `POST /v1/workspaces/{id}/resolve-conflict` | `{client_change_id, resolution: take-server|overwrite}` (explicit; no auto-merge) |
+| `POST /v1/testing/lease` | `{workspace_id, ttl_s}` → `{"lease_token", ...}`; installs the harness lease used in the `X-Workspace-Lease` header (`--lease-token` overrides) |
 | `POST /v1/testing/compaction` + `GET /v1/testing/compaction/status` | post-event compaction drill; refusal when an open level exists |
 | `POST /v1/testing/lease`, `POST /v1/testing/revoke-membership` | §17.2 stale-lease / revoked-membership rejection checks |
 

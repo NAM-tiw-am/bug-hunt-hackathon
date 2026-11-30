@@ -201,9 +201,23 @@ def enqueue_advisory_job(
 
 def _check_budget(session: Session, provider: dict) -> bool:
     """Local RPM/RPD/TPM/TPD counters below the account's real limits.
+
+    Counters are window-scoped (§12.9): window_reset_at tracks the last check,
+    so request/minute counters reset after a 60 s gap and daily counters reset
+    at the UTC day rollover. Without the rollover any nonzero limit would
+    permanently exhaust the account after its first window (finding 10).
     Returns False when any budget is exhausted (the job stays durable)."""
     row = session.execute(
-        text("SELECT rpm_counter, rpd_counter, tpm_counter, tpd_counter FROM app.advisory_budget WHERE provider_account_id = :a FOR UPDATE"),
+        text(
+            "UPDATE app.advisory_budget SET "
+            "rpm_counter = CASE WHEN clock_timestamp() >= window_reset_at + interval '60 seconds' THEN 0 ELSE rpm_counter END, "
+            "tpm_counter = CASE WHEN clock_timestamp() >= window_reset_at + interval '60 seconds' THEN 0 ELSE tpm_counter END, "
+            "rpd_counter = CASE WHEN clock_timestamp() >= date_trunc('day', window_reset_at) + interval '1 day' THEN 0 ELSE rpd_counter END, "
+            "tpd_counter = CASE WHEN clock_timestamp() >= date_trunc('day', window_reset_at) + interval '1 day' THEN 0 ELSE tpd_counter END, "
+            "window_reset_at = clock_timestamp(), updated_at = clock_timestamp() "
+            "WHERE provider_account_id = :a "
+            "RETURNING rpm_counter, rpd_counter, tpm_counter, tpd_counter"
+        ),
         {"a": provider["provider_account_id"]},
     ).mappings().first()
     if row is None:
@@ -345,16 +359,20 @@ def scan_advisory(session: Session, *, now: datetime | None = None, provider_cal
             "output_schema_version": "v1",
         }
         if provider_call is None:
-            # No real provider is approved in this build: the request stays
-            # durable (§12.8) and the scan reports it without losing work.
+            # Finding 30: with no provider registered/configured the job keeps
+            # its queue position WITHOUT consuming an attempt or escalating to
+            # needs_human; the bounded next-lookup delay keeps the scan cheap.
+            import logging
+
+            logging.getLogger(__name__).warning("advisory scan: no provider configured; job %s left queued", job_id)
             session.execute(
                 text(
-                    "UPDATE app.advisory_jobs SET state = 'retry_wait', attempt_number = :at, next_attempt_at = :na, updated_at = :n "
+                    "UPDATE app.advisory_jobs SET next_attempt_at = :na, updated_at = :n "
                     "WHERE advisory_job_id = CAST(:i AS uuid)"
                 ),
-                {"at": attempt, "na": now + timedelta(seconds=_backoff_seconds(attempt)), "n": now, "i": job_id},
+                {"na": now + timedelta(seconds=_backoff_seconds(1)), "n": now, "i": job_id},
             )
-            processed["retry_wait"] += 1
+            processed["skipped_no_provider"] = processed.get("skipped_no_provider", 0) + 1
             continue
         processed["attempted"] += 1
         session.execute(

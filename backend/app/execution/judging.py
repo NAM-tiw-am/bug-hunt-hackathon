@@ -10,6 +10,14 @@
 - Every accepted pass keeps a signed attempt receipt (HMAC, server secret)
   and a reproducibility record (image digest, test bundle digest, container
   config hash, exit codes, timing).
+- pass_b is enqueued DORMANT (held) and released only when pass_a is durably
+  accepted (finding 5b); if pass_a terminally fails, pass_b never dispatches
+  and the submission is surfaced as needs_review audit evidence.
+- When pass_b is accepted the verdict is finalized AT RUNTIME
+  (finalize_verdict_if_complete); reviewer sign-off remains the explicit
+  organizer step on the already-finalized verdict (finding 5c, §13.3).
+- Receipt verification uses the EXACT stored execution_results.receipt_payload
+  (the bytes submit_result signed), never a rebuilt shape (finding 2).
 - Feedback releases only after both passes are accepted AND an independent
   reviewer signature is recorded (§13.3).
 
@@ -36,6 +44,9 @@ PASSES = ("pass_a", "pass_b")
 JUDGING_WINDOW_S = settings.execution_judging_window_s
 OVERHEAD_S = settings.execution_official_overhead_s
 
+_HELD_POLICY = json.dumps({"held": True})
+_RELEASED_POLICY = json.dumps({})
+
 
 def drain_estimate(submission_count: int) -> dict:
     """§13.3 serial drain arithmetic on the single required slot.
@@ -61,7 +72,9 @@ def drain_estimate(submission_count: int) -> dict:
 def ensure_official_judging_jobs(session: Session, *, submission_id: str, artifact_digest: str, toolchain_profile_id: str | None = None) -> dict:
     """Create the two deterministic pass jobs for a frozen submission (§9).
 
-    Idempotent (unique partial index on submission_id+pass_label). Dormant
+    Idempotent (unique partial index on submission_id+pass_label). pass_a is
+    enqueued runnable; pass_b is enqueued DORMANT (``output_policy.held``) and
+    released only when pass_a is durably accepted (finding 5b). Dormant overall
     while the execution gate is off (the caller checks flag_execution_enabled).
     ``toolchain_profile_id`` is the declared profile for the challenge; a job
     without one fails stably at dispatch (TOOLCHAIN_UNAVAILABLE) until the
@@ -85,12 +98,14 @@ def ensure_official_judging_jobs(session: Session, *, submission_id: str, artifa
         if existing is not None:
             continue
         job_id = str(uuid7())
+        # finding 5b: pass_b starts held; only pass_a is dispatch-eligible now.
+        policy = _HELD_POLICY if label == "pass_b" else _RELEASED_POLICY
         session.execute(
             text(
                 "INSERT INTO app.execution_jobs (job_id, event_id, submission_id, team_id, workspace_id, "
-                "workspace_watermark, artifact_digest, toolchain_profile_id, task_type, priority_class, pass_label) "
+                "workspace_watermark, artifact_digest, toolchain_profile_id, task_type, priority_class, pass_label, output_policy) "
                 "VALUES (CAST(:j AS uuid), CAST(:ev AS uuid), CAST(:s AS uuid), CAST(:t AS uuid), CAST(:w AS uuid), "
-                ":wm, :ad, :tp, 'official_deterministic', 'P1_OFFICIAL_DETERMINISTIC', :p)"
+                ":wm, :ad, :tp, 'official_deterministic', 'P1_OFFICIAL_DETERMINISTIC', :p, CAST(:op AS jsonb))"
             ),
             {
                 "j": job_id,
@@ -102,9 +117,16 @@ def ensure_official_judging_jobs(session: Session, *, submission_id: str, artifa
                 "ad": digest,
                 "tp": toolchain_profile_id,
                 "p": label,
+                "op": policy,
             },
         )
-        _job_event(session, job_id, None, "queued", {"pass": label, "task_type": "official_deterministic"})
+        _job_event(
+            session,
+            job_id,
+            None,
+            "queued",
+            {"pass": label, "task_type": "official_deterministic", "held": label == "pass_b"},
+        )
         created.append(job_id)
     return {"submission_id": submission_id, "created": created, "artifact_digest": digest}
 
@@ -128,7 +150,8 @@ def record_accepted_pass(
     """Record one accepted pass with its signed receipt + reproducibility data.
 
     Called only from the control plane after result validation accepted the
-    attempt. pass_b rows are chained after pass_a accepts.
+    attempt. pass_b rows are chained after pass_a accepts (finding 5b); when
+    pass_b is accepted the verdict is finalized at runtime (finding 5c).
     """
     if submission_id is None:
         return
@@ -165,31 +188,83 @@ def record_accepted_pass(
     )
     if pass_label == "pass_a":
         _release_pass_b(session, submission_id)
+    elif pass_label == "pass_b":
+        # finding 5c: verdict rows are written at runtime; reviewer sign-off
+        # (sign_official_run) stays the explicit organizer step afterwards.
+        finalize_verdict_if_complete(session, submission_id)
 
 
 def _release_pass_b(session: Session, submission_id: str) -> None:
-    """Pass_b dispatches only after pass_a is durably accepted (fresh container)."""
+    """Finding 5b: pass_b dispatches only after pass_a is durably accepted.
+
+    Both rows commit in THIS transaction, so acceptance and release are
+    atomic: the held marker flips and the release is audited."""
     row = session.execute(
         text(
             "SELECT job_id FROM app.execution_jobs WHERE submission_id = CAST(:s AS uuid) "
-            "AND pass_label = 'pass_b' AND status = 'queued'"
+            "AND pass_label = 'pass_b' AND status = 'queued' "
+            "AND COALESCE((output_policy->>'held')::boolean, false)"
         ),
         {"s": submission_id},
     ).first()
     if row is None:
         return
     session.execute(
-        text("UPDATE app.execution_jobs SET status = 'queued', updated_at = clock_timestamp() WHERE job_id = CAST(:j AS uuid)"),
-        {"j": str(row[0])},
+        text(
+            "UPDATE app.execution_jobs SET output_policy = CAST(:op AS jsonb), updated_at = clock_timestamp() "
+            "WHERE job_id = CAST(:j AS uuid)"
+        ),
+        {"op": _RELEASED_POLICY, "j": str(row[0])},
+    )
+    _job_event(session, str(row[0]), "queued", "queued", {"released": "pass_a_accepted", "pass": "pass_b"})
+
+
+def handle_pass_terminal_failure(session: Session, job_id: str, reason: str) -> None:
+    """Finding 5b: a pass job that terminally fails (needs_review/failed) never
+    dispatches its sibling pass_b; the submission is surfaced as needs_review
+    evidence in the judging/audit trail instead of silently stalling."""
+    job = session.execute(
+        text("SELECT submission_id, pass_label, event_id FROM app.execution_jobs WHERE job_id = CAST(:j AS uuid)"),
+        {"j": job_id},
+    ).mappings().first()
+    if job is None or job["submission_id"] is None:
+        return
+    session.execute(
+        text(
+            "UPDATE app.execution_jobs SET status = 'cancelled', updated_at = clock_timestamp() "
+            "WHERE submission_id = CAST(:s AS uuid) AND pass_label = 'pass_b' AND status = 'queued'"
+        ),
+        {"s": str(job["submission_id"])},
+    )
+    from ..audit import audit_write
+
+    audit_write(
+        session,
+        actor_id=None,
+        actor_role="system",
+        action="judging.official_pipeline_failed",
+        entity_type="submission",
+        entity_id=str(job["submission_id"]),
+        request_id="execution-worker",
+        details={"job_id": job_id, "pass_label": str(job["pass_label"] or ""), "reason": reason},
+        event_scope=f"event:{job['event_id']!s}",
     )
 
 
 VOLATILE_FIELDS = frozenset({"wall_s", "elapsed_s", "timing", "timestamps"})
 
 
+def _volatile_fields(structured_result: dict) -> frozenset:
+    """Finding 23: normalization drops the fields the TEST MANIFEST declares
+    volatile (carried on the structured result as ``volatile_fields``) and
+    falls back to the default set when the manifest omits them."""
+    declared = (structured_result or {}).get("volatile_fields") or ()
+    return frozenset(VOLATILE_FIELDS) | {str(f) for f in declared}
+
+
 def _normalized_output_hash(output_text: str, structured_result: dict) -> str:
     """Output hash after normalization of ONLY declared-volatile fields (§9)."""
-    normalized = {k: v for k, v in (structured_result or {}).items() if k not in VOLATILE_FIELDS}
+    normalized = {k: v for k, v in (structured_result or {}).items() if k not in _volatile_fields(structured_result)}
     return sha256_hex(json.dumps({"out": output_text, "structured": normalized}, sort_keys=True, separators=(",", ":")))
 
 
@@ -197,8 +272,11 @@ def compare_passes(pass_a: dict, pass_b: dict) -> dict:
     """Deterministic reproducibility gate (§9): verdict, per-test result, and
     test-defined score must match exactly; output hashes must match after
     volatile-field normalization. No preference rule: any mismatch fails."""
-    a_struct = {k: v for k, v in (pass_a["structured_result"] or {}).items() if k not in VOLATILE_FIELDS}
-    b_struct = {k: v for k, v in (pass_b["structured_result"] or {}).items() if k not in VOLATILE_FIELDS}
+    # The two passes run the same test manifest; the declared volatile set is
+    # the union of what either recorded (finding 23).
+    volatile = _volatile_fields(pass_a["structured_result"]) | _volatile_fields(pass_b["structured_result"])
+    a_struct = {k: v for k, v in (pass_a["structured_result"] or {}).items() if k not in volatile}
+    b_struct = {k: v for k, v in (pass_b["structured_result"] or {}).items() if k not in volatile}
     agree = (
         pass_a["exit_code"] == pass_b["exit_code"]
         and pass_a["output_hash"] == pass_b["output_hash"]
@@ -263,7 +341,12 @@ def finalize_verdict_if_complete(session: Session, submission_id: str, *, now=No
 
 
 def verify_pass_receipt(session: Session, submission_id: str, pass_label: str) -> bool:
-    """Signed attempt receipt verification (HMAC with the server secret)."""
+    """Finding 2: signed attempt receipt verification (HMAC, server secret).
+
+    Verification uses the EXACT stored ``execution_results.receipt_payload`` —
+    the bytes submit_result signed — never a rebuilt 7-field shape. Only if no
+    execution result row exists does the record_accepted_pass receipt shape
+    apply, with the attempt number taken from the result audit when present."""
     row = session.execute(
         text(
             "SELECT job_id, pass_label, exit_code, output_hash, image_digest, test_bundle_digest, "
@@ -274,6 +357,20 @@ def verify_pass_receipt(session: Session, submission_id: str, pass_label: str) -
     ).mappings().first()
     if row is None:
         return False
+    result_row = session.execute(
+        text(
+            "SELECT attempt_number, receipt_payload, receipt_signature FROM app.execution_results "
+            "WHERE job_id = CAST(:j AS uuid) AND status = 'accepted' ORDER BY attempt_number DESC LIMIT 1"
+        ),
+        {"j": str(row["job_id"])},
+    ).mappings().first()
+    if result_row is not None:
+        payload = dict(result_row["receipt_payload"] or {})
+        # The exact stored payload bytes the control plane signed.
+        if verify_receipt(payload, str(result_row["receipt_signature"])):
+            return True
+        # The pass row carries the same attempt receipt signature.
+        return verify_receipt(payload, str(row["receipt_signature"]))
     receipt = {
         "job_id": str(row["job_id"]),
         "attempt_number": None,
@@ -283,27 +380,13 @@ def verify_pass_receipt(session: Session, submission_id: str, pass_label: str) -
         "image_digest": str(row["image_digest"]),
         "container_config_hash": str(row["container_config_hash"]),
     }
-    # The stored signature binds the pass identity; attempt_number was recorded
-    # in the execution receipt (§12.6). Attempt-number binding is verified via
-    # the execution_results row instead of guessing here.
-    if verify_receipt(receipt, str(row["receipt_signature"])):
-        return True
-    result_row = session.execute(
-        text(
-            "SELECT attempt_number, lease_id, nonce FROM app.execution_results "
-            "WHERE job_id = CAST(:j AS uuid) AND status = 'accepted' ORDER BY attempt_number DESC LIMIT 1"
-        ),
-        {"j": str(row["job_id"])},
-    ).mappings().first()
-    if result_row is None:
-        return False
-    receipt["attempt_number"] = int(result_row["attempt_number"])
     return verify_receipt(receipt, str(row["receipt_signature"]))
 
 
 def sign_official_run(session: Session, submission_id: str, *, reviewer_id: str) -> dict:
     """§13.3: an independent reviewer signs the run; only then is feedback
-    released. Signing requires BOTH passes accepted."""
+    released. Signing requires BOTH passes accepted and works on the verdict
+    finalized at runtime (finding 5c)."""
     rows = session.execute(
         text("SELECT count(*) FROM app.judging_passes WHERE submission_id = CAST(:s AS uuid)"),
         {"s": submission_id},

@@ -23,6 +23,7 @@ import { resolveClipboardPolicy } from '../../../lib/workspace-sync/clipboard-po
 import type { FileMap } from '../../../lib/workspace-sync/autosave'
 import type { LeaseSnapshot } from '../../../lib/workspace-sync/clipboard-policy'
 import type { WorkspaceCommandSpec } from '../../../lib/workspace-api'
+import { getActiveWorkspaceLease } from '../../../lib/workspace-api'
 import { EmptyState, useNowTick } from '../../../ui/components'
 
 const POLICY_RECHECK_INTERVAL_MS = 30000
@@ -42,6 +43,8 @@ export interface WorkspaceEditorProps {
   deadlineMs: number | null
   frozen: boolean
   allowedCommands: WorkspaceCommandSpec[] | null
+  /** Challenge version the execution allowlist + practice dispatch key to. */
+  challengeVersionId?: string | null
   degraded: boolean
   /** Page sink for every doc edit (diff/submit flow keeps working). */
   onDocChange: (path: string, content: string) => void
@@ -64,6 +67,7 @@ export function WorkspaceEditor(props: WorkspaceEditorProps): JSX.Element {
     deadlineMs,
     frozen,
     allowedCommands,
+    challengeVersionId = null,
     degraded,
     onDocChange,
     onSave,
@@ -135,6 +139,9 @@ export function WorkspaceEditor(props: WorkspaceEditorProps): JSX.Element {
       revision: sync.snapshot?.baseRevision ?? revision ?? 0,
       stateHash,
     }),
+    // The shipped socket contract authenticates with the workspace lease:
+    // WS /v1/workspaces/{id}/notify?token=<lease token> (routers/workspace.py).
+    getLeaseToken: () => getActiveWorkspaceLease(),
     onNotification: () => void sync.reconcileWithServer(),
     onPollTick: () => void sync.reconcileWithServer(),
   })
@@ -179,20 +186,28 @@ export function WorkspaceEditor(props: WorkspaceEditorProps): JSX.Element {
       <ClipboardDisclosure policy={policy} />
 
       {activePath ? (
-        <CodeMirrorEditor
-          path={activePath}
-          initialContent={activeContent}
-          policy={policy}
-          onSave={onSave}
-          onDocChange={handleDocChange}
-          adoptToken={sync.adoptToken}
-          adoptContent={adoptedForPath}
-        />
-      ) : (
-        <EmptyState title="No file open" note="Choose a file from the repository tree." />
-      )}
+      <CodeMirrorEditor
+        path={activePath}
+        initialContent={activeContent}
+        policy={policy}
+        readOnly={Boolean(sync.snapshot?.conflict) || frozen}
+        onSave={onSave}
+        onDocChange={handleDocChange}
+        adoptToken={sync.adoptToken}
+        adoptContent={adoptedForPath}
+      />
+    ) : (
+      <EmptyState title="No file open" note="Choose a file from the repository tree." />
+    )}
 
-      <CommandPanel workspaceId={workspaceId} allowedCommands={allowedCommands} disabled={false} degraded={degraded} />
+    <CommandPanel
+      workspaceId={workspaceId}
+      levelNo={serverLevel}
+      challengeVersionId={challengeVersionId}
+      allowedCommands={allowedCommands}
+      disabled={false}
+      degraded={degraded}
+    />
     </div>
   )
 }

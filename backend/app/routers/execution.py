@@ -183,6 +183,14 @@ def cancel_practice(job_id: str, p: Principal = Depends(get_principal)):
 # --- organizer surfaces (§12.3 / §15.5) ---------------------------------------------
 
 
+@router.post("/admin/execution/jobs/{job_id}/requeue", status_code=200)
+def requeue_execution_job(job_id: str, p: Principal = Depends(require_organizer)):
+    """Finding 27 (backend half): organizer requeue of a stalled job
+    (failed/stale/cancelled/needs_review -> queued, audited)."""
+    with app_session() as s:
+        return control.requeue_job(s, _uuid(job_id, "job_id"), actor_id=p.id, reason="organizer_requeue")
+
+
 @router.get("/admin/execution/health")
 def execution_health_view(p: Principal = Depends(require_organizer)):
     with app_session() as s:

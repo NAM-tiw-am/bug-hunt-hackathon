@@ -252,9 +252,23 @@ def test_scan_gated_by_flag_and_enqueues_two_pass_jobs(client, monkeypatch):
     ctx = _fenced_submission(client)
     with app_session() as s:
         s.execute(text("UPDATE app.submissions SET materialization_state = 'materializing' WHERE id = CAST(:s AS uuid)"), {"s": ctx["submission_id"]})
-    monkeypatch.setattr(settings, "execution_enabled", False)
-    assert artifacts.scan_materializations() == 0
-    monkeypatch.setattr(settings, "execution_enabled", True)
+    # Finding 4: the scan is VPS-core work gated by flag_submissions_enabled
+    # (no execution dependency, §12.4); ONLY the official-judging enqueue
+    # stays behind flag_execution_enabled.
+    import app.feature_flags as feature_flags
+
+    monkeypatch.setattr(feature_flags, "is_enabled", lambda name: name == "flag_submissions_enabled")
+    assert artifacts.scan_materializations() == 1
+    with app_session() as s:
+        assert s.execute(
+            text("SELECT materialization_state FROM app.submissions WHERE id = CAST(:s AS uuid)"),
+            {"s": ctx["submission_id"]},
+        ).scalar_one() == "frozen"
+        assert int(s.execute(text("SELECT count(*) FROM app.execution_jobs WHERE submission_id = CAST(:s AS uuid)"), {"s": ctx["submission_id"]}).scalar_one()) == 0
+    # execution gate ON: re-deriving the artifact enqueues both pass jobs
+    monkeypatch.setattr(feature_flags, "is_enabled", lambda name: True)
+    with app_session() as s:
+        s.execute(text("UPDATE app.submissions SET materialization_state = 'materializing' WHERE id = CAST(:s AS uuid)"), {"s": ctx["submission_id"]})
     frozen = artifacts.scan_materializations()
     assert frozen == 1
     with app_session() as s:

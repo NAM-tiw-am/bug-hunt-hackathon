@@ -174,8 +174,8 @@ The API uses the following stable response codes:
 - Runner and service: `RUN_RATE_LIMITED` (429), `RUN_LANGUAGE_UNSUPPORTED` (422), `RUNNER_UNAVAILABLE` (503), `KEY_NOT_AVAILABLE` (425), `SERVICE_DEGRADED` (503), `HIDDEN_TESTS_UNAVAILABLE` (501).
 - Ground-truth and flags: `GROUND_TRUTH_LOCKED` (409), `FLAG_INVALID` (422), `FLAG_ALREADY_SUBMITTED` (409).
 - Feature flags and kill switches: `FEATURE_FLAG_INVALID` (422), `SUBMISSIONS_DISABLED` (503), `DISPUTES_DISABLED` (503).
-- Workspace (v3.6): `WORKSPACE_LEASE_EXPIRED` (401), `WORKSPACE_NOT_OPEN` (409), `WORKSPACE_QUOTA_EXCEEDED` (429), `WORKSPACE_BACKPRESSURE` (429, `Retry-After`), `WORKSPACE_NOT_READY` (409), `WORKSPACE_BASE_MISMATCH` (409), `WORKSPACE_STATE_CORRUPT` (500), `REVISION_CONFLICT` (409, details carry `current_revision`, `state_hash` and the server full document), `NOT_DUE` (409), `COMPACT_BLOCKED` (409).
-- Execution (v3.6): `EXECUTION_DISABLED` (503), `EXECUTION_QUEUE_FULL` (429), `EXECUTION_ALREADY_QUEUED` (429), `EXECUTION_UNAVAILABLE` (503), `TOOLCHAIN_UNAVAILABLE` (503), `COMMAND_NOT_ALLOWED` (422), `SESSION_NOT_ADMITTED` (409), `SESSION_LIMIT_REACHED` (429), `LEASE_MISMATCH` (409), `PROVIDER_NOT_APPROVED` (422), `ADVISORY_DISABLED` (503).
+- Workspace (v3.6): `WORKSPACE_LEASE_EXPIRED` (401; reauthorization semantics — the client re-issues a lease via `POST /v1/workspaces/lease` or `POST /v1/workspaces/{id}/lease/renew` instead of retrying), `WORKSPACE_NOT_OPEN` (409), `WORKSPACE_QUOTA_EXCEEDED` (429), `WORKSPACE_BACKPRESSURE` (429, `Retry-After`), `WORKSPACE_NOT_READY` (409), `WORKSPACE_BASE_MISMATCH` (409), `WORKSPACE_STATE_CORRUPT` (500), `REVISION_CONFLICT` (409, details carry `current_revision`, `state_hash` and the server full document), `NOT_DUE` (409), `COMPACT_BLOCKED` (409).
+- Execution (v3.6): `EXECUTION_DISABLED` (503), `EXECUTION_QUEUE_FULL` (429, carries `Retry-After`), `EXECUTION_ALREADY_QUEUED` (429), `EXECUTION_UNAVAILABLE` (503), `TOOLCHAIN_UNAVAILABLE` (503), `COMMAND_NOT_ALLOWED` (422), `SESSION_NOT_ADMITTED` (409), `SESSION_LIMIT_REACHED` (429), `LEASE_MISMATCH` (409), `PROVIDER_NOT_APPROVED` (422), `ADVISORY_DISABLED` (503).
 - Internal: `INTERNAL_ERROR` (500).
 
 The four-level flow codes above are raised by the corresponding server-side repository, gate, submit, and artifact validations. `RUNNER_UNAVAILABLE` is raised by the disabled runner endpoints; `SERVICE_DEGRADED` is raised by artifact-storage failure handling. `KEY_NOT_AVAILABLE` is raised by challenge-file reads while a stage is armed or active before its `starts_at` (armed/pre-start reads are 425 so a cached SPA does not mislead during setup); `RUN_RATE_LIMITED`, `RUN_LANGUAGE_UNSUPPORTED`, `FLAG_INVALID`, and `FLAG_ALREADY_SUBMITTED` remain compatibility codes not raised by current routes. CTF flag submissions use the generic submission path and return the ordinary submission receipt; invalid/duplicate outcomes are represented in evaluator state and remain hidden until publication. CTF flag intake shares the report caps and cooldown configuration (`max_flags_per_round` falls back to `max_reports_per_round`; REM-058).
@@ -293,7 +293,7 @@ release gates. Architecture: `docs/ARCHITECTURE_V3_6.md`.
 | POST `/v1/execution/practice/{job_id}/cancel` | participant (own team) | flag gate | Cancels own team's non-terminal job (graceful 2 s, then forced); already-terminal jobs return `cancelled: false` with the reason |
 | GET `/v1/admin/execution/health` | organizer | - | §15.5 view: global/per-key capacity states with reasons, `official_reserve` per key, queue depth by priority class, oldest queued age, active fallback slot with lease expiry, official two-pass drain estimate (`attempts`, `pure_wall_s`, `with_overhead_s`, `window_s` 12,600, `breakeven_per_attempt_s` 87.5 at the cap), worker inventory with heartbeats, advisory health |
 | GET `/v1/admin/execution/toolchains` | organizer | - | Profile registry; `pre_staging_input: true` while `base_image_digest` is NULL (digests are pre-staging inputs, never invented) |
-| POST `/v1/admin/execution/toolchains/{toolchain_profile_id}` | organizer | - | Upsert `{toolchain_id, base_image_digest?, digest_verified?, command_template?, env_allowlist?, wall_limit_official_s?, wall_limit_practice_s?}`. Status flips to `ready` only with digest + verified + template; otherwise stays `draft` (unschedulable) |
+| POST `/v1/admin/execution/toolchains/{toolchain_profile_id}` | organizer | - | Upsert `{toolchain_id, base_image_digest?, digest_verified?, command_template?, env_allowlist?, wall_limit_official_s?, wall_limit_practice_s?}`. Status flips to `ready` only with digest + verified + template; otherwise stays `draft` (unschedulable). Effective wall limits come from the `toolchain_profiles` DDL defaults (60 s official / 10 s practice) when the profile omits them |
 | POST `/v1/admin/execution/toolchains/{toolchain_profile_id}/status` | organizer | - | `{status: ready|draft|quarantined}` (§16 quarantine row) |
 | POST `/v1/admin/execution/challenges/{challenge_version_id}/commands` | organizer | - | Register/refresh one allowlisted command `{command_key, command_template (<=500), display_name?, toolchain_profile_id?, cwd?, enabled?}`; `UNIQUE (challenge_version_id, command_key)` |
 | GET `/v1/admin/execution/challenges/{challenge_version_id}/commands` | organizer | - | Full registry including disabled entries |
@@ -304,7 +304,12 @@ release gates. Architecture: `docs/ARCHITECTURE_V3_6.md`.
 
 Dispatch semantics (for operators): the queue is
 `queued -> dispatched -> running -> result_received -> accepted | stale |
-failed | cancelled | needs_review` with every transition audited
+failed | cancelled | needs_review`; the `result_received` status and the
+`RESULT_STALE` / `ARTIFACT_VERIFICATION_FAILED` codes are declared for forward
+compatibility but are NOT produced by the current build (treat both as
+reserved) — participant-visible statuses already map accepted→completed and
+timed_out/non-zero-exit→failed (execution/practice.py). Every transition is
+audited
 (`execution_job_events`); priorities `P0_CORE` (VPS-side materialization, never
 a slot) > `P1_OFFICIAL_DETERMINISTIC` > `P2_PRACTICE`; the required path
 provisions exactly ONE fallback slot (§13.1) so admitted command contexts

@@ -164,12 +164,38 @@ def record_toolchain_profile(
     )
     complete = bool(base_image_digest) and bool(digest_verified) and bool(command_template)
     status = "ready" if complete else "draft"
+    # Finding 25: a fresh INSERT must not bind explicit NULLs into the NOT NULL
+    # DEFAULT columns (base_image_digest_verified, wall limits) — optional
+    # fields are omitted so the DDL defaults apply; the all-optional documented
+    # pre-staging body succeeds. The upsert keeps the COALESCE merge.
+    pairs: list[tuple[str, str]] = [("toolchain_profile_id", "p"), ("toolchain_id", "t")]
+    values: dict = {"p": toolchain_profile_id, "t": toolchain_id}
+    if base_image_digest is not None:
+        pairs.append(("base_image_digest", "d"))
+        values["d"] = base_image_digest
+    if digest_verified is not None:
+        pairs.append(("base_image_digest_verified", "dv"))
+        values["dv"] = bool(digest_verified)
+    if command_template is not None:
+        pairs.append(("command_template", "ct"))
+        values["ct"] = command_template
+    pairs.append(("env_allowlist", "ea"))
+    values["ea"] = _json.dumps(env_allowlist or [])
+    if wall_limit_official_s is not None:
+        pairs.append(("wall_limit_official_s", "w1"))
+        values["w1"] = wall_limit_official_s
+    if wall_limit_practice_s is not None:
+        pairs.append(("wall_limit_practice_s", "w2"))
+        values["w2"] = wall_limit_practice_s
+    pairs.append(("status", "st"))
+    values["st"] = status
+    pairs.append(("config_digest", "cd"))
+    values["cd"] = config_digest
+    col_sql = ", ".join(c for c, _ in pairs)
+    val_sql = ", ".join(f":{v}" for _, v in pairs)
     session.execute(
         text(
-            "INSERT INTO app.toolchain_profiles (toolchain_profile_id, toolchain_id, base_image_digest, "
-            "base_image_digest_verified, command_template, env_allowlist, wall_limit_official_s, "
-            "wall_limit_practice_s, status, config_digest) "
-            "VALUES (:p, :t, :d, :dv, :ct, CAST(:ea AS jsonb), :w1, :w2, :st, :cd) "
+            f"INSERT INTO app.toolchain_profiles ({col_sql}) VALUES ({val_sql}) "
             "ON CONFLICT (toolchain_profile_id) DO UPDATE SET toolchain_id = EXCLUDED.toolchain_id, "
             "base_image_digest = COALESCE(EXCLUDED.base_image_digest, app.toolchain_profiles.base_image_digest), "
             "base_image_digest_verified = COALESCE(EXCLUDED.base_image_digest_verified, app.toolchain_profiles.base_image_digest_verified), "
@@ -179,18 +205,7 @@ def record_toolchain_profile(
             "wall_limit_practice_s = COALESCE(EXCLUDED.wall_limit_practice_s, app.toolchain_profiles.wall_limit_practice_s), "
             "status = :st, config_digest = :cd, updated_at = clock_timestamp()"
         ),
-        {
-            "p": toolchain_profile_id,
-            "t": toolchain_id,
-            "d": base_image_digest,
-            "dv": digest_verified,
-            "ct": command_template,
-            "ea": _json.dumps(env_allowlist or []),
-            "w1": wall_limit_official_s,
-            "w2": wall_limit_practice_s,
-            "st": status,
-            "cd": config_digest,
-        },
+        values,
     )
     return {"toolchain_profile_id": toolchain_profile_id, "status": status, "config_digest": config_digest}
 
@@ -240,7 +255,9 @@ def check_practice_bounds(session: Session, team_id: str) -> None:
         raise ApiError("EXECUTION_ALREADY_QUEUED", message="One in-flight and one queued command is the per-team limit.")
     if in_flight + queued >= 2:
         raise ApiError("EXECUTION_ALREADY_QUEUED", message="One in-flight and one queued command is the per-team limit.")
-    bound = int(settings.execution_queue_bound_cap)
+    # Finding 9: the preset bound (18) is the operative queued-compute bound;
+    # the cap (72) is only the configuration ceiling (§13.3).
+    bound = min(int(settings.execution_queue_bound_preset), int(settings.execution_queue_bound_cap))
     if _queued_compute_count(session) >= bound:
         raise ApiError("EXECUTION_QUEUE_FULL", details={"bound": bound})
 
@@ -300,6 +317,7 @@ def dispatch_one(session: Session, *, now: datetime | None = None) -> dict | Non
                 "SELECT job_id, toolchain_profile_id, artifact_digest, task_type, command_spec, output_policy, "
                 "team_id, submission_id, workspace_watermark, attempt_count, input_reference, expected_output_schema, "
                 "pass_label FROM app.execution_jobs WHERE status = 'queued' AND priority_class = ANY(:c) "
+                "AND NOT COALESCE((output_policy->>'held')::boolean, false) "
                 "ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED"
             ),
             {"c": classes},
@@ -316,6 +334,12 @@ def dispatch_one(session: Session, *, now: datetime | None = None) -> dict | Non
                 {"n": now, "j": str(row["job_id"])},
             )
             _job_event(session, str(row["job_id"]), "queued", "failed", {"reason": "TOOLCHAIN_UNAVAILABLE"})
+            # Finding 5b: a terminally failed pass job never dispatches its
+            # sibling pass_b; the submission is surfaced as needs_review.
+            if row["pass_label"]:
+                from . import judging as _judging
+
+                _judging.handle_pass_terminal_failure(session, str(row["job_id"]), "TOOLCHAIN_UNAVAILABLE")
             continue
         attempt_number = int(row["attempt_count"]) + 1
         if attempt_number > settings.execution_attempt_ceiling:
@@ -324,6 +348,11 @@ def dispatch_one(session: Session, *, now: datetime | None = None) -> dict | Non
                 {"n": now, "j": str(row["job_id"])},
             )
             _job_event(session, str(row["job_id"]), "queued", "needs_review", {"reason": "attempt_ceiling"})
+            # Finding 5b: terminal failure of a pass job cancels its sibling.
+            if row["pass_label"]:
+                from . import judging as _judging
+
+                _judging.handle_pass_terminal_failure(session, str(row["job_id"]), "attempt_ceiling")
             continue
         lease_id, nonce = str(uuid7()), uuid7().hex[:NONCE_BYTES]
         expires = _lease_ttl(now)
@@ -401,26 +430,41 @@ def renew_lease(session: Session, job_id: str, lease_id: str, nonce: str, *, now
 
 def sweep_leases(session: Session, *, now: datetime | None = None) -> dict:
     """§10.4/§12.5 lease expiry sweep on db_now: expire, requeue same identity
-    with a new attempt number, or needs_review at the attempt ceiling."""
+    with a new attempt number, or needs_review at the attempt ceiling.
+
+    Finding 14: the lock order matches submit_result — the JOB rows are locked
+    first (FOR UPDATE), then each job's expired lease; never
+    lease-before-job."""
     now = now or db_now(session)
-    expired = session.execute(
+    jobs = session.execute(
         text(
-            "SELECT l.lease_id, l.job_id, l.attempt_number, j.status, j.attempt_count FROM app.execution_leases l "
-            "JOIN app.execution_jobs j ON j.job_id = l.job_id "
-            "WHERE l.state = 'active' AND l.lease_expires_at < :n FOR UPDATE OF l"
+            "SELECT j.job_id, j.status, j.attempt_count, j.pass_label FROM app.execution_jobs j "
+            "WHERE EXISTS ("
+            "  SELECT 1 FROM app.execution_leases l WHERE l.job_id = j.job_id AND l.state = 'active' "
+            "  AND l.lease_expires_at < :n) ORDER BY j.job_id FOR UPDATE"
         ),
         {"n": now},
     ).mappings().all()
     out = {"expired_leases": 0, "requeued_jobs": 0, "needs_review": 0}
-    for row in expired:
+    for row in jobs:
+        job_id = str(row["job_id"])
+        lease = session.execute(
+            text(
+                "SELECT lease_id, attempt_number FROM app.execution_leases "
+                "WHERE job_id = CAST(:j AS uuid) AND state = 'active' AND lease_expires_at < :n "
+                "ORDER BY attempt_number FOR UPDATE"
+            ),
+            {"j": job_id, "n": now},
+        ).mappings().first()
+        if lease is None:
+            continue
         session.execute(
             text("UPDATE app.execution_leases SET state = 'expired' WHERE lease_id = CAST(:l AS uuid)"),
-            {"l": str(row["lease_id"])},
+            {"l": str(lease["lease_id"])},
         )
         out["expired_leases"] += 1
         if str(row["status"]) not in ACTIVE_STATUSES:
             continue
-        job_id = str(row["job_id"])
         if int(row["attempt_count"]) >= settings.execution_attempt_ceiling:
             session.execute(
                 text("UPDATE app.execution_jobs SET status = 'needs_review', updated_at = :n WHERE job_id = CAST(:j AS uuid)"),
@@ -428,12 +472,17 @@ def sweep_leases(session: Session, *, now: datetime | None = None) -> dict:
             )
             _job_event(session, job_id, str(row["status"]), "needs_review", {"reason": "lease_expired_attempt_ceiling"})
             out["needs_review"] += 1
+            # Finding 5b: terminal failure of a pass job cancels its sibling.
+            if row["pass_label"]:
+                from . import judging as _judging
+
+                _judging.handle_pass_terminal_failure(session, job_id, "lease_expired_attempt_ceiling")
         else:
             session.execute(
                 text("UPDATE app.execution_jobs SET status = 'queued', updated_at = :n WHERE job_id = CAST(:j AS uuid)"),
                 {"n": now, "j": job_id},
             )
-            _job_event(session, job_id, str(row["status"]), "queued", {"reason": "lease_expired", "attempt": int(row["attempt_number"])})
+            _job_event(session, job_id, str(row["status"]), "queued", {"reason": "lease_expired", "attempt": int(lease["attempt_number"])})
             out["requeued_jobs"] += 1
     return out
 
@@ -625,6 +674,45 @@ def cancel_job(session: Session, job_id: str, *, actor_id: str | None, reason: s
     except ApiError:
         cancelled_running = False
     return {"job_id": job_id, "cancelled": True, "grace_s": grace, "was_running": cancelled_running}
+
+
+def requeue_job(session: Session, job_id: str, *, actor_id: str | None, reason: str, now: datetime | None = None) -> dict:
+    """Finding 27 (backend half): organizer requeue of a stalled job.
+
+    Allowed from failed/stale/cancelled/needs_review back to queued with the
+    attempt count preserved; the transition is audited like every other one
+    (§12.4). A requeued pass_b has its held marker cleared only when pass_a is
+    already durably accepted."""
+    now = now or db_now(session)
+    job = session.execute(
+        text("SELECT status, pass_label FROM app.execution_jobs WHERE job_id = CAST(:j AS uuid) FOR UPDATE"),
+        {"j": job_id},
+    ).mappings().first()
+    if job is None:
+        raise ApiError("NOT_FOUND")
+    if str(job["status"]) not in ("failed", "stale", "cancelled", "needs_review"):
+        raise ApiError("VALIDATION_ERROR", details={"status": f"job is {job['status']}; only failed/stale/cancelled/needs_review jobs can be requeued"})
+    session.execute(
+        text("UPDATE app.execution_jobs SET status = 'queued', updated_at = :n WHERE job_id = CAST(:j AS uuid)"),
+        {"n": now, "j": job_id},
+    )
+    if str(job["pass_label"] or "") == "pass_b":
+        # keep the §9 gate: release only if pass_a is durably accepted
+        accepted = session.execute(
+            text(
+                "SELECT 1 FROM app.judging_passes WHERE submission_id = ("
+                "  SELECT submission_id FROM app.execution_jobs WHERE job_id = CAST(:j AS uuid)) "
+                "AND pass_label = 'pass_a'"
+            ),
+            {"j": job_id},
+        ).first()
+        if accepted is not None:
+            session.execute(
+                text("UPDATE app.execution_jobs SET output_policy = CAST(:op AS jsonb) WHERE job_id = CAST(:j AS uuid)"),
+                {"op": json.dumps({}), "j": job_id},
+            )
+    _job_event(session, job_id, str(job["status"]), "queued", {"reason": reason, "actor": actor_id})
+    return {"job_id": job_id, "requeued": True, "from_status": str(job["status"])}
 
 
 # --- §13.2 capacity state machine ------------------------------------------------
@@ -947,6 +1035,10 @@ def execution_cycle(*, run_attempts: bool = True) -> dict:
     if not flag_enabled("flag_execution_enabled"):
         return summary
     with app_session() as session:
+        # Finding 5d (§12.4): an arriving official job pre-empts a running
+        # practice attempt BEFORE dispatch — bounded graceful cancellation
+        # (default 2 s, §10.4), then forced, inside the leader cycle.
+        summary["preempted_practice"] = preempt_practice_for_official(session)
         envelope = dispatch_one(session)
     if envelope is None:
         return summary

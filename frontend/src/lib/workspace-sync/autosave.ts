@@ -26,7 +26,12 @@ export type FileMap = Record<string, string>
 export interface ChangeAttempt {
   client_change_id: string
   base_revision: number
-  change_bytes: number
+  /**
+   * The canonical FULL-DOCUMENT string (serializeFileMap output) — exactly the
+   * bytes the server stores and re-hashes; never a byte count.
+   */
+  change_bytes: string
+  /** SHA-256 hex over exactly the change_bytes bytes. */
   change_hash: string
   files: FileMap
   /** Larger than the 32 KiB normal admission; must use the recovery window. */
@@ -98,13 +103,30 @@ export const NORMAL_CHANGE_ADMISSION_BYTES = 32 * 1024
 
 /* ---------- full-document serialization ---------- */
 
-/** Canonical serialization: paths sorted, JSON object of the whole file map. */
-export function serializeFileMap(files: FileMap): string {
-  const ordered: FileMap = {}
-  for (const path of Object.keys(files).sort()) {
-    ordered[path] = files[path]
+/** Code-point key order — mirrors Python's sort_keys (not UTF-16 order). */
+function codePointKeyOrder(a: string, b: string): number {
+  const ca = Array.from(a)
+  const cb = Array.from(b)
+  for (let i = 0; i < Math.min(ca.length, cb.length); i++) {
+    const d = (ca[i].codePointAt(0) ?? 0) - (cb[i].codePointAt(0) ?? 0)
+    if (d !== 0) return d
   }
-  return JSON.stringify({ files: ordered })
+  return ca.length - cb.length
+}
+
+/**
+ * Canonical full-document serialization — byte-for-byte the backend's
+ * workspace.encode_document: json.dumps({"files": files}, sort_keys=True,
+ * separators=(",", ":"), ensure_ascii=False) with entries {content, mode}.
+ * The server rejects anything not canonically encoded, so the client MUST
+ * produce exactly these bytes; change_hash is SHA-256 over this string.
+ */
+export function serializeFileMap(files: FileMap): string {
+  const entries: Record<string, { content: string; mode: string }> = {}
+  for (const path of Object.keys(files).sort(codePointKeyOrder)) {
+    entries[path] = { content: files[path], mode: '100644' }
+  }
+  return JSON.stringify({ files: entries })
 }
 
 /** UTF-8 byte length of the serialized full document. */
@@ -157,8 +179,8 @@ export interface AutosaveEngineConfig {
   now?: () => number
   timers?: AutosaveTimers
   uuid?: () => string
-  /** SHA-256 (hex) over serializeFileMap output; injectable for tests. */
-  hashFiles?: (files: FileMap) => Promise<string>
+  /** SHA-256 (hex) over the canonical serialized full document; injectable for tests. */
+  hashFiles?: (canonical: string) => Promise<string>
   /** Persist sink (IndexedDB wiring); invoked on every durable-side change. */
   onPersist?: (persist: AutosavePersist) => void
   /** Adopt server content into the editor after "take server". */
@@ -191,7 +213,7 @@ export class AutosaveEngine {
   private now: () => number
   private timers: AutosaveTimers
   private uuid: () => string
-  private hashFiles: (files: FileMap) => Promise<string>
+  private hashFiles: (canonical: string) => Promise<string>
 
   private timer: unknown = null
   private queue: QueuedChange[] = []
@@ -214,8 +236,8 @@ export class AutosaveEngine {
     this.uuid = cfg.uuid ?? (() => crypto.randomUUID())
     this.hashFiles =
       cfg.hashFiles ??
-      (async (files) => {
-        const data = new TextEncoder().encode(serializeFileMap(files))
+      (async (canonical: string) => {
+        const data = new TextEncoder().encode(canonical)
         const digest = await crypto.subtle.digest('SHA-256', data)
         return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('')
       })
@@ -439,17 +461,24 @@ export class AutosaveEngine {
       return
     }
     const files = head.files
+    // Canonical full-document string: change_bytes IS these bytes and
+    // change_hash is SHA-256 over exactly them (the server re-computes both
+    // and additionally rejects non-canonically encoded documents).
+    const canonical = serializeFileMap(files)
     const attempt: ChangeAttempt = {
       client_change_id: head.client_change_id,
       base_revision: this.baseRevision,
-      change_bytes: fileMapBytes(files),
-      change_hash: await this.hashFiles(files),
+      change_bytes: canonical,
+      change_hash: '',
       files,
-      recovery: !isNormalAdmission(files),
+      recovery: utf8ByteLength(canonical) > NORMAL_CHANGE_ADMISSION_BYTES,
     }
+    // F18: set inFlight BEFORE the first await — a concurrent flushNow or
+    // enqueueReplay during hash computation must never double-send.
     this.inFlight = attempt
     this.lastError = null
     this.emit()
+    attempt.change_hash = await this.hashFiles(canonical)
     let outcome: SendOutcome
     try {
       outcome = await this.send(attempt)

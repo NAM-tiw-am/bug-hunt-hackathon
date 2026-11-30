@@ -19,11 +19,15 @@ CLI (§20.1): --api-url --workspace-id --clients --inject-at {post-commit,
 before-commit,replay-conflict,revision-conflict,compaction-boundary} --out
 
 Backend contract this harness drives (see README):
-- POST /v1/testing/faults            {"point", "workspace_id"}   (one-shot kill)
+- POST /v1/testing/faults            {"point", "workspace_id"}   -> 200 {"armed": ...} (one-shot kill)
 - GET  /v1/testing/health                                        (probe/reconnect)
 - GET  /v1/testing/append-counts     ?workspace_id=...           (dev-only audit)
-- POST /v1/workspaces/{id}/changes   {"client_change_id", "base_revision", "document_b64"}
-- GET  /v1/workspaces/{id}/state     -> {"revision", "state_hash"}
+- PATCH /v1/workspaces/{id}/changes  header X-Workspace-Lease: <lease token>;
+       {"client_change_id", "base_revision", "change_bytes", "change_hash", "recovery"}
+       where change_bytes is the canonical full-document string
+       json.dumps({"files": {path: {"content", "mode"}}}, sort_keys=True,
+       separators=(",", ":"), ensure_ascii=False) and change_hash its SHA-256 hex
+- GET  /v1/workspaces/{id}/state     -> {"revision", "state_hash", ...}
 - POST /v1/workspaces/{id}/resolve-conflict {"client_change_id", "resolution"}
 - POST /v1/testing/compaction        {"workspace_id", "boundary_revision"}
 - GET  /v1/testing/compaction/status -> {"open_level": bool}
@@ -33,7 +37,8 @@ Backend contract this harness drives (see README):
 from __future__ import annotations
 
 import argparse
-import base64
+import hashlib
+import json
 import sys
 import time
 from pathlib import Path
@@ -58,7 +63,7 @@ REQUEST_TIMEOUT_S = 5.0
 RECONNECT_TIMEOUT_S = 30.0
 RECONNECT_POLL_S = 0.5
 BURST_CHANGES_PER_CLIENT = 3
-RECV_WINDOW_BODY = b"recovered-state"
+RECV_WINDOW_BODY = "recovered-state"
 
 OUTCOME_ACK = "acknowledged"
 OUTCOME_KILLED_NO_RECEIPT = "killed_no_receipt"
@@ -87,17 +92,25 @@ def change_record(client_change_id: str, phase: str, **kw: Any) -> dict[str, Any
 class WorkspaceClient:
     """Thin HTTP driver for the workspace change API + dev-only fault hook."""
 
-    def __init__(self, api_url: str, workspace_id: str):
+    def __init__(self, api_url: str, workspace_id: str, lease_token: str | None = None):
         self.api_url = api_url.rstrip("/")
         self.workspace_id = workspace_id
+        self.lease_token = lease_token or ""
         self.http = httpx.Client(timeout=REQUEST_TIMEOUT_S)
 
     def close(self) -> None:
         self.http.close()
 
     # -- low level ---------------------------------------------------------
-    def request(self, method: str, path: str, json_body: dict | None = None) -> httpx.Response:
-        return self.http.request(method, self.api_url + path, json=json_body)
+    def request(
+        self,
+        method: str,
+        path: str,
+        json_body: dict | None = None,
+        params: dict | None = None,
+        headers: dict | None = None,
+    ) -> httpx.Response:
+        return self.http.request(method, self.api_url + path, json=json_body, params=params, headers=headers)
 
     def arm_fault(self, point: str) -> dict[str, Any]:
         resp = self.request("POST", "/v1/testing/faults", {"point": point, "workspace_id": self.workspace_id})
@@ -127,25 +140,50 @@ class WorkspaceClient:
         return resp.json()
 
     def append_counts(self) -> dict[str, int]:
-        resp = self.request("GET", "/v1/testing/append-counts", {"workspace_id": self.workspace_id})
+        resp = self.request("GET", "/v1/testing/append-counts", params={"workspace_id": self.workspace_id})
         resp.raise_for_status()
         return resp.json().get("counts", {})
 
-    def send_change(self, client_change_id: str, base_revision: int, document: bytes) -> httpx.Response:
+    def send_change(self, client_change_id: str, base_revision: int, content: str, *, recovery: bool = False) -> httpx.Response:
+        """PATCH /v1/workspaces/{id}/changes with the shipped §6.3 contract.
+
+        change_bytes is the canonical full-document string (mirrors
+        app.workspace.encode_document exactly) and change_hash its SHA-256
+        hex over exactly those bytes; the workspace lease travels in the
+        X-Workspace-Lease header.
+        """
+        files = {"note.txt": {"content": content, "mode": "100644"}}
+        change_bytes = json.dumps({"files": files}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        change_hash = hashlib.sha256(change_bytes.encode("utf-8")).hexdigest()
         body = {
             "client_change_id": client_change_id,
             "base_revision": base_revision,
-            "document_b64": base64.b64encode(document).decode("ascii"),
+            "change_bytes": change_bytes,
+            "change_hash": change_hash,
+            "recovery": recovery,
         }
-        return self.request("POST", f"/v1/workspaces/{self.workspace_id}/changes", body)
+        return self.request(
+            "PATCH",
+            f"/v1/workspaces/{self.workspace_id}/changes",
+            body,
+            headers={"X-Workspace-Lease": self.lease_token},
+        )
 
     def resolve_conflict(self, client_change_id: str, resolution: str) -> httpx.Response:
         body = {"client_change_id": client_change_id, "resolution": resolution}
         return self.request("POST", f"/v1/workspaces/{self.workspace_id}/resolve-conflict", body)
 
-    def arm_lease(self, ttl_s: float) -> None:
+    def acquire_lease(self, ttl_s: float) -> str:
+        """POST /v1/testing/lease -> {"lease_token", ...}; installs the token."""
         resp = self.request("POST", "/v1/testing/lease", {"workspace_id": self.workspace_id, "ttl_s": ttl_s})
         resp.raise_for_status()
+        token = str(resp.json().get("lease_token", ""))
+        if token:
+            self.lease_token = token
+        return token
+
+    def arm_lease(self, ttl_s: float) -> None:
+        self.acquire_lease(ttl_s)
 
     def revoke_membership(self, principal: str) -> None:
         resp = self.request(
@@ -172,11 +210,14 @@ def parse_response(resp: httpx.Response) -> dict[str, Any]:
     if 200 <= resp.status_code < 300:
         body = resp.json()
         out["revision"] = body.get("revision")
-        out["receipt_hash"] = body.get("receipt_hash")
+        # shipped receipt: {client_change_id, workspace_id, revision, change_hash, ...}
+        out["receipt_hash"] = body.get("change_hash")
         return out
     try:
-        code = resp.json().get("error", {}).get("code")
-        server_doc = resp.json().get("server_document")
+        error = resp.json().get("error", {})
+        code = error.get("code")
+        # shipped REVISION_CONFLICT details: {current_revision, state_hash, document}
+        server_doc = (error.get("details") or {}).get("document")
     except ValueError:
         code = None
         server_doc = None
@@ -308,14 +349,14 @@ def phase_receipt_burst(client: WorkspaceClient, clients: int, run: EvidenceRun)
             cid = f"burst-c{c}-n{n}"
             rec = change_record(cid, "receipt_burst")
             try:
-                resp = client.send_change(cid, current_revision(client), f"{cid}:{RECV_WINDOW_BODY}".encode())
+                resp = client.send_change(cid, current_revision(client), f"{cid}:{RECV_WINDOW_BODY}")
                 rec["attempts"] = 1
                 parsed = parse_response(resp)
                 if parsed["status"] == 200 and parsed["receipt_hash"]:
                     rec.update(outcome=OUTCOME_ACK, revision=parsed["revision"], receipt_hash=parsed["receipt_hash"])
                 elif parsed["error_code"] == "REVISION_CONFLICT":
                     # concurrent teammate committed first: rebase and retry the SAME id
-                    resp2 = client.send_change(cid, current_revision(client), f"{cid}:{RECV_WINDOW_BODY}".encode())
+                    resp2 = client.send_change(cid, current_revision(client), f"{cid}:{RECV_WINDOW_BODY}")
                     rec["attempts"] = 2
                     parsed2 = parse_response(resp2)
                     if parsed2["status"] == 200 and parsed2["receipt_hash"]:
@@ -354,7 +395,7 @@ def phase_kill(client: WorkspaceClient, inject_at: str, run: EvidenceRun) -> tup
         rec["sent_base_revision"] = base
         if inject_at == "before-commit":
             revision_before = base
-        client.send_change(cid, base, f"{cid}:{RECV_WINDOW_BODY}".encode())
+        client.send_change(cid, base, f"{cid}:{RECV_WINDOW_BODY}")
         rec["attempts"] = 1
         # a one-shot fault at a commit boundary terminates the API: any response
         # here means the fault did not fire
@@ -391,7 +432,7 @@ def phase_kill(client: WorkspaceClient, inject_at: str, run: EvidenceRun) -> tup
     # must answer with the original receipt for the one append it already made
     try:
         base_retry = rec.get("sent_base_revision", current_revision(client))
-        resp = client.send_change(cid, base_retry, f"{cid}:{RECV_WINDOW_BODY}".encode())
+        resp = client.send_change(cid, base_retry, f"{cid}:{RECV_WINDOW_BODY}")
         rec["attempts"] += 1
         parsed = parse_response(resp)
         if parsed["status"] == 200 and parsed["receipt_hash"]:
@@ -406,8 +447,8 @@ def phase_kill(client: WorkspaceClient, inject_at: str, run: EvidenceRun) -> tup
 def phase_replay_conflict(client: WorkspaceClient, run: EvidenceRun) -> dict[str, Any]:
     """§20.1: replay a client_change_id with different bytes -> IDEMPOTENCY_CONFLICT, no append."""
     cid = "replay-conflict-1"
-    doc_a = b"original-document-bytes-A"
-    doc_b = b"conflicting-different-bytes-B"
+    doc_a = "original-document-bytes-A"
+    doc_b = "conflicting-different-bytes-B"
     rec = change_record(cid, "replay_conflict")
     counts_before = client.append_counts()
     try:
@@ -447,7 +488,7 @@ def phase_revision_race(client: WorkspaceClient, run: EvidenceRun) -> dict[str, 
         counts_before = client.append_counts()
         responses = []
         for cid in ids:
-            doc = f"{cid} concurrent bytes on base {base}".encode()
+            doc = f"{cid} concurrent bytes on base {base}"
             responses.append((cid, client.send_change(cid, base, doc)))
         parsed = [(cid, parse_response(r)) for cid, r in responses]
         accepted = [(cid, p) for cid, p in parsed if p["status"] == 200 and p["receipt_hash"]]
@@ -549,7 +590,7 @@ def phase_stale_authorization(client: WorkspaceClient, run: EvidenceRun) -> dict
         rec: dict[str, Any] = {"scenario": scenario, "outcome": OUTCOME_ERROR, "rejected": False}
         try:
             setup()
-            resp = client.send_change(f"stale-auth-{scenario}", current_revision(client), b"after-expiry")
+            resp = client.send_change(f"stale-auth-{scenario}", current_revision(client), "after-expiry")
             parsed = parse_response(resp)
             rec["status"] = parsed["status"]
             rec["error_code"] = parsed["error_code"]
@@ -666,6 +707,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--api-url", required=True, help="workspace API base URL, e.g. https://vps.example.com")
     parser.add_argument("--workspace-id", required=True, help="workspace UUID under test")
+    parser.add_argument(
+        "--lease-token",
+        default=None,
+        help="workspace lease token; when omitted the harness mints one via POST /v1/testing/lease",
+    )
     parser.add_argument("--clients", required=True, type=int, help="concurrent editing clients (§17.2: 2-5)")
     parser.add_argument("--inject-at", required=True, choices=INJECTION_POINTS, help="fault injection boundary")
     parser.add_argument(
@@ -706,7 +752,7 @@ def main(argv: list[str] | None = None) -> int:
         "POST /v1/testing/faults",
         "GET /v1/testing/health",
         "GET /v1/testing/append-counts",
-        "POST /v1/workspaces/{id}/changes",
+        "PATCH /v1/workspaces/{id}/changes",
         "GET /v1/workspaces/{id}/state",
         "POST /v1/workspaces/{id}/resolve-conflict",
         "POST /v1/testing/compaction",
@@ -716,7 +762,7 @@ def main(argv: list[str] | None = None) -> int:
     ]
     run.set_digests(evidence.default_repo_digests(evidence.resolve_repo_root()))
     validate_args(args, run)
-    client = WorkspaceClient(args.api_url, args.workspace_id)
+    client = WorkspaceClient(args.api_url, args.workspace_id, lease_token=args.lease_token)
     changes: list[dict[str, Any]] = []
     replay_rec: dict[str, Any] = {}
     race_info: dict[str, Any] = {}
@@ -728,6 +774,8 @@ def main(argv: list[str] | None = None) -> int:
         run.record_fault("probe", {"detail": "GET /v1/testing/health failed", "api_url": args.api_url})
     else:
         try:
+            if not client.lease_token:
+                client.acquire_lease(3600.0)
             changes = phase_receipt_burst(client, args.clients, run)
             if args.inject_at in FAULT_HOOK_POINTS:
                 kill_rec, kill_info = phase_kill(client, args.inject_at, run)

@@ -1,4 +1,4 @@
--- 0015_workspace_tables.sql: v3.6 §6.1 live team workspace document model.
+-- 0017_workspace_tables.sql: v3.6 §6.1 live team workspace document model.
 -- Four tables exactly as specified (names and columns are mandatory):
 --   workspace_state      - authority/convergence row (one per team + level)
 --   workspace_revisions  - append-only full-document revisions (client_change_id UNIQUE)

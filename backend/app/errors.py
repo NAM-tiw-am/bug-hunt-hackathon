@@ -125,6 +125,7 @@ async def api_error_handler(_: Request, exc: ApiError) -> JSONResponse:
         "SUBMISSION_COOLDOWN",
         "WORKSPACE_QUOTA_EXCEEDED",
         "WORKSPACE_BACKPRESSURE",
+        "EXECUTION_QUEUE_FULL",  # finding 29: queue backpressure is retryable too
     ):
         retry_after = exc.details.get("retry_after_s")
         with contextlib.suppress(TypeError, ValueError):

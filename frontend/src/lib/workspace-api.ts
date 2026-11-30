@@ -1,49 +1,72 @@
 // Workspace sync + bounded command runner API client (v3.6 component 3).
 //
-// CONTRACT NOTE FOR THE BACKEND AGENT — every endpoint this module calls, in
-// the exact shape the frontend codes against (section numbers from v3.6.md):
+// SHIPPED BACKEND CONTRACT (verified against backend/app/workspace.py,
+// routers/workspace.py and routers/execution.py — source of truth):
 //
-//   PATCH /v1/workspaces/{workspace_id}/changes          (6.3)
+//   PATCH /v1/workspaces/{workspace_id}/changes          (§6.3)
+//     header: X-Workspace-Lease: <lease token>
 //     body: { client_change_id: string(uuid), base_revision: number,
-//             change_bytes: number, change_hash: string(sha256 hex),
-//             files: Record<path, content> }   // the COMPLETE file map
-//     change_bytes = sum of per-file UTF-8 byte lengths;
-//     change_hash  = sha256 over JSON.stringify({ files: <sorted key map> }).
+//             change_bytes: string, change_hash: string(sha256 hex),
+//             recovery?: boolean }
+//     change_bytes = the canonical FULL-DOCUMENT string produced by
+//       workspace.encode_document: json.dumps({"files": files}, sort_keys=True,
+//       separators=(",", ":"), ensure_ascii=False) with entries
+//       {content, mode:"100644"} — the client mirrors this exactly via
+//       serializeFileMap() in ./workspace-sync/autosave.
+//     change_hash = SHA-256 hex over EXACTLY those bytes (the server re-computes
+//       sha256(change_bytes) and rejects any mismatch, and additionally rejects
+//       non-canonically-encoded documents).
 //     200 -> durable receipt { client_change_id, workspace_id, revision,
-//                              change_hash, committed_at }
+//                              change_hash, committed_at, replay }
 //     409 REVISION_CONFLICT -> error envelope with
-//       error.details = { revision, state_hash, files }  (server full doc)
-//     IDEMPOTENCY_CONFLICT / quota codes arrive as the standard envelope.
+//       error.details = { current_revision, state_hash, document }  (server files)
+//     409 IDEMPOTENCY_CONFLICT / quota + backpressure codes arrive as the
+//       standard envelope (WORKSPACE_BACKPRESSURE details carry retry_after_s).
+//     401 WORKSPACE_LEASE_EXPIRED -> reauthorization required (re-issue lease).
 //
-//   GET /v1/workspaces/{workspace_id}/document           (6.3 step 11, 6.4)
-//     200 -> { workspace_id, revision, state_hash, files }
+//   GET /v1/workspaces/{workspace_id}/document           (§6.3 step 11, §6.4)
+//     200 -> { workspace_id, revision, state_hash, files, manifest }
 //
-//   GET /v1/workspaces/{workspace_id}/commands           (10.0)
-//     200 -> { workspace_id, commands: [{ id, label, argv }] }   // allowlist
+//   Execution practice surfaces (§10, routers/execution.py + execution/practice.py):
+//     POST /v1/execution/sessions                 {workspace_id, level_no}
+//         -> {session_id, admitted, level_no}     (ONE command context per team)
+//     POST /v1/execution/sessions/lease           {session_id}
+//         -> {lease_token, ttl_s}                 (300 s session lease)
+//     GET  /v1/execution/challenges/{challenge_version_id}/commands
+//         -> {commands:[{command_id, command_key, display_name,
+//                       command_template, toolchain_profile_id, cwd, enabled}]}
+//     POST /v1/execution/practice  {session_id, challenge_version_id,
+//                                   command_key, lease_token}
+//         202 -> {job_id, status: "queued", command_key}
+//     GET  /v1/execution/practice/{job_id}
+//         -> {job_id, status, exit_code, output, output_truncated}
+//        status is already the participant vocabulary (queued | running |
+//        completed | cancelled | failed; accepted->completed and timed_out /
+//        non-zero exit -> failed are mapped server-side in execution/practice.py).
+//     POST /v1/execution/practice/{job_id}/cancel -> {job_id, cancelled, reason}
 //
-//   POST /v1/workspaces/{workspace_id}/commands/{command_id}/run   (10.0)
-//     200 -> { job_id, status, queue_position }   // status: queued|running
-//     429 -> backpressure (Retry-After honored)
-//
-//   GET /v1/workspaces/{workspace_id}/commands/jobs/{job_id}       (10.1/10.5)
-//     200 -> { job_id, status: queued|running|completed|cancelled|failed,
-//              queue_position: number|null, degraded: boolean,
-//              output: string, output_format: 'text'|'markdown',
-//              truncated: boolean, exit_code: number|null, error: string|null }
-//
-//   WSS /v1/workspaces/{workspace_id}/notifications/ws   (6.6, one per
-//     participant) -> frames { workspace_id, revision, state_hash } only.
-//
-//   The level workspace payload (GET /v1/levels/{n}/workspace) gains optional
-//   v3.6 fields: workspace_id: string, revision: number, state_hash: string,
-//   lease: { write_epoch, auth_version, expires_at } | null,
-//   allowed_commands: [{ id, label, argv }] | undefined, frozen: boolean.
-//
-// Until the backend ships these, callers treat every failure as "local only,
-// not server-saved" (6.4) — the UI degrades honestly instead of faking state.
+//   WSS notifications: WS /v1/workspaces/{id}/notify?token=<lease token>.
 
 import { api, ApiRequestError } from './api'
 import type { FileMap, ChangeReceipt, ServerDocument } from './workspace-sync/autosave'
+
+/* ---------- workspace lease token store ---------- */
+
+let activeWorkspaceLease: string | null = null
+
+/**
+ * The page (or auth layer) installs the CURRENT workspace lease token here as
+ * soon as POST /v1/workspaces/lease (or lease/renew) returns it; every autosave
+ * PATCH and the notification socket read it from here. A null/empty token makes
+ * the server reject writes with WORKSPACE_LEASE_EXPIRED — honest failure.
+ */
+export function setActiveWorkspaceLease(token: string | null): void {
+  activeWorkspaceLease = token
+}
+
+export function getActiveWorkspaceLease(): string | null {
+  return activeWorkspaceLease
+}
 
 export interface LeaseState {
   write_epoch: number
@@ -56,19 +79,65 @@ export interface WorkspaceV36State {
   workspace_id: string
   revision: number
   state_hash: string
-  files: FileMap
+  files: Record<string, unknown>
   lease: LeaseState | null
   frozen: boolean
 }
 
+/**
+ * The server document/allowlist payloads carry entries as objects
+ * ({content, mode}); the editor works with path -> content strings. Narrow at
+ * the API boundary so the rest of the client never sees server shapes.
+ */
+export function serverFilesToFileMap(files: Record<string, unknown> | undefined | null): FileMap {
+  const out: FileMap = {}
+  if (!files || typeof files !== 'object') return out
+  for (const [path, entry] of Object.entries(files)) {
+    if (typeof entry === 'string') out[path] = entry
+    else if (entry !== null && typeof entry === 'object' && typeof (entry as { content?: unknown }).content === 'string') {
+      out[path] = (entry as { content: string }).content
+    }
+  }
+  return out
+}
+
 export interface WorkspaceCommandSpec {
-  id: string
-  label: string
-  /** Preview argv for honesty; the server validates allowlist membership. */
-  argv: string[]
+  /* legacy page-provided allowlist entries */
+  id?: string
+  label?: string
+  argv?: string[]
+  /* shipped /v1/execution allowlist entries */
+  command_key?: string
+  display_name?: string
+  command_template?: string
+  toolchain_profile_id?: string | null
+  cwd?: string
+  enabled?: boolean
+}
+
+/** Allowlist identity: shipped key first, legacy id as fallback. */
+export function commandKeyOf(spec: WorkspaceCommandSpec): string {
+  return spec.command_key ?? spec.id ?? ''
+}
+
+export function commandLabelOf(spec: WorkspaceCommandSpec): string {
+  return spec.display_name ?? spec.label ?? commandKeyOf(spec)
+}
+
+/** Preview of the exact command line the server will run (honesty, §10.0). */
+export function commandPreviewOf(spec: WorkspaceCommandSpec): string {
+  if (spec.command_template) return spec.command_template
+  return (spec.argv ?? []).join(' ')
 }
 
 export type CommandJobStatus = 'queued' | 'running' | 'completed' | 'cancelled' | 'failed'
+
+const PARTICIPANT_JOB_STATUSES: readonly CommandJobStatus[] = ['queued', 'running', 'completed', 'cancelled', 'failed']
+
+/** The five-status participant vocabulary; anything unknown maps to failed. */
+export function mapParticipantJobStatus(status: string): CommandJobStatus {
+  return (PARTICIPANT_JOB_STATUSES as readonly string[]).includes(status) ? (status as CommandJobStatus) : 'failed'
+}
 
 export interface CommandJob {
   job_id: string
@@ -92,13 +161,17 @@ export function classifyChangeError(err: unknown): {
   if (err instanceof ApiRequestError) {
     if (err.network) return { kind: 'network', message: err.serverMessage }
     if (err.code === 'REVISION_CONFLICT') {
+      // Shipped detail keys (workspace.accept_change):
+      // { current_revision, state_hash, document } — document is the server
+      // full file map ({path: {content, mode}}); narrowed below.
       const details = err.details ?? {}
-      const files = (details['files'] as FileMap | undefined) ?? {}
+      const revision = typeof details['current_revision'] === 'number' ? (details['current_revision'] as number) : 0
+      const files = serverFilesToFileMap(details['document'] as Record<string, unknown>)
       return {
         kind: 'conflict',
         serverDocument: {
-          workspace_id: (details['workspace_id'] as string | undefined) ?? '',
-          revision: typeof details['revision'] === 'number' ? (details['revision'] as number) : 0,
+          workspace_id: '',
+          revision,
           state_hash: typeof details['state_hash'] === 'string' ? (details['state_hash'] as string) : '',
           files,
         },
@@ -106,6 +179,14 @@ export function classifyChangeError(err: unknown): {
       }
     }
     if (err.code === 'IDEMPOTENCY_CONFLICT') return { kind: 'idempotency', message: err.serverMessage }
+    if (err.code === 'WORKSPACE_LEASE_EXPIRED' || err.code === 'AUTH_FORBIDDEN') {
+      return { kind: 'rejected', message: err.serverMessage || 'workspace lease expired; reauthorize' }
+    }
+    if (err.code === 'WORKSPACE_BACKPRESSURE' || err.code === 'WORKSPACE_QUOTA_EXCEEDED') {
+      const raw = (err.details ?? {})['retry_after_s']
+      const retryAfterMs = typeof raw === 'number' && Number.isFinite(raw) ? raw * 1000 : 1500
+      return { kind: 'quota', retryAfterMs, message: err.serverMessage }
+    }
     if (err.code.includes('QUOTA') || err.code === 'TOO_LARGE' || err.status === 413 || err.status === 429) {
       return { kind: 'quota', retryAfterMs: 1500, message: err.serverMessage }
     }
@@ -114,43 +195,96 @@ export function classifyChangeError(err: unknown): {
   return { kind: 'network', message: err instanceof Error ? err.message : 'unknown send failure' }
 }
 
-/** PATCH /workspaces/{id}/changes — the 6.3 write protocol, client side. */
-export async function patchWorkspaceChanges(workspaceId: string, body: {
+export interface PatchChangesBody {
   client_change_id: string
   base_revision: number
-  change_bytes: number
+  /** Canonical full-document string (see serializeFileMap). */
+  change_bytes: string
+  /** SHA-256 hex over exactly the change_bytes bytes. */
   change_hash: string
-  files: FileMap
-}): Promise<ChangeReceipt> {
+  recovery?: boolean
+}
+
+/** PATCH /workspaces/{id}/changes — the §6.3 write protocol, client side. */
+export async function patchWorkspaceChanges(workspaceId: string, body: PatchChangesBody, leaseToken?: string): Promise<ChangeReceipt> {
+  const token = leaseToken ?? getActiveWorkspaceLease() ?? ''
   return api<ChangeReceipt>(`/v1/workspaces/${encodeURIComponent(workspaceId)}/changes`, {
     method: 'PATCH',
     body,
+    headers: { 'X-Workspace-Lease': token },
   })
 }
 
 /** GET /workspaces/{id}/document — server full document for conflict/outage recovery. */
-export function fetchWorkspaceDocument(workspaceId: string): Promise<WorkspaceV36State> {
-  return api<WorkspaceV36State>(`/v1/workspaces/${encodeURIComponent(workspaceId)}/document`)
+export async function fetchWorkspaceDocument(workspaceId: string): Promise<WorkspaceV36State> {
+  const doc = await api<WorkspaceV36State>(`/v1/workspaces/${encodeURIComponent(workspaceId)}/document`)
+  return { ...doc, files: serverFilesToFileMap(doc.files) as unknown as Record<string, unknown> }
 }
 
-/** GET /workspaces/{id}/commands — the per-challenge allowlist (10.0). */
-export function fetchWorkspaceCommands(workspaceId: string): Promise<{ workspace_id: string; commands: WorkspaceCommandSpec[] }> {
-  return api<{ workspace_id: string; commands: WorkspaceCommandSpec[] }>(
-    `/v1/workspaces/${encodeURIComponent(workspaceId)}/commands`,
+/* ---------- shipped /v1/execution practice surfaces (§10) ---------- */
+
+export interface ExecutionSession {
+  session_id: string
+  admitted: boolean
+  level_no: number
+}
+
+/** POST /v1/execution/sessions — admit the ONE bounded command context. */
+export function admitExecutionSession(workspaceId: string, levelNo: number): Promise<ExecutionSession> {
+  return api<ExecutionSession>('/v1/execution/sessions', {
+    method: 'POST',
+    body: { workspace_id: workspaceId, level_no: levelNo },
+  })
+}
+
+/** POST /v1/execution/sessions/lease — 300 s session lease. */
+export function issueSessionLease(sessionId: string): Promise<{ lease_token: string; ttl_s: number }> {
+  return api<{ lease_token: string; ttl_s: number }>('/v1/execution/sessions/lease', {
+    method: 'POST',
+    body: { session_id: sessionId },
+  })
+}
+
+/** GET /v1/execution/challenges/{challenge_version_id}/commands — the allowlist. */
+export function fetchWorkspaceCommands(challengeVersionId: string): Promise<{ commands: WorkspaceCommandSpec[] }> {
+  return api<{ commands: WorkspaceCommandSpec[] }>(
+    `/v1/execution/challenges/${encodeURIComponent(challengeVersionId)}/commands`,
   )
 }
 
-/** POST /workspaces/{id}/commands/{command_id}/run — one bounded job. */
-export function dispatchWorkspaceCommand(workspaceId: string, commandId: string): Promise<{ job_id: string; status: CommandJobStatus; queue_position: number | null }> {
-  return api<{ job_id: string; status: CommandJobStatus; queue_position: number | null }>(
-    `/v1/workspaces/${encodeURIComponent(workspaceId)}/commands/${encodeURIComponent(commandId)}/run`,
+export interface PracticeDispatch {
+  job_id: string
+  status: CommandJobStatus
+  command_key: string
+}
+
+/** POST /v1/execution/practice — dispatch ONE bounded pre-defined command (202). */
+export function dispatchPracticeCommand(body: {
+  session_id: string
+  challenge_version_id: string
+  command_key: string
+  lease_token: string
+}): Promise<PracticeDispatch> {
+  return api<PracticeDispatch>('/v1/execution/practice', { method: 'POST', body })
+}
+
+export interface PracticeJobStatus {
+  job_id: string
+  status: CommandJobStatus
+  exit_code: number | null
+  output: string
+  output_truncated: boolean
+}
+
+/** GET /v1/execution/practice/{job_id} — capped status + output. */
+export function fetchPracticeJob(jobId: string): Promise<PracticeJobStatus> {
+  return api<PracticeJobStatus>(`/v1/execution/practice/${encodeURIComponent(jobId)}`)
+}
+
+/** POST /v1/execution/practice/{job_id}/cancel — §10.4 cancellation. */
+export function cancelPracticeJob(jobId: string): Promise<{ job_id: string; cancelled: boolean; reason?: string }> {
+  return api<{ job_id: string; cancelled: boolean; reason?: string }>(
+    `/v1/execution/practice/${encodeURIComponent(jobId)}/cancel`,
     { method: 'POST' },
-  )
-}
-
-/** GET /workspaces/{id}/commands/jobs/{job_id} — capped status + output. */
-export function fetchCommandJob(workspaceId: string, jobId: string): Promise<CommandJob> {
-  return api<CommandJob>(
-    `/v1/workspaces/${encodeURIComponent(workspaceId)}/commands/jobs/${encodeURIComponent(jobId)}`,
   )
 }

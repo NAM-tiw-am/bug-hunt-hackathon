@@ -32,6 +32,7 @@ artifact bytes (§7.3 steps 4-7) is a separate component; it consumes
 from __future__ import annotations
 
 import json as jsonlib
+import logging
 
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
@@ -46,6 +47,8 @@ from .testing_faults import maybe_fault
 from .workspace import lock_workspace_mutex, lock_workspace_row
 
 FINAL_SUBMISSION_INDEX = "uq_submissions_workspace_final"
+
+logger = logging.getLogger(__name__)
 
 
 def _team_lead(session: Session, team_id: str) -> str:
@@ -166,19 +169,29 @@ def submit_workspace_level(
                 "level_no": level_no,
             }
 
-        # --- lock order: pointer (manual parity) -> stage -> workspace ---------
+        # --- lock order: stage -> workspace (mutex -> row) -> pointers -------
+        # Finding 14: no pointer lock before the stage row any more; the
+        # per-member pointer rows are locked once, in sorted order, inside
+        # _close_team_level AFTER the workspace row (deterministic order).
         if trigger == "manual":
             flow.init_participant_flow(s, event_id, actor_id)
-            flow.get_pointer_for_update(s, actor_id)
-        s.execute(text("SELECT id FROM app.stages WHERE id = CAST(:s AS uuid) FOR UPDATE"), {"s": str(stage["id"])})
+        stage_row = s.execute(
+            text("SELECT id, status FROM app.stages WHERE id = CAST(:s AS uuid) FOR UPDATE"),
+            {"s": str(stage["id"])},
+        ).mappings().first()
+        if stage_row is None:
+            raise ApiError("LEVEL_NOT_OPEN")
         now = s.execute(text("SELECT clock_timestamp()")).scalar_one()  # the ONLY acceptance clock
 
-        # --- ordered state validation (paused -> not active -> ended) ----------
-        if stage["status"] == "paused":
+        # --- ordered state validation (paused -> not active -> ended) --------
+        # Finding 13: the fence validates the stage status from the POST-LOCK
+        # re-read, never from the pre-lock snapshot taken before the lock.
+        stage_status = str(stage_row["status"])
+        if stage_status == "paused":
             raise ApiError("ROUND_PAUSED")
-        if stage["status"] not in ("armed", "active"):
+        if stage_status not in ("armed", "active"):
             raise ApiError(
-                "ROUND_ENDED" if stage["status"] in ("ended", "evaluating", "released", "final") else "LEVEL_NOT_OPEN"
+                "ROUND_ENDED" if stage_status in ("ended", "evaluating", "released", "final") else "LEVEL_NOT_OPEN"
             )
 
         # --- the fence: workspace row locked AFTER the stage row (§7.2) --------
@@ -382,10 +395,14 @@ def _close_team_level(
     """The fence ends the level for the whole team: every member's per-level
     progress is marked done with the TEAM submission id, so the legacy
     per-participant deadline scanner no longer owes them a duplicate artifact
-    submission. Unacknowledged local-only edits stay excluded (§6.4)."""
+    submission. Unacknowledged local-only edits stay excluded (§6.4).
+
+    Finding 14: pointer rows are locked in deterministic sorted order (by
+    user_id) AFTER the workspace row; the lock order is now
+    stage -> workspace -> participant_pointers (sorted)."""
     status = "auto_submitted" if trigger == "auto" else "submitted"
     members = s.execute(
-        text("SELECT user_id FROM app.team_members WHERE team_id = CAST(:t AS uuid) ORDER BY joined_at"),
+        text("SELECT user_id FROM app.team_members WHERE team_id = CAST(:t AS uuid) ORDER BY user_id"),
         {"t": team_id},
     ).all()
     nxt = flow.next_position(level_no, "exec")
@@ -435,6 +452,21 @@ def mark_submission_frozen(
     submission identity and trigger audit never change."""
     from .workspace import lock_workspace_mutex
 
+    # Finding 1: the per-workspace mutex precedes the FIRST row lock here
+    # (mutex -> submissions row -> workspace row), matching accept_change's
+    # mutex -> row order; the workspace id is read without any row lock.
+    pre = (
+        session.execute(
+            text("SELECT workspace_id FROM app.submissions WHERE id = CAST(:sid AS uuid)"),
+            {"sid": submission_id},
+        )
+        .mappings()
+        .first()
+    )
+    if pre is None:
+        raise ApiError("NOT_FOUND")
+    if pre["workspace_id"] is not None:
+        lock_workspace_mutex(session, str(pre["workspace_id"]))
     row = (
         session.execute(
             text(
@@ -470,11 +502,20 @@ def mark_submission_frozen(
     )
     workspace_id = row["workspace_id"]
     if workspace_id is not None:
-        lock_workspace_mutex(session, str(workspace_id))
+        # mutex already held from the top of this function (finding 1)
         ws = lock_workspace_row(session, str(workspace_id))
         session.execute(
             text(
                 "UPDATE app.workspace_state SET status = 'frozen', updated_at = :at WHERE workspace_id = CAST(:w AS uuid)"
+            ),
+            {"at": now, "w": str(workspace_id)},
+        )
+        # Finding 12 (§10.2): the fence closes every execution session bound to
+        # this workspace — commands are closed once the level is frozen.
+        session.execute(
+            text(
+                "UPDATE app.execution_sessions SET state = 'destroyed', last_activity_at = :at "
+                "WHERE workspace_id = CAST(:w AS uuid) AND state <> 'destroyed'"
             ),
             {"at": now, "w": str(workspace_id)},
         )
@@ -554,12 +595,11 @@ def scan_and_submit_fenced() -> int:
             )
             if not result.get("replay"):
                 count += 1
-        except ApiError as exc:
-            # NOT_DUE (defensive) and closed windows are ordinary skips; a
-            # failing workspace must not stop the scan of the others.
-            if exc.code in ("NOT_DUE", "WORKSPACE_NOT_READY", "ROUND_ENDED", "LEVEL_NOT_OPEN", "REPO_NOT_LOCKED"):
-                continue
-            raise
+        except Exception as exc:  # noqa: BLE001 - finding 26: one poison target
+            # (a closed window, a corrupt workspace, anything at all) must not
+            # abort the whole deadline scan; log a bounded message, continue.
+            logger.error("workspace auto-submit failed for %s: %s", target["workspace_id"], str(exc)[:2000])
+            continue
     return count
 
 
