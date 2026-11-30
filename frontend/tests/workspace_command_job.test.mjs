@@ -1,4 +1,4 @@
-// Unit tests for src/lib/workspace-sync/command-job.ts — the bounded command
+// Unit tests for src/lib/workspace-sync/command-job.ts  -  the bounded command
 // runner panel logic (10.0/10.1/10.5): exactly the five spec statuses, one
 // color per status forever, polling only while queued/running, poll results
 // never erase output or jump to another job.

@@ -466,10 +466,10 @@ def scan_materializations(limit: int = 20) -> int:
     """Worker scan: freeze every ``materializing`` submission (P0_CORE work).
 
     Runs on the VPS itself (§12.4: P0_CORE is performed on the VPS without
-    execution slots). Finding 4: gated by flag_submissions_enabled — this is
+    execution slots). Finding 4: gated by flag_submissions_enabled  -  this is
     §7.2 VPS-core work with NO execution dependency; only the official-judging
     enqueue stays behind flag_execution_enabled. Idempotent: frozen submissions
-    are skipped. Finding 26: per-target isolation — one poison submission can
+    are skipped. Finding 26: per-target isolation  -  one poison submission can
     never abort the scan; finding 7: repeated failures hit the terminal
     failure ceiling and flip the submission to ``failed`` so the LIMIT-bounded
     scan head cannot starve.
@@ -577,7 +577,7 @@ def _enqueue_official_judging(session: Session, submission_id: str, artifact_sha
     Two deterministic passes (pass_a/pass_b), each a fresh container; the
     single fallback slot serializes them (§13.3). Finding 5a: the challenge's
     toolchain profile is resolved here (registry match, seeded-profile
-    fallback) and passed to ensure_official_judging_jobs — never None for
+    fallback) and passed to ensure_official_judging_jobs  -  never None for
     auto-enqueued jobs. Dormant while the execution gate is off (dispatch is
     gated; finding 4 keeps materialization itself on flag_submissions_enabled).
     """

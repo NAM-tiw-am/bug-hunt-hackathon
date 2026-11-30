@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""wifi_rehearsal.py — impaired-WiFi load and terminal-flood outside-judge harness (§20.3, §17.4).
+"""wifi_rehearsal.py  -  impaired-WiFi load and terminal-flood outside-judge harness (§20.3, §17.4).
 
 Orchestrates N concurrent synthetic browser clients against the real API
 (login, workspace join, autosave bursts, lease renewal, receipt/convergence
@@ -13,7 +13,7 @@ from recorded formula inputs:
 - the §14.5 transfer-time rows.
 
 Pass requires EVERY §14.6 collaboration threshold on its own measured
-distribution (per-client and cohort p95/p99 — never an average alone), and
+distribution (per-client and cohort p95/p99  -  never an average alone), and
 the recomputed totals must match the recorded inputs.
 
 CLI (§20.3): --case {preset50,cap72} --clients --teams --command-contexts
@@ -65,7 +65,7 @@ LIVE_ENDPOINTS = [
 
 
 # ---------------------------------------------------------------------------
-# §14 recomputation — pure functions (unit-tested)
+# §14 recomputation  -  pure functions (unit-tested)
 # ---------------------------------------------------------------------------
 
 
@@ -187,7 +187,7 @@ def default_formula_inputs(case: str, duration_s: float | None = None) -> dict[s
 
 
 def cohort_distribution(values_by_client: dict[str, list[float]]) -> dict[str, Any]:
-    """Per-client and cohort p50/p95/p99/max — the §17.4 no-average-only shape."""
+    """Per-client and cohort p50/p95/p99/max  -  the §17.4 no-average-only shape."""
     flat = [v for vs in values_by_client.values() for v in vs]
     per_client = {cid: evidence.distribution(vs) for cid, vs in sorted(values_by_client.items())}
     worst_client_p95 = max((d["p95"] for d in per_client.values() if d["p95"] is not None), default=None)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""worker_churn.py — compute-worker churn outside-judge harness (§20.4, §17.7; O18-conditional).
+"""worker_churn.py  -  compute-worker churn outside-judge harness (§20.4, §17.7; O18-conditional).
 
 Replays a churn schedule (join/leave/sleep-wake/revoke) against recorded or
 live placement decisions and verifies the §20.4 predicates:
@@ -348,7 +348,7 @@ def load_optional_json(path: str | None) -> Any:
 def synthetic_self_test_inputs() -> tuple[
     dict[str, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]
 ]:
-    """Built-in schedule that satisfies every predicate — the self-test baseline."""
+    """Built-in schedule that satisfies every predicate  -  the self-test baseline."""
     workers = {
         "w1": {
             "worker_id": "w1",

@@ -45,7 +45,7 @@ POST /v1/testing/faults  {"point": "post_commit", "workspace_id": "<id>"}
   terminates the API process (a supervisor restarts it; the harness polls
   `GET /v1/testing/health` for up to 30 s and records `reconnect_s`).
 - Production builds must refuse the endpoint (403/404). The harness treats any
-  refusal or absence as `backend_unavailable` and the run FAILS — the fault
+  refusal or absence as `backend_unavailable` and the run FAILS  -  the fault
   hook is part of the rehearsal contract, not an optional extra.
 
 Endpoints the durability harness drives:
@@ -94,7 +94,7 @@ python scripts/architecture/judging_drain.py --case cap72 --submissions 72 \
   --measured-per-attempt-s 76 --attempts-json attempts.json \
   --out docs/architecture-evidence/<run-id>/result.json
 
-# 5. Worker churn — O18-disabled default (not_applicable, exit 0)
+# 5. Worker churn  -  O18-disabled default (not_applicable, exit 0)
 python scripts/architecture/worker_churn.py --self-test \
   --out docs/architecture-evidence/<run-id>/result.json
 ```
@@ -131,7 +131,7 @@ gzip-9 (the fallback is stated in `compression_basis`, never silent).
 
 `judging_drain.py` keeps the three §13.3 numbers apart: the 60 s wall limit,
 the 75 s per-attempt design target (margin accounting, never a pass/fail
-ceiling — 76-87 s is REPORTED and passes while `measured_drain <= 12,600 s`),
+ceiling  -  76-87 s is REPORTED and passes while `measured_drain <= 12,600 s`),
 and the 87.5 s window break-even. Only a drain above 12,600 s fails and forces
 a recorded O19 owner decision or additional isolated slots.
 

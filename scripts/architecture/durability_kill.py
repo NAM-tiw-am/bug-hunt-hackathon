@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""durability_kill.py — collaboration durability outside-judge harness (§20.1, §17.2).
+"""durability_kill.py  -  collaboration durability outside-judge harness (§20.1, §17.2).
 
 Kills the workspace autosave API at an exact commit boundary via the
 development-only fault hook, replays the SAME ``client_change_id``, and proves
@@ -227,7 +227,7 @@ def parse_response(resp: httpx.Response) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Pure predicates (§20.1 verbatim) — unit-tested in backend/tests
+# Pure predicates (§20.1 verbatim)  -  unit-tested in backend/tests
 # ---------------------------------------------------------------------------
 
 
@@ -514,7 +514,7 @@ def phase_revision_race(client: WorkspaceClient, run: EvidenceRun) -> dict[str, 
                 lose_p["server_document"] and lose_p["server_document"] != state_after_accept.get("document")
             )
             info["state_hash_after_conflict"] = client.state().get("state_hash")
-            # explicit resolution — no automatic merge
+            # explicit resolution  -  no automatic merge
             resp = client.resolve_conflict(lose_id, "take-server")
             info["resolution"] = "take-server"
             rp = parse_response(resp)

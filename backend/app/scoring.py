@@ -334,7 +334,7 @@ def finalize_submission_score(
 
     # Upsert the per-member submission_scores row.
     # ON CONFLICT touches only the score fields; is_team_best is never
-    # overwritten here — it is decided by the aggregation pass below.
+    # overwritten here  -  it is decided by the aggregation pass below.
     was_best = bool(
         session.execute(
             text(
@@ -374,7 +374,7 @@ def finalize_submission_score(
     # Current best for this (stage_id, team_id), tie-broken by received_at then id.
     # The current submission is excluded from the lookup: its row was just
     # upserted above, so including it would return the submission itself
-    # whenever it has the highest total — the overtaking branch would then
+    # whenever it has the highest total  -  the overtaking branch would then
     # never fire, the previous best would stay is_team_best, and its ledger
     # points would never be reversed (double-counted team total).
     current_best = (

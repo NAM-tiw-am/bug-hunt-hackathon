@@ -3,7 +3,7 @@
 The dashboard exposes: execution capacity state (global + per toolchain key),
 per-key official reserve, oldest queued job age, estimated drain time
 (§13.3 arithmetic), fallback slot status, and advisory queue health. Structured
-and job-scoped only — no tokens, answer keys, student code, or raw payloads.
+and job-scoped only  -  no tokens, answer keys, student code, or raw payloads.
 """
 
 from __future__ import annotations

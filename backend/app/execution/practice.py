@@ -9,7 +9,7 @@ runner (NOT the interactive terminal, which is deferred behind O9):
   lease, workspace watermark and allowlist membership, then dispatches ONE
   job to the isolated fallback (P2_PRACTICE, 10 s wall limit, §10.5/§10.6).
 - Output is delivered through the capped test panel semantics with statuses
-  queued / running / completed / cancelled / failed (§10.1) — never an
+  queued / running / completed / cancelled / failed (§10.1)  -  never an
   xterm.js stream.
 - Practice receives only public bundles + the team's acknowledged workspace
   view; the official bundle is never reachable from a practice job (§10.6).
@@ -297,7 +297,7 @@ def queue_practice_command(
         raise ApiError("AUTH_FORBIDDEN")
     # Finding 11: session-lease expiry is verified against the PostgreSQL
     # clock inside this request transaction (consistent with workspace lease
-    # discipline, §10.2/§6.2) — the JWT decode remains a host-clock pre-filter.
+    # discipline, §10.2/§6.2)  -  the JWT decode remains a host-clock pre-filter.
     exp = lease_claims.get("exp")
     if exp is not None and now.timestamp() >= float(exp):
         raise ApiError("AUTH_FORBIDDEN", message="Session lease expired.")

@@ -99,7 +99,7 @@ def _cap_output(raw: bytes, cap_bytes: int) -> tuple[str, bool]:
 
 
 def _bounded_collect(proc: subprocess.Popen, request: AttemptRequest) -> tuple[bytes, bool, bool, int | None]:
-    """Finding 6: bounded streaming read — NEVER an unbounded communicate().
+    """Finding 6: bounded streaming read  -  NEVER an unbounded communicate().
 
     Reads at most output_cap_bytes + 1 bytes; on overflow the process is
     killed and reading STOPS (a fast producer cannot balloon the buffer). The
@@ -122,7 +122,7 @@ def _bounded_collect(proc: subprocess.Popen, request: AttemptRequest) -> tuple[b
         while not state["timed_out"]:
             remaining = cap_plus - len(buf)
             if remaining <= 0:
-                # cap+1 bytes seen: overflow — kill and stop reading.
+                # cap+1 bytes seen: overflow  -  kill and stop reading.
                 state["truncated"] = True
                 _terminate(proc, graceful_s=0)
                 break

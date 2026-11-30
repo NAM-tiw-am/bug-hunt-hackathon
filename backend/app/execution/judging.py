@@ -343,8 +343,8 @@ def finalize_verdict_if_complete(session: Session, submission_id: str, *, now=No
 def verify_pass_receipt(session: Session, submission_id: str, pass_label: str) -> bool:
     """Finding 2: signed attempt receipt verification (HMAC, server secret).
 
-    Verification uses the EXACT stored ``execution_results.receipt_payload`` —
-    the bytes submit_result signed — never a rebuilt 7-field shape. Only if no
+    Verification uses the EXACT stored ``execution_results.receipt_payload``  - 
+    the bytes submit_result signed  -  never a rebuilt 7-field shape. Only if no
     execution result row exists does the record_accepted_pass receipt shape
     apply, with the attempt number taken from the result audit when present."""
     row = session.execute(

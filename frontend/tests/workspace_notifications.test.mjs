@@ -1,4 +1,4 @@
-// Unit tests for src/lib/workspace-sync/notifications.ts — the WSS
+// Unit tests for src/lib/workspace-sync/notifications.ts  -  the WSS
 // notification client logic (6.3 step 8-9, 6.6): frames carry ONLY
 // workspace_id/revision/state_hash and are never trusted as content;
 // jittered reconnect backoff; polling fallback policy.

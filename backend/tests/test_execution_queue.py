@@ -136,7 +136,7 @@ def test_practice_uses_slot_when_no_official_demand(exec_env):
 
 
 def test_unready_toolchain_profile_fails_job_stably(exec_env):
-    """§12.3/§10.6: a draft profile is never schedulable — stable TOOLCHAIN_UNAVAILABLE."""
+    """§12.3/§10.6: a draft profile is never schedulable  -  stable TOOLCHAIN_UNAVAILABLE."""
     job = _enqueue("practice_command", "P2_PRACTICE", profile="python312")
     _ready()
     envelope = _dispatch()
@@ -349,7 +349,7 @@ def test_preemption_cancels_active_practice_when_official_arrives(exec_env):
 
 def test_practice_bounds_one_inflight_one_queued_per_team(exec_env):
     """§13.3: a team holds at most ONE queued practice while another is
-    in-flight — the pair (in-flight, queued) is the per-team limit."""
+    in-flight  -  the pair (in-flight, queued) is the per-team limit."""
     team = _seeded_team_id()
     first = _enqueue("practice_command", "P2_PRACTICE", team_id=team)
     with app_session() as s:

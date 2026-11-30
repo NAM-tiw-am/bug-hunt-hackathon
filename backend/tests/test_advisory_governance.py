@@ -296,7 +296,7 @@ def test_advisory_health_view(advisory_env, monkeypatch):
 
 
 def test_budget_counters_reset_per_window(advisory_env):
-    """Finding 10: counters are window-scoped — a stale window_reset_at resets
+    """Finding 10: counters are window-scoped  -  a stale window_reset_at resets
     request/minute and daily counters instead of permanently exhausting the
     account after its first window (§12.9 budget governance is real)."""
     with app_session() as s:

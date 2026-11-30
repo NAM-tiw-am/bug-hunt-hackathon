@@ -472,7 +472,7 @@ def test_compaction_gated_and_never_deletes_above_boundary(client):
 def test_idempotency_key_reuse_across_workspaces_is_conflict(client):
     """Finding 17: client_change_id is globally unique (0017 PK); a key replayed
     against (or planted from) another workspace must NOT replay the foreign
-    receipt — stable IDEMPOTENCY_CONFLICT and no append on this workspace."""
+    receipt  -  stable IDEMPOTENCY_CONFLICT and no append on this workspace."""
     reset_admission_state()
     pc, data = _ready_level3_workspace(client)
     cid = str(uuid.uuid4())
@@ -521,7 +521,7 @@ def test_idempotency_key_reuse_across_workspaces_is_conflict(client):
 
 def test_admission_controls_bound_autosave_rate(client):
     """Finding 3: the §6.6 admission authority is actually invoked on the
-    append path — the 11th rapid autosave from one client must wait for the
+    append path  -  the 11th rapid autosave from one client must wait for the
     burst refill instead of appending unbounded."""
     reset_admission_state()
     pc, data = _ready_level3_workspace(client)

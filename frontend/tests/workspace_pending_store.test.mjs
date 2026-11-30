@@ -1,4 +1,4 @@
-// Unit tests for src/lib/workspace-sync/pending-store.ts — the durable
+// Unit tests for src/lib/workspace-sync/pending-store.ts  -  the durable
 // queue helpers (6.4): reconnect replay plans keep the SAME idempotency keys
 // with refreshed base_revision values; history entries are append-only; the
 // receipt log is bounded and pruned on every acknowledgment.

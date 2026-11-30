@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""judging_drain.py — O19 approved-window two-pass drain outside-judge harness (§20.5, §17.11, §13.3).
+"""judging_drain.py  -  O19 approved-window two-pass drain outside-judge harness (§20.5, §17.11, §13.3).
 
 Enqueues/observes the official judging passes on the single fallback slot and
 proves the §20.5 predicates:
 
 - every submission has exactly two accepted passes with matching verdict and
   per-test score;
-- measured_drain <= window_end_s - window_start_s (12,600 s) — THE gate
+- measured_drain <= window_end_s - window_start_s (12,600 s)  -  THE gate
   predicate; a per-attempt time above the 75 s design target is REPORTED but
   passes while the drain predicate holds (76-87.5 s consumes margin only);
 - recomputed cap bound equals 72 x 2 x 60 = 8,640 s (4,800 s at the preset);
@@ -72,7 +72,7 @@ def parse_timestamp(value: Any) -> float | None:
 
 
 # ---------------------------------------------------------------------------
-# Pure predicates (§20.5 verbatim) — unit-tested
+# Pure predicates (§20.5 verbatim)  -  unit-tested
 # ---------------------------------------------------------------------------
 
 
@@ -219,7 +219,7 @@ def predicate_recomputed_bound(submissions: int, passes: int, wall_limit_s: floa
 
 
 def predicate_window_break_even(window_seconds: float, attempts: int, case: str) -> tuple[bool, str]:
-    """Window break-even window_seconds / (submissions x passes) — 87.5 s/attempt at the cap."""
+    """Window break-even window_seconds / (submissions x passes)  -  87.5 s/attempt at the cap."""
     break_even = evidence.drain_window_break_even(window_seconds, attempts)
     expected = 87.5 if case == "cap72" else 157.5
     if abs(break_even - expected) > 1e-9:

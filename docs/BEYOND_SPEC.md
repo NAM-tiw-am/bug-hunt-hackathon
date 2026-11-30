@@ -10,7 +10,7 @@ constraint it serves (the reason it exists) and where it lives. Nothing here
 adds a capability the spec defers: no interactive terminal, no laptop tier, no
 merge, no agent, no paid service.
 
-## 1. Dev-only fault-injection hook — `POST /v1/testing/faults`
+## 1. Dev-only fault-injection hook  -  `POST /v1/testing/faults`
 
 - **Why:** spec §20.1 and §17.2 make `durability_kill.py` a required-path
   harness: it must kill the API after the PostgreSQL commit but before the
@@ -18,7 +18,7 @@ merge, no agent, no paid service.
   two deterministic conflict responses. A rehearsal backend needs a way to arm
   those one-shot faults from outside the process, and the harness contract
   (`scripts/architecture/README.md`, "Fault-hook contract") declares the hook
-  part of the rehearsal contract — its absence fails the run.
+  part of the rehearsal contract  -  its absence fails the run.
 - **Where:** `backend/app/testing_faults.py` (`FAULT_POINTS = post_commit |
   before_commit | replay_conflict | revision_conflict | compaction_boundary`,
   one-shot `_armed` registry, kill points `os._exit(70)`); the endpoint lives in
@@ -56,7 +56,7 @@ merge, no agent, no paid service.
   state hash so polling costs no content transfer. Same refresh semantics as
   the socket, explicitly not the sole copy of content.
 
-## 3. Harness testing endpoints — `GET /v1/testing/official-jobs` and `GET /v1/testing/queue-state`
+## 3. Harness testing endpoints  -  `GET /v1/testing/official-jobs` and `GET /v1/testing/queue-state`
 
 - **Why:** spec §20.5 requires `judging_drain.py` to verify "every submission
   has exactly two accepted passes with matching verdict" and to record
@@ -65,10 +65,10 @@ merge, no agent, no paid service.
   view of official jobs (attempts, verdicts) and queue state; the participant
   and organizer surfaces deliberately do not expose attempt-level detail.
 - **Where:** `backend/app/routers/execution.py` (`testing_official_jobs`,
-  `testing_queue_state` — the latter returns the §15.5 `execution_health` view
+  `testing_queue_state`  -  the latter returns the §15.5 `execution_health` view
   plus the server `db_now` timestamp). The response shapes are documented in
   the module's harness-contract comment block.
-- **Gating:** the same double gate as the fault hook —
+- **Gating:** the same double gate as the fault hook  - 
   `fault_injection_allowed()` (`allow_fault_injection` AND non-production,
   default OFF), plus the organizer role. Dev-only diagnostic surface; a
   production build 403s.
@@ -86,14 +86,14 @@ merge, no agent, no paid service.
   failure, not a pass by narrative).
 - **Where:** `scripts/architecture/worker_churn.py`. The O18 state comes from
   the `--worker-inventory` JSON (`o18.enabled`): with the tier off it writes a
-  self-checked `not_applicable` run record and exits 0 — even when inputs are
-  supplied — and `--self-test` verifies every predicate against a built-in
+  self-checked `not_applicable` run record and exits 0  -  even when inputs are
+  supplied  -  and `--self-test` verifies every predicate against a built-in
   synthetic schedule so the predicates are exercised without O18 hardware.
   `backend/tests/test_architecture_harnesses.py` covers the self-test, the
   default not_applicable run, O18-enabled inputs, predicate violations, revoked
   workers, and "O18 disabled but inputs supplied still records not_applicable".
 
-## 5. `SubprocessSandboxTestDouble` — a dev/CI executor double
+## 5. `SubprocessSandboxTestDouble`  -  a dev/CI executor double
 
 - **Why:** §11.3 requires every attempt to run in the rootless Podman profile,
   but the queue semantics (lease renewal, sweep, attempt ceiling, output caps,
@@ -107,19 +107,19 @@ merge, no agent, no paid service.
   `execution_executor = "subprocess_sandbox"`; default remains `"podman"`).
   It refuses to run unless `allow_insecure_local_runner` is `True` (default
   `False`) **and** `environment != "production"` (`EXECUTION_DISABLED`
-  otherwise) — the same double-gate pattern as fault injection. It scrubs the
+  otherwise)  -  the same double-gate pattern as fault injection. It scrubs the
   child environment (fixed `PATH`, no `LD_PRELOAD`), records
   `image_digest="dev-double"` so a double run can never be mistaken for a
   pinned-image run, and caps output with the same `TRUNCATION_MARKER`.
 - **Honesty rule:** `_config_hash` and the receipt still bind the real request,
   and `PodmanProfile.container_args` raises `TOOLCHAIN_UNAVAILABLE` when an
-  image reference is not pinned by `name@digest` — the double never relaxes the
+  image reference is not pinned by `name@digest`  -  the double never relaxes the
   digest rule for the real profile.
 
 ## 6. Draft toolchain profiles seeded by migration 0019
 
 - **Why:** §12.3 says "no profile is schedulable until complete" and §15.2
-  defines digests as pre-staging inputs recorded by the organizer — never
+  defines digests as pre-staging inputs recorded by the organizer  -  never
   invented by code. The queue and dispatch logic needed concrete profile rows
   to exist before pre-staging so that (a) the unschedulable `draft` state, (b)
   the stable `TOOLCHAIN_UNAVAILABLE` failure (§10.6), and (c) the §15.5
@@ -170,11 +170,11 @@ merge, no agent, no paid service.
 ## 9. Timeout-result panel semantics for practice commands
 
 - **Why:** §10.1 defines the panel vocabulary `queued | running | completed |
-  cancelled | failed`, and §10.6/§13.1 set a 10 s practice wall limit — but the
+  cancelled | failed`, and §10.6/§13.1 set a 10 s practice wall limit  -  but the
   spec does not say what a wall-limit hit should *look like* to a participant.
   Reporting `completed` for a timed-out command would misrepresent the run;
   reporting it as `failed` with the truncation marker is the honest mapping.
-- **Where:** `backend/app/execution/practice.py` — `PARTICIPANT_STATUSES`
+- **Where:** `backend/app/execution/practice.py`  -  `PARTICIPANT_STATUSES`
   maps the internal job states onto the panel vocabulary, and
   `practice_status` demotes a `completed` job to `failed` when
   `structured_result.timed_out` or the exit code is non-zero, setting
@@ -192,12 +192,12 @@ merge, no agent, no paid service.
   `R_key = min(C_key, max(1, ceil(0.8 * C_key)))` and §13.2 defines `degraded`
   as "worker loss reduces a required key below its reserve". Taken literally
   per-evaluation, a fleet that loses half its laptops would immediately have a
-  new, lower "reserve" — and a later partial recovery would look healthy again
+  new, lower "reserve"  -  and a later partial recovery would look healthy again
   without ever re-meeting the original bar. The state machine therefore keeps
   the reserve as an approved value that survives degradation, matching §13.4's
   requirement that failback re-verify against the honest bar rather than the
   momentary one.
-- **Where:** `backend/app/execution/control.py` — `_state_for_key` reads the
+- **Where:** `backend/app/execution/control.py`  -  `_state_for_key` reads the
   previously approved reserve from `app.execution_capacity_state.laptop_capacity_slots`
   (written at the last `normal` evaluation): capacity at or above the approved
   reserve → `normal` (and the reserve re-arms from the §12.4 formula);

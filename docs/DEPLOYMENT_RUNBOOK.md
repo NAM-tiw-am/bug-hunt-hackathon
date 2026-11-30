@@ -213,7 +213,7 @@ Runtime flags and their environment ceilings (all default `false`):
    endpoint is organizer-only (`require_organizer`): the heartbeat agent needs
    an organizer JWT. Without it the heartbeat is never recorded, two missed
    intervals (~20 s) mark capacity `unavailable`, and no job is ever dispatched
-   — capacity stays unavailable.**
+    -  capacity stays unavailable.**
 2. Register toolchain profiles
    (`POST /v1/admin/execution/toolchains/{id}`): a profile is schedulable only
    with `base_image_digest` + `digest_verified` + `command_template` (status

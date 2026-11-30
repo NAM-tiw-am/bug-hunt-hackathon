@@ -7,7 +7,7 @@ final verdicts or ledger rows; it can only recommend human review (§12.8).
 
 Governance implemented here:
 - fixed organizer-owned registry: client/participant-supplied endpoints are
-  REJECTED — a job references a registered provider account, and the request
+  REJECTED  -  a job references a registered provider account, and the request
   URL always comes from the registry row (§12.9);
 - payload minimization + deterministic redaction (participant diff, public
   rubric, redacted test output only; restricted keys are stripped and never
@@ -172,7 +172,7 @@ def enqueue_advisory_job(
     if sub is None:
         raise ApiError("NOT_FOUND")
     # §12.8: advisory work starts only after the deterministic result is
-    # durably recorded — the two-pass verdict row must exist first.
+    # durably recorded  -  the two-pass verdict row must exist first.
     verdict = session.execute(
         text("SELECT verdict FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"),
         {"s": submission_id},

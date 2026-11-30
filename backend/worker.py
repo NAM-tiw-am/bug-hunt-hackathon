@@ -187,7 +187,7 @@ def _run_auto_submit_scan_if_leader() -> None:
 
         # finding 17: attempts are tracked in the in-flight counter so a
         # signal during an attempt is reported on shutdown; the attempt loop
-        # stays SYNCHRONOUS on the leader — the tradeoff is that a long
+        # stays SYNCHRONOUS on the leader  -  the tradeoff is that a long
         # attempt delays the poll loop, accepted because §13.1 mandates a
         # single serial fallback slot anyway.
         _enter_flight()

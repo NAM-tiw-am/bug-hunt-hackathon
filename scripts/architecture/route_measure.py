@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""route_measure.py — editor-route bundle outside-judge harness (§20.2).
+"""route_measure.py  -  editor-route bundle outside-judge harness (§20.2).
 
 Parses the built Vite manifest, inspects entry/shared/editor-route/language
 chunk/CSS/font/worker assets, computes per-asset raw / gzip-9 / Brotli-11
@@ -11,7 +11,7 @@ bytes, classifies origins, and evaluates the §20.2 predicates:
 - zero unrequested language/worker fetches;
 - zero captured runtime errors;
 - no in-browser CRDT dependency on the route (manifest scan for yjs /
-  y-codemirror / y-indexeddb — any hit fails the run).
+  y-codemirror / y-indexeddb  -  any hit fails the run).
 
 CLI (§20.2): --frontend-dist --manifest --url --browser {chrome,edge,firefox}
 --cache {cold,warm} --out

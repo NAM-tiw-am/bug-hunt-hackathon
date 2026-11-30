@@ -1,4 +1,4 @@
-// Unit tests for src/lib/workspace-sync/conflict.ts — the REVISION_CONFLICT
+// Unit tests for src/lib/workspace-sync/conflict.ts  -  the REVISION_CONFLICT
 // choice state machine (6.3 step 11): exactly two explicit choices, no
 // automatic merge, deliberate action required, losing document preserved.
 // The dialog reaches 'detected' -> 'applying' and then unmounts (the engine

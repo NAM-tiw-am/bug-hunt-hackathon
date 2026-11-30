@@ -17,7 +17,7 @@ Spec map:
 - §13.1/§13.3  single fallback slot on the required path; P1 before P2.
 
 ALL queue-time decisions (lease creation, renewal, expiry sweep, acceptance
-cutoff) read the PostgreSQL clock via ``db_now`` (clock_timestamp()) — the
+cutoff) read the PostgreSQL clock via ``db_now`` (clock_timestamp())  -  the
 same pattern as app.jobs (migration-0012), never the host clock.
 """
 
@@ -151,7 +151,7 @@ def record_toolchain_profile(
     wall_limit_practice_s: int | None = None,
 ) -> dict:
     """Record/refresh a toolchain profile manifest (§12.3). Digests are
-    pre-staging inputs recorded by the organizer — never invented here. A
+    pre-staging inputs recorded by the organizer  -  never invented here. A
     profile stays ``draft`` (unschedulable) until an explicitly verified
     digest AND a command template exist; ``ready`` flips only then."""
     import json as _json
@@ -164,11 +164,11 @@ def record_toolchain_profile(
         )
     )
     # Finding 25: a fresh INSERT must not bind explicit NULLs into the NOT NULL
-    # DEFAULT columns (base_image_digest_verified, wall limits) — optional
+    # DEFAULT columns (base_image_digest_verified, wall limits)  -  optional
     # fields are omitted so the DDL defaults apply; the all-optional documented
     # pre-staging body succeeds.
     # Finding (partial update): a static COALESCE(EXCLUDED.x, ...) merge is
-    # wrong for omittable columns — for a column missing from the INSERT list,
+    # wrong for omittable columns  -  for a column missing from the INSERT list,
     # EXCLUDED.x is the column DEFAULT (not NULL), so the merge would reset
     # e.g. base_image_digest_verified to false on every partial update. The
     # DO UPDATE SET list is built dynamically: only columns the request
@@ -632,7 +632,7 @@ def sweep_leases(session: Session, *, now: datetime | None = None) -> dict:
     """§10.4/§12.5 lease expiry sweep on db_now: expire, requeue same identity
     with a new attempt number, or needs_review at the attempt ceiling.
 
-    Finding 14: the lock order matches submit_result — the JOB rows are locked
+    Finding 14: the lock order matches submit_result  -  the JOB rows are locked
     first (FOR UPDATE), then each job's expired lease; never
     lease-before-job."""
     now = now or db_now(session)
@@ -1256,7 +1256,7 @@ def execution_cycle(*, run_attempts: bool = True) -> dict:
         return summary
     with app_session() as session:
         # Finding 5d (§12.4): an arriving official job pre-empts a running
-        # practice attempt BEFORE dispatch — bounded graceful cancellation
+        # practice attempt BEFORE dispatch  -  bounded graceful cancellation
         # (default 2 s, §10.4), then forced, inside the leader cycle.
         summary["preempted_practice"] = preempt_practice_for_official(session)
         envelope = dispatch_one(session)

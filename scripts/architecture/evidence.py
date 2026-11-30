@@ -147,7 +147,7 @@ def read_json(path: Path) -> Any:
 def percentile(values: list[float], q: float) -> float | None:
     """Linear-interpolation percentile (numpy ``linear`` method) of a value list.
 
-    Returns ``None`` for an empty list — a missing distribution is never a 0.
+    Returns ``None`` for an empty list  -  a missing distribution is never a 0.
     """
     if not values:
         return None
@@ -173,7 +173,7 @@ def distribution(values: list[float]) -> dict[str, float | int | None]:
 
 
 # ---------------------------------------------------------------------------
-# Threshold registry — exact values from §13.3, §14, §14.5, §14.6, §17.7, §20
+# Threshold registry  -  exact values from §13.3, §14, §14.5, §14.6, §17.7, §20
 # ---------------------------------------------------------------------------
 
 THRESHOLDS: dict[str, float | int] = {

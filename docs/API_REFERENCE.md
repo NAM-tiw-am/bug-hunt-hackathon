@@ -174,7 +174,7 @@ The API uses the following stable response codes:
 - Runner and service: `RUN_RATE_LIMITED` (429), `RUN_LANGUAGE_UNSUPPORTED` (422), `RUNNER_UNAVAILABLE` (503), `KEY_NOT_AVAILABLE` (425), `SERVICE_DEGRADED` (503), `HIDDEN_TESTS_UNAVAILABLE` (501).
 - Ground-truth and flags: `GROUND_TRUTH_LOCKED` (409), `FLAG_INVALID` (422), `FLAG_ALREADY_SUBMITTED` (409).
 - Feature flags and kill switches: `FEATURE_FLAG_INVALID` (422), `SUBMISSIONS_DISABLED` (503), `DISPUTES_DISABLED` (503).
-- Workspace (v3.6): `WORKSPACE_LEASE_EXPIRED` (401; reauthorization semantics — the client re-issues a lease via `POST /v1/workspaces/lease` or `POST /v1/workspaces/{id}/lease/renew` instead of retrying), `WORKSPACE_NOT_OPEN` (409), `WORKSPACE_QUOTA_EXCEEDED` (429), `WORKSPACE_BACKPRESSURE` (429, `Retry-After`), `WORKSPACE_NOT_READY` (409), `WORKSPACE_BASE_MISMATCH` (409), `WORKSPACE_STATE_CORRUPT` (500), `REVISION_CONFLICT` (409, details carry `current_revision`, `state_hash` and the server full document), `NOT_DUE` (409), `COMPACT_BLOCKED` (409).
+- Workspace (v3.6): `WORKSPACE_LEASE_EXPIRED` (401; reauthorization semantics  -  the client re-issues a lease via `POST /v1/workspaces/lease` or `POST /v1/workspaces/{id}/lease/renew` instead of retrying), `WORKSPACE_NOT_OPEN` (409), `WORKSPACE_QUOTA_EXCEEDED` (429), `WORKSPACE_BACKPRESSURE` (429, `Retry-After`), `WORKSPACE_NOT_READY` (409), `WORKSPACE_BASE_MISMATCH` (409), `WORKSPACE_STATE_CORRUPT` (500), `REVISION_CONFLICT` (409, details carry `current_revision`, `state_hash` and the server full document), `NOT_DUE` (409), `COMPACT_BLOCKED` (409).
 - Execution (v3.6): `EXECUTION_DISABLED` (503), `EXECUTION_QUEUE_FULL` (429, carries `Retry-After`), `EXECUTION_ALREADY_QUEUED` (429), `EXECUTION_UNAVAILABLE` (503), `TOOLCHAIN_UNAVAILABLE` (503), `COMMAND_NOT_ALLOWED` (422), `SESSION_NOT_ADMITTED` (409), `SESSION_LIMIT_REACHED` (429), `LEASE_MISMATCH` (409), `PROVIDER_NOT_APPROVED` (422), `ADVISORY_DISABLED` (503).
 - Internal: `INTERNAL_ERROR` (500).
 
@@ -296,7 +296,7 @@ release gates. Architecture: `docs/ARCHITECTURE_V3_6.md`.
 | --- | --- | --- | --- |
 | POST `/v1/execution/sessions` | participant (team member) | flag gate | Body `{workspace_id, level_no}`. Admits the ONE bounded command context per team; a re-admit REPLACES the team's existing context (the replaced session is destroyed) instead of 429; the context holds no execution capacity while idle. Frozen workspace -> 409 `LEVEL_ALREADY_SUBMITTED`. Returns `{session_id, admitted, level_no, replaced_sessions}` |
 | POST `/v1/execution/sessions/lease` | participant | flag gate | Body `{session_id}`; issues a 300 s HS256 session lease (`iss=bughunt-execution`) bound to user/team/workspace/level/auth_version and REFRESHES the session's workspace watermark to the workspace's current revision (edit -> renew -> queue recovers a stale watermark). 409 `SESSION_NOT_ADMITTED` when the context is not active; 403 `AUTH_FORBIDDEN` when the workspace `auth_version` changed (revocation) |
-| GET `/v1/execution/challenges/{challenge_version_id}/commands` | participant | - | Enabled allowlist entries `{commands:[{command_id, command_key, display_name, command_template, toolchain_profile_id, cwd, enabled}]}` — preview only; the server validates allowlist membership at dispatch |
+| GET `/v1/execution/challenges/{challenge_version_id}/commands` | participant | - | Enabled allowlist entries `{commands:[{command_id, command_key, display_name, command_template, toolchain_profile_id, cwd, enabled}]}`  -  preview only; the server validates allowlist membership at dispatch |
 | POST `/v1/execution/practice` | participant | flag gate | Body `{session_id, challenge_version_id, command_key, lease_token}`. Validates session/team/level/lease/membership, open workspace, CURRENT workspace watermark (stale -> 422 with stale and current revision), allowlist membership (else 422 `COMMAND_NOT_ALLOWED`), per-team bounds (one in-flight + one queued -> 429 `EXECUTION_ALREADY_QUEUED`) and the global queued bound (min(preset 18, cap 72) = 18 -> 429 `EXECUTION_QUEUE_FULL`); enqueues ONE `P2_PRACTICE` job. 202 `{job_id, status: "queued", command_key}` |
 | GET `/v1/execution/practice/{job_id}` | participant (own team) | - | Capped panel semantics: `{job_id, status: queued|running|completed|cancelled|failed, exit_code, output, output_truncated}`. A wall-limit hit or non-zero exit maps `completed` -> `failed`; output replay is capped at 256 KiB with a visible `...[output truncated]...` marker; no internal error detail |
 | POST `/v1/execution/practice/{job_id}/cancel` | participant (own team) | flag gate | Cancels own team's non-terminal job (graceful 2 s, then forced); already-terminal jobs return `cancelled: false` with the reason |
@@ -318,14 +318,14 @@ Dispatch semantics (for operators): the queue is
 failed | cancelled | needs_review`; the `result_received` status and the
 `RESULT_STALE` / `ARTIFACT_VERIFICATION_FAILED` codes are declared for forward
 compatibility but are NOT produced by the current build (treat both as
-reserved) — participant-visible statuses already map accepted→completed and
+reserved)  -  participant-visible statuses already map accepted→completed and
 timed_out/non-zero-exit→failed (execution/practice.py). Every transition is
 audited
 (`execution_job_events`); priorities `P0_CORE` (VPS-side materialization, never
 a slot) > `P1_OFFICIAL_DETERMINISTIC` > `P2_PRACTICE`; the required path
 provisions exactly ONE fallback slot (§13.1) so admitted command contexts
 serialize; leases allow ONE active lease per job, renew every 10 s, and expire
-on the PostgreSQL clock — expired attempts requeue with a new attempt number up
+on the PostgreSQL clock  -  expired attempts requeue with a new attempt number up
 to the ceiling of four, then `needs_review`. A result is accepted only when
 job/attempt/lease/nonce match an active lease before the acceptance cutoff;
 late or mismatched results are recorded `stale` and never overwrite an accepted

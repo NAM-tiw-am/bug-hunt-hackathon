@@ -1,4 +1,4 @@
-// Unit tests for src/lib/workspace-sync/autosave.ts — the v3.6 write
+// Unit tests for src/lib/workspace-sync/autosave.ts  -  the v3.6 write
 // protocol state machine (6.3/6.4/6.6), driven with fake timers and a fake
 // sender: debounce 1.5 s idle / 5 s max, one change in flight, UUID ids,
 // retry with the SAME id on lost response, receipts, REVISION_CONFLICT two
@@ -196,7 +196,7 @@ test('REVISION_CONFLICT (choice 1: take server) halts autosave, adopts the serve
     await micro()
     assert.equal(sendLog.length, 1)
 
-    // Take server — adopt server files, archive the loser, drop the queue.
+    // Take server  -  adopt server files, archive the loser, drop the queue.
     engine.takeServer()
     await micro()
     const adopt = events.find((e) => e.type === 'adopt')

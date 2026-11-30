@@ -1,6 +1,6 @@
 """Execution control plane routes (v3.6 spec §10/§12/§13/§15.5).
 
-Participant surface: bounded pre-defined command runner only (§10.0) — session
+Participant surface: bounded pre-defined command runner only (§10.0)  -  session
 admission, short-lived session leases, allowlist view, ONE practice dispatch,
 capped status/output, cancellation. Organizer surface: §15.5 health view,
 toolchain profile registry, per-challenge allowlist registry, fallback
