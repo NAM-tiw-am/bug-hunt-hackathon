@@ -39,6 +39,7 @@ from ..db import app_session, db_now, uuid7
 from ..deps import Principal, get_principal, rate_limit, require_rules_accepted
 from ..errors import ApiError
 from ..jobs import enqueue
+from ..paths import normalize_virtual_path
 from ..tenancy import require_event_in_tenant, require_team_in_tenant
 
 router = APIRouter(tags=["levels"])
@@ -953,7 +954,16 @@ def repo_file(
     # REM-024: enforce path safety before any DB read. os.path.normpath is no
     # longer trusted as the sole guard; the explicit segment checks reject
     # traversal, absolute, NUL, backslash and control characters.
-    norm = _safe_repo_path(path)
+    checked = _safe_repo_path(path)
+    # Canonicalize through the shared virtual-path helper (app/paths.py) so
+    # repo file reads resolve the same key on every platform as the upload
+    # path that wrote it (admin uploads and challenge file reads already
+    # normalize through the same helper). The segment guard above keeps
+    # main's strict rejections; this only adds the shared canonicalization,
+    # so a "." segment folds away and drive-prefixed keys are refused.
+    norm = normalize_virtual_path(checked)
+    if norm is None:
+        raise ApiError("PATH_INVALID")
     with app_session() as s:
         member = _member(s, p)
         # REM-001: re-verify team/event belong to the caller's tenant (defense in depth).
