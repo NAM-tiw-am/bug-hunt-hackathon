@@ -106,7 +106,7 @@ jobs:
             tests: >-
               tests/test_execution_judging.py tests/test_execution_practice.py
               tests/test_execution_queue.py tests/test_artifacts_pipeline.py
-              tests/test_advisory_governance.py
+              tests/test_advisory_governance.py tests/test_v36_fixes.py
           - group: v3.6-workspace
             tests: >-
               tests/test_architecture_harnesses.py tests/test_malpractice.py
