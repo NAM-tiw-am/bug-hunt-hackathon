@@ -1,12 +1,15 @@
 /**
  * Central demo configuration for the participant competition prototype.
  *
- * Set DEMO_MODE to false (or provide a real provider) when the backend is
- * connected. Every mock record lives under ./data and is reached only through
- * the provider selected in ./services/index.ts. No UI component imports raw
- * mock records directly.
+ * DEMO_MODE is driven by the VITE_ARENA_DEMO build flag and defaults to true
+ * so the prototype runs without a backend. Production builds must set
+ * VITE_ARENA_DEMO=false: the arena route is then never mounted and real
+ * participants land on the server-driven Dashboard instead of sample data
+ * (every mock record lives under ./data and is reached only through the
+ * provider selected in ./services/index.ts; no UI component imports raw mock
+ * records directly).
  */
-export const DEMO_MODE = true
+export const DEMO_MODE = (import.meta.env.VITE_ARENA_DEMO as string | undefined ?? 'true') !== 'false'
 
 export const EVENT = {
   name: 'The Fall Back',

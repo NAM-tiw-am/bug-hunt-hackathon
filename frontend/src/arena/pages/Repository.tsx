@@ -2,25 +2,37 @@ import { useEffect, useMemo, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { LEVEL_POLICY } from '../config'
 import { useArena } from '../state/ArenaProvider'
+import type { Repository } from '../types'
 import { FileTree, ReadOnlyCode } from '../components/CodeBrowser'
 import { Icon } from '../ui/Icons'
 import { Button, Chip, Panel } from '../ui/primitives'
 
 export default function Repository() {
-  const { repositories, currentLevel, pushToast } = useArena()
+  const { repositoryForLevel, currentLevel, pushToast } = useArena()
   const navigate = useNavigate()
   const location = useLocation()
-  const repo = currentLevel === 4 ? repositories.marina : repositories.papyrus
-  const [activePath, setActivePath] = useState(() => {
-    const fromState = (location.state as { path?: string } | null)?.path
-    return fromState && repo?.files.some((file) => file.path === fromState) ? fromState : repo?.recentPaths[0] ?? ''
-  })
+  // Repo assignment comes from the provider, never from hardcoded demo ids.
+  const [repo, setRepo] = useState<Repository | null>(null)
+  const requestedPath = (location.state as { path?: string } | null)?.path
+  const [activePath, setActivePath] = useState(requestedPath ?? '')
   const [reference, setReference] = useState<number | null>(null)
+
+  useEffect(() => {
+    let active = true
+    void repositoryForLevel(currentLevel).then((assigned) => {
+      if (active) setRepo(assigned)
+    })
+    return () => {
+      active = false
+    }
+  }, [currentLevel, repositoryForLevel])
 
   const file = useMemo(() => repo?.files.find((entry) => entry.path === activePath) ?? repo?.files[0], [repo, activePath])
 
   useEffect(() => {
-    if (repo && !activePath) setActivePath(repo.recentPaths[0] ?? repo.files[0]?.path ?? '')
+    if (!repo) return
+    if (activePath && repo.files.some((entry) => entry.path === activePath)) return
+    setActivePath(repo.recentPaths[0] ?? repo.files[0]?.path ?? '')
   }, [repo, activePath])
 
   if (!repo || !file) return <div className="ar-page"><p>Loading repository...</p></div>

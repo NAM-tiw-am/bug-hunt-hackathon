@@ -8,7 +8,7 @@ import { currentUser } from '../data/participants'
 import { questions } from '../data/questions'
 import { repositories } from '../data/repositories'
 import { ownTeam, teams } from '../data/teams'
-import type { AiMessage, Issue } from '../types'
+import type { AiMessage, Issue, Repository } from '../types'
 import type { DataProvider, IssueDraft, SubmitResult } from './provider'
 
 const delay = (ms = 120) => new Promise<void>((resolve) => setTimeout(resolve, ms))
@@ -31,6 +31,13 @@ class DemoProvider implements DataProvider {
   async getLevels() { await delay(); return levels }
   async getQuestions() { await delay(); return questions }
   async getRepositories() { await delay(); return repositories }
+  async getRepositoryForLevel(level: number) {
+    await delay()
+    // Demo assignment: the final challenge (level 4) swaps the repo. A real
+    // provider will resolve this from the server's per-team assignment.
+    const assigned = level >= 4 ? repositories.marina : repositories.papyrus
+    return assigned ?? null
+  }
   async getIssues() { await delay(60); return this.issues }
   async getCtfQuests() { await delay(); return this.quests }
   async getNotifications() { await delay(60); return this.notices }
@@ -76,7 +83,8 @@ class DemoProvider implements DataProvider {
   async submitRepair(summary: string): Promise<SubmitResult> {
     await delay(420)
     if (!summary.trim()) return { ok: false, id: 'REPAIR', message: 'Describe the repair before submitting' }
-    return { ok: true, id: `REP-${this.counter + 1}`, message: 'Repair queued for evaluation' }
+    this.counter += 1
+    return { ok: true, id: `REP-${this.counter}`, message: 'Repair queued for evaluation' }
   }
 
   async askAssistant(prompt: string, context?: string): Promise<AiMessage> {
@@ -112,6 +120,7 @@ class PlaceholderProvider implements DataProvider {
   getLevels() { return this.fail() }
   getQuestions() { return this.fail() }
   getRepositories() { return this.fail() }
+  getRepositoryForLevel(): Promise<Repository | null> { return this.fail() }
   getIssues() { return this.fail() }
   getCtfQuests() { return this.fail() }
   getNotifications() { return this.fail() }

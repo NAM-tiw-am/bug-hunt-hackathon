@@ -1,5 +1,6 @@
 import { NavLink, Link, Outlet, Navigate, useLocation, useNavigationType } from 'react-router-dom'
 import { useEffect, useRef, type ReactNode } from 'react'
+import { DEMO_MODE } from '../arena/config'
 import { useAuth, homePathFor } from '../lib/auth'
 import { Button, LoadingShell, Panel, Chip } from '../ui/components'
 import { ShieldIcon } from '../ui/icons'
@@ -118,7 +119,9 @@ export function SiteFooter() {
 
 const NAV: Record<string, { to: string; label: string; roles: string[] }[]> = {
   '/app': [
-    { to: '/arena/overview', label: 'Workspace', roles: ['participant'] },
+    // Demo builds land on the arena prototype; production builds on the real
+    // server-driven dashboard. Never route participants into sample data.
+    { to: DEMO_MODE ? '/arena/overview' : '/dashboard', label: 'Workspace', roles: ['participant'] },
     { to: '/app/submissions', label: 'Submissions', roles: ['participant'] },
     { to: '/app/results', label: 'Results', roles: ['participant'] },
     { to: '/app/leaderboard', label: 'Leaderboard', roles: ['participant'] },

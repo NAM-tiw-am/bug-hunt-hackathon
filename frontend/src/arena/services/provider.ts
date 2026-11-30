@@ -37,6 +37,10 @@ export interface DataProvider {
   getLevels(): Promise<Level[]>
   getQuestions(): Promise<Question[]>
   getRepositories(): Promise<Record<string, Repository>>
+  /** The repository assigned to a level. Kept behind the provider boundary so
+   * the level-to-repo assignment can come from the API later without touching
+   * any component (components must not hardcode demo repo ids). */
+  getRepositoryForLevel(level: number): Promise<Repository | null>
   getIssues(): Promise<Issue[]>
   getCtfQuests(): Promise<CtfQuest[]>
   getNotifications(): Promise<NotificationItem[]>

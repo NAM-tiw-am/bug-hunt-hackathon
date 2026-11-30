@@ -10,7 +10,7 @@ export default function Workspace() {
   const navigate = useNavigate()
   const policy = LEVEL_POLICY[currentLevel]
 
-  if (currentLevel >= 3) return <RepairWorkspace level={currentLevel} />
+  if (currentLevel >= 3) return <RepairWorkspace key={currentLevel} level={currentLevel} />
 
   return (
     <div className="ar-page">

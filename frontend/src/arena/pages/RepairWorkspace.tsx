@@ -13,17 +13,16 @@ type BottomTab = 'terminal' | 'tests' | 'logs' | 'problems' | 'status'
 
 export default function RepairWorkspace({ level }: { level: number }) {
   const {
-    repositories, questions, messages, askAssistant, submitRepair, pushToast,
+    repositoryForLevel, questions, messages, askAssistant, submitRepair, pushToast,
     testResults, terminalLines, warnRestriction,
   } = useArena()
-  const repo: Repository = level === 4 ? repositories.marina : repositories.papyrus
+  // Repo assignment comes from the provider, never from hardcoded demo ids.
+  const [repo, setRepo] = useState<Repository | null>(null)
   const policy = LEVEL_POLICY[level]
 
-  const [paths, setPaths] = useState<string[]>(() => repo ? repo.recentPaths.slice(0, 3) : [])
-  const [activePath, setActivePath] = useState(() => paths[0] ?? '')
-  const [drafts, setDrafts] = useState<Record<string, string>>(() =>
-    Object.fromEntries((repo?.files ?? []).map((file) => [file.path, file.content])),
-  )
+  const [paths, setPaths] = useState<string[]>([])
+  const [activePath, setActivePath] = useState('')
+  const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [saved, setSaved] = useState<Record<string, boolean>>({})
   const [rightTab, setRightTab] = useState<RightTab>('task')
   const [rightCollapsed, setRightCollapsed] = useState(false)
@@ -37,6 +36,7 @@ export default function RepairWorkspace({ level }: { level: number }) {
   const [aiContext, setAiContext] = useState('')
   const [asking, setAsking] = useState(false)
   const [submitOpen, setSubmitOpen] = useState(false)
+  const [submitting, setSubmitting] = useState(false)
   const [summary, setSummary] = useState('')
   const [running, setRunning] = useState(false)
 
@@ -53,10 +53,22 @@ export default function RepairWorkspace({ level }: { level: number }) {
   }, [messages.length, rightTab])
 
   useEffect(() => {
+    let active = true
+    void repositoryForLevel(level).then((assigned) => {
+      if (active) setRepo(assigned)
+    })
+    return () => {
+      active = false
+    }
+  }, [level, repositoryForLevel])
+
+  useEffect(() => {
     if (!repo) return
-    setPaths((prev) => prev.length ? prev : repo.recentPaths.slice(0, 3))
-    setActivePath((prev) => prev || repo.recentPaths[0] || repo.files[0]?.path || '')
-    setDrafts((prev) => Object.keys(prev).length ? prev : Object.fromEntries(repo.files.map((file) => [file.path, file.content])))
+    // The component remounts per level (key={level}), so this only fills the
+    // initial state once the provider resolves the assigned repository.
+    setPaths(repo.recentPaths.slice(0, 3))
+    setActivePath(repo.recentPaths[0] || repo.files[0]?.path || '')
+    setDrafts(Object.fromEntries(repo.files.map((file) => [file.path, file.content])))
   }, [repo])
 
   if (!repo || !activeFile) return <div className="ar-page"><p>Loading repository...</p></div>
@@ -67,11 +79,9 @@ export default function RepairWorkspace({ level }: { level: number }) {
   }
 
   const closeFile = (path: string) => {
-    setPaths((prev) => {
-      const next = prev.filter((item) => item !== path)
-      if (path === activePath && next.length) setActivePath(next[next.length - 1])
-      return next
-    })
+    const next = paths.filter((item) => item !== path)
+    setPaths(next)
+    if (path === activePath && next.length) setActivePath(next[next.length - 1])
   }
 
   const changeValue = (next: string) => {
@@ -142,18 +152,27 @@ export default function RepairWorkspace({ level }: { level: number }) {
     const prompt = aiInput.trim()
     setAiInput('')
     setAsking(true)
-    await askAssistant(prompt, aiContext || activeFile.path)
-    setAsking(false)
+    try {
+      await askAssistant(prompt, aiContext || activeFile.path)
+    } finally {
+      setAsking(false)
+    }
   }
 
   const submit = async () => {
-    const result = await submitRepair(summary)
-    if (!result.ok) { pushToast(result.message, 'warn'); return }
-    setSubmitOpen(false)
-    setSummary('')
-    setBottomOpen(true)
-    setBottomTab('status')
-    pushToast(`${result.id} queued for evaluation`, 'ok')
+    if (submitting) return
+    setSubmitting(true)
+    try {
+      const result = await submitRepair(summary)
+      if (!result.ok) { pushToast(result.message, 'warn'); return }
+      setSubmitOpen(false)
+      setSummary('')
+      setBottomOpen(true)
+      setBottomTab('status')
+      pushToast(`${result.id} queued for evaluation`, 'ok')
+    } finally {
+      setSubmitting(false)
+    }
   }
 
   const startResize = (event: ReactPointerEvent) => {
@@ -330,7 +349,7 @@ export default function RepairWorkspace({ level }: { level: number }) {
 
       {submitOpen && (
         <Modal eyebrow={`Level ${level} / ${repo.name}`} title="Submit repair" onClose={() => setSubmitOpen(false)}
-          footer={<><Button variant="ghost" onClick={() => setSubmitOpen(false)}>Cancel</Button><Button variant="primary" icon="send" onClick={submit}>Queue evaluation</Button></>}>
+          footer={<><Button variant="ghost" onClick={() => setSubmitOpen(false)}>Cancel</Button><Button variant="primary" icon="send" onClick={submit} disabled={submitting}>{submitting ? 'Queuing...' : 'Queue evaluation'}</Button></>}>
           <div className="ar-submit-modal">
             <p>The evaluator runs against the saved workspace state. Feedback stays hidden until release.</p>
             <Field label="Repair summary" required htmlFor="repair-summary" hint="Describe what changed and why">

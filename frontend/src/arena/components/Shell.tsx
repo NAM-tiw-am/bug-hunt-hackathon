@@ -217,7 +217,7 @@ function Overlays() {
 }
 
 export default function Shell() {
-  const { isDemo, currentLevel, warnRestriction } = useArena()
+  const { isDemo, error, currentLevel, warnRestriction } = useArena()
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -239,7 +239,16 @@ export default function Shell() {
       {isDemo && <div className="ar-demo-strip"><Icon name="warning" size={13} /> DEMO ENVIRONMENT - SAMPLE DATA <span>All scores, teams and repositories here are illustrative.</span></div>}
       <div className="ar-shell__body">
         <Sidebar />
-        <main className="ar-main"><Outlet /></main>
+        <main className="ar-main">
+          {error ? (
+            <div className="ar-page" role="alert">
+              <h1>Something went wrong</h1>
+              <p className="ar-muted">{error}</p>
+            </div>
+          ) : (
+            <Outlet />
+          )}
+        </main>
       </div>
       <Overlays />
     </div>

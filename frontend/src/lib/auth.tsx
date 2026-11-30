@@ -1,10 +1,14 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
+import { DEMO_MODE } from '../arena/config'
 import { api, onSessionRevoked, refreshSession, setAccessToken } from './api'
 import type { Me, LoginResponse, Role } from './types'
 
 export function homePathFor(role: Role): string {
-  if (role === 'participant') return '/arena/overview'
+  // Demo builds land participants in the arena prototype; production builds
+  // (VITE_ARENA_DEMO=false) must never route real participants into sample
+  // data, so they get the server-driven Dashboard.
+  if (role === 'participant') return DEMO_MODE ? '/arena/overview' : '/dashboard'
   if (role === 'reviewer') return '/review'
   return '/admin'
 }

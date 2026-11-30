@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { useLocation } from 'react-router-dom'
 import { LEVEL_POLICY } from '../config'
 import { useArena } from '../state/ArenaProvider'
-import type { Issue } from '../types'
+import type { Issue, Repository } from '../types'
 import { FileTree, ReadOnlyCode } from '../components/CodeBrowser'
 import { Icon } from '../ui/Icons'
 import { Button, Chip, Field, Modal, Panel, StatusChip, Tabs } from '../ui/primitives'
@@ -20,19 +20,30 @@ const categories = ['Logic', 'Security', 'Concurrency', 'Configuration', 'Error 
 const severities = ['Low', 'Medium', 'High', 'Critical']
 
 export default function IssueWorkspace({ level }: { level: number }) {
-  const { repositories, issues, questions, submitIssue, pushToast, warnRestriction } = useArena()
+  const { repositoryForLevel, issues, questions, submitIssue, pushToast, warnRestriction } = useArena()
   const location = useLocation()
-  const repo = repositories.papyrus
+  // Repo assignment comes from the provider, never from hardcoded demo ids.
+  const [repo, setRepo] = useState<Repository | null>(null)
   const policy = LEVEL_POLICY[level]
   const levelQuestions = questions.filter((question) => question.level === level)
 
-  const [activePath, setActivePath] = useState(repo?.recentPaths[0] ?? '')
+  const [activePath, setActivePath] = useState('')
   const [reference, setReference] = useState<{ path: string; line: number } | null>(null)
   const [tab, setTab] = useState<'report' | 'history' | 'questions'>('report')
   const [form, setForm] = useState<FormState>(emptyForm)
   const [errors, setErrors] = useState<Errors>({})
   const [sending, setSending] = useState(false)
   const [detail, setDetail] = useState<Issue | null>(null)
+
+  useEffect(() => {
+    let active = true
+    void repositoryForLevel(level).then((assigned) => {
+      if (active) setRepo(assigned)
+    })
+    return () => {
+      active = false
+    }
+  }, [level, repositoryForLevel])
 
   const file = useMemo(() => repo?.files.find((entry) => entry.path === activePath) ?? repo?.files[0], [repo, activePath])
 
@@ -85,20 +96,23 @@ export default function IssueWorkspace({ level }: { level: number }) {
       return
     }
     setSending(true)
-    const result = await submitIssue({
-      ...form,
-      line: Number(form.line),
-      lineEnd: form.lineEnd ? Number(form.lineEnd) : undefined,
-      level,
-    })
-    setSending(false)
-    if (result.ok) {
-      pushToast(`${result.id} queued for review`, 'ok')
-      setForm(emptyForm)
-      setReference(null)
-      setTab('history')
-    } else {
-      pushToast(result.message, 'danger')
+    try {
+      const result = await submitIssue({
+        ...form,
+        line: Number(form.line),
+        lineEnd: form.lineEnd ? Number(form.lineEnd) : undefined,
+        level,
+      })
+      if (result.ok) {
+        pushToast(`${result.id} queued for review`, 'ok')
+        setForm(emptyForm)
+        setReference(null)
+        setTab('history')
+      } else {
+        pushToast(result.message, 'danger')
+      }
+    } finally {
+      setSending(false)
     }
   }
 
@@ -127,7 +141,7 @@ export default function IssueWorkspace({ level }: { level: number }) {
           <Panel eyebrow="Assigned repository" title={repo.name} action={<Chip tone="info">{repo.branch}</Chip>}>
             <div className="ar-explorer-split">
               <FileTree tree={repo.tree} activePath={file.path} onOpen={setActivePath} />
-              <ReadOnlyCode file={file} selectedLine={reference?.path === file.path ? reference.line : null} onSelectLine={selectLine} />
+              <ReadOnlyCode file={file} selectedLine={reference && reference.path === file.path ? reference.line : null} onSelectLine={selectLine} />
             </div>
             <div className="ar-explorer-hint"><Icon name="target" size={13} /> Click a line number to attach that location to your report.</div>
           </Panel>

@@ -36,7 +36,9 @@ import AdminAccounts from './pages/admin/AdminAccounts'
 import AdminNotificationCentre from './pages/admin/NotificationCentre'
 import AdminLogin from './pages/admin/AdminLogin'
 import AdminPasswordReset from './pages/admin/AdminPasswordReset'
+import Dashboard from './pages/participant/Dashboard'
 import ArenaApp from './arena/ArenaApp'
+import { DEMO_MODE } from './arena/config'
 
 function AdminResetWrapper() {
   return <AdminPasswordReset />
@@ -70,17 +72,25 @@ export default function App() {
 
       <Route path="/login" element={<Login />} />
 
-      {/* Self-contained participant prototype with a swappable mock provider.
-          No auth or backend is required until DEMO_MODE is disabled. */}
-      <Route path="/arena/*" element={<ArenaApp />} />
+      {/* Participant arena prototype: demo builds only (VITE_ARENA_DEMO=true,
+          the default for local and demo deployments). It is a self-contained
+          UI on a swappable mock provider; production builds with
+          VITE_ARENA_DEMO=false never mount it, so no real participant journey
+          can land on sample data. */}
+      {DEMO_MODE && <Route path="/arena/*" element={<ArenaApp />} />}
 
       {/* Participant four-level experience */}
-      {/* Legacy dashboard URL now forwards participants to the arena UI. */}
       <Route
         path="/dashboard"
         element={
           <RequireRole roles={['participant']}>
-            <Navigate to="/arena/overview" replace />
+            {DEMO_MODE ? (
+              <Navigate to="/arena/overview" replace />
+            ) : (
+              <ConsoleShell area="/app">
+                <Dashboard />
+              </ConsoleShell>
+            )}
           </RequireRole>
         }
       />
@@ -116,15 +126,18 @@ export default function App() {
 
       {/* Participant console: v1 compatibility routes. The Lobby and the v1
           single-round workspace are superseded by the four-level flow; their
-          URLs redirect to the dashboard. */}
+          URLs redirect to the dashboard (or the arena in demo builds). */}
       <Route
         path="/app"
         element={
           <RequireRole roles={['participant']}>
             <ConsoleShell area="/app">
               <Routes>
-                <Route index element={<Navigate to="/arena/overview" replace />} />
-                <Route path="workspace" element={<Navigate to="/arena/overview" replace />} />
+                <Route index element={<Navigate to={DEMO_MODE ? '/arena/overview' : '/dashboard'} replace />} />
+                <Route
+                  path="workspace"
+                  element={<Navigate to={DEMO_MODE ? '/arena/overview' : '/dashboard'} replace />}
+                />
                 <Route path="submissions" element={<Submissions />} />
                 <Route path="submissions/:submissionId" element={<SubmissionDetail />} />
                 <Route path="results" element={<Results />} />

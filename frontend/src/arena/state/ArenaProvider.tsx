@@ -16,6 +16,10 @@ interface Toast {
 
 interface ArenaValue {
   loading: boolean
+  /** Set when the initial provider load fails; pages render a real error
+   * state instead of spinning forever (a rejected provider must not wedge
+   * every page on "Loading repository..."). */
+  error: string | null
   isDemo: boolean
   user: Participant | null
   team: Team | null
@@ -36,6 +40,8 @@ interface ArenaValue {
   requestLevel: (level: number) => void
   confirmLevel: () => void
   cancelLevel: () => void
+  /** Resolves the repository assigned to a level through the data provider. */
+  repositoryForLevel: (level: number) => Promise<Repository | null>
   submitIssue: (draft: IssueDraft) => Promise<SubmitResult>
   submitFlag: (questId: string, value: string) => Promise<SubmitResult>
   submitRepair: (summary: string) => Promise<SubmitResult>
@@ -59,6 +65,7 @@ const ArenaContext = createContext<ArenaValue | null>(null)
 
 export function ArenaProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
   const [user, setUser] = useState<Participant | null>(null)
   const [team, setTeam] = useState<Team | null>(null)
   const [teams, setTeams] = useState<Team[]>([])
@@ -83,23 +90,31 @@ export function ArenaProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let active = true
     const load = async () => {
-      const [
-        nextUser, nextTeam, nextTeams, nextLevels, nextQuestions, nextRepos,
-        nextIssues, nextQuests, nextNotices, nextMessages, nextActivity,
-        nextTests, nextTerminal,
-      ] = await Promise.all([
-        dataProvider.getCurrentUser(), dataProvider.getTeam(), dataProvider.getTeams(),
-        dataProvider.getLevels(), dataProvider.getQuestions(), dataProvider.getRepositories(),
-        dataProvider.getIssues(), dataProvider.getCtfQuests(), dataProvider.getNotifications(),
-        dataProvider.getAiConversation(), dataProvider.getActivity(), dataProvider.getTestResults(),
-        dataProvider.getTerminalLines(),
-      ])
-      if (!active) return
-      setUser(nextUser); setTeam(nextTeam); setTeams(nextTeams); setLevels(nextLevels)
-      setQuestions(nextQuestions); setRepositories(nextRepos); setIssues(nextIssues)
-      setQuests(nextQuests); setNotices(nextNotices); setMessages(nextMessages)
-      setActivity(nextActivity); setTestResults(nextTests); setTerminalLines(nextTerminal)
-      setLoading(false)
+      try {
+        const [
+          nextUser, nextTeam, nextTeams, nextLevels, nextQuestions, nextRepos,
+          nextIssues, nextQuests, nextNotices, nextMessages, nextActivity,
+          nextTests, nextTerminal,
+        ] = await Promise.all([
+          dataProvider.getCurrentUser(), dataProvider.getTeam(), dataProvider.getTeams(),
+          dataProvider.getLevels(), dataProvider.getQuestions(), dataProvider.getRepositories(),
+          dataProvider.getIssues(), dataProvider.getCtfQuests(), dataProvider.getNotifications(),
+          dataProvider.getAiConversation(), dataProvider.getActivity(), dataProvider.getTestResults(),
+          dataProvider.getTerminalLines(),
+        ])
+        if (!active) return
+        setUser(nextUser); setTeam(nextTeam); setTeams(nextTeams); setLevels(nextLevels)
+        setQuestions(nextQuestions); setRepositories(nextRepos); setIssues(nextIssues)
+        setQuests(nextQuests); setNotices(nextNotices); setMessages(nextMessages)
+        setActivity(nextActivity); setTestResults(nextTests); setTerminalLines(nextTerminal)
+        setLoading(false)
+      } catch {
+        // A rejecting provider (or offline API) must surface as an error state,
+        // not a stuck loading screen with unhandled rejections.
+        if (!active) return
+        setError('Could not load arena data. Refresh the page to try again.')
+        setLoading(false)
+      }
     }
     void load()
     return () => { active = false }
@@ -157,12 +172,27 @@ export function ArenaProvider({ children }: { children: ReactNode }) {
 
   const submitRepair = useCallback((summary: string) => dataProvider.submitRepair(summary), [])
 
+  const repositoryForLevel = useCallback(
+    (level: number) => dataProvider.getRepositoryForLevel(level),
+    [],
+  )
+
   const askAssistant = useCallback(async (prompt: string, context?: string) => {
     const userMessage: AiMessage = { id: `U-${Date.now()}`, role: 'user', text: prompt, context }
     setMessages((prev) => [...prev, userMessage])
-    const reply = await dataProvider.askAssistant(prompt, context)
-    setMessages((prev) => [...prev, reply])
-  }, [])
+    try {
+      const reply = await dataProvider.askAssistant(prompt, context)
+      setMessages((prev) => [...prev, reply])
+    } catch {
+      // Keep the conversation usable: tell the participant the assistant is
+      // unavailable instead of leaving their message dangling forever.
+      setMessages((prev) => [
+        ...prev,
+        { id: `AI-${Date.now()}`, role: 'assistant', text: 'The assistant is unavailable right now. Please try again.' },
+      ])
+      pushToast('Assistant request failed', 'danger')
+    }
+  }, [pushToast])
 
   const markAllRead = useCallback(() => {
     setNotices((prev) => prev.map((notice) => ({ ...notice, read: true })))
@@ -185,19 +215,19 @@ export function ArenaProvider({ children }: { children: ReactNode }) {
   const levelPolicy = LEVEL_POLICY[currentLevel]
 
   const value = useMemo<ArenaValue>(() => ({
-    loading, isDemo: dataProvider.isDemo, user, team, teams, levels, questions,
+    loading, error, isDemo: dataProvider.isDemo, user, team, teams, levels, questions,
     repositories, issues, quests, notices, messages, activity, testResults, terminalLines,
     currentLevel, levelPolicy, pendingLevel, requestLevel, confirmLevel, cancelLevel,
-    submitIssue, submitFlag, submitRepair, askAssistant,
+    repositoryForLevel, submitIssue, submitFlag, submitRepair, askAssistant,
     notificationsOpen, setNotificationsOpen, markAllRead, markRead, unreadCount,
     toasts, pushToast, dismissToast,
     restrictionNotice, warnRestriction, clearRestrictionNotice,
     sidebarCollapsed, setSidebarCollapsed,
   }), [
-    loading, user, team, teams, levels, questions, repositories, issues, quests, notices,
+    loading, error, user, team, teams, levels, questions, repositories, issues, quests, notices,
     messages, activity, testResults, terminalLines, currentLevel, levelPolicy, pendingLevel,
-    requestLevel, confirmLevel, cancelLevel, submitIssue, submitFlag, submitRepair,
-    askAssistant, notificationsOpen, markAllRead, markRead, unreadCount, toasts,
+    requestLevel, confirmLevel, cancelLevel, repositoryForLevel, submitIssue, submitFlag,
+    submitRepair, askAssistant, notificationsOpen, markAllRead, markRead, unreadCount, toasts,
     pushToast, dismissToast, restrictionNotice, warnRestriction, clearRestrictionNotice,
     sidebarCollapsed,
   ])
