@@ -200,8 +200,11 @@ def test_budget_exhaustion_and_circuit_breaker(advisory_env, monkeypatch):
     for _ in range(4):
         with app_session() as s:
             # the exponential backoff would gate the next attempt; clear it so
-            # the breaker sees four SUSTAINED failures in a row (§12.9)
+            # the breaker sees four SUSTAINED failures in a row (§12.9). The
+            # reset commits BEFORE the scan: the two-phase scan claims through
+            # its own connection (committed data only, SKIP LOCKED).
             s.execute(text("UPDATE app.advisory_jobs SET next_attempt_at = NULL"))
+        with app_session() as s:
             summaries.append(advisory.scan_advisory(s, provider_call=failing_call))
     with app_session() as s:
         row = s.execute(text("SELECT circuit_state, consecutive_failures FROM app.advisory_budget WHERE provider_account_id = :a"), {"a": PROVIDER}).first()
@@ -224,6 +227,8 @@ def test_budget_exhaustion_and_circuit_breaker(advisory_env, monkeypatch):
     with app_session() as s:
         s.execute(text("UPDATE app.advisory_budget SET circuit_state = 'half_open'"))
         s.execute(text("UPDATE app.advisory_jobs SET next_attempt_at = NULL, state = 'queued'"))
+    # reset commits first so the scan's claimer sees the due job
+    with app_session() as s:
         summary = advisory.scan_advisory(s, provider_call=good_call)
     assert summary["accepted"] == 1
     with app_session() as s:
@@ -250,6 +255,8 @@ def test_repeated_invalid_output_goes_to_human(advisory_env, monkeypatch):
     assert summary["retry_wait"] == 1
     with app_session() as s:
         s.execute(text("UPDATE app.advisory_jobs SET next_attempt_at = NULL"))
+    # reset commits first so the scan's claimer sees the due job
+    with app_session() as s:
         summary = advisory.scan_advisory(s, provider_call=invalid_call)
     assert summary["needs_human"] == 1
     with app_session() as s:
@@ -330,7 +337,8 @@ def test_budget_counters_reset_per_window(advisory_env):
 def test_provider_crash_after_claim_leaves_job_running_with_lease(advisory_env, monkeypatch):
     """Finding (two-phase scan): a provider crash AFTER the phase-1 commit
     leaves the job running with a lease that expires; a later scan re-claims
-    it, and the scan itself never blocks (all exceptions are contained)."""
+    it. A BaseException crash propagates (a dying worker is not contained);
+    durability comes from the phase-1 commit, not from swallowing it."""
     monkeypatch.setattr(settings, "advisory_judging_enabled", True)
     submission_id = _frozen_submission_with_verdict()
     with app_session() as s:
@@ -342,12 +350,13 @@ def test_provider_crash_after_claim_leaves_job_running_with_lease(advisory_env, 
     def crashing_call(request):
         raise WorkerCrash("provider hung and the worker died")
 
-    with app_session() as s:
-        summary = advisory.scan_advisory(s, provider_call=crashing_call, timeout=20.0)
-    assert summary["attempted"] == 1  # claimed before the crash
+    with pytest.raises(WorkerCrash):
+        with app_session() as s:
+            advisory.scan_advisory(s, provider_call=crashing_call, timeout=20.0)
     with app_session() as s:
         row = s.execute(text("SELECT state, lease_expires_at, attempt_number FROM app.advisory_jobs WHERE submission_id = CAST(:s AS uuid)"), {"s": submission_id}).mappings().first()
         assert row["state"] == "running" and row["lease_expires_at"] is not None
+        assert int(row["attempt_number"]) == 1  # claimed exactly once before the crash
         lease = row["lease_expires_at"]
     # the lease is still fresh: an immediate scan does NOT re-claim
     with app_session() as s:
@@ -356,6 +365,8 @@ def test_provider_crash_after_claim_leaves_job_running_with_lease(advisory_env, 
     # the lease expires: a later scan re-claims the job (retryable recovery)
     with app_session() as s:
         s.execute(text("UPDATE app.advisory_jobs SET lease_expires_at = clock_timestamp() - interval '1 second'"))
+    # expiry commits first so the scan's claimer can see and re-claim
+    with app_session() as s:
         retry = advisory.scan_advisory(s, provider_call=lambda request: (500, {"error": "down"}))
     assert retry["attempted"] == 1 and retry["retry_wait"] == 1
     with app_session() as s:

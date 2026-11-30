@@ -327,7 +327,10 @@ def scan_advisory(session: Session, *, now: datetime | None = None, provider_cal
     ``provider_call(request: dict) -> tuple[int, dict]`` is injectable so the
     governance mechanics are testable without a real provider; the production
     default issues the HTTPS request from the VPS only (§12.9). Dormant while
-    the advisory gate is off.
+    the advisory gate is off. Callers must pass a session carrying no open
+    writes: phase 1 claims through its own committed transaction, so pending
+    writes on the caller's session are invisible to it (and their row locks
+    are skipped by SKIP LOCKED).
     """
     from ..db import app_session
 
