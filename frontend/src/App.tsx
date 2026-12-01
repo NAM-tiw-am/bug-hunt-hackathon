@@ -72,11 +72,11 @@ export default function App() {
 
       <Route path="/login" element={<Login />} />
 
-      {/* Participant arena prototype: demo builds only (VITE_ARENA_DEMO=true,
-          the default for local and demo deployments). It is a self-contained
-          UI on a swappable mock provider; production builds with
-          VITE_ARENA_DEMO=false never mount it, so no real participant journey
-          can land on sample data. */}
+      {/* Participant arena prototype: demo builds only (VITE_ARENA_DEMO
+          explicitly true, e.g. via .env.development). The flag FAILS CLOSED -
+          unset means off - so no build path that misses the dotenv files can
+          ever ship sample data to real participants. It is a self-contained
+          UI on a swappable mock provider. */}
       {DEMO_MODE && <Route path="/arena/*" element={<ArenaApp />} />}
 
       {/* Participant four-level experience */}
