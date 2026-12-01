@@ -35,7 +35,6 @@ const AUTH_BROADCAST_KEY = 'auth:broadcast'
 
 interface AuthBroadcastMessage {
   t?: number
-  access_token?: string
   revoked?: boolean
 }
 
@@ -89,8 +88,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   // REM-033: adopt session state published by other tabs. The writing tab
   // never receives its own `storage` event, so this only reacts to OTHER tabs:
-  // a fresher token broadcast (their refresh) is adopted, a revocation
-  // broadcast clears the authenticated state here as well.
+  // a revocation broadcast clears the authenticated state here as well.
+  // Audit Bug 2: refresh broadcasts carry no token - the rotated access token
+  // never touches storage; each tab refreshes lazily on its own 401.
   useEffect(() => {
     function onStorage(event: StorageEvent) {
       if (event.key !== AUTH_BROADCAST_KEY) return
@@ -107,17 +107,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setUser(null)
         setStatus('anon')
         setSessionRevoked(true)
-        return
-      }
-      if (typeof message.access_token === 'string' && message.access_token.length > 0) {
-        setAccessToken(message.access_token)
-        void loadMe()
-          .then((me) => {
-            if (!mounted.current || me === null) return
-            setUser(me)
-            setStatus('authed')
-          })
-          .catch(() => undefined)
       }
     }
     window.addEventListener('storage', onStorage)

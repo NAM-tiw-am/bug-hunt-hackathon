@@ -12,10 +12,14 @@
 // payloads pass through; a single-key {data: ...} envelope is unwrapped), and
 // GET requests honor ETag/If-None-Match: an unchanged 304 answer resolves to
 // the last successful payload instead of failing on the empty body.
-// REM-033: a successful refresh broadcasts the new access token to other tabs
-// via localStorage ('auth:broadcast'); a 401 AUTH_SESSION_REVOKED clears the
-// session, notifies subscribers (AuthProvider) and broadcasts the revocation
-// so every open tab drops its stale authenticated state.
+// REM-033: a 401 AUTH_SESSION_REVOKED clears the session, notifies
+// subscribers (AuthProvider) and broadcasts the revocation to other tabs via
+// a tokenless localStorage signal ('auth:broadcast') so every open tab drops
+// its stale authenticated state. Refresh coordination is deliberately
+// tokenless too (audit Bug 2): the rotated access token is never persisted
+// anywhere - each tab refreshes lazily on its own 401 under the in-flight
+// mutex, and the server's refresh-reuse grace window tolerates the
+// concurrent-refresh race between tabs.
 
 export class ApiRequestError extends Error {
   code: string
@@ -80,7 +84,6 @@ const AUTH_BROADCAST_KEY = 'auth:broadcast'
 
 interface AuthBroadcast {
   t: number
-  access_token?: string
   revoked?: boolean
 }
 
@@ -153,9 +156,13 @@ async function performRefresh(): Promise<boolean> {
     }
     const data = (await res.json()) as RefreshResponse
     accessToken = data.access_token
-    // REM-033: tell the other tabs about the rotated token so they adopt it
-    // instead of racing their own refresh against the same token family.
-    writeAuthBroadcast({ t: Date.now(), access_token: data.access_token })
+    // Audit Bug 2: no cross-tab token broadcast. The previous REM-033 build
+    // wrote the rotated token into localStorage under 'auth:broadcast',
+    // contradicting the memory-only token-storage contract and leaving the
+    // credential readable by any same-origin script until overwritten. Each
+    // tab instead refreshes lazily on its own 401 (mutex-deduplicated), and
+    // the server's refresh-reuse grace window absorbs the cross-tab race on
+    // the shared cookie.
     return true
   } catch {
     return false
