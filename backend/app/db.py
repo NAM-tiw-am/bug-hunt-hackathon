@@ -24,6 +24,7 @@ import os
 import time
 import uuid
 from contextlib import contextmanager
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
@@ -33,9 +34,26 @@ from sqlalchemy.orm import Session, sessionmaker
 from .config import settings
 
 
+def _with_timeouts(url: str) -> str:
+    """Append F-D-03 statement/lock/idle timeouts to a URL's libpq options.
+
+    Existing options (for example the test URLs' ``timezone=UTC``) are kept.
+    """
+    parts = urlsplit(url)
+    query = dict(parse_qsl(parts.query))
+    existing = query.get("options", "")
+    extra = (
+        f"-c statement_timeout={settings.db_statement_timeout_ms} "
+        f"-c lock_timeout={settings.db_lock_timeout_ms} "
+        f"-c idle_in_transaction_session_timeout={settings.db_idle_in_transaction_timeout_ms}"
+    )
+    query["options"] = f"{existing} {extra}".strip() if existing else extra
+    return urlunsplit(parts._replace(query=urlencode(query)))
+
+
 def _make_engine(url: str) -> Engine:
     engine = create_engine(
-        url,
+        _with_timeouts(url),
         pool_size=settings.db_pool_size,
         max_overflow=settings.db_max_overflow,
         pool_pre_ping=True,

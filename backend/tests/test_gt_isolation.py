@@ -127,3 +127,14 @@ def test_health_probe_does_not_construct_gt_engine():
     )
     result = _run_isolated(code)
     assert result.returncode == 0, result.stderr
+
+
+def test_database_timeouts_are_applied_to_connections():
+    """F-D-03: statement/lock/idle timeouts must reach the server."""
+    from app.db import app_engine
+    from sqlalchemy import text
+
+    with app_engine.connect() as conn:
+        assert conn.execute(text("SHOW statement_timeout")).scalar_one() == "30s"
+        assert conn.execute(text("SHOW lock_timeout")).scalar_one() == "10s"
+        assert conn.execute(text("SHOW idle_in_transaction_session_timeout")).scalar_one() in ("60s", "1min")

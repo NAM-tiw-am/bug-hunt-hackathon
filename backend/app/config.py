@@ -27,6 +27,11 @@ class Settings(BaseSettings):
     database_url_gt: str = "postgresql+psycopg://gt_admin:gt_admin_dev@127.0.0.1:5434/bughunt"
     db_pool_size: int = 8
     db_max_overflow: int = 4
+    # F-D-03: server-side timeouts so a stuck query cannot pin a pool slot or a
+    # row lock forever. Applied to every connection via libpq options.
+    db_statement_timeout_ms: int = 30000
+    db_lock_timeout_ms: int = 10000
+    db_idle_in_transaction_timeout_ms: int = 60000
     # REM-002 (CRITICAL): this process currently holds BOTH DB roles -- app_api
     # for the participant surface and gt_admin for the admin/GT routers -- so
     # the answer-key trust boundary is process-level, not only SQL-role-level.
