@@ -429,6 +429,10 @@ def scan_advisory(session: Session, *, now: datetime | None = None, provider_cal
         attempt = job["attempt"]
         provider = job["provider"]
         with app_session() as rec:
+            # Finding: the phase-1 ``now`` is the PRE-call clock; the provider
+            # call above may have taken seconds, so every post-call write
+            # (backoff next_attempt_at, updated_at) re-reads the DB clock.
+            rec_now = db_now(rec)
             row = rec.execute(
                 text(
                     "SELECT state, lease_expires_at FROM app.advisory_jobs "
@@ -436,9 +440,12 @@ def scan_advisory(session: Session, *, now: datetime | None = None, provider_cal
                 ),
                 {"i": job_id},
             ).mappings().first()
-            if row is None or str(row["state"]) != "running" or row["lease_expires_at"] is None or db_now(rec) > row["lease_expires_at"]:
+            if row is None or str(row["state"]) != "running" or row["lease_expires_at"] is None or rec_now > row["lease_expires_at"]:
                 # lost lease: the job expired (or was re-claimed) while the
-                # provider call was in flight; a later scan retries it.
+                # provider call was in flight; a later scan retries it. The
+                # request WAS sent though, so the §12.9 quota counters must
+                # still record it here - quota accounting never lags.
+                _bump_budget(rec, provider["provider_account_id"], tokens=int(body.get("tokens", 0)) if isinstance(body, dict) else 0)
                 processed["lost_lease"] += 1
                 continue
             # §12.9: local RPM/RPD/TPM/TPD counters count REQUESTS sent to the
@@ -458,7 +465,7 @@ def scan_advisory(session: Session, *, now: datetime | None = None, provider_cal
                             "UPDATE app.advisory_jobs SET state = :st, next_attempt_at = :na, actual_model_response = :r, updated_at = :n "
                             "WHERE advisory_job_id = CAST(:i AS uuid)"
                         ),
-                        {"st": next_state, "na": now + timedelta(seconds=_backoff_seconds(attempt)), "r": json.dumps(body)[:2000], "n": now, "i": job_id},
+                        {"st": next_state, "na": rec_now + timedelta(seconds=_backoff_seconds(attempt)), "r": json.dumps(body)[:2000], "n": rec_now, "i": job_id},
                     )
                     if next_state == "needs_human":
                         processed["needs_human"] += 1
@@ -471,7 +478,7 @@ def scan_advisory(session: Session, *, now: datetime | None = None, provider_cal
                             "actual_model_response = :r, output_bytes = :ob, review_state = 'pending_review', updated_at = :n "
                             "WHERE advisory_job_id = CAST(:i AS uuid)"
                         ),
-                        {"h": sha256_hex(json.dumps(validated, sort_keys=True)), "r": json.dumps(body)[:2000], "ob": len(json.dumps(validated)), "n": now, "i": job_id},
+                        {"h": sha256_hex(json.dumps(validated, sort_keys=True)), "r": json.dumps(body)[:2000], "ob": len(json.dumps(validated)), "n": rec_now, "i": job_id},
                     )
                     processed["accepted"] += 1
             elif status_code in (429,) or status_code >= 500:
@@ -484,7 +491,7 @@ def scan_advisory(session: Session, *, now: datetime | None = None, provider_cal
                         "UPDATE app.advisory_jobs SET state = :st, next_attempt_at = :na, updated_at = :n "
                         "WHERE advisory_job_id = CAST(:i AS uuid)"
                     ),
-                    {"st": next_state, "na": now + timedelta(seconds=_backoff_seconds(attempt)), "n": now, "i": job_id},
+                    {"st": next_state, "na": rec_now + timedelta(seconds=_backoff_seconds(attempt)), "n": rec_now, "i": job_id},
                 )
                 if next_state == "needs_human":
                     processed["needs_human"] += 1
@@ -498,7 +505,7 @@ def scan_advisory(session: Session, *, now: datetime | None = None, provider_cal
                         "UPDATE app.advisory_jobs SET state = 'rejected', actual_model_response = :r, updated_at = :n "
                         "WHERE advisory_job_id = CAST(:i AS uuid)"
                     ),
-                    {"r": json.dumps(body)[:2000], "n": now, "i": job_id},
+                    {"r": json.dumps(body)[:2000], "n": rec_now, "i": job_id},
                 )
     return processed
 

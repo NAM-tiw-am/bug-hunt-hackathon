@@ -1,4 +1,4 @@
-Status: describes the implementation on `feat/v3.6-architecture` as of 2026-11-30
+Status: describes the current implementation state of the v3.6 architecture work as of 2026-12-01
 Spec: `v3.6.md` ("Bug Hunt CTF VPS, Remote Execution, and Advisory-Judging Architecture", dated 2026-11-28)
 
 # V3.6 Architecture: Workspace Service, Execution Control Plane, Editor Policy
@@ -32,9 +32,12 @@ and where it lives.
 | 3. Editor lifecycle and clipboard policy | - (server policy comes from the workspace lease's `level_no`) | `frontend/src/components/workspace/editor/CodeMirrorEditor.tsx`, `WorkspaceEditor.tsx`, `ConflictDialog.tsx`, `SyncStatusBar.tsx`, `ClipboardDisclosure.tsx`, `clipboard-extensions.ts`, `language.ts` | - | `frontend/tests/workspace_clipboard_policy.test.mjs` and the autosave/conflict suites |
 | Evidence harnesses (§20) | `scripts/architecture/durability_kill.py`, `route_measure.py`, `wifi_rehearsal.py`, `judging_drain.py`, `worker_churn.py`, shared `evidence.py` + `README.md` | - | - | `backend/tests/test_architecture_harnesses.py` (44 `test_*` cases across the five harness contracts) |
 
-Dev-only surfaces added for the harnesses (`backend/app/testing_faults.py` and
-the `/v1/testing/*` routes) are documented in `docs/BEYOND_SPEC.md`; they are
-double-gated and default off.
+Dev-only surfaces added for the harnesses (`backend/app/testing_faults.py`, the
+fault-injection hook, the workspace drill routes `POST /v1/testing/lease`,
+`POST /v1/testing/revoke-membership`, `GET /v1/testing/compaction/status` and
+`POST /v1/testing/compaction`, and the execution harness endpoints
+`GET /v1/testing/official-jobs` + `GET /v1/testing/queue-state`) are documented
+in `docs/BEYOND_SPEC.md`; they are double-gated and default off.
 
 ## 2. Spec-to-code map
 
@@ -145,8 +148,10 @@ never the host clock, following the migration-0012 `jobs` pattern.
   server-side only. Every transition is audited in `app.execution_job_events`.
 - **Ceilings and bounds** - attempt ceiling 4 (`needs_review`, never an infinite
   retry); `check_practice_bounds` enforces one in-flight + one queued practice
-  per team and a global queued bound of `execution_queue_bound_cap=72`
-  (`execution_queue_bound_preset=18` is the tighter operator value);
+  per team and a global queued bound of `min(execution_queue_bound_preset,
+  execution_queue_bound_cap)`, i.e. `min(18, 72) = 18` with the shipped
+  settings: 18 is the enforced operative bound and 72 is only the configured
+  ceiling;
   `preempt_practice_for_official` cancels active P2 attempts (grace
   `execution_cancellation_grace_s=2`, then forced) when P1 work is queued, so
   no official job waits behind practice (§12.4).
@@ -356,17 +361,18 @@ conflict payload, lease TTL/signature, revocation, cross-team denials, quota
 preservation, WSS + polling fallback, Level 4 gate, compaction gating),
 `test_submission_fence.py` (single-clock fence, manual/auto race, `NOT_DUE`,
 old-epoch rejection, idempotency conflict, confirmation requirement, workspace
-deadline, frozen hook, fault-hook 403), `test_execution_queue.py` (22 tests:
+deadline, frozen hook, fault-hook 403), `test_execution_queue.py` (30 tests:
 official-first, single-slot serialization, unready profile, capacity
 unavailable, one-active-lease constraint, renewal, sweep, stale nonce, ceiling,
-preemption, bounds), `test_execution_judging.py` (agreement, pass_b ordering,
+preemption, bounds, legacy input-path containment, ceiling-before-resolution),
+`test_execution_judging.py` (agreement, pass_b ordering,
 mismatch → needs_review, receipts, volatile normalization, review signature,
 §13.3 arithmetic, dev-double round trip), `test_execution_practice.py` (flag
 off, allowlist + capped output, stale watermark, one context per team, wall
-limit, double-gated testing endpoints), `test_advisory_governance.py` (10
+limit, double-gated testing endpoints), `test_advisory_governance.py` (13
 tests: dormancy, client-endpoint rejection, deterministic-first, redaction,
 schema validation, budget/circuit, human fallback, exponential backoff, 429
-durability, health view), `test_artifacts_pipeline.py` (rejection matrix,
+durability, health view, lost-lease budget accounting + fresh-clock backoff), `test_artifacts_pipeline.py` (rejection matrix,
 approved modes, freeze pipeline, idempotent crash convergence, tamper
 rejection, manifest drift, flag-gated scan + two-pass enqueue),
 `test_architecture_harnesses.py` (the five harness contracts plus the §17.1

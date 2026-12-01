@@ -405,3 +405,108 @@ def test_fault_hook_gating_403_when_disabled(client):
             {"w": data["workspace_id"]},
         ).scalar_one()
         assert n == 2  # the deterministic-conflict revision appended nothing extra
+
+
+def test_ended_stage_auto_fence_completes_the_submission(client):
+    """Finding (ended-stage fence): an admin end (stage moved past 'active')
+    before the deadline must not strand open workspaces. The deadline scan
+    qualifies the workspace, the AUTO fence gets 'ended' semantics and
+    completes the submission instead of failing forever."""
+    from app.db import app_session
+    from app.workspace_submissions import scan_and_submit_fenced
+    from sqlalchemy import text
+
+    _pc, data = _fenced_workspace(client)
+    # simulate the admin end AFTER the level window has passed: the stage is
+    # 'ended' while the workspace is still open with no final submission
+    db_exec(
+        "UPDATE app.stages SET status = 'ended', ended_at = now(), "
+        "ends_at = now() - interval '1 minute' WHERE kind = 'level' AND ordinal = 3"
+    )
+    with app_session() as s:
+        st = s.execute(
+            text("SELECT status, ends_at FROM app.stages WHERE kind = 'level' AND ordinal = 3")
+        ).mappings().first()
+        assert st["status"] == "ended"
+        ws = s.execute(
+            text("SELECT status FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"),
+            {"w": data["workspace_id"]},
+        ).scalar_one()
+        assert ws == "open"
+    # the scan completes the workspace instead of failing on ROUND_ENDED
+    assert scan_and_submit_fenced() == 1
+    with app_session() as s:
+        sub = s.execute(
+            text("SELECT trigger_kind, status FROM app.submissions WHERE workspace_id = CAST(:w AS uuid)"),
+            {"w": data["workspace_id"]},
+        ).first()
+        assert sub is not None and sub[0] == "auto", sub
+        ws = s.execute(
+            text("SELECT status FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"),
+            {"w": data["workspace_id"]},
+        ).scalar_one()
+        assert ws == "materializing"
+    # idempotent: a second scan finds nothing to do
+    assert scan_and_submit_fenced() == 0
+
+
+def test_ended_stage_manual_submit_still_refused(client):
+    """Finding (ended-stage fence, both directions): the 'ended' semantics
+    belong to the AUTO trigger only - a manual submit after the stage ended is
+    still refused with ROUND_ENDED, both after and before the deadline."""
+    from app.db import app_session
+    from sqlalchemy import text
+
+    pc, data = _fenced_workspace(client)
+    db_exec(
+        "UPDATE app.stages SET status = 'ended', ended_at = now(), "
+        "ends_at = now() - interval '1 minute' WHERE kind = 'level' AND ordinal = 3"
+    )
+    r = _submit(pc, data["workspace_id"], "ended-manual-key-0001")
+    assert r.status_code == 409 and r.json()["error"]["code"] == "ROUND_ENDED", r.text
+    with app_session() as s:
+        n = s.execute(
+            text("SELECT count(*) FROM app.submissions WHERE workspace_id = CAST(:w AS uuid)"),
+            {"w": data["workspace_id"]},
+        ).scalar_one()
+        assert n == 0
+    # the stage ended BEFORE the deadline: manual is still refused by the
+    # status gate (ROUND_ENDED), never by silently completing the level
+    db_exec(
+        "UPDATE app.stages SET status = 'ended', ended_at = now(), "
+        "ends_at = now() + interval '30 minutes' WHERE kind = 'level' AND ordinal = 3"
+    )
+    r2 = _submit(pc, data["workspace_id"], "ended-manual-key-0002")
+    assert r2.status_code == 409 and r2.json()["error"]["code"] == "ROUND_ENDED", r2.text
+    with app_session() as s:
+        n = s.execute(
+            text("SELECT count(*) FROM app.submissions WHERE workspace_id = CAST(:w AS uuid)"),
+            {"w": data["workspace_id"]},
+        ).scalar_one()
+        assert n == 0
+
+
+def test_ended_stage_auto_still_respects_not_due(client):
+    """Finding (ended-stage fence): the 'ended' semantics do not bypass the
+    §7.2 deadline gate - an auto fence on an ended stage whose live deadline
+    is still in the future stays NOT_DUE (the scan retries until due)."""
+    from app.errors import ApiError
+    from app.workspace_submissions import submit_workspace_level
+
+    pc, data = _fenced_workspace(client)
+    db_exec(
+        "UPDATE app.stages SET status = 'ended', ended_at = now(), "
+        "ends_at = now() + interval '30 minutes' WHERE kind = 'level' AND ordinal = 3"
+    )
+    try:
+        submit_workspace_level(
+            workspace_id=data["workspace_id"],
+            trigger="auto",
+            actor_id=pc.get("/v1/me").json()["id"],
+            actor_role="participant",
+            idempotency_key=f"auto-ended-notdue-{uuid.uuid4()}",
+            request_id="test",
+        )
+        raise AssertionError("auto fence on an ended stage before the deadline must be NOT_DUE")
+    except ApiError as exc:
+        assert exc.code == "NOT_DUE"

@@ -372,6 +372,13 @@ def create_workspace(
     if existing is not None:
         return existing
     files = initial_files if initial_files is not None else {}
+    # §6.3: the initial document is validated exactly like later changes -
+    # a full decode (path safety, modes, per-file caps) plus the same 8 MiB
+    # workspace size cap. A challenge bundle or frozen Level 3 tree that
+    # violates the document contract is rejected before any workspace row
+    # or snapshot exists.
+    if files:
+        decode_document(encode_document(files)[0])
     state_bytes, state_hash, _ = encode_document(files)
     workspace_id = str(uuid7())
     session.execute(
@@ -1031,7 +1038,6 @@ def revoke_workspace_access(
 
         destroy_sessions_for_workspace(s, str(workspace_id), reason="membership_revoked")
         auth_version = int(ws["auth_version"]) + 1
-        str(ws["event_id"])
     closed = close_workspace_sockets(str(workspace_id), user_id=target_user_id)
     return {"workspace_id": str(workspace_id), "auth_version": auth_version, "sockets_closed": closed}
 

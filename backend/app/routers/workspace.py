@@ -12,6 +12,7 @@ re-checks PostgreSQL authority (no authorization cache, §6.2).
 from __future__ import annotations
 
 import contextlib
+import uuid
 
 from fastapi import APIRouter, Depends, Query, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
@@ -511,11 +512,21 @@ def _testing_gate() -> None:
         raise ApiError("AUTH_FORBIDDEN", message="Testing endpoints are disabled.")
 
 
+def _uuid(value: str, field: str) -> str:
+    """Stable 422 envelope for a non-UUID path/body id (same contract as the
+    execution router): a malformed id must never reach CAST(... AS uuid)."""
+    try:
+        return str(uuid.UUID(value))
+    except (ValueError, AttributeError, TypeError):
+        raise ApiError("VALIDATION_ERROR", details={field: "Must be a valid UUID."}) from None
+
+
 def _testing_own_workspace(s, workspace_id: str, p: Principal) -> dict:
     """Workspace row for the drill endpoints, resolved from the caller's
     signed session: participants reach only their own team's workspace;
     organizer/admin drills reach any workspace inside their tenant (the same
     tenancy rule as the admin revoke/compact routes)."""
+    workspace_id = _uuid(workspace_id, "workspace_id")
     row = (
         s.execute(
             text(

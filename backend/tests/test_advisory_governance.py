@@ -42,6 +42,7 @@ def _insert_frozen_submission(idempotency_key: str, *, with_verdict: bool) -> st
         submission_id = str(s.execute(text("SELECT gen_random_uuid()")).scalar_one())
         event_id = str(s.execute(text("SELECT id FROM app.events LIMIT 1")).scalar_one())
         team_id = str(s.execute(text("SELECT id FROM app.teams ORDER BY name LIMIT 1")).scalar_one())
+        receipt_code = ("RC" + next_uuid())[:16]  # unique: the seeded DB persists across tests
         s.execute(
             text(
                 "INSERT INTO app.submissions (id, tenant_id, event_id, stage_id, challenge_version_id, team_id, author_id, kind, "
@@ -51,9 +52,9 @@ def _insert_frozen_submission(idempotency_key: str, *, with_verdict: bool) -> st
                 "CAST(:ev AS uuid), (SELECT id FROM app.stages WHERE event_id = CAST(:ev AS uuid) LIMIT 1), "
                 "(SELECT id FROM app.challenge_versions LIMIT 1), CAST(:t AS uuid), "
                 "(SELECT id FROM app.users WHERE role = 'participant' LIMIT 1), 'level_artifact', "
-                ":idem, CAST(:p AS jsonb), :ph, 'received', 'RC', 't', clock_timestamp(), 'frozen', :ad)"
+                ":idem, CAST(:p AS jsonb), :ph, 'received', :rc, 't', clock_timestamp(), 'frozen', :ad)"
             ),
-            {"i": submission_id, "ev": event_id, "t": team_id, "idem": idempotency_key, "p": json.dumps({}), "ph": "0" * 64, "ad": "a" * 64},
+            {"i": submission_id, "ev": event_id, "t": team_id, "idem": idempotency_key, "p": json.dumps({}), "ph": "0" * 64, "rc": receipt_code, "ad": "a" * 64},
         )
         if with_verdict:
             s.execute(
@@ -373,3 +374,66 @@ def test_provider_crash_after_claim_leaves_job_running_with_lease(advisory_env, 
         row = s.execute(text("SELECT state FROM app.advisory_jobs WHERE submission_id = CAST(:s AS uuid)"), {"s": submission_id}).first()
         assert row[0] == "retry_wait"
     assert lease is not None
+
+
+def test_lost_lease_still_counts_budget_and_uses_fresh_clock(advisory_env, monkeypatch):
+    """Finding (phase-3 accounting): when the lease expires while the provider
+    call is in flight the job is skipped for re-claim, but the REQUEST was
+    actually sent - the quota counters must record it (quota accounting never
+    lags). The retry backoff is also scheduled from a freshly read clock, not
+    the pre-call phase-1 clock."""
+    from datetime import timedelta
+
+    monkeypatch.setattr(settings, "advisory_judging_enabled", True)
+    monkeypatch.setattr(settings, "advisory_backoff_base_s", 0)
+    submission_id = _frozen_submission_with_verdict()
+    with app_session() as s:
+        advisory.enqueue_advisory_job(s, submission_id=submission_id, provider_account_id=PROVIDER, payload={"diff": "d"})
+
+    def expire_mid_call(request):
+        # expire the lease while the call is in flight (phase 2 has no open
+        # transaction, so this commits before phase 3 re-validates)
+        with app_session() as s2:
+            s2.execute(text("UPDATE app.advisory_jobs SET lease_expires_at = clock_timestamp() - interval '1 second'"))
+        return 429, {"error": "quota exceeded"}
+
+    with app_session() as s:
+        summary = advisory.scan_advisory(s, provider_call=expire_mid_call)
+    assert summary["lost_lease"] == 1
+    with app_session() as s:
+        # the request WAS sent: the quota counters record it even though the
+        # result is discarded
+        budget = s.execute(
+            text("SELECT rpm_counter FROM app.advisory_budget WHERE provider_account_id = :a"), {"a": PROVIDER}
+        ).first()
+        assert int(budget[0]) >= 1
+        # park the lost-lease job in a terminal state so the second scan below
+        # only re-claims the fresh job
+        s.execute(
+            text("UPDATE app.advisory_jobs SET state = 'needs_human' WHERE submission_id = CAST(:s AS uuid)"),
+            {"s": submission_id},
+        )
+
+    # fresh clock: with backoff base 0, next_attempt_at == the POST-call
+    # clock, i.e. strictly after the pre-scan clock by the call duration
+    submission_id2 = _insert_frozen_submission("advisory-fresh-clock-" + next_uuid(), with_verdict=True)
+    with app_session() as s:
+        advisory.enqueue_advisory_job(s, submission_id=submission_id2, provider_account_id=PROVIDER, payload={"diff": "d"})
+    with app_session() as s:
+        t0 = advisory.db_now(s)
+
+    def slow_rate_limited(request):
+        import time as _time
+
+        _time.sleep(1.2)
+        return 429, {"error": "quota exceeded"}
+
+    with app_session() as s:
+        summary = advisory.scan_advisory(s, provider_call=slow_rate_limited)
+    assert summary["retry_wait"] == 1
+    with app_session() as s:
+        job = s.execute(
+            text("SELECT next_attempt_at FROM app.advisory_jobs WHERE submission_id = CAST(:s AS uuid)"),
+            {"s": submission_id2},
+        ).first()
+        assert job[0] > t0 + timedelta(seconds=1.0), (job[0], t0)

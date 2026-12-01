@@ -336,10 +336,15 @@ def _write_bundle_files(files: dict[str, dict]) -> str:
             raise ApiError("VALIDATION_ERROR", details={"reason": "bundle exceeds the workspace byte cap"})
     dirpath = tempfile.mkdtemp(prefix=_BUNDLE_TEMP_PREFIX, dir=_bundle_base_dir())
     os.chmod(dirpath, 0o700)  # restrictive permissions: the attempt owner only
-    for path, entry in files.items():
-        target = Path(dirpath) / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(entry["content"], encoding="utf-8")
+    try:
+        for path, entry in files.items():
+            target = Path(dirpath) / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(entry["content"], encoding="utf-8")
+    except BaseException:
+        # a partial write failure must not leak the freshly created directory
+        cleanup_bundle_dir(dirpath)
+        raise
     return dirpath
 
 
@@ -358,7 +363,9 @@ def resolve_attempt_bundle(
       file map written to a fresh temp dir.
     - ``workspace:<uuid>@<n>``: the workspace document reconstructed at that
       revision watermark with the §7.3 helper (hash-verified).
-    - a direct ``/host/path``: returned unchanged (legacy dev/rehearsal form).
+    - a direct ``/host/path``: returned unchanged ONLY when it resolves inside
+      the authorized bundle base dir / artifact store (legacy dev/rehearsal
+      form, containment-gated); anything else is a validation error.
     - empty/unknown: a validation error (dispatch refuses the job).
     """
     from .. import artifacts
@@ -372,7 +379,19 @@ def resolve_attempt_bundle(
         # a bundle); only a PRESENT but unresolvable reference fails dispatch.
         return None
     if ref.startswith("/"):
-        return ref  # direct host path: nothing to materialize
+        # Legacy dev/rehearsal form (finding: resolved-path containment). A raw
+        # host path is accepted ONLY when it resolves inside the authorized
+        # bundle base dir / artifact store; anything else (/, /etc, the host
+        # repo) is refused here so dispatch takes the UNRESOLVABLE_INPUT
+        # terminal path instead of mounting an arbitrary host directory.
+        from .executors import legacy_host_path_contained
+
+        if legacy_host_path_contained(ref):
+            return ref  # direct host path: nothing to materialize
+        raise ApiError(
+            "VALIDATION_ERROR",
+            details={"input_reference": "direct host path is outside the authorized bundle/artifact directories"},
+        )
     if ref.startswith("artifact:"):
         sha = ref.split(":", 1)[1].strip()
         if not sha:
@@ -512,6 +531,23 @@ def dispatch_one(session: Session, *, now: datetime | None = None) -> dict | Non
 
                 _judging.handle_pass_terminal_failure(session, str(row["job_id"]), "TOOLCHAIN_UNAVAILABLE")
             continue
+        # Finding: the attempt ceiling is checked BEFORE the input bundle is
+        # materialized - resolving the bundle creates a temp directory on the
+        # host, and a dispatch that refuses the job (ceiling exceeded) must
+        # never leak it.
+        attempt_number = int(row["attempt_count"]) + 1
+        if attempt_number > settings.execution_attempt_ceiling:
+            session.execute(
+                text("UPDATE app.execution_jobs SET status = 'needs_review', updated_at = :n WHERE job_id = CAST(:j AS uuid)"),
+                {"n": now, "j": str(row["job_id"])},
+            )
+            _job_event(session, str(row["job_id"]), "queued", "needs_review", {"reason": "attempt_ceiling"})
+            # Finding 5b: terminal failure of a pass job cancels its sibling.
+            if row["pass_label"]:
+                from . import judging as _judging
+
+                _judging.handle_pass_terminal_failure(session, str(row["job_id"]), "attempt_ceiling")
+            continue
         try:
             # Finding (artifact resolver): the logical input reference is
             # resolved to a real host bundle directory BEFORE the lease; an
@@ -540,36 +576,30 @@ def dispatch_one(session: Session, *, now: datetime | None = None) -> dict | Non
 
                 _judging.handle_pass_terminal_failure(session, str(row["job_id"]), "UNRESOLVABLE_INPUT")
             continue
-        attempt_number = int(row["attempt_count"]) + 1
-        if attempt_number > settings.execution_attempt_ceiling:
-            session.execute(
-                text("UPDATE app.execution_jobs SET status = 'needs_review', updated_at = :n WHERE job_id = CAST(:j AS uuid)"),
-                {"n": now, "j": str(row["job_id"])},
-            )
-            _job_event(session, str(row["job_id"]), "queued", "needs_review", {"reason": "attempt_ceiling"})
-            # Finding 5b: terminal failure of a pass job cancels its sibling.
-            if row["pass_label"]:
-                from . import judging as _judging
-
-                _judging.handle_pass_terminal_failure(session, str(row["job_id"]), "attempt_ceiling")
-            continue
         lease_id, nonce = str(uuid7()), uuid7().hex[:NONCE_BYTES]
         expires = _lease_ttl(now)
-        session.execute(
-            text(
-                "INSERT INTO app.execution_leases (lease_id, job_id, attempt_number, nonce, worker_id, state, lease_expires_at, renewed_at) "
-                "VALUES (CAST(:l AS uuid), CAST(:j AS uuid), :a, :n, 'fallback-vm', 'active', :e, :r)"
-            ),
-            {"l": lease_id, "j": str(row["job_id"]), "a": attempt_number, "n": nonce, "e": expires, "r": now},
-        )
-        session.execute(
-            text(
-                "UPDATE app.execution_jobs SET status = 'dispatched', attempt_count = :a, "
-                "dispatch_expires_at = :e, updated_at = :n WHERE job_id = CAST(:j AS uuid)"
-            ),
-            {"a": attempt_number, "e": expires, "n": now, "j": str(row["job_id"])},
-        )
-        _job_event(session, str(row["job_id"]), "queued", "dispatched", {"attempt": attempt_number, "lease_id": lease_id})
+        try:
+            session.execute(
+                text(
+                    "INSERT INTO app.execution_leases (lease_id, job_id, attempt_number, nonce, worker_id, state, lease_expires_at, renewed_at) "
+                    "VALUES (CAST(:l AS uuid), CAST(:j AS uuid), :a, :n, 'fallback-vm', 'active', :e, :r)"
+                ),
+                {"l": lease_id, "j": str(row["job_id"]), "a": attempt_number, "n": nonce, "e": expires, "r": now},
+            )
+            session.execute(
+                text(
+                    "UPDATE app.execution_jobs SET status = 'dispatched', attempt_count = :a, "
+                    "dispatch_expires_at = :e, updated_at = :n WHERE job_id = CAST(:j AS uuid)"
+                ),
+                {"a": attempt_number, "e": expires, "n": now, "j": str(row["job_id"])},
+            )
+            _job_event(session, str(row["job_id"]), "queued", "dispatched", {"attempt": attempt_number, "lease_id": lease_id})
+        except BaseException:
+            # Finding: any dispatch-side failure after resolution (lease insert
+            # error, crash before run_and_record) must not leak the resolved
+            # bundle directory; run_and_record's finally only covers successes.
+            cleanup_bundle_dir(bundle_host_dir)
+            raise
         profile_id = str(row["toolchain_profile_id"] or "")
         task_type = str(row["task_type"])
         wall = int(profile["wall_limit_official_s"] if task_type == "official_deterministic" else profile["wall_limit_practice_s"])

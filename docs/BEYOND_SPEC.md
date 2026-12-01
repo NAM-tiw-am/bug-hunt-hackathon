@@ -1,4 +1,4 @@
-Status: describes the implementation on `feat/v3.6-architecture` as of 2026-11-30
+Status: describes the current implementation state of the v3.6 architecture work as of 2026-12-01
 Companion to: `docs/ARCHITECTURE_V3_6.md` (spec-to-code map) and `v3.6.md` (the spec)
 
 # Beyond Spec: What V3.6 Implements Past the Strict Text
@@ -218,3 +218,7 @@ merge, no agent, no paid service.
 | `reset_admission_state()` and the `MemorySyncKV` test double | §17.2 tests need deterministic admission buckets and IndexedDB behavior in CI without a browser | `backend/app/workspace.py`; `frontend/src/lib/workspace-sync/pending-store.ts` |
 | Worker leader-cycle wiring of the four v3.6 scans | §7.2 auto path ("deadline auto-submit ... call one canonical submission service") and §12.4 P0_CORE need a single elected runner | `backend/worker.py` (`_run_auto_submit_scan_if_leader`: fenced auto-submit → materialization → execution cycle → advisory scan, each exception-isolated) |
 | `GET /v1/workspaces` team workspace discovery | §6.1: identity derives from the session; clients need the server to tell them which workspaces exist | `backend/app/routers/workspace.py` (`my_workspaces`) |
+| `POST /v1/testing/lease` | §17.2 stale-lease and lease-expiry drills need a REAL workspace lease with a drill-controlled TTL (the drill arms `ttl_s=0.5` and expects the next write to be refused) | `backend/app/routers/workspace.py` (`testing_lease` -> `workspace.sign_lease`) |
+| `POST /v1/testing/revoke-membership` | §17.2 revocation drill: bumps `auth_version` under the per-workspace mutex and closes the notification sockets so the next change fails with a stale-lease error | `backend/app/routers/workspace.py` (`testing_revoke_membership` -> `workspace.revoke_workspace_access`) |
+| `GET /v1/testing/compaction/status` | §20.1 compaction drill precondition: an OPEN level exists, so the post-event compaction drill must be refused | `backend/app/routers/workspace.py` (`testing_compaction_status`) |
+| `POST /v1/testing/compaction` | §6.5/§20.1 post-event compaction drill with the fail-closed flag chain, stage-released gate and verified snapshot boundary | `backend/app/routers/workspace.py` (`testing_compaction`) |

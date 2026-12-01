@@ -41,6 +41,11 @@ from ..security import sha256_hex
 from .control import _job_event, sign_receipt, verify_receipt
 
 PASSES = ("pass_a", "pass_b")
+# Finding (judge-block enforcement): every official pass job records the
+# expected-output schema that requires the runner judge block (points and/or
+# per_test). finalize enforces the expectation: an accepted run with an absent
+# or garbled block is routed to needs_review instead of a silent pass/0.
+_JUDGE_BLOCK_EXPECTATION = {"judge_block": "required"}
 JUDGING_WINDOW_S = settings.execution_judging_window_s
 OVERHEAD_S = settings.execution_official_overhead_s
 
@@ -103,9 +108,10 @@ def ensure_official_judging_jobs(session: Session, *, submission_id: str, artifa
         session.execute(
             text(
                 "INSERT INTO app.execution_jobs (job_id, event_id, submission_id, team_id, workspace_id, "
-                "workspace_watermark, artifact_digest, toolchain_profile_id, task_type, priority_class, pass_label, output_policy) "
+                "workspace_watermark, artifact_digest, toolchain_profile_id, task_type, priority_class, pass_label, "
+                "output_policy, expected_output_schema) "
                 "VALUES (CAST(:j AS uuid), CAST(:ev AS uuid), CAST(:s AS uuid), CAST(:t AS uuid), CAST(:w AS uuid), "
-                ":wm, :ad, :tp, 'official_deterministic', 'P1_OFFICIAL_DETERMINISTIC', :p, CAST(:op AS jsonb))"
+                ":wm, :ad, :tp, 'official_deterministic', 'P1_OFFICIAL_DETERMINISTIC', :p, CAST(:op AS jsonb), CAST(:eos AS jsonb))"
             ),
             {
                 "j": job_id,
@@ -118,6 +124,7 @@ def ensure_official_judging_jobs(session: Session, *, submission_id: str, artifa
                 "tp": toolchain_profile_id,
                 "p": label,
                 "op": policy,
+                "eos": json.dumps(_JUDGE_BLOCK_EXPECTATION),
             },
         )
         _job_event(
@@ -289,17 +296,40 @@ def compare_passes(pass_a: dict, pass_b: dict) -> dict:
     }
 
 
+def _judge_block_expected(session: Session, pass_job_ids: list[str]) -> bool:
+    """Whether the pass jobs recorded an expected_output_schema that requires
+    the runner judge block (finding: the stored expectation is enforced, not
+    just stored). Jobs without an expectation never enforce it."""
+    if not pass_job_ids:
+        return False
+    rows = session.execute(
+        text(
+            "SELECT expected_output_schema FROM app.execution_jobs "
+            "WHERE job_id = CAST(:a AS uuid) OR job_id = CAST(:b AS uuid)"
+        ),
+        {"a": pass_job_ids[0], "b": pass_job_ids[-1]},
+    ).all()
+    return any(isinstance(eos, dict) and eos.get("judge_block") == "required" for (eos,) in rows)
+
+
 def finalize_verdict_if_complete(session: Session, submission_id: str, *, now=None) -> dict | None:
     """When both passes are accepted, compare them and record the verdict.
 
     Agreement -> pass/fail verdict; any unexplained mismatch -> needs_review
-    (never resolved by choosing the preferred result, §9). The verdict row is
-    created once (per-test detail from the agreed structured result; points
-    are test-defined and equal across agreeing passes).
+    (never resolved by choosing the preferred result, §9). When the pass jobs
+    recorded a judge-block expectation but the accepted passes carry NO valid
+    judge block (absent, or garbled so validate_judge_block dropped it
+    entirely), the verdict is routed to needs_review with an explicit
+    ``judge_block: missing`` signal instead of a silent pass/0. A PARTIAL
+    block keeps the documented drop-invalid-keep-valid semantics of
+    validate_judge_block: any surviving judge key satisfies the expectation.
+    The verdict row is created once (per-test detail from the agreed
+    structured result; points are test-defined and equal across agreeing
+    passes).
     """
     rows = session.execute(
         text(
-            "SELECT id, pass_label, exit_code, structured_result, output_hash, image_digest, test_bundle_digest, "
+            "SELECT id, job_id, pass_label, exit_code, structured_result, output_hash, image_digest, test_bundle_digest, "
             "container_config_hash, receipt_signature FROM app.judging_passes "
             "WHERE submission_id = CAST(:s AS uuid) ORDER BY pass_label"
         ),
@@ -318,8 +348,16 @@ def finalize_verdict_if_complete(session: Session, submission_id: str, *, now=No
     per_test = {}
     sr = by_label["pass_a"]["structured_result"] or {}
     if verdict != "needs_review":
-        per_test = sr.get("per_test", {})
-        points = int(sr.get("points", 0))
+        if _judge_block_expected(session, [str(by_label[label]["job_id"]) for label in PASSES]) and not (
+            "points" in sr or "per_test" in sr
+        ):
+            # the judge block was expected but is absent or garbled: record the
+            # signal and route to needs_review instead of a silent pass/0
+            verdict = "needs_review"
+            per_test = {"judge_block": "missing"}
+        else:
+            per_test = sr.get("per_test", {})
+            points = int(sr.get("points", 0))
     session.execute(
         text(
             "INSERT INTO app.judging_verdicts (submission_id, verdict, per_test, points, pass_a_id, pass_b_id, "

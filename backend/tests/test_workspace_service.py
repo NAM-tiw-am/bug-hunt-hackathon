@@ -12,11 +12,13 @@ import uuid
 
 import pytest
 from app.config import settings
+from app.errors import ApiError
 from app.security import sha256_hex
-from app.workspace import encode_document, reset_admission_state
+from app.workspace import create_workspace, encode_document, reset_admission_state
 from conftest import STAFF_PW
 from fastapi.testclient import TestClient
 from flow_helpers import TEAM1, TEAM2, advance_team, db_exec, enter_workspace, flow_client, go_live, open_level_window
+from sqlalchemy import text
 
 
 def _make_doc(files: dict[str, str]) -> tuple[str, str]:
@@ -780,7 +782,7 @@ def test_drill_endpoints_double_gated_and_contracts(client, monkeypatch):
 
     _time.sleep(1.1)
     stale = _send_change(pc, {**data, "lease_token": short["lease_token"]}, {"docs/stale.md": "after expiry"})
-    assert stale.status_code in (401, 403), stale.text
+    assert stale.status_code == 401 and stale.json()["error"]["code"] == "WORKSPACE_LEASE_EXPIRED", stale.text
 
     # compaction status: an open level exists while the L3 window is live
     status = oc.get("/v1/testing/compaction/status")
@@ -810,3 +812,105 @@ def test_drill_endpoints_double_gated_and_contracts(client, monkeypatch):
     outsider = flow_client(client, TEAM2[0])
     assert outsider.post("/v1/workspaces/team-1/join", json={}).status_code in (404, 409)
     assert outsider.get(f"/v1/workspaces/{data['workspace_id']}/revisions").status_code == 404
+
+
+# --- transport caps (finding: route-aware body limit + initial-document bypass) ---
+
+
+def test_recovery_patch_above_global_body_cap_is_accepted(client):
+    """MAJOR C: the request-body middleware is route-aware. A recovery PATCH
+    carrying a > 512 KiB (but < 8 MiB) full document passes the global
+    request cap (the 8 MiB workspace recovery cap applies on this route) and
+    is accepted by the service."""
+    reset_admission_state()
+    pc, data = _ready_level3_workspace(client)
+    # four 150 KiB files -> change_bytes well above max_body_bytes (512 KiB)
+    # but far below the 8 MiB workspace recovery cap
+    big = "x" * (150 * 1024)
+    r = _send_change(pc, data, {f"docs/big{i}.md": big for i in range(4)}, recovery=True)
+    assert r.status_code == 200, r.text
+    assert r.json()["revision"] == 1
+
+
+def test_recovery_patch_over_workspace_cap_is_413(client):
+    """MAJOR C: a recovery body above the 8 MiB workspace cap is shed at the
+    middleware with the stable 413 envelope before any service work."""
+    reset_admission_state()
+    pc, data = _ready_level3_workspace(client)
+    huge = "x" * (9 * 1024 * 1024)
+    r = _send_change(pc, data, {"docs/huge.md": huge}, recovery=True)
+    assert r.status_code == 413 and r.json()["error"]["code"] == "SUBMISSION_INVALID", r.text
+
+
+def test_normal_admission_cap_unchanged_by_route_cap(client):
+    """The 32 KiB normal-admission check inside the service stays
+    authoritative for non-recovery bodies even though the route now admits
+    bodies up to the workspace recovery cap."""
+    reset_admission_state()
+    pc, data = _ready_level3_workspace(client)
+    big = "x" * 40000
+    r = _send_change(pc, data, {"docs/big.md": big}, force_normal=True)
+    assert r.status_code == 429 and r.json()["error"]["code"] == "WORKSPACE_QUOTA_EXCEEDED", r.text
+
+
+def _cap_test_team(s) -> tuple[str, str]:
+    """A fresh (event_id, team_id) pair on the seeded event so create_workspace
+    identity is collision-free regardless of what earlier tests opened."""
+    event_id = str(s.execute(text("SELECT id FROM app.events ORDER BY created_at LIMIT 1")).scalar_one())
+    team_id = str(uuid.uuid4())
+    s.execute(
+        text("INSERT INTO app.teams (id, event_id, name, join_code) VALUES (CAST(:i AS uuid), CAST(:e AS uuid), :n, :jc)"),
+        {"i": team_id, "e": event_id, "n": "Cap Test Team", "jc": "JOINCAP1"},
+    )
+    return event_id, team_id
+
+
+def test_initial_document_over_workspace_cap_rejected(client):
+    """MAJOR C: workspace creation validates the initial document like later
+    changes - a revision-0 snapshot over the 8 MiB workspace cap refuses to
+    open and writes no workspace row."""
+    from app.db import app_session
+
+    with app_session() as s:
+        event_id, team_id = _cap_test_team(s)
+    with app_session() as s:
+        # 40 files x 250 KiB = 10 MiB: every file under the 256 KiB per-file
+        # cap, total above the 8 MiB workspace cap
+        files = {f"f{i:03}.txt": {"content": "x" * (250 * 1024), "mode": "100644"} for i in range(40)}
+        with pytest.raises(ApiError) as exc:
+            create_workspace(s, event_id=event_id, team_id=team_id, level_no=3, deadline=None, initial_files=files)
+    assert exc.value.code == "WORKSPACE_QUOTA_EXCEEDED"
+    assert exc.value.details["limit_bytes"] == settings.workspace_max_bytes
+    with app_session() as s:
+        left = s.execute(
+            text("SELECT count(*) FROM app.workspace_state WHERE team_id = CAST(:t AS uuid)"), {"t": team_id}
+        ).scalar_one()
+    assert int(left) == 0
+
+
+def test_initial_document_invalid_decode_rejected(client):
+    """MAJOR C: an initial document that violates the file-map contract
+    (absolute path) is rejected at creation, never stored."""
+    from app.db import app_session
+
+    with app_session() as s:
+        event_id, team_id = _cap_test_team(s)
+    with app_session() as s:
+        files = {"/abs/path.py": {"content": "x", "mode": "100644"}}
+        with pytest.raises(ApiError) as exc:
+            create_workspace(s, event_id=event_id, team_id=team_id, level_no=3, deadline=None, initial_files=files)
+    assert exc.value.code == "PATH_INVALID"
+    with app_session() as s:
+        left = s.execute(
+            text("SELECT count(*) FROM app.workspace_state WHERE team_id = CAST(:t AS uuid)"), {"t": team_id}
+        ).scalar_one()
+    assert int(left) == 0
+
+
+def test_drill_endpoints_reject_non_uuid_workspace_id(client, monkeypatch):
+    """NIT: a non-UUID workspace_id on the drill surfaces returns the stable
+    422 VALIDATION_ERROR envelope instead of a CAST uuid 500."""
+    monkeypatch.setattr(settings, "allow_fault_injection", True)
+    pc, _data = _ready_level3_workspace(client)
+    r = pc.post("/v1/testing/lease", json={"workspace_id": "not-a-uuid", "ttl_s": 60})
+    assert r.status_code == 422 and r.json()["error"]["code"] == "VALIDATION_ERROR", r.text

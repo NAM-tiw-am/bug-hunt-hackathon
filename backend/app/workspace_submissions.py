@@ -214,10 +214,16 @@ def submit_workspace_level(
         stage_status = str(stage_row["status"])
         if stage_status == "paused":
             raise ApiError("ROUND_PAUSED")
-        if stage_status not in ("armed", "active"):
-            raise ApiError(
-                "ROUND_ENDED" if stage_status in ("ended", "evaluating", "released", "final") else "LEVEL_NOT_OPEN"
-            )
+        stage_ended = stage_status in ("ended", "evaluating", "released", "final")
+        # Finding (ended-stage fence): an admin end (status moved past
+        # 'active' before the deadline) must not strand open workspaces -
+        # the deadline scan keeps qualifying them and the old refusal made
+        # the level silently never complete. The AUTO trigger therefore
+        # gets 'ended' semantics: the fence runs to completion for an
+        # ended stage (the deadline gate below still applies). A manual
+        # submit after the stage ended is still refused.
+        if stage_status not in ("armed", "active") and not (stage_ended and trigger == "auto"):
+            raise ApiError("ROUND_ENDED" if stage_ended else "LEVEL_NOT_OPEN")
 
         # --- the fence: workspace row locked AFTER the stage row (§7.2) --------
         lock_workspace_mutex(s, str(workspace_id))

@@ -157,9 +157,24 @@ def create_app() -> FastAPI:
                     "Your app version is no longer supported. Please refresh.",
                 )
 
-        # body size limit (architecture 7.3); artifact uploads get the upload cap.
+        # body size limit (architecture 7.3). Route-aware caps: artifact
+        # uploads get the upload cap; the workspace full-document PATCH gets
+        # the 8 MiB workspace cap so the advertised cache-miss/recovery
+        # window (§6.6) is actually reachable over the wire (the service's
+        # 32 KiB normal-admission check stays authoritative for non-recovery
+        # bodies); everything else uses the global request cap.
         is_upload = request.url.path == "/v1/uploads"
-        limit = settings.max_upload_bytes if is_upload else settings.max_body_bytes
+        is_workspace_change = (
+            request.method == "PATCH"
+            and request.url.path.startswith("/v1/workspaces/")
+            and request.url.path.endswith("/changes")
+        )
+        if is_upload:
+            limit = settings.max_upload_bytes
+        elif is_workspace_change:
+            limit = settings.workspace_max_bytes
+        else:
+            limit = settings.max_body_bytes
         cl = request.headers.get("content-length")
         if cl:
             # Content-Length is client-controlled and only a hint; we still

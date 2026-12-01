@@ -8,6 +8,7 @@ degraded/fallback modeling), and the §11.3 executor profile.
 from __future__ import annotations
 
 import uuid as uuidlib
+from pathlib import Path
 
 import pytest
 from app.config import settings
@@ -482,13 +483,18 @@ def test_capacity_states_laptop_tier_modeled(exec_env, monkeypatch):
 # --- executor profile (§11.3) ----------------------------------------------------------
 
 
-def test_podman_profile_argument_set():
-    """The §11.3 isolation profile flags, testable without a container runtime."""
+def test_podman_profile_argument_set(monkeypatch, tmp_path):
+    """The §11.3 isolation profile flags, testable without a container runtime.
+    The legacy direct-host-path bind source is accepted only inside the
+    authorized bundle/artifact base directories (containment finding)."""
     from app.errors import ApiError
 
+    monkeypatch.setattr(settings, "artifact_storage_dir", str(tmp_path))
+    contained = tmp_path / "artifact"
+    contained.mkdir()
     podman = executors.PodmanProfile()
     request = AttemptRequest(
-        job_id="j", attempt_number=1, lease_id="l", nonce="n", artifact_ref="/srv/artifact",
+        job_id="j", attempt_number=1, lease_id="l", nonce="n", artifact_ref=str(contained),
         toolchain_profile_id="node20", image_ref="registry.example/node20@" + FRESH_DIGEST,
         command=["python3", "-c", "print(1)"], wall_limit_s=60, output_cap_bytes=1024 * 1024,
     )
@@ -503,12 +509,22 @@ def test_podman_profile_argument_set():
     assert "/workspace:ro" in joined and "docker.sock" not in joined and "/home" not in joined
     # §9 step 7: an unpinned image (no digest) never runs
     unpinned = AttemptRequest(
-        job_id="j", attempt_number=1, lease_id="l", nonce="n", artifact_ref="/srv",
+        job_id="j", attempt_number=1, lease_id="l", nonce="n", artifact_ref=str(contained),
         toolchain_profile_id="node20", image_ref="node:20",
         command=["x"], wall_limit_s=60, output_cap_bytes=1024,
     )
     with pytest.raises(ApiError):
         podman.container_args(unpinned)
+    # a direct path outside the authorized bases is refused (finding: the
+    # executor must never bind-mount /, /etc or the host repo read-only)
+    outside = AttemptRequest(
+        job_id="j", attempt_number=1, lease_id="l", nonce="n", artifact_ref="/srv/artifact",
+        toolchain_profile_id="node20", image_ref="registry.example/node20@" + FRESH_DIGEST,
+        command=["python3", "-c", "print(1)"], wall_limit_s=60, output_cap_bytes=1024 * 1024,
+    )
+    with pytest.raises(ApiError) as exc:
+        podman.container_args(outside)
+    assert exc.value.code == "VALIDATION_ERROR"
 
 
 def test_subprocess_double_refuses_without_gate(monkeypatch):
@@ -623,6 +639,81 @@ def test_dispatch_rejects_unresolvable_reference(exec_env):
         assert any(st == "failed" and d.get("reason") == "UNRESOLVABLE_INPUT" for st, d in events)
 
 
+def test_resolver_rejects_direct_host_path_outside_authorized_bases(exec_env):
+    """Finding (legacy path containment): a direct /host/path input reference
+    is accepted only inside the configured bundle base dir / artifact store;
+    /, /etc or the host repo would otherwise be mounted read-only."""
+    import tempfile
+
+    from app.errors import ApiError
+
+    base = tempfile.mkdtemp(prefix="resolver-containment-")
+    import app.config as cfg
+
+    cfg.settings.execution_bundle_tmp_dir = base
+    try:
+        with app_session() as s:
+            for bad in ("/", "/etc", str(Path(__file__).resolve().parent.parent)):
+                with pytest.raises(ApiError) as exc:
+                    control.resolve_attempt_bundle(s, input_reference=bad)
+                assert exc.value.code == "VALIDATION_ERROR", bad
+        # a path inside the authorized bundle base resolves unchanged
+        allowed = Path(base) / "prebuilt"
+        allowed.mkdir()
+        with app_session() as s:
+            assert control.resolve_attempt_bundle(s, input_reference=str(allowed)) == str(allowed)
+    finally:
+        cfg.settings.execution_bundle_tmp_dir = ""
+    # dispatch-side: the out-of-bounds direct path follows the terminal
+    # UNRESOLVABLE_INPUT path instead of reaching container_args
+    with app_session() as s:
+        event_id = str(s.execute(text(EVENT_ID_SQL)).first()[0])
+        job_id = control.enqueue_execution_job(
+            s, event_id=event_id, task_type="official_deterministic", priority_class="P1_OFFICIAL_DETERMINISTIC",
+            toolchain_profile_id="node20", command_spec={"command": ["python3", "-c", "print(1)"]},
+            input_reference="/etc",
+        )
+    _ready()
+    assert _dispatch() is None
+    assert _job(job_id)["status"] == "failed"
+    with app_session() as s:
+        events = s.execute(text("SELECT to_status, detail FROM app.execution_job_events WHERE job_id = CAST(:j AS uuid)"), {"j": job_id}).all()
+        assert any(st == "failed" and d.get("reason") == "UNRESOLVABLE_INPUT" for st, d in events)
+
+
+def test_dispatch_ceiling_check_runs_before_bundle_resolution(exec_env, monkeypatch):
+    """Finding (bundle leak): the attempt-ceiling refusal happens BEFORE the
+    input bundle is materialized, so a ceiling-exceeded dispatch never leaves
+    a bh-attempt-* directory behind on the host."""
+    import os
+    import tempfile
+
+    from app import artifacts
+
+    base = tempfile.mkdtemp(prefix="ceiling-bundle-base-")
+    monkeypatch.setattr(settings, "execution_bundle_tmp_dir", base)
+    files = {"src/a.py": {"content": "print(1)\n", "mode": "100644"}}
+    manifest = artifacts.build_manifest(artifacts.validate_canonical_file_map(files))
+    with app_session() as s:
+        digest, _len = artifacts.store_artifact_object(s, artifacts.artifact_bundle_bytes(files, manifest))
+        event_id = str(s.execute(text(EVENT_ID_SQL)).first()[0])
+        job_id = control.enqueue_execution_job(
+            s, event_id=event_id, task_type="official_deterministic", priority_class="P1_OFFICIAL_DETERMINISTIC",
+            toolchain_profile_id="node20", command_spec={"command": ["python3", "-c", "print(1)"]},
+            input_reference=f"artifact:{digest}",
+        )
+        # the next attempt would exceed the ceiling
+        s.execute(
+            text("UPDATE app.execution_jobs SET attempt_count = :c WHERE job_id = CAST(:j AS uuid)"),
+            {"c": settings.execution_attempt_ceiling, "j": job_id},
+        )
+    _ready()
+    assert _dispatch() is None
+    assert _job(job_id)["status"] == "needs_review"
+    # no bundle directory was materialized for the refused dispatch
+    assert [n for n in os.listdir(base) if n.startswith("bh-attempt-")] == []
+
+
 def test_dev_double_runs_in_resolved_bundle_dir(monkeypatch):
     """Finding (artifact resolver): the dev double mounts the resolved dir as
     the attempt working directory (its /workspace bind analog)."""
@@ -687,7 +778,8 @@ def test_cancel_route_refuses_queued_job(exec_env, client, monkeypatch):
     oclient = TestClient(client.app)
     oclient.headers.update({"Authorization": f"Bearer {oc['access_token']}"})
     # no token -> 401/403
-    assert client.post(f"/v1/execution/jobs/{uuidlib.uuid4()}/cancel", json={}).status_code in (401, 403)
+    unauth = client.post(f"/v1/execution/jobs/{uuidlib.uuid4()}/cancel", json={})
+    assert unauth.status_code == 401 and unauth.json()["error"]["code"] == "AUTH_TOKEN_EXPIRED", unauth.text
     job = _enqueue("practice_command", "P2_PRACTICE")
     r = oclient.post(f"/v1/execution/jobs/{job}/cancel", json={"reason": "drill-cancel"})
     assert r.status_code == 200 and r.json()["cancelled"] is True, r.text

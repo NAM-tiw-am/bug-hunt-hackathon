@@ -199,6 +199,41 @@ class Executor:
         raise NotImplementedError
 
 
+def legacy_host_path_contained(path: str) -> bool:
+    """Containment gate for the legacy direct-host-path input form (finding).
+
+    A raw absolute path in ``input_reference``/``artifact_ref`` is only a
+    legacy dev/rehearsal convenience. To keep the executor from bind-mounting
+    arbitrary host locations (``/``, ``/etc``, the host repo), the RESOLVED
+    path must stay inside the configured attempt-bundle base directory or the
+    artifact storage directory; everything else is rejected as unresolvable.
+    """
+    import pathlib
+
+    try:
+        resolved = pathlib.Path(path).resolve()
+    except OSError:
+        return False
+    bases: list[pathlib.Path] = []
+    bundle_base = str(getattr(settings, "execution_bundle_tmp_dir", "") or "")
+    if bundle_base:
+        bases.append(pathlib.Path(bundle_base))
+    artifact_base = str(getattr(settings, "artifact_storage_dir", "") or "")
+    if artifact_base:
+        bases.append(pathlib.Path(artifact_base))
+    else:
+        # mirror storage._base_dir(): the D0 default artifact store
+        bases.append(pathlib.Path(__file__).resolve().parent.parent.parent / "data" / "artifacts")
+    for base in bases:
+        try:
+            base_resolved = base.resolve()
+        except OSError:
+            continue
+        if resolved == base_resolved or base_resolved in resolved.parents:
+            return True
+    return False
+
+
 class PodmanProfile(Executor):
     """§11.3 isolation profile via rootless Podman (fallback VM / O18 laptops)."""
 
@@ -215,10 +250,11 @@ class PodmanProfile(Executor):
             raise ApiError("TOOLCHAIN_UNAVAILABLE", details={"reason": "image is not pinned by digest"})
         # Finding (artifact resolver): the bind source is the RESOLVED host
         # bundle directory, never a logical reference. A direct host path in
-        # artifact_ref is tolerated as the legacy dev/rehearsal form.
+        # artifact_ref is tolerated as the legacy dev/rehearsal form ONLY when
+        # it resolves inside the authorized bundle/artifact base directories.
         source = request.bundle_host_dir
         if not source:
-            if request.artifact_ref.startswith("/"):
+            if request.artifact_ref.startswith("/") and legacy_host_path_contained(request.artifact_ref):
                 source = request.artifact_ref
             else:
                 raise ApiError(
