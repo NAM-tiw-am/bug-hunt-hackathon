@@ -1,0 +1,12 @@
+# Idempotency keys are protocol semantics (client-generated dedupe ids sent in
+# Idempotency-Key headers and idempotency_key kwargs), not secrets. The default
+# generic-api-key rule false-positives on their test fixtures. This allowlist is
+# scoped to that shape only; every other generic-api-key match still fails the scan.
+[extend]
+useDefault = true
+
+[[rules]]
+id = "generic-api-key"
+[rules.allowlist]
+regexTarget = "match"
+regexes = ['(?i)idempotency[-_]?key']

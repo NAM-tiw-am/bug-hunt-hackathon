@@ -1,6 +1,6 @@
 # Admin Console Gaps Specification
 
-**Status:** Proposed — partially superseded: the malpractice incident workflow described below has since been implemented (PR #60 lineage, migration `0015_malpractice_and_incidents.sql`); the two affected capability rows are marked **Superseded** below. All other rows remain requirements, not implemented features.  
+**Status:** Proposed  -  partially superseded: the malpractice incident workflow described below has since been implemented (PR #60 lineage, migration `0015_malpractice_and_incidents.sql`); the two affected capability rows are marked **Superseded** below. All other rows remain requirements, not implemented features.  
 **Last verified against:** `main` (PR #52 head; malpractice capability rows superseded as of the PR #60 lineage, 2026-11-30)  
 **Verification date:** 2026-11-29  
 **Purpose:** Specify the requested admin capabilities that are missing or only partially exposed in the current application. This is a requirements document, not a claim that the features below have been implemented, except where a row is explicitly marked superseded.

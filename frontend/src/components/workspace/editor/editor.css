@@ -1,0 +1,60 @@
+/* Participant CodeMirror editor shell (v3.6 component 3). CodeMirror carries
+   its own styling for the gutter/panels; this file only sizes and themes the
+   host so the editor fills the workspace panel like the textarea editor did.
+   All colors, radius and fonts come from the design tokens (styles/tokens.css):
+   no one-off accents, no undefined fallbacks, radius 3px max, and a focus
+   ring that stays visible (FRONTEND_DESIGN_DIRECTION). */
+
+.cme {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  overflow: hidden;
+  background: var(--panel-2);
+}
+
+.cme .cm-editor {
+  height: 100%;
+  max-height: 62vh;
+}
+
+/* Visible keyboard focus ring on the editor surface (WCAG 2.2 AA); the
+   default CodeMirror outline is replaced with the amber signal, not removed. */
+.cme .cm-editor.cm-focused {
+  outline: 2px solid var(--signal);
+  outline-offset: -1px;
+}
+
+.cme .cm-scroller {
+  overflow: auto;
+}
+
+.cme .cm-gutters {
+  background: var(--panel);
+  border-right: 1px solid var(--line);
+}
+
+/* Active-line and selection-match accents reuse the single amber signal. */
+.cme .cm-activeLine,
+.cme .cm-activeLineGutter {
+  background: rgba(232, 161, 61, 0.08);
+}
+
+.cme .cm-selectionMatch {
+  background: rgba(232, 161, 61, 0.16);
+}
+
+/* Bounded command panel output: plain text nodes, capped height, no HTML. */
+.ws-command-output {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel-2);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 320px;
+  overflow-y: auto;
+}

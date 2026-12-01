@@ -45,7 +45,10 @@ import { ConfirmModal } from '../../components/event/ConfirmModal'
 import { FlagPanel } from '../../components/workspace/FlagPanel'
 import type { FlagSelection } from '../../components/workspace/FlagPanel'
 import { CodeViewer, FileTree } from '../../components/workspace/CodeViewer'
-import { EditableEditor } from '../../components/workspace/EditableEditor'
+import { WorkspaceEditor } from '../../components/workspace/editor/WorkspaceEditor'
+import { resolveClipboardPolicy, restrictiveClipboardPolicy } from '../../lib/workspace-sync/clipboard-policy'
+import type { LeaseSnapshot } from '../../lib/workspace-sync/clipboard-policy'
+import { useWorkspaceLease, workspaceFrozenFromView } from '../../lib/workspace-sync/useWorkspaceLease'
 import { BuildPanel } from '../../components/workspace/BuildPanel'
 import { UploadDialog } from '../../components/workspace/UploadDialog'
 import type { StagedArtifact } from '../../components/workspace/UploadDialog'
@@ -119,7 +122,6 @@ export default function LevelWorkspace() {
   const [draining, setDraining] = useState(false)
   const [online, setOnline] = useState<boolean>(() => (typeof navigator === 'undefined' ? true : navigator.onLine))
   const [conflict, setConflict] = useState<{ local: WorkspacePersistedState; serverState: WorkspacePersistedState } | null>(null)
-  const [runState] = useState<'idle' | 'unavailable'>('idle')
 
   const draftVersionRef = useRef<number>(0)
   const restoredRef = useRef<number>(0)
@@ -474,6 +476,68 @@ export default function LevelWorkspace() {
     setEditedFiles((prev) => ({ ...prev, [activePath]: next }))
   }
 
+  // v3.6: clipboard policy resolves ONLY from the SERVER-owned workspace
+  // response (gate-validated level_no). Until that payload arrives the MOST
+  // restrictive policy applies; a tampered route cannot widen it, and the
+  // route level is never used as a policy input.
+  const policy = useMemo(() => (ws ? resolveClipboardPolicy(ws.level_no) : restrictiveClipboardPolicy()), [ws])
+  const wsLease = ws?.lease ?? null
+  const fullFileMap = useMemo(() => ({ ...baseFiles, ...editedFiles }), [baseFiles, editedFiles])
+
+  /* ---------- workspace lease lifecycle (v3.6 section 6.2) ---------- */
+
+  // On workspace entry: GET /v1/workspaces for this level's descriptor, then
+  // POST /v1/workspaces/lease. The stored lease feeds the autosave
+  // X-Workspace-Lease header and the notify ?token=, and its
+  // workspace_id/revision/state_hash are the sync descriptor source (the
+  // levels response never carries those fields). Renewal rides ~60% of the
+  // lease TTL; a refused renewal re-issues; unmount/revocation clears it.
+  const leaseCtl = useWorkspaceLease({
+    levelNo: ws && editable ? ws.level_no : null,
+    enabled: Boolean(ws) && editable,
+  })
+  const activeLease = leaseCtl.lease
+  // MINOR 8: frozen derives from the SERVER workspace status. The levels
+  // workspace response carries no frozen flag; the status travels on the
+  // lease record (refreshed on every renewal) and on the /v1/workspaces
+  // descriptor, and the freeze banner + markFrozen read from it.
+  const wsFrozen = workspaceFrozenFromView(leaseCtl)
+  // Sync descriptor: the lease record first, the listed workspace descriptor
+  // as fallback, then (only if both are absent) the optional levels fields.
+  const syncWorkspaceId = activeLease?.workspace_id ?? leaseCtl.descriptor?.workspace_id ?? ws?.workspace_id ?? null
+  const syncRevision = activeLease?.revision ?? leaseCtl.descriptor?.revision ?? ws?.revision ?? null
+  const syncStateHash = activeLease?.state_hash ?? ws?.state_hash ?? null
+  const leaseSnapshot: LeaseSnapshot | null = activeLease
+    ? {
+        write_epoch: activeLease.write_epoch,
+        auth_version: activeLease.auth_version,
+        expires_at: activeLease.lease_expires_at,
+      }
+    : wsLease
+
+  // "Take server" adoption: the server document becomes the base; files that
+  // match the (new) base stop counting as local edits.
+  const adoptServerFiles = useCallback(
+    (serverFiles: Record<string, string>) => {
+      setBaseFiles((prev) => ({ ...prev, ...serverFiles }))
+      setEditedFiles((prev) => {
+        const next = { ...prev }
+        for (const [path, content] of Object.entries(serverFiles)) {
+          if (path in next && next[path] !== content) {
+            // Local draft differed and lost; the losing content is already
+            // archived by the sync engine, so the diff view follows the server.
+            next[path] = content
+          } else {
+            delete next[path]
+          }
+        }
+        return next
+      })
+    },
+    [],
+  )
+
+
   async function exportDiff() {
     const changed = Object.keys(editedFiles)
     if (changed.length === 0) return
@@ -692,6 +756,7 @@ export default function LevelWorkspace() {
                   lang={fileQ.data?.lang}
                   selection={selection}
                   onSelectionChange={setSelection}
+                  clipboardPolicy={policy}
                 />
               )}
               {activePath && editable && (
@@ -704,7 +769,32 @@ export default function LevelWorkspace() {
                       Export my changes as .diff
                     </Button>
                   </div>
-                  <EditableEditor path={activePath} content={displayContent} onChange={onEdit} onSave={() => void flushNow()} />
+                  {/* v3.6 component 3: CodeMirror lifecycle editor + durable
+                      revision autosave + level clipboard policy + bounded
+                      command runner. doc state lives in CodeMirror; the page
+                      keeps its diff/submit flow through onDocChange. */}
+                  <WorkspaceEditor
+                    serverLevel={ws.level_no}
+                    workspaceId={syncWorkspaceId}
+                    revision={syncRevision}
+                    stateHash={syncStateHash}
+                    activePath={activePath}
+                    activeContent={displayContent}
+                    fileMap={fullFileMap}
+                    lease={leaseSnapshot}
+                    leaseToken={activeLease?.lease_token ?? null}
+                    deadlineMs={ws?.ends_at_effective ? Date.parse(ws.ends_at_effective) : null}
+                    frozen={wsFrozen}
+                    allowedCommands={ws?.allowed_commands ?? null}
+                    /* The server challenge_version_id keys the execution
+                       allowlist + practice dispatch (CommandPanel). */
+                    challengeVersionId={ws.challenge_id}
+                    onDocChange={(path, content) => {
+                      if (path === activePath) onEdit(content)
+                    }}
+                    onSave={() => void flushNow()}
+                    onAdoptServerFiles={adoptServerFiles}
+                  />
                 </div>
               )}
             </Panel>
@@ -729,11 +819,7 @@ export default function LevelWorkspace() {
             {editable && (
               <Panel exhibit="EX-B" title="Build output and submission" className="ws-report" ariaLabel="Build panel">
                 <div className="stack">
-                  <BuildPanel
-                    runnerEnabled={configQ.data ? configQ.data.runner_enabled : null}
-                    runState={runState === 'unavailable' ? 'unavailable' : 'idle'}
-                    notice={runState === 'unavailable' ? 'The runner answered RUNNER_UNAVAILABLE. Saving and submission are unaffected.' : null}
-                  />
+                  <BuildPanel runnerEnabled={configQ.data ? configQ.data.runner_enabled : null} />
                   <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                     {artifact ? (
                       <Chip tone="ok">{`staged: ${artifact.filename} (${artifact.kind})`}</Chip>

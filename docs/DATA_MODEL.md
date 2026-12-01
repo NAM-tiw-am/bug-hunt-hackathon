@@ -1,4 +1,4 @@
-Status: describes the implementation as of 2026-11-29 (migrations 0001 through 0015 included)
+Status: describes the implementation as of 2026-11-30 (migrations 0001 through 0019 included; v3.6 tables added 2026-11-30)
 
 # Data Model
 
@@ -8,9 +8,9 @@ Source of truth: the ordered SQL files in `backend/migrations/`, applied by `scr
 
 - Versioned plain SQL files in `backend/migrations/`, applied in filename order by `scripts/migrate.sh`. `app.schema_migrations (filename PRIMARY KEY, applied_at)` records what ran; applied files are skipped, `ON_ERROR_STOP=1` aborts on failure. Rationale recorded in `scripts/gen_initial_migration.py` (ADR-018): transparent, reviewable SQL over an ORM-autogenerate black box, expand/contract style.
 - Migrations always run as `PGUSER=pgadmin` (database owner). Runtime roles (`app_api`, `gt_admin`) never migrate; DDL grants are established by `scripts/dev_db.sh` plus migration ownership.
-- The migration sequence is `0001_init.sql`, `0002_score_ledger_immutable.sql`, `0003_four_level_flow.sql`, `0004_stage_ordinal_unique.sql`, `0005_ground_truth_flag_keys.sql`, `0005_ledger_award_unique.sql`, `0006_remove_legacy_account_tokens.sql`, `0007_remove_account_status.sql`, `0008_drop_team_status.sql`, `0009_scoring_pipeline.sql`, `0010_gt_bug_level.sql`, `0011_stage_results_publication.sql`, `0012_jobs_lease_owner.sql`, `0013_artifact_status_check.sql`, `0014_feature_flags.sql`, and `0015_malpractice_and_incidents.sql`. The two `0005_*` files are separate, filename-tracked migrations and run in lexicographic filename order. The seed script (`backend/seed.py`) is data, not DDL, and is dev/test-only.
+- The migration sequence is `0001_init.sql`, `0002_score_ledger_immutable.sql`, `0003_four_level_flow.sql`, `0004_stage_ordinal_unique.sql`, `0005_ground_truth_flag_keys.sql`, `0005_ledger_award_unique.sql`, `0006_remove_legacy_account_tokens.sql`, `0007_remove_account_status.sql`, `0008_drop_team_status.sql`, `0009_scoring_pipeline.sql`, `0010_gt_bug_level.sql`, `0011_stage_results_publication.sql`, `0012_jobs_lease_owner.sql`, `0013_artifact_status_check.sql`, `0014_feature_flags.sql`, `0015_malpractice_and_incidents.sql` (upstream PR #64), and the v3.6 migrations `0017_workspace_tables.sql`, `0018_submission_fence.sql`, `0019_execution_tables.sql`. The two `0005_*` files are separate, filename-tracked migrations and run in lexicographic filename order; the 0016 slot is deliberately empty because the v3.6 files were renumbered from their authored 0015/0016/0017 numbers after upstream 0015 landed (filename-tracked in `app.schema_migrations`, so the gap is harmless - see `docs/BEYOND_SPEC.md`). The seed script (`backend/seed.py`) is data, not DDL, and is dev/test-only.
 
-## 2. Schema `app` (45 tables, participant/admin domain)
+## 2. Schema `app` (45 tables as of migration 0015; v3.6 migrations 0017/0018/0019 add 4 + 20 more, participant/admin domain)
 
 Readable and writable by `app_api` and `gt_admin`.
 
@@ -61,15 +61,224 @@ Readable and writable by `app_api` and `gt_admin`.
 
 ### Malpractice and incidents (migration 0015)
 
-- `incidents`: `event_id`, `team_id` FKs; `stage_id`, `participant_id` nullable FKs; `type VARCHAR(40)` CHECK (clipboard_copy | clipboard_paste | ctrl_c | ctrl_v | ctrl_shift_i | repeated_suspicious_activity | admin_warning | other); `severity DEFAULT 'low'` CHECK (low | medium | high | critical) — medium for `ctrl_shift_i` or pastes with `metadata.length >= 200`, escalated to high from the third coalesced telemetry event; `status DEFAULT 'new'` CHECK (new | under_review | confirmed | dismissed | action_taken); `warning_issued`, `penalty_applied` booleans; `occurred_at`/`detected_at` (server clock, client `occurred_at` is ignored); `source DEFAULT 'client'`; `details JSONB` (accumulated telemetry detail/metadata via jsonb concat). Indexes: event, team, status, severity, `occurred_at DESC`, `(participant_id, type, detected_at DESC)` (the 10-minute coalescing lookup).
-- `incident_events`: append-only incident timeline — `incident_id FK ON DELETE CASCADE`, `timestamp`, `kind` (telemetry_received | telemetry_appended | status_change | note_added | warning_issued | penalty_applied), `detail TEXT`, `actor_id` nullable FK. Index on incident.
+- `incidents`: `event_id`, `team_id` FKs; `stage_id`, `participant_id` nullable FKs; `type VARCHAR(40)` CHECK (clipboard_copy | clipboard_paste | ctrl_c | ctrl_v | ctrl_shift_i | repeated_suspicious_activity | admin_warning | other); `severity DEFAULT 'low'` CHECK (low | medium | high | critical) - medium for `ctrl_shift_i` or pastes with `metadata.length >= 200`, escalated to high from the third coalesced telemetry event; `status DEFAULT 'new'` CHECK (new | under_review | confirmed | dismissed | action_taken); `warning_issued`, `penalty_applied` booleans; `occurred_at`/`detected_at` (server clock, client `occurred_at` is ignored); `source DEFAULT 'client'`; `details JSONB` (accumulated telemetry detail/metadata via jsonb concat). Indexes: event, team, status, severity, `occurred_at DESC`, `(participant_id, type, detected_at DESC)` (the 10-minute coalescing lookup).
+- `incident_events`: append-only incident timeline - `incident_id FK ON DELETE CASCADE`, `timestamp`, `kind` (telemetry_received | telemetry_appended | status_change | note_added | warning_issued | penalty_applied), `detail TEXT`, `actor_id` nullable FK. Index on incident.
 - `incident_notes`: `incident_id FK ON DELETE CASCADE`, `admin_id FK`, `timestamp`, `body TEXT` (organizer investigation notes). Index on incident.
-- `warnings`: organizer-issued participant warnings — `incident_id` nullable FK, `event_id`, `team_id` FKs, `participant_id` nullable, `admin_id FK`, `body TEXT`, `created_at`. Index on team. All four tables are granted to `app_api`, `gt_admin` and `scheduler`; no participant path touches `gt`. `seed.py --reset` clears `app.warnings` and `app.incidents` after the ledger cascade truncate.
+- `warnings`: organizer-issued participant warnings - `incident_id` nullable FK, `event_id`, `team_id` FKs, `participant_id` nullable, `admin_id FK`, `body TEXT`, `created_at`. Index on team. All four tables are granted to `app_api`, `gt_admin` and `scheduler`; no participant path touches `gt`. `seed.py --reset` clears `app.warnings` and `app.incidents` after the ledger cascade truncate.
 - `outbox_events`: `event_type`, `payload JSONB`, `delivered_at`, `attempts`. Index on event_type.
+
 - `announcements`: `event_id FK`, `severity DEFAULT 'info'`, `audience DEFAULT 'all'`, `body TEXT`, `created_by FK`. Index on event.
 - `readiness_items`: `event_id`, `key`, `label`, `state DEFAULT 'unchecked'` (checked | unchecked | na), `owner`, `note`, `checked_at`, `UNIQUE (event_id, key)`. Seed installs 8 items (load test, gt isolation, backup/restore, pen test, challenge audit, dry run, rules published, runbooks); any unchecked row blocks the live transition.
 - `rules_documents`: `event_id`, `version`, `body_md`, `content_hash`, `frozen_at`, `UNIQUE (event_id, version)`.
 - `exports`: `event_id`, `kind`, `content`, `content_hash`, `created_by`. Note: the export endpoint currently returns CSV text directly and does not persist rows here; the table is ready for persisted exports but is unused by code as of this date.
+
+### Live team workspace (migration 0017; v3.6 §6.1)
+
+Four tables exactly as the spec names them, granted to `app_api`, `gt_admin` and
+`scheduler`. Append-only enforcement follows the score-ledger trigger pattern:
+`ws_revisions_append_only` rejects UPDATE and bounds DELETE to
+`revision <= workspace_state.snapshot_revision` (§6.5 rule 4);
+`ws_receipts_append_only` rejects UPDATE and DELETE outright;
+`ws_snapshots_immutable` rejects UPDATE.
+
+- `workspace_state`: authority + convergence row, one per team and level -
+  `workspace_id UUID PK`, `event_id`/`team_id` FKs, `level_no` CHECK 1..4
+  (Levels 3-4 are the editable ones), `auth_version BIGINT DEFAULT 1`
+  (membership revocation bumps it so stale leases fail), `write_epoch BIGINT
+  DEFAULT 1` (monotonic deadline-fence epoch; advance = close writes),
+  `status` CHECK `open | materializing | frozen`, `deadline TIMESTAMPTZ` (the
+  server-owned deadline DISPLAY snapshot written at creation; the acceptance
+  authority is the LIVE `stages.ends_at` + event-wide adjustments re-read in
+  `accept_change`/the fence; the only clock compared against it is
+  PostgreSQL `clock_timestamp()`), `revision BIGINT DEFAULT 0` (team-visible
+  convergence point and submission watermark), `snapshot_revision BIGINT
+  DEFAULT 0` (compaction boundary; `revision >= snapshot_revision` is a CHECK),
+  `base_commit TEXT DEFAULT ''`, `base_artifact_hash VARCHAR(80) DEFAULT ''`,
+  `base_tree_hash VARCHAR(64) DEFAULT ''` (the Level 3 manifest hash a Level 4
+  workspace was initialized from; the §7.4 startup check compares the
+  revision-0 snapshot hash against it and refuses to open on mismatch),
+  `created_at`/`updated_at`. `UNIQUE (event_id, team_id, level_no)` - the
+  identity is server-derived, so a client cannot select another team's
+  workspace. Index `(team_id, level_no)`.
+- `workspace_revisions` (append-only): `PK (workspace_id, revision)`,
+  `client_change_id UUID UNIQUE` (exactly-once append key, §6.3 step 5),
+  `base_revision` (accepted rows have `base_revision = revision - 1`),
+  `actor_id FK`, `change_bytes TEXT` (the COMPLETE canonical file map - full
+  document, never a delta), `change_hash VARCHAR(64)`, `byte_length`,
+  `accepted_at DEFAULT now()`. Index `(workspace_id, revision DESC)`.
+- `workspace_receipts` (append-only): `client_change_id UUID PK`,
+  `workspace_id` FK, `revision`, `actor_id`, `change_hash`, `committed_at`,
+  `UNIQUE (workspace_id, revision)` - one receipt per appended revision. Index
+  `(workspace_id, committed_at)`.
+- `workspace_snapshots`: `snapshot_id UUID PK`, `workspace_id` FK,
+  `snapshot_revision` CHECK >= 0, `state_bytes TEXT` (complete file map at the
+  boundary), `state_hash VARCHAR(64)`, `created_at`, `UNIQUE (workspace_id,
+  snapshot_revision)`. Workspace creation inserts the initial complete snapshot
+  at revision 0.
+
+### Submission fence fields (migration 0018; v3.6 §7.2)
+
+Purely additive columns on the existing immutable `app.submissions` record (all
+NULLable; legacy bug reports keep their identity):
+
+- `workspace_id UUID` FK to `workspace_state`; `freeze_epoch BIGINT` (the
+  `write_epoch` captured BEFORE the fence advanced it); `revision_watermark
+  BIGINT` (the workspace revision included in the artifact);
+  `trigger_kind VARCHAR(12)` CHECK NULL | `manual` | `auto`;
+  `trigger_actor_id UUID` FK; `trigger_request_id VARCHAR(64)`; `base_commit
+  TEXT`.
+- Materialization shell: `materialization_state VARCHAR(20) NOT NULL DEFAULT
+  'pending'` CHECK `pending | materializing | frozen | failed` (the fence
+  commits `materializing`; the materialization worker drives `frozen`),
+  `frozen_at TIMESTAMPTZ`, `artifact_sha256 VARCHAR(64)`, `artifact_tree_sha
+  VARCHAR(80)`, `artifact_git_commit VARCHAR(80)`.
+- `uq_submissions_workspace_final`: UNIQUE index on `(workspace_id) WHERE
+  workspace_id IS NOT NULL` - exactly one final submission per workspace level;
+  the manual-vs-auto race loser converges on the winner's receipt under this
+  index. `ix_submissions_materialization` serves the materialization scan.
+
+### Execution control plane, artifacts, and advisory (migration 0019; v3.6 §8-§13)
+
+Twenty tables, granted to `app_api`, `gt_admin` and `scheduler`. All
+queue-time/lease/expiry arithmetic runs on the PostgreSQL clock (`clock_timestamp()`
+via `app.db.db_now`), following the migration-0012 `jobs` pattern. Tables used
+only by the optional laptop tier (O18) or interactive terminal (O9) are created
+now but stay dormant behind their feature flags.
+
+- `execution_workers`: worker registry - `worker_id TEXT PK`, `vm_role` CHECK
+  `laptop | fallback` (`fallback` is the required isolated VM), `certificate_fingerprint`,
+  `auth_version`, `architecture`, `cpu_model`, `cpu_cores`, `ram_bytes`,
+  `free_disk_bytes`, `runtime`, `compute_state` CHECK `enrolled | staging |
+  ready | busy | draining | unavailable | quarantined | revoked`,
+  `execution_slots` CHECK >= 0, `no_inference_attested BOOLEAN` (§12.2:
+  inference claims are rejected; self-report never grants trust),
+  `last_heartbeat_at`. Seeded with the `fallback-vm` row (`enrolled`, 1 slot,
+  capacity unhealthy until the first heartbeat - no fabricated green lights).
+- `execution_worker_capabilities`: `PK (worker_id, toolchain_key)`, FK to
+  workers, `image_digest`, `image_size_bytes`, `benchmark_seconds`, `verified`,
+  `last_canary_at` (§12.2 advertisement + verification).
+- `toolchain_profiles`: `toolchain_profile_id TEXT PK`, `toolchain_id`,
+  `architecture DEFAULT 'x86_64'`, `base_image_digest` (NULL until the
+  organizer records a real pre-staging digest - a NULL-digest profile can never
+  be dispatched), `base_image_digest_verified`, `dependency_image_digest`,
+  `official_test_bundle_digest`, `public_test_bundle_digest` (official and
+  public bundles are separate), `command_template`, `env_allowlist JSONB`,
+  `allowed_commands JSONB`, `hardware_class DEFAULT 'fallback-vm'`,
+  `resources JSONB DEFAULT {"cpu":1,"ram_bytes":1073741824,"pids":128}`,
+  `wall_limit_official_s DEFAULT 60`, `wall_limit_practice_s DEFAULT 10`,
+  `status` CHECK `draft | ready | quarantined` (`draft` is never schedulable),
+  `config_digest VARCHAR(64)`. Seeded with `node20` and `python312` as draft
+  placeholders (digests recorded by pre-staging, never invented).
+- `execution_sessions` (§10.2 command contexts): `session_id UUID PK`,
+  `event_id`/`team_id` FKs, `workspace_id` FK nullable, `level_no` CHECK 1..4,
+  `created_by` FK, `auth_version`, `write_epoch`, `state` CHECK `queued |
+  active | closed | destroyed`, `toolchain_profile_id` FK,
+  `workspace_watermark`, `workspace_digest`, `lease_id`, `worker_id`,
+  timestamps. `uq_execution_sessions_one_per_team`: UNIQUE `(team_id) WHERE
+  state IN ('queued','active')` - at most ONE admitted command context per team
+  (§3/§10.2). Index `(team_id, state)`.
+- `challenge_commands` (§10.0 allowlist): `id UUID PK`,
+  `challenge_version_id` FK, `command_key`, `display_name`,
+  `command_template TEXT` (pre-defined template only - the server never
+  accepts a free-form command string), `toolchain_profile_id` FK, `cwd`,
+  `output_policy JSONB`, `enabled`, `created_by`, `UNIQUE
+  (challenge_version_id, command_key)`.
+- `execution_jobs`: `job_id UUID PK`, `event_id` FK, `submission_id`/
+  `session_id`/`team_id`/`workspace_id` nullable FKs, `workspace_watermark`,
+  `artifact_digest`, `toolchain_profile_id` FK, `command_digest`,
+  `command_spec JSONB`, `task_type` CHECK `official_deterministic |
+  practice_command | artifact_verification`, `priority_class` CHECK
+  `P0_CORE | P1_OFFICIAL_DETERMINISTIC | P2_PRACTICE`, `input_reference`,
+  `expected_output_schema JSONB`, `status` CHECK `queued | dispatched |
+  running | result_received | accepted | stale | failed | cancelled |
+  needs_review`, `attempt_count CHECK >= 0` (ceiling four -> `needs_review`),
+  `dispatch_expires_at`, `pass_label` CHECK `pass_a | pass_b`,
+  `output_policy JSONB`. Partial indexes: `(priority_class, created_at) WHERE
+  status='queued'` (dispatch scan), `(status) WHERE dispatched/running`,
+  `(team_id, task_type, status)`, `(submission_id)`. `uq_execution_jobs_pass`:
+  UNIQUE `(submission_id, pass_label) WHERE submission_id IS NOT NULL AND
+  pass_label IS NOT NULL` - exactly one job per judging pass (§9 two-pass
+  idempotency).
+- `execution_leases` (§12.5): `lease_id UUID PK`, `job_id` FK,
+  `attempt_number CHECK >= 1`, `nonce TEXT`, `worker_id`, `state` CHECK
+  `active | expired | revoked | completed`, `lease_expires_at TIMESTAMPTZ NOT
+  NULL`, `created_at`, `renewed_at`, `UNIQUE (job_id, attempt_number)`.
+  `uq_execution_leases_one_active`: UNIQUE `(job_id) WHERE state='active'` -
+  the database permits one valid active lease per job.
+- `execution_results` (§12.6): `result_id UUID PK`, `job_id` FK,
+  `attempt_number`, `lease_id`, `nonce`, `status` CHECK `accepted | stale |
+  rejected` (stale results are retained audit evidence and can never overwrite
+  an accepted result), `exit_code`, `output_text`, `output_truncated`,
+  `output_bytes`, `structured_result JSONB`, `result_hash`,
+  `receipt_payload JSONB`, `receipt_signature` (HMAC), `validation JSONB`,
+  `accepted_at`, `received_at`, `UNIQUE (job_id, attempt_number)` (late
+  duplicates are never written twice).
+- `execution_job_events`: audited transitions - `id UUID PK`, `job_id` FK,
+  `from_status`, `to_status`, `detail JSONB`, `created_at`. Index
+  `(job_id, created_at)`.
+- `execution_provenance` (§12.6 provenance store): `id UUID PK`,
+  `UNIQUE (job_id, attempt_number)`, `worker_id`, `certificate_fingerprint`,
+  `artifact_digest`, `toolchain_profile_digest`, `runtime_image_digest`,
+  `cache_manifest_hash`, `container_config_hash`, `started_at`/`ended_at`,
+  `resource_use JSONB`, `result_schema_version DEFAULT 'v1'`,
+  `canonical_result_hash`, `receipt_signature`.
+- `execution_output_index` (§15.3): retained participant output replay window -
+  `id UUID PK`, `job_id` FK, `seq CHECK >= 0`, `kind`, `payload`,
+  `payload_hash`, `truncated`, `produced_at`, `UNIQUE (job_id, seq)`.
+- `artifact_objects` (§8 content-addressed store): `sha256 VARCHAR(64) PK`
+  (the content address is the SHA-256 of the COMPRESSED bytes), `compression`
+  CHECK `gzip | none`, `content BYTEA`, `byte_length`, `created_at`.
+- `artifact_manifests` (§8): one per frozen submission - `submission_id UUID
+  PK` FK, `manifest JSONB` (sorted path/mode/byte_length/sha256 entries),
+  `file_count`, `total_bytes`, `canonical_tree_sha VARCHAR(64)`,
+  `git_tree_sha`, `git_commit_sha`, `git_commit_pending BOOLEAN DEFAULT false`
+  (true when the git binary was unavailable: manifest-only materialization, the
+  receipt path never fails on missing git), `artifact_sha256`,
+  `artifact_byte_length`, `artifact_ref` (e.g. `artifact:<sha256>`),
+  `toolchain_profile_id` FK nullable, `lock_hash` (the reconstructed workspace
+  state hash), `created_at`.
+- `artifact_materializations` (append-only attempt audit, trigger
+  `artifact_materializations_append_only` rejects UPDATE/DELETE): `id UUID PK`,
+  `submission_id` FK, `attempt CHECK >= 1`, `outcome` CHECK `frozen | failed |
+  skipped`, `error_code` (stable codes only - no stack traces), `detail JSONB`,
+  `created_at`, `UNIQUE (submission_id, attempt)`.
+- `judging_passes` (§9): `id UUID PK`, `submission_id`/`job_id` FKs,
+  `pass_label` CHECK `pass_a | pass_b`, `exit_code`, `structured_result JSONB`,
+  `output_hash VARCHAR(64)` (normalized over declared-volatile fields only),
+  `image_digest`, `test_bundle_digest`, `container_config_hash`,
+  `started_at`/`ended_at`, `timing JSONB`, `receipt_signature`, `accepted_at`,
+  `UNIQUE (submission_id, pass_label)`.
+- `judging_verdicts`: `submission_id UUID PK` FK, `verdict` CHECK `pass |
+  fail | needs_review`, `per_test JSONB`, `points INTEGER DEFAULT 0`,
+  `pass_a_id`/`pass_b_id` FKs to passes, `agreement BOOLEAN DEFAULT false`,
+  `feedback_released BOOLEAN DEFAULT false` (release only after both passes AND
+  the independent reviewer signature), `review_signature TEXT`, `recorded_at`.
+- `execution_capacity_state` (§13.2 state machine): `scope` CHECK `global |
+  toolchain_key`, `scope_key`, `state` CHECK `normal | degraded | fallback |
+  unavailable`, `reason`, `laptop_capacity_slots INTEGER DEFAULT 0` (stores the
+  APPROVED §12.4 reserve from the last `normal` evaluation; it survives
+  degradation so partial recovery is measured against the honest bar),
+  `fallback_healthy BOOLEAN`, `last_transition_at`, `updated_at`, `UNIQUE
+  (scope, scope_key)`.
+- `advisory_provider_registry` (§12.9 fixed endpoints): `provider_account_id
+  TEXT PK`, `provider`, `model`, `api_version`, `base_url` (organizer
+  configuration - client-supplied endpoints are rejected), `approved`,
+  `approval_id`, `approval_date`, `max_rpm`/`max_rpd`/`max_tpm`/`max_tpd`
+  (0 = unbounded), `payload_policy JSONB`, `created_at`.
+- `advisory_jobs` (dormant durable queue): `advisory_job_id UUID PK`,
+  `submission_id` FK, `artifact_digest`, `payload_hash`, `rubric_hash`,
+  `provider_account_id` FK, `provider_model_profile`, `prompt_template_hash`,
+  `output_schema_version DEFAULT 'v1'`, `nonce`, `attempt_number CHECK >= 0`
+  (bounded at four -> `needs_human`), `lease_expires_at`, `state` CHECK
+  `queued | running | retry_wait | accepted_advisory | rejected | stale |
+  cancelled | needs_human`, `provider_request_id`, `actual_model_response`,
+  `accepted_result_hash`, `review_state`, `input_bytes`/`output_bytes`,
+  `next_attempt_at`, timestamps. Index `(state, next_attempt_at)` (durable
+  dispatch scan).
+- `advisory_budget` (§12.9 counters + circuit breaker): `provider_account_id
+  TEXT PK` FK, `rpm_counter`/`rpd_counter`/`tpm_counter`/`tpd_counter`,
+  `window_reset_at`, `circuit_state` CHECK `closed | open | half_open`,
+  `circuit_opened_at`, `consecutive_failures`, `updated_at`.
 
 ## 2b. Migration `0003_four_level_flow.sql` (four-level event flow, 2026-11-25)
 
@@ -131,6 +340,14 @@ submissions 1--* review_items -> reviews ; submissions 1--* disputes
 submissions 1--* award_claims (unique per stage+team+unit) ; submissions 1--* score_ledger_entries
 stages 1--* leaderboard_snapshots ; users 1--* sessions 1--* refresh_tokens
 gt_bugs 1--* gt_locations / gt_aliases / gt_test_cases
+teams 1--* workspace_state (unique per event+team+level) 1--* workspace_revisions / workspace_receipts / workspace_snapshots
+workspace_state 1--1 submissions (uq_submissions_workspace_final: one final submission per workspace)
+submissions 1--1 artifact_manifests ; submissions 1--* artifact_materializations ; artifact_objects is content-addressed by sha256
+submissions 1--* execution_jobs (uq per pass_label) 1--* execution_leases / execution_results / execution_job_events / execution_provenance / execution_output_index
+submissions 1--(pass_a,pass_b) judging_passes -> judging_verdicts (one per submission)
+teams 1--1 execution_sessions (one admitted command context) ; challenge_versions 1--* challenge_commands
+toolchain_profiles 1--* execution_jobs / execution_sessions / challenge_commands ; execution_workers 1--* execution_worker_capabilities
+advisory_provider_registry 1--1 advisory_budget ; 1--* advisory_jobs (dormant behind flag_advisory_judging_enabled)
 ```
 
 ## 6. Trust boundary summary

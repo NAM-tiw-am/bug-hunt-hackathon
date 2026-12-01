@@ -27,12 +27,14 @@ from .routers import (
     announcements,
     auth,
     challenges,
+    execution,
     leaderboard,
     levels,
     public,
     review,
     state,
     submissions,
+    workspace,
 )
 
 logging.basicConfig(level=settings.log_level, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -121,6 +123,9 @@ def create_app() -> FastAPI:
             "Content-Type",
             "Idempotency-Key",
             "X-BHCTF-Client",
+            # v3.6 §6.3: the workspace lease travels in this header on every
+            # autosave request, so it must survive the CORS preflight.
+            "X-Workspace-Lease",
             # REM-075: the SPA sends its build version on every /v1 request;
             # the header must survive CORS preflight for the gate to work.
             settings.client_version_header,
@@ -152,9 +157,24 @@ def create_app() -> FastAPI:
                     "Your app version is no longer supported. Please refresh.",
                 )
 
-        # body size limit (architecture 7.3); artifact uploads get the upload cap.
+        # body size limit (architecture 7.3). Route-aware caps: artifact
+        # uploads get the upload cap; the workspace full-document PATCH gets
+        # the 8 MiB workspace cap so the advertised cache-miss/recovery
+        # window (§6.6) is actually reachable over the wire (the service's
+        # 32 KiB normal-admission check stays authoritative for non-recovery
+        # bodies); everything else uses the global request cap.
         is_upload = request.url.path == "/v1/uploads"
-        limit = settings.max_upload_bytes if is_upload else settings.max_body_bytes
+        is_workspace_change = (
+            request.method == "PATCH"
+            and request.url.path.startswith("/v1/workspaces/")
+            and request.url.path.endswith("/changes")
+        )
+        if is_upload:
+            limit = settings.max_upload_bytes
+        elif is_workspace_change:
+            limit = settings.workspace_max_bytes
+        else:
+            limit = settings.max_body_bytes
         cl = request.headers.get("content-length")
         if cl:
             # Content-Length is client-controlled and only a hint; we still
@@ -245,7 +265,11 @@ def create_app() -> FastAPI:
         review.router,
         admin.router,
         admin_levels.router,
+        # --- v3.6: workspace service routes ---
+        workspace.router,
         admin_malpractice.router,
+        # --- v3.6: execution control plane routes ---
+        execution.router,
     ):
         app.include_router(router, prefix="/v1")
 

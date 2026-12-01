@@ -106,6 +106,98 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     frontend_origin: str = "http://localhost:5173"  # exact CORS allow-list entry; comma-separated for more
 
+    # --- v3.6: workspace service (spec 6.6 defaults; do not relax without a new load review) ---
+    # Lease TTL 120s; the client renews over HTTPS at ~90 s (spec 6.2; the
+    # renew-after cadence is client behavior, not a server-enforced constant).
+    workspace_lease_ttl_s: int = 120
+    # Workspace logical size / file caps enforced pre-append (spec 6.6).
+    workspace_max_bytes: int = 8 * 1024 * 1024  # 8 MiB workspace logical size
+    workspace_max_files: int = 200
+    workspace_max_file_bytes: int = 256 * 1024  # 256 KiB per single file
+    # Full-document revision admission: 32 KiB on the normal autosave path; a
+    # larger full document (up to the file/workspace caps) is a cache-miss or
+    # recovery event admitted only through the separate recovery window.
+    workspace_normal_admission_bytes: int = 32 * 1024
+    # Client autosave cadence (1.5 s idle; the 5 s max interval is client-side
+    # behavior); the server side derives its per-client bucket refill from the
+    # idle value.
+    workspace_autosave_idle_s: float = 1.5
+    # Burst per client: 10 changes in one second (bucket capacity), refilled at
+    # the autosave cadence; sustained team content rate 100 changes/second.
+    workspace_burst_per_client: int = 10
+    workspace_team_sustained_per_s: int = 100
+    # Global content ingress: 8 MiB/s sustained, 16 MiB burst. Exhaustion
+    # returns retryable backpressure with Retry-After (spec 6.6).
+    workspace_global_ingress_bytes_per_s: int = 8 * 1024 * 1024
+    workspace_global_ingress_burst_bytes: int = 16 * 1024 * 1024
+    # Post-event compaction (spec 6.5) is OFF on the required path; this setting
+    # is the fail-closed environment ceiling for the runtime flag overlay.
+    workspace_compaction_enabled: bool = False
+    # Development-only fault injection for the durability harness (spec 20).
+    # MUST stay False outside development; the endpoint 403s unless this is
+    # True AND environment != production.
+    allow_fault_injection: bool = False
+
+    # --- v3.6: execution control plane (spec 10-13; fail-closed ceilings) -----
+    # Master gates: every runtime flag is ANDed with its environment ceiling,
+    # and ALL execution capabilities boot disabled (ADR-010 lineage; §15.3
+    # steps 3-6 enable each one only behind its own organizer gate).
+    execution_enabled: bool = False
+    advisory_judging_enabled: bool = False
+    laptop_tier_enabled: bool = False  # O18; required path never claims it
+    interactive_terminal_enabled: bool = False  # O9; deferred (§10.0)
+    # Executor selection (§11.3): "podman" is the real isolation profile;
+    # "subprocess_sandbox" is a DEV/CI test double that refuses to run unless
+    # allow_insecure_local_runner is True AND environment != production.
+    execution_executor: str = "podman"  # podman | subprocess_sandbox
+    allow_insecure_local_runner: bool = False
+    # Wall limits (§10.5/§13.1): official 60 s, practice test 10 s.
+    execution_wall_limit_official_s: int = 60
+    execution_wall_limit_practice_s: int = 10
+    # Output caps (§10.5): practice captures 1 MiB and retains at most 256 KiB
+    # for participant replay; official hard cap 64 MiB with at most 1 MiB
+    # compressed diagnostic excerpt returned.
+    execution_output_cap_practice_bytes: int = 1024 * 1024
+    execution_output_retain_practice_bytes: int = 256 * 1024
+    execution_output_cap_official_bytes: int = 64 * 1024 * 1024
+    execution_output_diag_excerpt_bytes: int = 1024 * 1024
+    # Queue bounds (§13.3): one queued practice per team; queued compute jobs
+    # bounded by the cap sizing (72). The preset sizing (18) is the tighter
+    # operator value; organizers may tighten but never loosen beyond the cap.
+    execution_queue_bound_preset: int = 18
+    execution_queue_bound_cap: int = 72
+    # Heartbeats: 10 s interval; two missed heartbeats (~20 s) mark capacity
+    # unavailable (§13.2). Execution leases renew every 10 s (§10.4).
+    execution_heartbeat_interval_s: int = 10
+    execution_heartbeat_missed_limit: int = 2
+    execution_lease_renewal_s: int = 10
+    # Lease duration default max(120 s, 3 * measured p95) (§12.5).
+    execution_lease_ttl_s: int = 120
+    # Attempt ceiling: four attempts per execution job, then needs_review
+    # (§10.4/§12.6). Cancellation: 2 s graceful, then forced; cleanup within
+    # 5 s (§12.4/§13.4).
+    execution_attempt_ceiling: int = 4
+    execution_cancellation_grace_s: int = 2
+    execution_cleanup_deadline_s: int = 5
+    # The required fallback provisions exactly ONE slot (§13.1).
+    execution_fallback_slots: int = 1
+    # Finding (artifact resolver): base directory for per-attempt input bundle
+    # temp dirs (empty = the system temp dir); each dir is created fresh per
+    # attempt with 0o700 permissions and removed after the attempt is recorded.
+    execution_bundle_tmp_dir: str = ""
+    # §13.3 drain arithmetic constants (O19 approved window). The break-even
+    # per-attempt budget is 12600 / 144 = 87.5 s (cap) / 12600 / 80 = 157.5 s
+    # (preset); the 75 s effective budget is the 60 s wall + 15 s overhead.
+    execution_official_overhead_s: int = 15
+    execution_judging_window_s: int = 12600
+    # Advisory (§12.9): bounded retries; payload byte caps; circuit breaker
+    # opens after this many consecutive 429/5xx failures.
+    advisory_max_attempts: int = 4
+    advisory_input_cap_bytes: int = 64 * 1024
+    advisory_output_cap_bytes: int = 32 * 1024
+    advisory_circuit_failure_threshold: int = 5
+    advisory_backoff_base_s: int = 10
+
 
 @lru_cache
 def get_settings() -> Settings:

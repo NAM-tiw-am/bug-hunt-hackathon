@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { JSX, KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { fmtBytes } from '../../lib/format'
+import { useClipboardPolicyDom } from '../../lib/workspace-sync/useClipboardPolicyDom'
+import { blockedActionLabel } from '../../lib/workspace-sync/clipboard-policy'
+import type { ClipboardPolicy } from '../../lib/workspace-sync/clipboard-policy'
 import { Button, Chip, EmptyState } from '../../ui/components'
 import { FileIcon, FolderIcon, MagnifierIcon } from '../../ui/icons'
 import './viewer.css'
@@ -26,8 +29,17 @@ export function CodeViewer(props: {
   onSelectionChange: (sel: CodeSelection | null) => void
   /** Scroll this line into view when the value changes (e.g. search hit). */
   jumpToLine?: number | null
+  /**
+   * v3.6 level clipboard policy (10.1.1) resolved from server-owned level
+   * state. When the level blocks clipboard actions the viewer attaches DOM
+   * guards, disables the copy affordance, and the app itself never invokes
+   * clipboard APIs. Line selection stays available in read-only levels.
+   */
+  clipboardPolicy?: ClipboardPolicy | null
 }): JSX.Element {
-  const { path, content, lang, selection, onSelectionChange, jumpToLine } = props
+  const { path, content, lang, selection, onSelectionChange, jumpToLine, clipboardPolicy } = props
+
+  const rootRef = useRef<HTMLDivElement | null>(null)
 
   const [fontSize, setFontSize] = useState(14)
   const [find, setFind] = useState('')
@@ -164,7 +176,13 @@ export function CodeViewer(props: {
 
   // Copy affordance (REM-031): the whole file content to the clipboard, with
   // a visible confirmation that reverts so the label is honest.
+  // v3.6: in blocked levels (1/2/4) the app never invokes clipboard APIs and
+  // the DOM policy guards native interactions; the button is disabled with
+  // the honest explanation as its title. Line selection is untouched.
+  const copyBlocked = clipboardPolicy ? clipboardPolicy.level !== 3 : false
+  const copyBlockedTitle = copyBlocked && clipboardPolicy ? blockedActionLabel('copy', clipboardPolicy) : undefined
   async function copyContent() {
+    if (copyBlocked) return
     try {
       await navigator.clipboard.writeText(content)
       setCopied(true)
@@ -174,6 +192,10 @@ export function CodeViewer(props: {
       setCopied(false)
     }
   }
+
+  // DOM-level policy guards (copy/cut/paste/drop/dragenter/dragover/context
+  // menu) for the whole viewer subtree; no-op at level 3.
+  useClipboardPolicyDom({ policy: clipboardPolicy ?? { level: 3, readOnly: false, copy: true, cut: true, paste: true, drop: true, suppressContextMenu: false }, container: rootRef })
 
   const matchCount = matchLines.length
 
@@ -187,7 +209,7 @@ export function CodeViewer(props: {
   }
 
   return (
-    <div className="viewer-root">
+    <div className="viewer-root" ref={rootRef}>
       <div className="code-toolbar">
         <div className="viewer-find">
           <input
@@ -217,11 +239,15 @@ export function CodeViewer(props: {
             A+
           </Button>
           {/* REM-031: copy affordance with an explicit aria-label; the
-              confirmation is announced via the viewer-live region above. */}
+              confirmation is announced via the viewer-live region above.
+              v3.6: disabled in blocked levels with the honest policy
+              explanation as its accessible title. */}
           <Button
             size="sm"
             onClick={() => void copyContent()}
-            ariaLabel={`Copy file ${path} to clipboard`}
+            disabled={copyBlocked}
+            title={copyBlockedTitle}
+            ariaLabel={copyBlocked ? `Copy disabled for this level. ${copyBlockedTitle ?? ''}` : `Copy file ${path} to clipboard`}
             aria-live="polite"
           >
             {copied ? 'Copied' : 'Copy'}
