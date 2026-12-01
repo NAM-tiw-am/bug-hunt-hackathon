@@ -91,6 +91,15 @@ This file governs any AI agent or human contributor working in
   before any release-worthy change.
 - `cd frontend && npm run build` must be clean; no TODO/Lorem/XXX anywhere.
 
+## Finishing a task
+
+- Pushing is compulsory before a job is considered done. Every task ends with
+  a push to `main`, and only then a report of what was done and what is still
+  left.
+- Do not call a task finished until the push has landed and the testing gates
+  above pass on the pushed commit. If work remains, say so explicitly in the
+  report rather than implying the task is complete.
+
 ## Conventions
 
 - Python: SQLAlchemy 2.0 style, raw SQL through `text()` with explicit
