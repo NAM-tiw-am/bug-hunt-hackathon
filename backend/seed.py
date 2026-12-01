@@ -46,6 +46,22 @@ from app.db import app_session, gt_session, uuid7  # noqa: E402
 from app.flow import init_participant_flow  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 
+# Every seeded account shares one development password. Hashing it per user
+# costs about 150 ms of Argon2 work each, which dominated the per-test reset
+# (14 users, so roughly 2 s of every reseed). The hash is a pure function of
+# the password, so computing it once per process stores exactly the same value
+# and login verifies identically.
+_DEV_PASSWORD = "Dev-only!Passw0rd!"
+_dev_password_hash: str | None = None
+
+
+def _password_hash() -> str:
+    """Return the cached Argon2 hash of the shared development password."""
+    global _dev_password_hash
+    if _dev_password_hash is None:
+        _dev_password_hash = security.hash_password(_DEV_PASSWORD)
+    return _dev_password_hash
+
 
 # Participant-visible files for each challenge tree. Option A's list is a
 # build artifact (scripts/build_marina_challenge.py); Option B's list is
@@ -466,7 +482,7 @@ def main(reset: bool) -> None:
                     "e": email,
                     "n": name,
                     "r": role,
-                    "p": security.hash_password("Dev-only!Passw0rd!"),
+                    "p": _password_hash(),
                 },
             )
 
@@ -530,36 +546,7 @@ def main(reset: bool) -> None:
             ),
             {"i": challenge_id, "e": event_id, "inst": instructions},
         )
-        line_index = []
-        for rel in PARTICIPANT_FILES:
-            path = CHALLENGE_DIR / rel
-            content = path.read_text()
-            sha = hashlib.sha256(content.encode()).hexdigest()
-            s.execute(
-                text(
-                    "INSERT INTO app.challenge_files (id, challenge_version_id, path, lang, content, sha256, size_bytes, line_count) "
-                    "VALUES (CAST(:i AS uuid), CAST(:c AS uuid), :p, :lang, :content, :sha, :size, :lines)"
-                ),
-                {
-                    "i": str(uuid7()),
-                    "c": challenge_id,
-                    "p": rel,
-                    "lang": _lang(rel),
-                    "content": content,
-                    "sha": sha,
-                    "size": len(content.encode()),
-                    "lines": content.count("\n") + 1,
-                },
-            )
-            for ln, line in enumerate(content.splitlines()[:5000], start=1):
-                line_index.append((rel, ln, line[:500]))
-        for rel, ln, txt in line_index:
-            s.execute(
-                text(
-                    "INSERT INTO app.challenge_file_lines (id, challenge_version_id, path, line_number, line_text) VALUES (CAST(:i AS uuid), CAST(:c AS uuid), :p, :ln, :lt)"
-                ),
-                {"i": str(uuid7()), "c": challenge_id, "p": rel, "ln": ln, "lt": txt},
-            )
+        _ingest_challenge(s, challenge_id, CHALLENGE_DIR, PARTICIPANT_FILES)
         s.execute(
             text(
                 "UPDATE app.challenge_versions SET status='published', content_hash=:h, frozen_at=now(), published_at=now() WHERE id = CAST(:i AS uuid)"
@@ -703,7 +690,7 @@ def main(reset: bool) -> None:
                         "t": tenant_id,
                         "e": email,
                         "n": email.split("@")[0].replace(".", " ").title(),
-                        "p": security.hash_password("Dev-only!Passw0rd!"),
+                        "p": _password_hash(),
                     },
                 )
                 s.execute(
@@ -800,17 +787,19 @@ def _lang(rel: str) -> str:
 
 
 def _ingest_challenge(app_session_, challenge_id: str, base_dir: Path, files: list[str]) -> int:
-    """Insert participant-visible files and the search line index for one challenge version."""
+    """Insert participant-visible files and the search line index for one challenge version.
+
+    Both inserts are batched (one executemany per table). The per-file and
+    per-line round trips used to dominate the per-test reset; batching keeps
+    the exact same rows while cutting thousands of network round trips.
+    """
+    file_rows = []
     line_index = []
     for rel in files:
         path = base_dir / rel
         content = path.read_text()
         sha = hashlib.sha256(content.encode()).hexdigest()
-        app_session_.execute(
-            text(
-                "INSERT INTO app.challenge_files (id, challenge_version_id, path, lang, content, sha256, size_bytes, line_count) "
-                "VALUES (CAST(:i AS uuid), CAST(:c AS uuid), :p, :lang, :content, :sha, :size, :lines)"
-            ),
+        file_rows.append(
             {
                 "i": str(uuid7()),
                 "c": challenge_id,
@@ -820,16 +809,27 @@ def _ingest_challenge(app_session_, challenge_id: str, base_dir: Path, files: li
                 "sha": sha,
                 "size": len(content.encode()),
                 "lines": content.count("\n") + 1,
-            },
+            }
         )
         for ln, line in enumerate(content.splitlines()[:5000], start=1):
             line_index.append((rel, ln, line[:500]))
-    for rel, ln, txt in line_index:
+    # Guard the executemany calls so an empty tree stays a silent no-op (the
+    # behaviour of the original per-row loop) instead of emitting SQLAlchemy's
+    # empty-parameter-sequence deprecation warning.
+    if file_rows:
+        app_session_.execute(
+            text(
+                "INSERT INTO app.challenge_files (id, challenge_version_id, path, lang, content, sha256, size_bytes, line_count) "
+                "VALUES (CAST(:i AS uuid), CAST(:c AS uuid), :p, :lang, :content, :sha, :size, :lines)"
+            ),
+            file_rows,
+        )
+    if line_index:
         app_session_.execute(
             text(
                 "INSERT INTO app.challenge_file_lines (id, challenge_version_id, path, line_number, line_text) VALUES (CAST(:i AS uuid), CAST(:c AS uuid), :p, :ln, :lt)"
             ),
-            {"i": str(uuid7()), "c": challenge_id, "p": rel, "ln": ln, "lt": txt},
+            [{"i": str(uuid7()), "c": challenge_id, "p": rel, "ln": ln, "lt": txt} for rel, ln, txt in line_index],
         )
     return len(line_index)
 
