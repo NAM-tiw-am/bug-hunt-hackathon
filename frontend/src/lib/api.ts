@@ -176,6 +176,8 @@ export interface ApiOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
   body?: unknown
   idempotencyKey?: string
+  /** Extra request headers (e.g. X-Workspace-Lease on autosave PATCHes). */
+  headers?: Record<string, string>
   /** Internal: skip the silent-refresh retry (used by the retry itself). */
   _retried?: boolean
 }
@@ -230,6 +232,7 @@ export async function api<T>(path: string, options: ApiOptions = {}): Promise<T>
   const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData
   if (options.body !== undefined && !isFormData) headers['Content-Type'] = 'application/json'
   if (options.idempotencyKey) headers['Idempotency-Key'] = options.idempotencyKey
+  for (const [name, value] of Object.entries(options.headers ?? {})) headers[name] = value
 
   // Revalidation only for GETs, and only once the server handed us an ETag
   // (endpoints without ETag support simply ignore the header).

@@ -21,10 +21,12 @@ import time
 from types import FrameType
 
 from app import (
+    artifacts,
     auto_submit,
     evaluator,  # noqa: F401  (registers all handlers)
     evaluator_level,  # noqa: F401  (registers the level evaluation handler)
     jobs,
+    workspace_submissions,
 )
 from app.auto_submit import AUTO_SUBMIT_LEADER_LOCK_KEY
 from app.db import app_engine, app_session, requeue_owned_leases
@@ -130,6 +132,8 @@ def _release_leader_lock() -> None:
 
 def _run_auto_submit_scan_if_leader() -> None:
     """REM-021: only the advisory-lock leader runs the singleton deadline scan."""
+    if _shutdown.is_set():
+        return  # finding 17: never start new scans once drain begins
     if not _try_acquire_leader_lock():
         log.debug("auto-submit scan skipped: another worker holds the scheduler lock")
         return
@@ -138,6 +142,81 @@ def _run_auto_submit_scan_if_leader() -> None:
     submitted = auto_submit.scan_and_submit()
     if submitted:
         log.warning("auto-submitted %d participant(s) at level deadline", submitted)
+    # v3.6 §7.2: the fenced workspace levels (3-4) auto-submit through the same
+    # leader cycle via the canonical submission fence; a workspace that already
+    # carries its final submission is skipped (idempotent scan).
+    try:
+        fenced = workspace_submissions.scan_and_submit_fenced()
+        if fenced:
+            log.warning("fenced auto-submitted %d workspace(s) at level deadline", fenced)
+    except Exception:
+        log.exception("workspace fence auto-submit scan failed")
+    # v3.6 §7.3/§8: artifact materialization (P0_CORE, performed on the VPS
+    # without execution slots) runs in the same singleton leader cycle; the
+    # scan is idempotent per submission and drives the §9 two-pass judging
+    # enqueue on freeze. Flag-gated (flag_execution_enabled) inside the scan.
+    try:
+        frozen = artifacts.scan_materializations()
+        if frozen:
+            log.warning("materialized %d submission artifact(s)", frozen)
+    except Exception:
+        log.exception("artifact materialization scan failed")
+    # finding (backfill scan): submissions frozen while the execution flag
+    # was OFF get their two-pass judging enqueued by this bounded scan once the
+    # flag is on; per-target isolation mirrors scan_materializations.
+    try:
+        backfilled_jobs = artifacts.scan_unjudged_artifacts()
+        if backfilled_jobs:
+            log.info("backfilled judging jobs for %d unjudged submission(s)", backfilled_jobs)
+    except Exception:
+        log.exception("unjudged artifact scan failed")
+    # finding 33: bounded backfill so hosts that gain git later complete the
+    # §8 derived history without blocking the manifest-only receipt path.
+    try:
+        backfilled = artifacts.backfill_git_commits()
+        if backfilled:
+            log.info("backfilled %d pending git commit(s)", backfilled)
+    except Exception:
+        log.exception("git commit backfill failed")
+    # v3.6 §12/§13: execution dispatch cycle (lease sweep, capacity state
+    # machine, single-slot dispatch, attempt execution + result validation).
+    # Flag-gated inside execution.execution_cycle; heavy attempts run
+    # synchronously here on the leader (the fallback slot is serial anyway).
+    try:
+        from app.execution import control as execution_control
+
+        # finding 17: attempts are tracked in the in-flight counter so a
+        # signal during an attempt is reported on shutdown; the attempt loop
+        # stays SYNCHRONOUS on the leader  -  the tradeoff is that a long
+        # attempt delays the poll loop, accepted because §13.1 mandates a
+        # single serial fallback slot anyway.
+        _enter_flight()
+        try:
+            summary = execution_control.execution_cycle()
+        finally:
+            _leave_flight()
+        if summary.get("dispatched"):
+            log.info("execution dispatch: job %s -> %s", summary["dispatched"], summary.get("result", {}).get("status"))
+        if summary.get("preempted_practice"):
+            log.info("pre-empted %d practice attempt(s) for official demand", summary["preempted_practice"])
+    except Exception:
+        log.exception("execution dispatch cycle failed")
+    # v3.6 §12.9: the advisory queue scan is entirely dormant while
+    # flag_advisory_judging_enabled is off (the default): it never consumes an
+    # execution slot and never touches deterministic results.
+    try:
+        from app.feature_flags import is_enabled as flag_enabled
+
+        if flag_enabled("flag_advisory_judging_enabled"):
+            from app.db import app_session
+            from app.execution import advisory as execution_advisory
+
+            with app_session() as s:
+                advisory_summary = execution_advisory.scan_advisory(s)
+            if advisory_summary["attempted"] or advisory_summary["needs_human"]:
+                log.info("advisory scan: %s", advisory_summary)
+    except Exception:
+        log.exception("advisory scan failed")
 
 
 def main() -> None:

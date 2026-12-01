@@ -7,6 +7,7 @@
 
 import { api, newIdempotencyKey } from './api'
 import type { ChallengeFile, Severity } from './types'
+import type { LeaseState, WorkspaceCommandSpec } from './workspace-api'
 
 /* ---------- enums and primitives ---------- */
 
@@ -109,6 +110,20 @@ export interface WorkspaceResponse {
   ends_at_effective: string | null
   grace_seconds: number
   limits: WorkspaceLimits
+  /* v3.6 sync descriptor fields: the shipped workspace sync contract lives in
+     /v1/workspaces + /v1/workspaces/lease (+ /lease/renew), and the levels
+     router does NOT send these fields. The participant page gets its sync
+     descriptor (workspace_id/revision/state_hash) from the lease record via
+     useWorkspaceLease; these optionals stay only as a legacy fallback. See
+     lib/workspace-api.ts for the contract. */
+  workspace_id?: string
+  revision?: number
+  state_hash?: string
+  lease?: LeaseState | null
+  allowed_commands?: WorkspaceCommandSpec[]
+  /* frozen is deliberately absent: the levels router never sends it, and
+     frozen derives from the workspace status on the lease record / GET
+     /v1/workspaces descriptor instead (see useWorkspaceLease). */
 }
 
 export interface DraftResponse {

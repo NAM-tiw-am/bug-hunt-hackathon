@@ -42,6 +42,18 @@ FLAG_CATALOG: dict[str, tuple[str | None, str]] = {
     "flag_submissions_enabled": (None, "Participant submission intake"),
     "flag_disputes_enabled": (None, "Dispute creation"),
     "flag_hidden_tests_enabled": (None, "Hidden functional test execution"),
+    # v3.6 spec 6.5: post-event compaction is a gated operator action; the
+    # environment ceiling (workspace_compaction_enabled) is False by default,
+    # so the compactor can never run on the required 6 December path.
+    "flag_workspace_compaction_enabled": ("workspace_compaction_enabled", "Post-event workspace revision compaction"),
+    # v3.6 spec 10-13: execution plane gates. Every ceiling defaults False
+    # (fail closed): the isolated fallback path is enabled per gate by the
+    # organizer, and the laptop tier (O18) / interactive terminal (O9) stay
+    # dormant until their own gates pass.
+    "flag_execution_enabled": ("execution_enabled", "Isolated execution control plane (fallback runner + judging)"),
+    "flag_advisory_judging_enabled": ("advisory_judging_enabled", "External advisory judging (§12.9, advisory only)"),
+    "flag_laptop_tier_enabled": ("laptop_tier_enabled", "Elastic gaming-laptop execution tier (O18)"),
+    "flag_interactive_terminal_enabled": ("interactive_terminal_enabled", "Interactive terminal (O9, deferred)"),
 }
 
 _CACHE_TTL_S = 5.0

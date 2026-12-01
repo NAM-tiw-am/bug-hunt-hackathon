@@ -65,12 +65,15 @@ def seeded_db(_test_db):
 
 @pytest.fixture()
 def _clear_rate_limits():
-    """The in-process token bucket must not leak between tests."""
+    """The in-process token buckets must not leak between tests."""
     from app import deps
+    from app.workspace import reset_admission_state
 
     deps._bucket.clear()
+    reset_admission_state()
     yield
     deps._bucket.clear()
+    reset_admission_state()
 
 
 @pytest.fixture()
