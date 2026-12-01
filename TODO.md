@@ -1,6 +1,6 @@
 # TODO
 
-**Status:** open work list, current as of 2026-12-01 at `d81d725` (`main`). Derived from the second review of `docs/audit/CODEBASE_AUDIT_REPORT.md` (section D and E) and from the re-verification sweep of the stale `sha-f96eb5ca` audit. Check items off here in the same commit that fixes them; when you add new audit findings, append them here so agents find the live list without reading the full audits.
+**Status:** open work list, current as of 2026-12-01 at `d81d725` (`main`). Derived from the second review of `docs/audit/codebase-f9f0769f/audit/CODEBASE_AUDIT_REPORT.md` (section D and E) and from the re-verification sweep of the stale `sha-f96eb5ca` audit. Check items off here in the same commit that fixes them; when you add new audit findings, append them here so agents find the live list without reading the full audits.
 
 The REM register in `docs/remediation/README.md` (with `scripts/findings/REM-*.json`) remains the register of record for REM-numbered items; this file only tracks what is actionable now.
 
