@@ -840,3 +840,29 @@ def test_acceptance_records_the_current_version_once_and_opens_the_rules_gate(cl
     assert len(rows) == 1
     assert rows[0]["rules_version"] == 2
     assert rows[0]["accepted_at"] == acceptance["accepted_at"]
+
+
+def test_refresh_grace_path_rejects_an_absent_user(client, monkeypatch):
+    """F-A-11: the grace re-select must not 500 when the user row is gone."""
+    from sqlalchemy import create_engine
+    from sqlalchemy import text as _text
+
+    login = _login(client, "p1.team1@example.com")
+    old_raw = _refresh_cookie(login).value
+    session_id = security.decode_access_token(login.json()["access_token"])["sid"]
+    rotation = client.post("/v1/auth/refresh", headers=CSRF_HEADERS)
+    assert rotation.status_code == 200, rotation.text
+    old_row = next(row for row in _refresh_rows(session_id) if row["token_hash"] == security.token_hash(old_raw))
+    _FrozenDateTime.current = old_row["rotated_at"] + timedelta(seconds=settings.refresh_reuse_grace_s - 1)
+    monkeypatch.setattr(auth_router, "datetime", _FrozenDateTime)
+
+    # Remove the user row (FKs/triggers bypassed) to simulate the absent-user case.
+    admin = create_engine("postgresql+psycopg://pgadmin@127.0.0.1:5434/bughunt_test")
+    with admin.begin() as conn:
+        conn.execute(_text("SET session_replication_role = 'replica'"))
+        conn.execute(_text("DELETE FROM app.users WHERE email = 'p1.team1@example.com'"))
+
+    client.cookies.clear()
+    client.cookies.set(REFRESH_COOKIE, old_raw)
+    retry = client.post("/v1/auth/refresh", headers=CSRF_HEADERS)
+    _assert_error(retry, 401, "AUTH_SESSION_REVOKED")

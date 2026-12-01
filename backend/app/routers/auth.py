@@ -362,6 +362,12 @@ def refresh(request: Request, response: Response):
                             .mappings()
                             .first()
                         )
+                    # F-A-11: the grace path must apply the same user gate as the
+                    # normal rotation below; a deleted/absent user is a revoked
+                    # session, never a 500 from dereferencing a missing row.
+                    if urow is None:
+                        s.commit()
+                        raise ApiError("AUTH_SESSION_REVOKED")
                     token, exp = security.create_access_token(
                         user_id=str(row["user_id"]),
                         session_id=str(row["session_id"]),
