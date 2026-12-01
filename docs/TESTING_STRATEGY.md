@@ -136,7 +136,7 @@ See `CI_CD_PIPELINE.md`. The committed workflow has seven logical jobs: secret s
 - `secret-scan`: gitleaks over the full pull-request commit range.
 - `backend-quality`: Ruff lint/format, Bandit and pip-audit.
 - `backend-test-shards`: six pytest runners, each with its own PostgreSQL 17 service container and migrations (conftest is service-compatible: it calls `dev_db.sh`/`migrate.sh`, which need `psql` on PATH and `PGPORT=5433`).
-- `backend-tests`: combines the six shard coverage artifacts and enforces the 85% combined branch and statement gate (5 points below the 90% measured locally); this keeps the original backend tests check name.
+- `backend-tests`: combines the six shard coverage artifacts and enforces the 65% total coverage gate (`coverage report --fail-under=65`, the same threshold the pre-shard single-job suite enforced); this keeps the original backend tests check name. A local full-suite `--cov=app --cov-branch` run has been described as measuring about 90% (unverified); the committed gate is 65, so do not cite the higher number as enforced.
 - `backend-e2e`: seeded PostgreSQL 17, API and worker, then the journey.
 - `frontend-quality`: npm audit, lint, rendering tests and production build on Node 22.
 - `source-hygiene`: frontend em-dash and platform placeholder gates.
