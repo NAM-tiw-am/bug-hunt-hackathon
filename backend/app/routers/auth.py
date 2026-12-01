@@ -696,7 +696,15 @@ def accept_rules(body: AcceptIn, request: Request, p: Principal = Depends(get_pr
         ).first()
         if ev is None:
             raise ApiError("NOT_FOUND", message="No published event found.")
-        version = body.version or int(ev[1])
+        # F-A-14: the server owns the rules version. A client-supplied version
+        # is validated against the current one, never trusted verbatim.
+        current_version = int(ev[1])
+        version = current_version
+        if body.version is not None and int(body.version) != current_version:
+            raise ApiError(
+                "VALIDATION_ERROR",
+                details={"version": "Rules version is stale; reload and accept the current version."},
+            )
         s.execute(
             text(
                 "INSERT INTO app.acceptances (id, user_id, rules_version, ip_hash) VALUES "

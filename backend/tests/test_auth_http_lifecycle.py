@@ -886,10 +886,25 @@ def test_refresh_reuse_revocation_is_audited(client, monkeypatch):
     _assert_error(reuse, 401, "AUTH_SESSION_REVOKED")
     with app_session() as session:
         count = session.execute(
-            text(
-                "SELECT count(*) FROM audit.entries "
-                "WHERE action = 'auth.refresh_reuse_revoked' AND entity_id = :sid"
-            ),
+            text("SELECT count(*) FROM audit.entries WHERE action = 'auth.refresh_reuse_revoked' AND entity_id = :sid"),
             {"sid": session_id},
         ).scalar_one()
     assert count == 1
+
+
+def test_accept_rules_rejects_a_stale_client_version(client):
+    """F-A-14: the server clamps the rules version; a stale value is rejected."""
+    with app_session() as session:
+        session.execute(text("UPDATE app.events SET status = 'ready', rules_version = 2"))
+    token = _login(client, "p1.team1@example.com").json()["access_token"]
+    user_id = security.decode_access_token(token)["sub"]
+
+    stale = client.post("/v1/me/acceptances", headers=_auth(token), json={"version": 1})
+
+    _assert_error(stale, 422, "VALIDATION_ERROR")
+    with app_session() as session:
+        count = session.execute(
+            text("SELECT count(*) FROM app.acceptances WHERE user_id = CAST(:uid AS uuid)"),
+            {"uid": user_id},
+        ).scalar_one()
+    assert count == 0
