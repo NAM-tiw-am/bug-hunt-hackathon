@@ -27,11 +27,13 @@ pipeline:
   points), runs the leakage lint, resolves anchors into
   `organizer/gt-manifest.json` and writes the injected tree's participant file
   manifest.
-- `backend/seed.py` ingests exactly that manifest: level-scoped bugs
-  (`gt.gt_bugs.level`, migration 0010, filtered in
-  `evaluator_level._candidates_for_version`), plus the side quest flag hashes
-  from `organizer/sidequest-flags.json`. Repair set R totals 315 points
-  across the ten Level 3 tickets.
+- `backend/seed.py` ingests `challenge-app/` by default (or `MARINA_CHALLENGE_DIR`,
+  such as `challenge-app-injected/`, when explicitly configured), seeds
+  level-scoped bugs (`gt.gt_bugs.level`, migration 0010, filtered in
+  `evaluator_level._candidates_for_version`), plus all 8 side-quest flag hashes
+  from `organizer/sidequest-plaintext.json` for both Option A and Option B
+  (`organizer/sidequest-flags.json` keeps the build-time ops hashes). Repair
+  set R totals 315 points across the ten Level 3 tickets.
 - `organizer/answer-key.md` (generated) holds reproduction, root cause, fix
   guidance, decoy patches and the seed-account passwords. Regenerate instead
   of editing. Offline hidden tests live in `organizer/hidden_tests/`; every

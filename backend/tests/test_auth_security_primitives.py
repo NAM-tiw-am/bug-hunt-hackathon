@@ -302,3 +302,65 @@ def test_argon2_work_is_bounded_by_a_process_global_semaphore(monkeypatch):
 
     assert not errors
     assert state["max"] <= limit, f"observed {state['max']} concurrent hashes, cap is {limit}"
+
+
+def test_sidequest_manifests_and_participant_trees_are_consistent():
+    import hashlib
+    import hmac
+    import json
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[2]
+    plaintext_data = json.loads((repo / "organizer" / "sidequest-plaintext.json").read_text(encoding="utf-8"))
+    flags_data = json.loads((repo / "organizer" / "sidequest-flags.json").read_text(encoding="utf-8"))
+
+    expected_keys = [f"SQ-{idx}" for idx in range(1, 9)]
+    assert [row["flag_key"] for row in plaintext_data["flags"]] == expected_keys
+    assert [row["flag_key"] for row in flags_data["flags"]] == expected_keys
+
+    default_secret = "dev-only-insecure-secret-replace-me"
+    if flags_data["secret_fingerprint"] == hashlib.sha256(default_secret.encode()).hexdigest()[:16]:
+        for plain_row, hash_row in zip(plaintext_data["flags"], flags_data["flags"], strict=True):
+            expected_hmac = hmac.new(
+                default_secret.encode(), plain_row["plaintext"].strip().encode(), hashlib.sha256
+            ).hexdigest()
+            assert hash_row["code_hash"] == expected_hmac
+
+    banned_tokens = (
+        "FLAG{",
+        "sidequest-plaintext.json",
+        "sidequest-flags.json",
+        "SIDEQUESTS_ROUND3.md",
+        "answer-key.md",
+        "gt-manifest.json",
+    )
+    for tree_name, audit_files in (
+        (
+            "challenge-app",
+            {
+                "db/seeds/audit.js",
+                "domain/audit/digest.js",
+                "domain/audit/pages.js",
+                "domain/audit/schedule.js",
+                "http/routes/audit.js",
+            },
+        ),
+        (
+            "challenge-app-option-b",
+            {
+                "db/seeds/audit.py",
+                "domain/audit/__init__.py",
+                "domain/audit/digest.py",
+                "domain/audit/pages.py",
+                "domain/audit/schedule.py",
+                "http/routes/audit.py",
+            },
+        ),
+    ):
+        tree_root = repo / tree_name
+        listed = json.loads((tree_root / "PARTICIPANT_FILES.json").read_text(encoding="utf-8"))["files"]
+        assert audit_files.issubset(set(listed))
+        for rel in listed:
+            content = (tree_root / rel).read_text(encoding="utf-8")
+            for token in banned_tokens:
+                assert token not in content, f"{tree_name}/{rel} leaked {token!r}"

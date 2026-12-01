@@ -160,11 +160,13 @@ That is the shape reviewers reward: symptom, mechanism, evidence, fix.
 
 ### 3.5 Submitting a flag
 
-The CTF flag tab takes the exact flag string you found inside the challenge
-app (they look like FLAG{...}). Verified flags pay capped bonus points;
+The CTF flag tab (backed by `POST /v1/submissions` with `kind: "ctf_flag"`)
+takes the exact flag string you found across the challenge app, the `/api/audit/*`
+audit endpoints, or the optional side-quest pack (they look like `FLAG{...}`).
+Verified flags pay bonus points capped at 100 points total per team per stage;
 wrong or duplicate codes earn nothing and every attempt is recorded. Flags
 are accepted only while the round is active. Keep hunting within the app:
-the admin corner is part of the challenge surface.
+the admin corner and audit routes are part of the challenge surface.
 
 ## 4. Submissions and receipts
 

@@ -18,7 +18,7 @@ own limits honestly.
 | `backend/tests/` | PostgreSQL-backed integration and regression tests (idempotency, IDOR, account lifecycle, ground-truth isolation, scoring, publication and review workflows) |
 | `backend/migrations/` | Ordered SQL migrations applied by `scripts/migrate.sh` |
 | `frontend/` | React 19 + Vite + TypeScript + Tailwind 4 SPA ("Case File" design system) |
-| `challenge-app/` | "Marina", the Node/Express challenge app (clean source; `scripts/build_marina_challenge.py` generates an injected variant in `challenge-app-injected/` with 22 planted award units + FLAG-1 + 5 side quests) |
+| `challenge-app/` | "Marina", the Node/Express challenge app (clean source; `scripts/build_marina_challenge.py` generates an injected variant in `challenge-app-injected/` with 22 planted award units + FLAG-1 + 8 side quests) |
 | `challenge-app-option-b/` | "Marina", the clean nginx + FastAPI + SQLite source with the same frontend; its `PARTICIPANT_FILES.json` drives seeding and no defects or flags are planted yet |
 | `docs/` | The full documentation set (27+ documents, see below) |
 | `scripts/` | Dev bootstrap, migrations, seed reset, E2E journey, load test |
