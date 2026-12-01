@@ -93,21 +93,25 @@ This file governs any AI agent or human contributor working in
 
 ## Finishing a task
 
-Follow these steps in order. The order matters: each step comes before the
-next, and none may be skipped.
+Follow these steps in order and do not skip a step. If a step produces
+changes (for example, fixes from the code review), re-run the earlier step's
+checks before you move on.
 
-1. **Run the tests and let CI pass.** Run the testing gates above and the
-   relevant CI checks, and get them green on your commit. Never push a red or
-   unverified commit.
-2. **Get a code review.** Ask a subagent to run a code review on your work
-   before you push. Read its findings critically: some will be real, others
-   may be false flags or a misunderstanding of your intent. Decide for
-   yourself what genuinely needs fixing, and fix only that.
+1. **Run the tests.** Run the testing gates above locally (the same checks CI
+   runs) and get them green on your commit. Never push a red or unverified
+   commit.
+2. **Get a code review.** Use the `code-review` skill (or a subagent) to
+   review your work before you push. Read its findings critically: some will
+   be real, others may be false flags or a misunderstanding of your intent.
+   Decide for yourself what genuinely needs fixing, fix only that, then re-run
+   the tests.
 3. **Push to `main`.** Pushing is compulsory before a job is considered done.
-4. **Report.** Only after the push has landed, report what was done and what
-   is still left. In that report also name anything that is still subpar, or
-   where you see room for improvement that you intentionally did not
-   implement, so the next person can pick it up.
+   The remote CI must also be green on the pushed commit; if it fails, fix it
+   and push again.
+4. **Report.** Only after the push has landed and CI is green, report what was
+   done and what is still left. In that report also name anything that is
+   still subpar, or where you see room for improvement that you intentionally
+   did not implement, so the next person can pick it up.
 
 Rules that apply across every task:
 
@@ -117,9 +121,6 @@ Rules that apply across every task:
 - **Never rebase.** Do not run `git rebase` and do not rewrite shared
   history. If a push is rejected because the remote advanced, stop and report
   back; do not rebase, force-push, or reset a shared branch.
-- Do not call a task finished until the push has landed and the gates pass on
-  the pushed commit. If work remains, say so explicitly rather than implying
-  the task is complete.
 
 ## Conventions
 
