@@ -1,5 +1,4 @@
 """Offline helper: read the length-prefixed LSB payload from campus.png."""
-
 from PIL import Image
 
 img = Image.open("campus.png")
@@ -11,17 +10,13 @@ for y in range(img.height):
             break
     if len(bits) >= 8 * 33:
         break
-
-
 def to_bytes(bitlist, n):
     out = bytearray()
     for i in range(n):
         byte = 0
-        for bit in bitlist[i * 8 : (i + 1) * 8]:
+        for bit in bitlist[i * 8:(i + 1) * 8]:
             byte = (byte << 1) | bit
         out.append(byte)
     return bytes(out)
-
-
 length = to_bytes(bits, 1)[0]
-print(to_bytes(bits[8:], length).decode(errors="replace"))
+print(to_bytes(bits[8:], length).decode(errors='replace'))

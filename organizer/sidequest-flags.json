@@ -37,6 +37,27 @@
       "points": 40,
       "max_awards": 99,
       "position_label": "campus photo"
+    },
+    {
+      "flag_key": "SQ-6",
+      "code_hash": "7017bc74bf259567622584114eeb65750079cad673476c0c20f9d729f56bc6b5",
+      "points": 30,
+      "max_awards": 99,
+      "position_label": "audit pages"
+    },
+    {
+      "flag_key": "SQ-7",
+      "code_hash": "52a2e513b61b746354f6f5d508aed0b25023688fd2fe3eb3fe4786b54404e115",
+      "points": 40,
+      "max_awards": 99,
+      "position_label": "audit digest"
+    },
+    {
+      "flag_key": "SQ-8",
+      "code_hash": "9e70bda91f71963af4d23a6b5000872f4d9a793a38d7ab87ae9390f0cfdfb68b",
+      "points": 30,
+      "max_awards": 99,
+      "position_label": "audit schedule"
     }
   ]
 }

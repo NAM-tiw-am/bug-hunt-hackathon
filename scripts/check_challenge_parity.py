@@ -492,6 +492,68 @@ def build_scenario() -> list[Case]:
     add(Case("admin overview as admin", "GET", "/api/admin/overview", cookie="@admin_cookie"))
     add(Case("admin queue as admin", "GET", "/api/admin/queue", cookie="@admin_cookie"))
 
+    # Audit routes (optional side-quest surface).
+    add(Case("audit pages default", "GET", "/api/audit/pages"))
+    add(Case("audit pages upper slice", "GET", "/api/audit/pages?first=3&last=4"))
+    add(Case("audit pages invalid bounds", "GET", "/api/audit/pages?first=3&last=1"))
+    add(Case("audit pages non-int", "GET", "/api/audit/pages?first=abc"))
+    add(Case("audit schedule default", "GET", "/api/audit/schedule"))
+    add(Case("audit schedule early", "GET", "/api/audit/schedule?now=2026-12-05T23:00:00.000Z"))
+    add(Case("audit schedule date only", "GET", "/api/audit/schedule?now=2026-12-06"))
+    add(Case("audit schedule invalid", "GET", "/api/audit/schedule?now=not-a-timestamp"))
+    add(Case("audit digest reset initial", "POST", "/api/audit/digest/reset"))
+    add(Case("audit digest unknown", "POST", "/api/audit/digest/run", body={"event_id": "EV-99", "title": "Unknown"}))
+    add(
+        Case(
+            "audit digest run ev1",
+            "POST",
+            "/api/audit/digest/run",
+            body={"event_id": "EV-1", "title": "Library hours"},
+        )
+    )
+    add(
+        Case(
+            "audit digest dup ev1",
+            "POST",
+            "/api/audit/digest/run",
+            body={"event_id": "EV-1", "title": "Library hours"},
+        )
+    )
+    add(
+        Case(
+            "audit digest retry ev1 at cursor",
+            "POST",
+            "/api/audit/digest/run",
+            body={"event_id": "EV-1", "title": "Library hours retry"},
+        )
+    )
+    add(
+        Case(
+            "audit digest run ev2",
+            "POST",
+            "/api/audit/digest/run",
+            body={"event_id": "EV-2", "title": "Campus wifi maintenance"},
+        )
+    )
+    add(
+        Case(
+            "audit digest stale ev1 behind cursor",
+            "POST",
+            "/api/audit/digest/run",
+            body={"event_id": "EV-1", "title": "Library hours stale"},
+        )
+    )
+    add(
+        Case(
+            "audit digest run ev3",
+            "POST",
+            "/api/audit/digest/run",
+            body={"event_id": "EV-3", "title": "Exam roster"},
+        )
+    )
+    add(Case("audit digest invalid body", "POST", "/api/audit/digest/run", body={"event_id": "X", "title": "Y"}))
+    add(Case("audit digest reset cleanup", "POST", "/api/audit/digest/reset"))
+
     # Routing and error envelopes.
     add(Case("unknown route", "GET", "/no-such-route"))
     add(Case("unmatched method", "PATCH", "/api/notes/1"))
@@ -525,7 +587,14 @@ def free_port() -> int:
 
 def choose_python() -> str:
     """Prefer the repo venv, as the repository's other scripts do."""
-    return str(VENV_PYTHON) if VENV_PYTHON.is_file() else sys.executable
+    for candidate in (
+        VENV_PYTHON,
+        ROOT / "backend" / ".venv" / "Scripts" / "python.exe",
+        ROOT / "env" / "Scripts" / "python.exe",
+    ):
+        if candidate.is_file():
+            return str(candidate)
+    return sys.executable
 
 
 def start_app(
@@ -766,7 +835,7 @@ def main() -> int:
     views_a: list[View | None] = []
     views_b: list[View | None] = []
 
-    with tempfile.TemporaryDirectory(prefix="marina-parity-") as tmp_name:
+    with tempfile.TemporaryDirectory(prefix="marina-parity-", ignore_cleanup_errors=True) as tmp_name:
         tmp = Path(tmp_name)
         log_dir = tmp / "logs"
         log_dir.mkdir()
