@@ -45,7 +45,6 @@ export interface WorkspaceEditorProps {
   allowedCommands: WorkspaceCommandSpec[] | null
   /** Challenge version the execution allowlist + practice dispatch key to. */
   challengeVersionId?: string | null
-  degraded: boolean
   /** Page sink for every doc edit (diff/submit flow keeps working). */
   onDocChange: (path: string, content: string) => void
   /** Mod/Cmd+S and "Save now" hook. */
@@ -69,7 +68,6 @@ export function WorkspaceEditor(props: WorkspaceEditorProps): JSX.Element {
     frozen,
     allowedCommands,
     challengeVersionId = null,
-    degraded,
     onDocChange,
     onSave,
     onAdoptServerFiles,
@@ -169,7 +167,6 @@ export function WorkspaceEditor(props: WorkspaceEditorProps): JSX.Element {
         nowMs={nowMs}
         lease={lease}
         level={policy.level}
-        degraded={degraded}
         frozen={frozen}
         lastDurableRevision={lastDurableRevision}
         onFlushNow={() => {
@@ -212,7 +209,6 @@ export function WorkspaceEditor(props: WorkspaceEditorProps): JSX.Element {
       challengeVersionId={challengeVersionId}
       allowedCommands={allowedCommands}
       disabled={false}
-      degraded={degraded}
     />
     </div>
   )

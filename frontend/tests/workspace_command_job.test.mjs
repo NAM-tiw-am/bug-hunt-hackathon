@@ -27,9 +27,7 @@ function job(overrides = {}) {
     job_id: 'job-1',
     status: 'queued',
     queue_position: 3,
-    degraded: false,
     output: '',
-    output_format: 'text',
     truncated: false,
     exit_code: null,
     error: null,
@@ -71,10 +69,10 @@ test('polling continues through queued/running and stops on every terminal statu
 
 test('status transition queued -> running -> completed applies poll results', async () => {
   await withCommandModule((mod) => {
-    let current = mod.initialJobView({ job_id: 'job-1', status: 'queued', queue_position: 2, degraded: true })
+    let current = mod.initialJobView({ job_id: 'job-1', status: 'queued', queue_position: 2 })
     assert.equal(current.status, 'queued')
     assert.equal(current.output, '')
-    current = mod.applyJobPoll(current, job({ status: 'running', queue_position: null, output: 'partial', degraded: true }))
+    current = mod.applyJobPoll(current, job({ status: 'running', queue_position: null, output: 'partial' }))
     assert.equal(current.status, 'running')
     assert.equal(current.output, 'partial')
     current = mod.applyJobPoll(current, job({ status: 'completed', exit_code: 0, output: 'partial\nfull' }))
@@ -87,7 +85,7 @@ test('status transition queued -> running -> completed applies poll results', as
 
 test('failed and cancelled transitions carry the runner error and keep output', async () => {
   await withCommandModule((mod) => {
-    let current = mod.initialJobView({ job_id: 'job-1', status: 'running', queue_position: null, degraded: false })
+    let current = mod.initialJobView({ job_id: 'job-1', status: 'running', queue_position: null })
     current = mod.applyJobPoll(current, job({ status: 'running', output: 'log line' }))
     const failed = mod.applyJobPoll(current, job({ status: 'failed', output: 'log line', exit_code: 1, error: 'worker crashed' }))
     assert.equal(failed.status, 'failed')
@@ -111,12 +109,11 @@ test('a stale poll for another job is ignored; output never regresses', async ()
 
 test('initialJobView starts empty and honest (no fabricated output or exit code)', async () => {
   await withCommandModule((mod) => {
-    const view = mod.initialJobView({ job_id: 'job-9', status: 'queued', queue_position: 1, degraded: false })
+    const view = mod.initialJobView({ job_id: 'job-9', status: 'queued', queue_position: 1 })
     assert.equal(view.output, '')
     assert.equal(view.exit_code, null)
     assert.equal(view.truncated, false)
     assert.equal(view.error, null)
     assert.equal(view.queue_position, 1)
-    assert.equal(view.degraded, false)
   })
 })

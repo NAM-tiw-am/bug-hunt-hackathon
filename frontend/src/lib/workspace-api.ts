@@ -216,18 +216,6 @@ export function mapParticipantJobStatus(status: string): CommandJobStatus {
   return (PARTICIPANT_JOB_STATUSES as readonly string[]).includes(status) ? (status as CommandJobStatus) : 'failed'
 }
 
-export interface CommandJob {
-  job_id: string
-  status: CommandJobStatus
-  queue_position: number | null
-  degraded: boolean
-  output: string
-  output_format: 'text' | 'markdown'
-  truncated: boolean
-  exit_code: number | null
-  error: string | null
-}
-
 /** Map an API failure into the engine's SendOutcome taxonomy. */
 export function classifyChangeError(err: unknown): {
   kind: 'network' | 'conflict' | 'idempotency' | 'quota' | 'rejected'

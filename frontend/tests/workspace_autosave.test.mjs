@@ -510,3 +510,170 @@ test('a stable non-lease rejection parks as an error and waits for user action, 
     assert.match(engine.snapshot().lastError, /IDEMPOTENCY_CONFLICT/)
   })
 })
+
+/* ---------- MINOR 7: the whole queue is durable ---------- */
+
+test('MINOR 7: the durable pending record mirrors the WHOLE queue, not just the head', async () => {
+  await withAutosaveModule(async (mod) => {
+    const { engine, clock, sendLog, responses, micro, events } = makeHarness(mod)
+    // The head goes in flight; a further edit queues behind it in memory and
+    // must be durable too (a crash here previously lost it).
+    let release
+    responses.push(async () => new Promise((resolve) => { release = resolve }))
+    engine.docChanged({ f: 'head\n' })
+    clock.advance(1600)
+    await micro()
+    assert.equal(sendLog.length, 1)
+    engine.docChanged({ f: 'head+typed\n' })
+    const persistEvents = events.filter((e) => e.type === 'persist' && e.persist.pending !== undefined)
+    assert.ok(persistEvents.length > 0)
+    for (const event of persistEvents) {
+      assert.ok(Array.isArray(event.persist.pending), 'the pending persist is always the whole queue array')
+    }
+    const durable = persistEvents.at(-1).persist.pending
+    assert.equal(durable.length, 2, 'the in-flight head AND the queued edit are durable')
+    assert.equal(durable[0].client_change_id, sendLog[0].client_change_id, 'the head rides inside the array')
+    assert.notEqual(durable[1].client_change_id, sendLog[0].client_change_id, 'the trailing change has its own id')
+    assert.deepEqual(durable[1].files, { f: 'head+typed\n' })
+
+    // Simulated reload: a fresh engine replays the durable records; BOTH
+    // changes are restored under their original ids, head first.
+    responses.push(async (attempt) => ({ ok: true, receipt: receiptFor(attempt, 8) }))
+    release({ ok: true, receipt: receiptFor(sendLog[0], 8) })
+    await micro()
+    await micro()
+    const restored = makeHarness(mod, { initialRevision: 8 })
+    restored.responses.push(async (attempt) => ({ ok: true, receipt: receiptFor(attempt, 9) }))
+    restored.responses.push(async (attempt) => ({ ok: true, receipt: receiptFor(attempt, 10) }))
+    restored.engine.enqueueReplay(
+      durable.map((entry) => ({ client_change_id: entry.client_change_id, files: entry.files, queued_at_ms: entry.queued_at_ms, base_revision: 8 })),
+    )
+    await restored.micro()
+    await restored.micro()
+    assert.equal(restored.sendLog.length, 2, 'both queued changes survive the reload')
+    assert.equal(restored.sendLog[0].client_change_id, durable[0].client_change_id)
+    assert.equal(restored.sendLog[1].client_change_id, durable[1].client_change_id)
+    assert.equal(restored.engine.snapshot().baseRevision, 10)
+  })
+})
+
+/* ---------- MAJOR B: receipts vs the durable pending record ---------- */
+
+test('MAJOR B: the receipt clears its change from the durable pending record (trailing entries stay)', async () => {
+  await withAutosaveModule(async (mod) => {
+    const { engine, clock, sendLog, responses, micro, events } = makeHarness(mod)
+    let release
+    responses.push(async () => new Promise((resolve) => { release = resolve }))
+    engine.docChanged({ f: 'head\n' })
+    clock.advance(1600)
+    await micro()
+    engine.docChanged({ f: 'head+typed\n' })
+    release({ ok: true, receipt: receiptFor(sendLog[0], 8) })
+    await micro()
+    await micro()
+    const ackPersist = events.find((e) => e.type === 'persist' && e.persist.receipt)
+    assert.notEqual(ackPersist, undefined, 'the receipt is persisted')
+    assert.equal(ackPersist.persist.acked.revision, 8)
+    assert.equal(ackPersist.persist.pending.length, 1, 'the acked head left the durable record')
+    assert.deepEqual(ackPersist.persist.pending[0].files, { f: 'head+typed\n' }, 'the trailing change stays durable')
+
+    // With nothing queued behind it, the same persist empties the record:
+    // a reload finds nothing to replay.
+    const { engine: engine2, clock: clock2, sendLog: sendLog2, responses: responses2, micro: micro2, events: events2 } = makeHarness(mod)
+    responses2.push(async (attempt) => ({ ok: true, receipt: receiptFor(attempt, 8) }))
+    engine2.docChanged(SMALL)
+    clock2.advance(1600)
+    await micro2()
+    const ackPersist2 = events2.find((e) => e.type === 'persist' && e.persist.receipt)
+    assert.notEqual(ackPersist2, undefined)
+    assert.deepEqual(ackPersist2.persist.pending, [], 'an acked lone head clears the durable record')
+    assert.equal(sendLog2.length, 1)
+    assert.equal(engine2.snapshot().phase, 'saved')
+  })
+})
+
+test('MAJOR B: a replayed original receipt (teammate advanced meanwhile) never regresses the base revision', async () => {
+  await withAutosaveModule(async (mod) => {
+    // The page opened with the server's CURRENT revision 11: change id
+    // 'stored-1' was already acked at revision 10, and a teammate advanced
+    // the workspace to 11 meanwhile. The dedupe replay returns the ORIGINAL
+    // receipt (revision 10); the base must stay >= 11, never drop to 10.
+    const { engine, responses, micro, sendLog, clock } = makeHarness(mod, { initialRevision: 11 })
+    responses.push(async (attempt) => ({
+      ok: true,
+      receipt: { client_change_id: attempt.client_change_id, workspace_id: 'ws-1', revision: 10, change_hash: attempt.change_hash, committed_at: '2026-12-06T10:00:00.000Z' },
+    }))
+    engine.enqueueReplay([{ client_change_id: 'stored-1', files: SMALL, queued_at_ms: 0, base_revision: 11 }])
+    await micro()
+    assert.equal(sendLog.length, 1)
+    assert.equal(sendLog[0].base_revision, 11, 'the replay rides the refreshed (current) base')
+    assert.equal(sendLog[0].client_change_id, 'stored-1')
+    assert.equal(engine.snapshot().baseRevision, 11, 'the original receipt revision 10 must NOT regress the base')
+    // The next edit builds on the un-regressed base.
+    responses.push(async (attempt) => ({ ok: true, receipt: receiptFor(attempt, 12) }))
+    engine.docChanged({ f: 'next\n' })
+    clock.advance(1600)
+    await micro()
+    assert.equal(sendLog.length, 2)
+    assert.equal(sendLog[1].base_revision, 11, 'the next change builds on the advanced base, not the regressed one')
+    assert.equal(engine.snapshot().baseRevision, 12)
+    assert.equal(engine.snapshot().phase, 'saved')
+  })
+})
+
+/* ---------- NIT: quota/backpressure retries ride the bounded discipline ---------- */
+
+test('quota/backpressure retries are capped and park in the error phase like the network path', async () => {
+  await withAutosaveModule(async (mod) => {
+    const { engine, clock, sendLog, responses, micro } = makeHarness(mod)
+    for (let i = 0; i < mod.MAX_NETWORK_RETRY_ATTEMPTS; i++) {
+      responses.push(async () => ({ ok: false, kind: 'quota', code: 'WORKSPACE_BACKPRESSURE', retryAfterMs: 0, message: 'slow down' }))
+    }
+    engine.docChanged(SMALL)
+    clock.advance(1600)
+    await micro()
+    assert.equal(sendLog.length, 1)
+    assert.equal(engine.snapshot().phase, 'debouncing')
+    // Drain the whole quota budget: advance far past every backoff step.
+    for (let i = 1; i < mod.MAX_NETWORK_RETRY_ATTEMPTS; i++) {
+      clock.advance(mod.NETWORK_RETRY_CAP_MS + 1000)
+      await micro()
+      assert.equal(sendLog[i].client_change_id, sendLog[0].client_change_id, 'the backpressure retry keeps the SAME id')
+      assert.equal(sendLog[i].change_bytes, sendLog[0].change_bytes, 'the backpressure retry keeps the ORIGINAL sealed bytes')
+    }
+    assert.equal(sendLog.length, mod.MAX_NETWORK_RETRY_ATTEMPTS, 'one initial send + capped retries, then silence')
+    assert.equal(engine.snapshot().phase, 'error', 'the exhausted budget parks in the error phase')
+    assert.match(engine.snapshot().lastError, /quota/)
+    // No unbounded retrying: time keeps passing, nothing sends.
+    clock.advance(mod.NETWORK_RETRY_CAP_MS * 4)
+    await micro()
+    assert.equal(sendLog.length, mod.MAX_NETWORK_RETRY_ATTEMPTS, 'no timer is armed after the quota cap')
+    // An explicit save restarts the budget (same discipline as the network path).
+    responses.push(async (attempt) => ({ ok: true, receipt: receiptFor(attempt, 8) }))
+    engine.flushNow()
+    await micro()
+    assert.equal(sendLog.length, mod.MAX_NETWORK_RETRY_ATTEMPTS + 1)
+    assert.equal(engine.snapshot().phase, 'saved')
+    assert.equal(engine.snapshot().lastError, null)
+  })
+})
+
+test('a quota Retry-After hint is honored as the floor of the backoff delay', async () => {
+  await withAutosaveModule(async (mod) => {
+    const { engine, clock, sendLog, responses, micro } = makeHarness(mod)
+    responses.push(async () => ({ ok: false, kind: 'quota', code: 'WORKSPACE_BACKPRESSURE', retryAfterMs: 10000, message: 'back off' }))
+    responses.push(async (attempt) => ({ ok: true, receipt: receiptFor(attempt, 8) }))
+    engine.docChanged(SMALL)
+    clock.advance(1600)
+    await micro()
+    assert.equal(sendLog.length, 1)
+    // The 1.5 s debounce/backoff would fire well before 10 s; the hint pins it.
+    clock.advance(9500)
+    await micro()
+    assert.equal(sendLog.length, 1, 'the Retry-After hint keeps the engine waiting')
+    clock.advance(500)
+    await micro()
+    assert.equal(sendLog.length, 2, 'the retry fires exactly after the hinted delay')
+    assert.equal(engine.snapshot().phase, 'saved')
+  })
+})

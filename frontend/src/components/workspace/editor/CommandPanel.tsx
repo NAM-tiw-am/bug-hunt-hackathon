@@ -14,11 +14,11 @@
 //
 // The command selector is populated ONLY from the server's per-challenge
 // allowlist; the API validates allowlist membership again server-side. Output
-// renders as PLAIN TEXT nodes, or through the repository's safe markdown
-// renderer when the server says the output is markdown, never as HTML. There
-// is no terminal emulator here: output arrives through this capped panel.
-// Degrade-to-local applies only while the network is genuinely absent
-// (navigator.onLine === false); a backend rejection is surfaced, never faked.
+// renders as PLAIN TEXT nodes inside a <pre>, never as HTML or markdown.
+// There is no terminal emulator here: output arrives through this capped
+// panel. Offline degradation applies only while the network is genuinely
+// absent (navigator.onLine === false); a backend rejection is surfaced,
+// never faked.
 
 import { useCallback, useEffect, useState } from 'react'
 import type { JSX } from 'react'
@@ -43,21 +43,18 @@ import {
   shouldPollJob,
 } from '../../../lib/workspace-sync/command-job'
 import type { CommandJobView } from '../../../lib/workspace-sync/command-job'
-import { PlainMarkdown } from '../../../ui/components'
 import { Button, Chip, EmptyState } from '../../../ui/components'
 
 const POLL_ACTIVE_MS = 2000
 
 /** Narrow a practice status payload into the panel view (five statuses only). */
-function toJobView(next: PracticeJobStatus, degraded: boolean): CommandJobView | null {
+function toJobView(next: PracticeJobStatus): CommandJobView | null {
   if (!isCommandJobStatus(next.status)) return null
   return {
     job_id: next.job_id,
     status: next.status,
     queue_position: null,
-    degraded,
     output: next.output,
-    output_format: 'text',
     truncated: next.output_truncated,
     exit_code: next.exit_code,
     error: null,
@@ -74,10 +71,8 @@ export function CommandPanel(props: {
   allowedCommands: WorkspaceCommandSpec[] | null
   /** Commands disabled entirely (read-only levels: disabled in UI and API). */
   disabled: boolean
-  /** True while the runner path is degraded (banner + honest chips). */
-  degraded: boolean
 }): JSX.Element {
-  const { workspaceId, levelNo, challengeVersionId, allowedCommands, disabled, degraded } = props
+  const { workspaceId, levelNo, challengeVersionId, allowedCommands, disabled } = props
 
   const [commands, setCommands] = useState<WorkspaceCommandSpec[] | null>(allowedCommands)
   const [selectedKey, setSelectedKey] = useState<string>('')
@@ -139,7 +134,7 @@ export function CommandPanel(props: {
       void fetchPracticeJob(target)
         .then((next) => {
           const status = mapParticipantJobStatus(next.status)
-          const view = toJobView({ ...next, status }, degraded)
+          const view = toJobView({ ...next, status })
           if (view) setJob((current) => applyJobPoll(current, view))
         })
         .catch((err: unknown) => {
@@ -149,7 +144,7 @@ export function CommandPanel(props: {
     }
     const timer = window.setInterval(tick, POLL_ACTIVE_MS)
     return () => window.clearInterval(timer)
-  }, [jobId, jobStatus, degraded])
+  }, [jobId, jobStatus])
 
   const cancelJob = useCallback((): void => {
     if (!jobId || dispatching) return
@@ -190,14 +185,14 @@ export function CommandPanel(props: {
       )
       .then((dispatched) => {
         const status = mapParticipantJobStatus(dispatched.status)
-        setJob(initialJobView({ job_id: dispatched.job_id, status, queue_position: null, degraded }))
+        setJob(initialJobView({ job_id: dispatched.job_id, status, queue_position: null }))
         setDispatching(false)
       })
       .catch((err: unknown) => {
         if (typeof navigator !== 'undefined' && navigator.onLine === false) setOffline(true)
         finalize(err)
       })
-  }, [workspaceId, selectedKey, challengeVersionId, levelNo, disabled, dispatching, degraded])
+  }, [workspaceId, selectedKey, challengeVersionId, levelNo, disabled, dispatching])
 
   if (disabled || !canUseRunner) {
     return (
@@ -243,11 +238,6 @@ export function CommandPanel(props: {
             Cancel
           </Button>
         )}
-        {degraded && (
-          <Chip tone="warn" title="The isolated runner is answering slowly; jobs may queue longer than usual.">
-            runner degraded
-          </Chip>
-        )}
         {offline && <Chip tone="warn" title="No network connection; commands resume when the connection returns.">offline</Chip>}
       </div>
 
@@ -273,20 +263,15 @@ export function CommandPanel(props: {
         <div className="stack" style={{ gap: 6 }}>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
             <Chip tone={jobStatusTone(job.status)}>{job.status}</Chip>
-            {job.degraded && <Chip tone="warn">degraded runner</Chip>}
             {job.truncated && <Chip tone="warn" title="Older output was dropped under the output cap.">output truncated</Chip>}
             {job.exit_code !== null && <span className="small muted">{`exit code ${job.exit_code}`}</span>}
             <span className="small muted" style={{ marginLeft: 'auto' }}>
               {`job ${job.job_id.slice(0, 8)}`}
             </span>
           </div>
-          {job.output_format === 'markdown' ? (
-            <PlainMarkdown text={job.output} />
-          ) : (
-            <pre className="ws-command-output" aria-live="polite" aria-label="Command output">
-              {job.output.length > 0 ? job.output : '(no output yet)'}
-            </pre>
-          )}
+          <pre className="ws-command-output" aria-live="polite" aria-label="Command output">
+            {job.output.length > 0 ? job.output : '(no output yet)'}
+          </pre>
         </div>
       )}
     </div>

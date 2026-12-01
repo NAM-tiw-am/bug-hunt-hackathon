@@ -22,6 +22,23 @@ async function withStoreModule(run) {
   }
 }
 
+/** Loads the durable store AND the autosave engine (restore round-trip tests). */
+async function withSyncModules(run) {
+  const server = await createServer({
+    configFile: './vite.config.ts',
+    server: { middlewareMode: true },
+    appType: 'custom',
+    logLevel: 'error',
+  })
+  try {
+    const store = await server.ssrLoadModule('/src/lib/workspace-sync/pending-store.ts')
+    const autosave = await server.ssrLoadModule('/src/lib/workspace-sync/autosave.ts')
+    return await run({ store, autosave })
+  } finally {
+    await server.close()
+  }
+}
+
 test('MemorySyncKV stores, reads, lists and deletes values', async () => {
   await withStoreModule(async (mod) => {
     const kv = new mod.MemorySyncKV()
@@ -104,5 +121,177 @@ test('recordReceipt prunes on ack and keeps the log bounded', async () => {
     // Ack + fresh receipt in the same persist: prune first, log stays honest.
     const pruned = mod.recordReceipt(grown, receipt('fresh', 201), acked(201))
     assert.deepEqual(pruned.map((r) => r.revision), [], 'everything covered by the ack is dropped')
+  })
+})
+
+/* ---------- MAJOR B: the mount consult (receipts vs the stored queue) ---------- */
+
+const receipt = (id, revision) => ({ client_change_id: id, workspace_id: 'ws-1', revision, change_hash: `h${revision}`, committed_at: '' })
+const pending = (id, queuedAtMs) => ({ client_change_id: id, files: { f: `${id}\n` }, base_revision_at_queue: 9, queued_at_ms: queuedAtMs, attempts: 0 })
+const SERVER_DOC = { workspace_id: 'ws-1', revision: 11, state_hash: 'srv', files: {} }
+const LOCAL_FALLBACK = { workspace_id: 'ws-1', revision: 9, state_hash: null }
+
+test('planMountRestore never replays a pending whose receipt is already durable (acked work)', async () => {
+  await withStoreModule((mod) => {
+    const restore = mod.planMountRestore(
+      [pending('acked-1', 100)],
+      [receipt('acked-1', 10)],
+      receipt('acked-1', 10),
+      SERVER_DOC,
+      LOCAL_FALLBACK,
+    )
+    assert.deepEqual(restore.replayPlan, [], 'an already-acked pending must not replay after the reload')
+    assert.equal(restore.ackedRevisionFloor, 10, 'the stored receipt proves revision 10 was reached')
+  })
+})
+
+test('planMountRestore consults the sync-status receipt when the bounded log pruned it', async () => {
+  await withStoreModule((mod) => {
+    // The receipt log is pruned against the acked snapshot, so the newest
+    // acknowledgment can survive only in the sync-status record.
+    const restore = mod.planMountRestore(
+      [pending('acked-1', 100)],
+      [],
+      receipt('acked-1', 10),
+      null,
+      { workspace_id: 'ws-1', revision: 11, state_hash: null },
+    )
+    assert.deepEqual(restore.replayPlan, [], 'the status receipt is enough to skip the replay')
+    assert.equal(restore.ackedRevisionFloor, 10)
+  })
+})
+
+test('planMountRestore splits a mixed queue: the acked head is skipped, the trailing change replays', async () => {
+  await withStoreModule((mod) => {
+    const restore = mod.planMountRestore(
+      [pending('acked-1', 100), pending('fresh-2', 900)],
+      [receipt('acked-1', 10)],
+      null,
+      SERVER_DOC,
+      LOCAL_FALLBACK,
+    )
+    assert.equal(restore.replayPlan.length, 1, 'only the change without a receipt replays')
+    assert.equal(restore.replayPlan[0].client_change_id, 'fresh-2')
+    assert.equal(restore.replayPlan[0].base_revision, 11, 'the replay base refreshes from the server document')
+    assert.equal(restore.ackedRevisionFloor, 10)
+  })
+})
+
+test('planMountRestore normalizes the legacy single-record shape and the unreachable-server fallback', async () => {
+  await withStoreModule((mod) => {
+    const restore = mod.planMountRestore(
+      pending('legacy-1', 100),
+      [],
+      null,
+      null,
+      LOCAL_FALLBACK,
+    )
+    assert.equal(restore.replayPlan.length, 1, 'a legacy single pending record still restores')
+    assert.equal(restore.replayPlan[0].client_change_id, 'legacy-1')
+    assert.equal(restore.replayPlan[0].base_revision, 9, 'no server document: the replay rides the local base')
+    assert.equal(restore.ackedRevisionFloor, 0)
+  })
+})
+
+test('MINOR 7 + MAJOR B: a whole-queue durable record restores both changes; acked ones stay put', async () => {
+  await withSyncModules(async ({ store, autosave }) => {
+    // Session 1: the head parks in flight with a lost response (sealed), a
+    // second edit queues behind it, and the durable record mirrors BOTH.
+    // The head is then acked, which must clear it from the record while the
+    // trailing change stays behind.
+    const kv = new store.MemorySyncKV()
+    let engineIdCounter = 0
+    const mkEngine = (initialRevision, sender) => {
+      const engine = new autosave.AutosaveEngine({
+        workspaceId: 'ws-1',
+        initialRevision,
+        uuid: () => `id-${++engineIdCounter}`,
+        hashFiles: async () => 'deadbeef',
+        onPersist: (persist) => {
+          if (persist.pending !== undefined) {
+            const value = persist.pending
+            if (value === null || value.length === 0) {
+              void kv.delete('pending:active')
+            } else {
+              void kv.put(
+                'pending:active',
+                value.map((entry) => ({
+                  client_change_id: entry.client_change_id,
+                  files: entry.files,
+                  base_revision_at_queue: engine.currentBaseRevision(),
+                  queued_at_ms: entry.queued_at_ms,
+                  attempts: 0,
+                })),
+              )
+            }
+          }
+          if (persist.receipt) {
+            void kv.put('receipts', store.recordReceipt([], persist.receipt, persist.acked ?? null))
+            void kv.put('sync-status', { workspace_id: 'ws-1', lastReceipt: persist.receipt, lastError: null, updatedAtMs: 0 })
+          }
+        },
+      })
+      engine.setSender(sender)
+      return engine
+    }
+    const flush = () => new Promise((resolve) => setImmediate(resolve))
+    let firstId = null
+    let firstTries = 0
+    let engine = mkEngine(7, async (attempt) => {
+      if (firstId === null) firstId = attempt.client_change_id
+      if (attempt.client_change_id === firstId) {
+        firstTries += 1
+        if (firstTries === 1) {
+          // First try of the head: lost response -> the attempt parks SEALED.
+          return { ok: false, kind: 'network', message: 'lost response' }
+        }
+        // The retry (SAME id, SAME original bytes) acks at revision 8.
+        return { ok: true, receipt: { client_change_id: attempt.client_change_id, workspace_id: 'ws-1', revision: 8, change_hash: attempt.change_hash, committed_at: '' } }
+      }
+      // The trailing change parks on a stable rejection (no timer, no ack).
+      return { ok: false, kind: 'rejected', code: 'WORKSPACE_LEASE_EXPIRED', message: 'parked' }
+    })
+    engine.docChanged({ f: 'first\n' })
+    // Lost response: the head parks SEALED with its original bytes.
+    await engine.flushNow()
+    await flush()
+    engine.docChanged({ f: 'second\n' })
+    let stored = await kv.get('pending:active')
+    assert.equal(stored.length, 2, 'the whole queue is durable behind the parked head')
+    assert.deepEqual(stored.map((entry) => entry.files), [{ f: 'first\n' }, { f: 'second\n' }])
+    // Retry: the head acks at revision 8 -> its receipt clears it from the
+    // durable record; the trailing change parks unacked.
+    await engine.flushNow()
+    await flush()
+    await flush()
+    stored = await kv.get('pending:active')
+    assert.deepEqual(stored.map((entry) => entry.files), [{ f: 'second\n' }], 'the receipt cleared the acked head from the record')
+
+    // Reload simulation: the receipts consult + planMountRestore decide what
+    // replays. The receipt log is pruned against the ack (revision 8), so the
+    // acknowledgment survives in the sync-status record.
+    const receipts = (await kv.get('receipts')) ?? []
+    const status = await kv.get('sync-status')
+    const restore = store.planMountRestore(stored, receipts, status?.lastReceipt ?? null, null, {
+      workspace_id: 'ws-1',
+      revision: 8,
+      state_hash: null,
+    })
+    assert.equal(restore.ackedRevisionFloor, 0, 'no STORED pending has a receipt: the acked head was already cleared (the hook bumps its base from the status receipt branch)')
+    assert.equal(restore.replayPlan.length, 1, 'only the unacked trailing change replays')
+    assert.equal(restore.replayPlan[0].files['f'], 'second\n')
+
+    // Session 2: a fresh engine restores exactly the surviving change on the
+    // acked revision floor.
+    engine = mkEngine(8, async (attempt) => ({
+      ok: true,
+      receipt: { client_change_id: attempt.client_change_id, workspace_id: 'ws-1', revision: 8, change_hash: attempt.change_hash, committed_at: '' },
+    }))
+    engine.enqueueReplay(restore.replayPlan)
+    await flush()
+    await flush()
+    assert.equal(engine.snapshot().baseRevision, 8, 'the restored session builds on the acked revision floor')
+    const finalStored = await kv.get('pending:active')
+    assert.equal(finalStored, null, 'the restored change acked and cleared the durable record')
   })
 })

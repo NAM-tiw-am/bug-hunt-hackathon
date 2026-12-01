@@ -1,8 +1,8 @@
 // Sync / deadline / lease status UI (v3.6 component 3, sections 6.3, 6.4,
 // 10.1). Shows the honest sync state (server-saved vs local-only vs
 // conflict), the deadline countdown with a pre-deadline warning, the
-// lease-expiry warning, the degraded remote-execution banner, and - at
-// freeze - the last durable revision while local-only work is excluded.
+// lease-expiry warning, and - at freeze - the last durable revision while
+// local-only work is excluded.
 
 import { useMemo } from 'react'
 import type { JSX } from 'react'
@@ -22,14 +22,12 @@ export function SyncStatusBar(props: {
   nowMs: number
   lease: LeaseSnapshot | null
   level: WorkspaceLevel
-  /** Remote execution degraded flag from the runner status path. */
-  degraded: boolean
   /** True once the level froze; shows last durable revision. */
   frozen: boolean
   lastDurableRevision: number | null
   onFlushNow: () => void
 }): JSX.Element {
-  const { snapshot, deadlineMs, nowMs, lease, level, degraded, frozen, lastDurableRevision, onFlushNow } = props
+  const { snapshot, deadlineMs, nowMs, lease, level, frozen, lastDurableRevision, onFlushNow } = props
 
   const phaseInfo = useMemo(() => {
     if (!snapshot) return { label: 'Local workspace', tone: 'muted' as const, serverSaved: false }
@@ -111,16 +109,6 @@ export function SyncStatusBar(props: {
             {lastDurableRevision !== null
               ? `The level is frozen at server revision ${lastDurableRevision}. Local-only edits that never reached the server are excluded from the frozen tree and kept only in this browser's history.`
               : 'The level is frozen. Local-only edits that never reached the server are excluded from the frozen tree.'}
-          </div>
-        </div>
-      )}
-
-      {degraded && (
-        <div className="banner banner-tone-warn" role="alert">
-          <span className="banner-title">Remote execution is degraded</span>
-          <div className="small">
-            The command runner is answering slowly or rejecting jobs. Saving and submission are unaffected;
-            commands may queue or fail until the runner recovers.
           </div>
         </div>
       )}

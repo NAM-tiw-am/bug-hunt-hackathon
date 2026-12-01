@@ -9,7 +9,10 @@
 // The stored lease is the single source the autosave PATCH header
 // (X-Workspace-Lease) and the notify socket (?token=) read, and its
 // workspace_id/revision/state_hash are the sync descriptor source (the
-// levels workspace response never carries those fields).
+// levels workspace response never carries those fields). Its workspace
+// status - refreshed on every renewal and mirrored by the GET
+// /v1/workspaces descriptor - is likewise the ONLY frozen signal the
+// client has (MINOR 8): the levels workspace response carries no frozen flag.
 //
 // The lifecycle lives in a plain controller factory so tests drive it with
 // injected issue/renew functions and timers; the React hook is a thin wrapper.
@@ -45,6 +48,18 @@ export function leaseRecoveryAction(err: unknown): 'reissue' | 'retry-later' {
     if (err.status === 401 || err.status === 4401) return 'reissue'
   }
   return 'retry-later'
+}
+
+/**
+ * MINOR 8: frozen derives from the SERVER workspace status, which rides the
+ * lease record (re-issued/renewed responses re-read it) and the GET
+ * /v1/workspaces descriptor. The backend workspace_state vocabulary is
+ * open | frozen; a frozen descriptor is what a page sees on mount (the lease
+ * issue gate refuses frozen workspaces), a frozen lease record is what a
+ * renewal returns after the level froze mid-session.
+ */
+export function workspaceFrozenFromView(view: Pick<WorkspaceLeaseView, 'lease' | 'descriptor'>): boolean {
+  return view.lease?.status === 'frozen' || view.descriptor?.status === 'frozen'
 }
 
 /**
@@ -104,6 +119,12 @@ export function createWorkspaceLeaseController(
   const listeners = new Set<(view: WorkspaceLeaseView) => void>()
   let timer: unknown = null
   let stopped = false
+  /**
+   * Set by revoke(): unlike stop() the lifecycle was already running, so an
+   * issue/renew promise may still be in flight. A late resolution must never
+   * re-install the token or re-arm the renewal timer (MINOR 6).
+   */
+  let revoked = false
 
   const setView = (patch: Partial<WorkspaceLeaseView>): void => {
     view = { ...view, ...patch }
@@ -125,7 +146,7 @@ export function createWorkspaceLeaseController(
 
   const armRenewal = (lease: WorkspaceLease): void => {
     clearTimer()
-    if (stopped) return
+    if (stopped || revoked) return
     const issuedAtMs = now()
     const delay = leaseRenewalDelayMs(lease.lease_expires_at, issuedAtMs, issuedAtMs)
     timer = timers.setTimeout(() => {
@@ -141,15 +162,15 @@ export function createWorkspaceLeaseController(
   }
 
   const reissue = (): void => {
-    if (stopped) return
+    if (stopped || revoked) return
     setView({ state: 'issuing' })
     void issue(options.levelNo)
       .then((lease) => {
-        if (stopped) return
+        if (stopped || revoked) return
         storeLease(lease, 'active')
       })
       .catch((err: unknown) => {
-        if (stopped) return
+        if (stopped || revoked) return
         const message = err instanceof Error ? err.message : 'lease issue failed'
         setActiveWorkspaceLease(null)
         setView({ state: 'error', error: message })
@@ -162,7 +183,7 @@ export function createWorkspaceLeaseController(
   }
 
   const renewNow = (): void => {
-    if (stopped) return
+    if (stopped || revoked) return
     const lease = view.lease
     if (!lease) {
       reissue()
@@ -171,11 +192,11 @@ export function createWorkspaceLeaseController(
     setView({ state: 'renewing' })
     void renew(lease.workspace_id, lease.lease_token)
       .then((next) => {
-        if (stopped) return
+        if (stopped || revoked) return
         storeLease(next, 'active')
       })
       .catch((err: unknown) => {
-        if (stopped) return
+        if (stopped || revoked) return
         // An expired/forbidden lease cannot renew: a fresh issue is the only
         // recovery. Anything else retries on the bounded cadence.
         if (leaseRecoveryAction(err) === 'reissue') {
@@ -220,6 +241,10 @@ export function createWorkspaceLeaseController(
     },
     /** Session revoked or logged out: drop the lease immediately. */
     revoke(reason: string): void {
+      // MINOR 6: mark the lifecycle revoked so an issue/renew promise that
+      // resolves right after this call cannot re-install the token or re-arm
+      // the renewal timer behind the user's back.
+      revoked = true
       clearTimer()
       setActiveWorkspaceLease(null)
       setView({ state: 'error', error: reason })

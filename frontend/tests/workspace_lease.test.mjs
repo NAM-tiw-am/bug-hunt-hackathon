@@ -267,3 +267,174 @@ test('pure lease helpers: renewal delay is ~60% of TTL; recovery re-issues on ex
     assert.equal(leaseLifecycle.leaseRecoveryAction(new Error('plain')), 'retry-later')
   })
 })
+
+/* ---------- MINOR 6: revoke fences in-flight issue/renew callbacks ---------- */
+
+test('MINOR 6: revoke while an issue promise is in flight - the late lease never installs or re-arms', async () => {
+  await withLeaseModules(async ({ apiMod, leaseLifecycle, workspaceApi }) => {
+    let releaseIssue
+    const issueLease = () => new Promise((resolve) => { releaseIssue = resolve })
+    const pendingTimers = []
+    const timers = {
+      setTimeout(fn, ms) {
+        pendingTimers.push({ fn, ms })
+        return pendingTimers.length
+      },
+      clearTimeout() {},
+    }
+    const controller = leaseLifecycle.createWorkspaceLeaseController({
+      levelNo: 3,
+      timers,
+      issueLease,
+      listWorkspaces: async () => ({ workspaces: [] }),
+    })
+    await flushTasks()
+    assert.equal(controller.getView().state, 'issuing')
+    assert.equal(workspaceApi.getActiveWorkspaceLease(), null)
+
+    // The session is revoked while the issue request is still on the wire.
+    controller.revoke('session revoked; workspace lease dropped')
+    assert.equal(controller.getView().state, 'error')
+    assert.equal(workspaceApi.getActiveWorkspaceLease(), null, 'revoke drops any stored lease')
+    assert.equal(pendingTimers.length, 0, 'revoke clears the timer')
+
+    // The in-flight issue resolves AFTER the revocation: it must be dropped.
+    releaseIssue(LEASE_PAYLOAD())
+    await flushTasks()
+    assert.equal(workspaceApi.getActiveWorkspaceLease(), null, 'a late issue result never re-installs the lease token')
+    assert.equal(pendingTimers.length, 0, 'no renewal timer is armed after revocation')
+    assert.equal(controller.getView().state, 'error', 'the revoked state stays put')
+    controller.stop()
+  })
+})
+
+test('MINOR 6: revoke while a renew promise is in flight - the late lease never installs or re-arms', async () => {
+  await withLeaseModules(async ({ apiMod, leaseLifecycle, workspaceApi }) => {
+    const payload = LEASE_PAYLOAD()
+    let releaseRenew
+    const issueLease = async () => ({ ...payload, lease_token: 'lease-token-issue-1' })
+    const renewLease = () => new Promise((resolve) => { releaseRenew = resolve })
+    const pendingTimers = []
+    const timers = {
+      setTimeout(fn, ms) {
+        pendingTimers.push({ fn, ms })
+        return pendingTimers.length
+      },
+      clearTimeout() {},
+    }
+    const controller = leaseLifecycle.createWorkspaceLeaseController({
+      levelNo: 3,
+      timers,
+      issueLease,
+      renewLease,
+      listWorkspaces: async () => ({ workspaces: [] }),
+    })
+    await flushTasks()
+    assert.equal(controller.getView().state, 'active')
+    assert.equal(workspaceApi.getActiveWorkspaceLease(), 'lease-token-issue-1')
+
+    // The renewal ticks and its request is in flight when the session is
+    // revoked.
+    pendingTimers[0].fn()
+    await flushTasks()
+    assert.equal(controller.getView().state, 'renewing')
+    controller.revoke('session revoked; workspace lease dropped')
+    assert.equal(workspaceApi.getActiveWorkspaceLease(), null)
+
+    // The renewal resolves AFTER the revocation: dropped, nothing re-armed.
+    releaseRenew({ ...payload, lease_token: 'lease-token-renew-late' })
+    await flushTasks()
+    assert.equal(workspaceApi.getActiveWorkspaceLease(), null, 'a late renewal never re-installs the lease token')
+    assert.equal(pendingTimers.length, 1, 'no renewal timer was re-armed after revocation')
+    assert.equal(controller.getView().state, 'error')
+    controller.stop()
+  })
+})
+
+/* ---------- MINOR 8: frozen derives from the server workspace status ---------- */
+
+test('MINOR 8: frozen derives from the descriptor status on mount (fetch seam, lease gate refuses)', async () => {
+  await withLeaseModules(async ({ apiMod, leaseLifecycle, workspaceApi }) => {
+    const descriptor = {
+      workspace_id: 'ws-frozen-1111-2222-3333-444444444444',
+      level_no: 3,
+      status: 'frozen',
+      revision: 9,
+      snapshot_revision: 9,
+      write_epoch: 1,
+      auth_version: 1,
+      deadline: null,
+      base_commit: null,
+    }
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = async (path) => {
+      if (String(path).endsWith('/v1/workspaces')) return jsonResponse({ workspaces: [descriptor] })
+      if (String(path).endsWith('/v1/workspaces/lease')) {
+        // A frozen workspace cannot re-issue a lease: the server gate refuses.
+        return jsonResponse({ error: { code: 'LEVEL_ALREADY_SUBMITTED', message: 'This level is no longer open for editing.', request_id: '', details: {} } }, 409)
+      }
+      throw new Error(`unexpected fetch ${path}`)
+    }
+    const pendingTimers = []
+    const timers = {
+      setTimeout(fn, ms) {
+        pendingTimers.push({ fn, ms })
+        return pendingTimers.length
+      },
+      clearTimeout() {},
+    }
+    const controller = leaseLifecycle.createWorkspaceLeaseController({ levelNo: 3, timers })
+    try {
+      apiMod.setAccessToken('access-token-1')
+      await flushTasks()
+      const view = controller.getView()
+      assert.equal(view.descriptor?.status, 'frozen', 'the /v1/workspaces descriptor carries the workspace status')
+      assert.equal(view.lease, null, 'a frozen workspace is never issued a lease')
+      assert.equal(leaseLifecycle.workspaceFrozenFromView(view), true, 'frozen shows from the descriptor alone (the levels response carries no frozen flag)')
+    } finally {
+      globalThis.fetch = originalFetch
+      apiMod.setAccessToken(null)
+      workspaceApi.setActiveWorkspaceLease(null)
+      controller.stop()
+    }
+  })
+})
+
+test('MINOR 8: a renewal returning status frozen flips the frozen signal mid-session (fetch seam)', async () => {
+  await withLeaseModules(async ({ apiMod, leaseLifecycle, workspaceApi }) => {
+    const payload = LEASE_PAYLOAD()
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = async (path) => {
+      if (String(path).endsWith('/v1/workspaces')) return jsonResponse({ workspaces: [] })
+      if (String(path).endsWith('/v1/workspaces/lease')) return jsonResponse(payload)
+      if (String(path).includes('/lease/renew')) return jsonResponse({ ...payload, status: 'frozen' })
+      throw new Error(`unexpected fetch ${path}`)
+    }
+    const pendingTimers = []
+    const timers = {
+      setTimeout(fn, ms) {
+        pendingTimers.push({ fn, ms })
+        return pendingTimers.length
+      },
+      clearTimeout() {},
+    }
+    const controller = leaseLifecycle.createWorkspaceLeaseController({ levelNo: 3, timers })
+    try {
+      apiMod.setAccessToken('access-token-1')
+      await flushTasks()
+      assert.equal(controller.getView().state, 'active')
+      assert.equal(leaseLifecycle.workspaceFrozenFromView(controller.getView()), false, 'an open lease is not frozen')
+      // The level froze mid-session: the next renewal re-reads the workspace
+      // status and returns it on the lease record.
+      pendingTimers[0].fn()
+      await flushTasks()
+      assert.equal(controller.getView().lease?.status, 'frozen', 'the renewed lease record carries the frozen status')
+      assert.equal(leaseLifecycle.workspaceFrozenFromView(controller.getView()), true, 'the freeze banner + markFrozen feed flips without a reload')
+    } finally {
+      globalThis.fetch = originalFetch
+      apiMod.setAccessToken(null)
+      workspaceApi.setActiveWorkspaceLease(null)
+      controller.stop()
+    }
+  })
+})

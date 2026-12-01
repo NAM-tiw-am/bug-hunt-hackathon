@@ -23,6 +23,12 @@
 //     waits for lease re-authorization (resumeParked) or a user action.
 //   - Full-document revisions: each attempt serializes the complete file map;
 //     change_bytes/change_hash describe the whole map, never a delta.
+//   - The durable pending record mirrors the WHOLE queue at every enqueue or
+//     mutation (MINOR 7), so a crash cannot lose changes queued behind an
+//     in-flight head; a receipt clears its own change from the record while
+//     the receipt itself is kept for the mount consult (MAJOR B): a reload
+//     never replays an already-acked change, and a replayed original receipt
+//     never regresses the base revision.
 //   - The client marks a change server-saved ONLY after the matching receipt.
 //   - REVISION_CONFLICT halts autosave and surfaces exactly two explicit
 //     choices ("take server" / "overwrite with mine"); no automatic merge.
@@ -230,13 +236,18 @@ export interface AutosaveEngineConfig {
   onArchiveLoser?: (entry: { kind: 'conflict-loser' | 'pre-freeze'; files: FileMap; atMs: number }) => void
   idleMs?: number
   maxIntervalMs?: number
-  retryDelayMs?: number
   workspaceId: string
   initialRevision: number
 }
 
 export interface AutosavePersist {
-  pending?: { client_change_id: string; files: FileMap; queued_at_ms: number } | null
+  /**
+   * The ENTIRE durable queue after the mutation, oldest first (MINOR 7): the
+   * head rides inside the array and is never written separately. null or an
+   * empty array clears the stored record; the same persist that carries a
+   * receipt also drops that change's entry.
+   */
+  pending?: Array<{ client_change_id: string; files: FileMap; queued_at_ms: number }> | null
   receipt?: ChangeReceipt
   acked?: { revision: number; state_hash: string | null; files: FileMap; saved_at_ms: number }
 }
@@ -259,6 +270,8 @@ export class AutosaveEngine {
   private timer: unknown = null
   private queue: QueuedChange[] = []
   private inFlight: ChangeAttempt | null = null
+  /** The in-flight attempt's original enqueue time (durable ordering). */
+  private inFlightQueuedAtMs = 0
   /** Set when the in-flight attempt's outcome must be dropped (freeze). */
   private discardInFlightId: string | null = null
   /**
@@ -277,6 +290,8 @@ export class AutosaveEngine {
   private lastError: string | null = null
   /** Consecutive network failures on the current head (drives the backoff). */
   private networkRetries = 0
+  /** Consecutive quota/backpressure failures (same bounded retry discipline). */
+  private quotaRetries = 0
   /** True when saving stopped: retry budget exhausted or a stable rejection. */
   private errored = false
   /** True when the parked head waits for lease re-authorization, not editing. */
@@ -371,6 +386,33 @@ export class AutosaveEngine {
     }
   }
 
+  /* ---------- durable queue mirror (MINOR 7) ---------- */
+
+  /**
+   * Whole-queue durable snapshot: the in-flight attempt rides at the head
+   * (it was shifted out of the queue but is not acked yet; a crash must not
+   * lose it, and its idempotency key makes the reload replay exactly-once),
+   * followed by every queued change, oldest first.
+   */
+  private queuePersistSnapshot(): Array<{ client_change_id: string; files: FileMap; queued_at_ms: number }> {
+    const inFlightEntry = this.inFlight
+      ? [{ client_change_id: this.inFlight.client_change_id, files: this.inFlight.files, queued_at_ms: this.inFlightQueuedAtMs }]
+      : []
+    return [
+      ...inFlightEntry,
+      ...this.queue.map((entry) => ({
+        client_change_id: entry.client_change_id,
+        files: entry.files,
+        queued_at_ms: entry.queuedAtMs,
+      })),
+    ]
+  }
+
+  /** Persist the whole queue; an empty queue clears the durable record. */
+  private persistQueue(): void {
+    this.cfg.onPersist?.({ pending: this.queuePersistSnapshot() })
+  }
+
   /** Participant (or CodeMirror) edited the document; files is the full map. */
   docChanged(files: FileMap): void {
     if (this.frozen || this.conflict) return
@@ -392,15 +434,10 @@ export class AutosaveEngine {
         lastEditAtMs: nowMs,
       })
     }
-    // Durable pending mirrors the queue HEAD with its own files: the head id
-    // and head bytes always travel together, on screen and in IndexedDB.
-    this.cfg.onPersist?.({
-      pending: {
-        client_change_id: this.queue[0].client_change_id,
-        files: this.queue[0].files,
-        queued_at_ms: this.queue[0].queuedAtMs,
-      },
-    })
+    // Durable pending mirrors the WHOLE queue (MINOR 7): the head id and head
+    // bytes travel together with every change queued behind them, on screen
+    // and in IndexedDB, in a single write.
+    this.persistQueue()
     this.clearTimer()
     this.armTimer()
     this.emit()
@@ -412,6 +449,7 @@ export class AutosaveEngine {
     // A deliberate save is a user action: the retry budget restarts so a
     // parked error state gets one clean attempt instead of staying wedged.
     this.networkRetries = 0
+    this.quotaRetries = 0
     this.errored = false
     void this.flushQueue()
   }
@@ -454,6 +492,9 @@ export class AutosaveEngine {
       })
     }
     if (entries.length > 0) {
+      // Replayed entries are durable too: a crash mid-replay must not lose
+      // them (the ids stay exactly-once via the sealed original bytes).
+      this.persistQueue()
       this.clearTimer()
       void this.flushQueue()
     }
@@ -482,6 +523,7 @@ export class AutosaveEngine {
     this.parkedReauth = false
     this.errored = false
     this.networkRetries = 0
+    this.quotaRetries = 0
     this.clearTimer()
     void this.flushQueue()
   }
@@ -498,6 +540,10 @@ export class AutosaveEngine {
       this.cfg.onArchiveLoser?.({ kind: 'pre-freeze', files: entry.files, atMs: nowMs })
     }
     this.queue = []
+    // The durable mirror drops entirely - in-flight attempt included (MINOR
+    // 7): a reload after the freeze must never replay archived pre-freeze
+    // edits, and the frozen engine drops the in-flight outcome anyway.
+    this.cfg.onPersist?.({ pending: null })
     if (this.inFlight) this.discardInFlightId = this.inFlight.client_change_id
     this.frozen = true
     this.emit()
@@ -521,6 +567,7 @@ export class AutosaveEngine {
     this.errored = false
     this.parkedReauth = false
     this.networkRetries = 0
+    this.quotaRetries = 0
     this.cfg.onPersist?.({ pending: null })
     this.emit()
   }
@@ -542,6 +589,7 @@ export class AutosaveEngine {
       queuedAtMs: this.now(),
       lastEditAtMs: this.now(),
     })
+    this.persistQueue()
     this.clearTimer()
     void this.flushQueue()
     this.emit()
@@ -577,6 +625,7 @@ export class AutosaveEngine {
     // F18: set inFlight BEFORE the first await: a concurrent flushNow or
     // enqueueReplay during hash computation must never double-send.
     this.inFlight = attempt
+    this.inFlightQueuedAtMs = head.queuedAtMs
     this.lastError = null
     this.emit()
     attempt.change_hash = await this.hashFiles(canonical)
@@ -610,9 +659,13 @@ export class AutosaveEngine {
     if (this.discardInFlightId === attempt.client_change_id) {
       this.discardInFlightId = null
       this.inFlight = null
+      this.inFlightQueuedAtMs = 0
       return
     }
-    if (this.inFlight?.client_change_id === attempt.client_change_id) this.inFlight = null
+    if (this.inFlight?.client_change_id === attempt.client_change_id) {
+      this.inFlight = null
+      this.inFlightQueuedAtMs = 0
+    }
 
     if (outcome.ok) {
       const receipt = outcome.receipt
@@ -620,6 +673,7 @@ export class AutosaveEngine {
       // clear the parked flags.
       this.sealedIds.delete(attempt.client_change_id)
       this.networkRetries = 0
+      this.quotaRetries = 0
       this.errored = false
       this.parkedReauth = false
       // Receipts only count when they match the attempt (unique key returns
@@ -630,7 +684,11 @@ export class AutosaveEngine {
         this.baseRevision = Math.max(this.baseRevision, receipt.revision)
       } else {
         this.lastReceipt = receipt
-        this.baseRevision = receipt.revision
+        // MAJOR B: a replayed original receipt (same id, server dedupe) can
+        // carry a LOWER revision than the mounted base when a teammate or a
+        // second tab advanced the workspace meanwhile. The base revision is
+        // a floor: it advances on receipts and never regresses.
+        this.baseRevision = Math.max(this.baseRevision, receipt.revision)
         this.cfg.onPersist?.({
           receipt,
           acked: {
@@ -639,6 +697,10 @@ export class AutosaveEngine {
             files: attempt.files,
             saved_at_ms: this.now(),
           },
+          // The receipt clears the change from the durable queue (MAJOR B):
+          // the remaining entries stay behind it; an empty queue deletes the
+          // record so a reload never replays an already-acked change.
+          pending: this.queuePersistSnapshot(),
         })
       }
     } else if (outcome.kind === 'conflict') {
@@ -668,6 +730,8 @@ export class AutosaveEngine {
         queuedAtMs: this.now(),
         lastEditAtMs: this.now(),
       })
+      // The parked head stays durable with everything queued behind it.
+      this.persistQueue()
       if (!this.online) {
         // Offline park: setOnline(true) on reconnect re-arms the send loop.
         this.emit()
@@ -692,14 +756,30 @@ export class AutosaveEngine {
     } else if (outcome.kind === 'quota') {
       // Server-driven backpressure: the server asked to retry, so keep the
       // change queued and ride the provided hint (6.6 durable retention).
+      // The retry rides the SAME bounded discipline as a lost response:
+      // jittered exponential backoff with the Retry-After hint as a floor,
+      // a capped consecutive budget, and the error phase once the budget is
+      // spent (an explicit save restarts it). The id stays SEALED so the
+      // retry keeps the ORIGINAL bytes under the SAME idempotency key.
       this.lastError = `quota${outcome.code ? ` (${outcome.code})` : ''}${outcome.message ? `: ${outcome.message}` : ''}`
+      this.sealedIds.add(attempt.client_change_id)
       this.queue.unshift({
         client_change_id: attempt.client_change_id,
         files: attempt.files,
         queuedAtMs: this.now(),
         lastEditAtMs: this.now(),
       })
-      const delay = Math.max(this.cfg.retryDelayMs ?? IDLE_DEBOUNCE_MS, outcome.retryAfterMs ?? 0)
+      this.persistQueue()
+      this.quotaRetries += 1
+      if (this.quotaRetries >= MAX_NETWORK_RETRY_ATTEMPTS) {
+        // Backpressure budget exhausted: stop, park, and surface the error
+        // phase instead of hammering the server forever.
+        this.errored = true
+        this.clearTimer()
+        this.emit()
+        return
+      }
+      const delay = Math.max(nextNetworkRetryMs(this.quotaRetries, Math.random()), outcome.retryAfterMs ?? 0)
       this.timer = this.timers.setTimeout(() => {
         this.timer = null
         void this.flushQueue()
@@ -720,6 +800,8 @@ export class AutosaveEngine {
         queuedAtMs: this.now(),
         lastEditAtMs: this.now(),
       })
+      // The parked head stays durable with everything queued behind it.
+      this.persistQueue()
       this.errored = true
       this.parkedReauth = outcome.code === 'WORKSPACE_LEASE_EXPIRED' || outcome.code === 'AUTH_FORBIDDEN'
       this.clearTimer()

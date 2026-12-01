@@ -121,7 +121,9 @@ export interface WorkspaceResponse {
   state_hash?: string
   lease?: LeaseState | null
   allowed_commands?: WorkspaceCommandSpec[]
-  frozen?: boolean
+  /* frozen is deliberately absent: the levels router never sends it, and
+     frozen derives from the workspace status on the lease record / GET
+     /v1/workspaces descriptor instead (see useWorkspaceLease). */
 }
 
 export interface DraftResponse {

@@ -48,7 +48,7 @@ import { CodeViewer, FileTree } from '../../components/workspace/CodeViewer'
 import { WorkspaceEditor } from '../../components/workspace/editor/WorkspaceEditor'
 import { resolveClipboardPolicy, restrictiveClipboardPolicy } from '../../lib/workspace-sync/clipboard-policy'
 import type { LeaseSnapshot } from '../../lib/workspace-sync/clipboard-policy'
-import { useWorkspaceLease } from '../../lib/workspace-sync/useWorkspaceLease'
+import { useWorkspaceLease, workspaceFrozenFromView } from '../../lib/workspace-sync/useWorkspaceLease'
 import { BuildPanel } from '../../components/workspace/BuildPanel'
 import { UploadDialog } from '../../components/workspace/UploadDialog'
 import type { StagedArtifact } from '../../components/workspace/UploadDialog'
@@ -122,7 +122,6 @@ export default function LevelWorkspace() {
   const [draining, setDraining] = useState(false)
   const [online, setOnline] = useState<boolean>(() => (typeof navigator === 'undefined' ? true : navigator.onLine))
   const [conflict, setConflict] = useState<{ local: WorkspacePersistedState; serverState: WorkspacePersistedState } | null>(null)
-  const [runState] = useState<'idle' | 'unavailable'>('idle')
 
   const draftVersionRef = useRef<number>(0)
   const restoredRef = useRef<number>(0)
@@ -483,7 +482,6 @@ export default function LevelWorkspace() {
   // route level is never used as a policy input.
   const policy = useMemo(() => (ws ? resolveClipboardPolicy(ws.level_no) : restrictiveClipboardPolicy()), [ws])
   const wsLease = ws?.lease ?? null
-  const wsFrozen = ws?.frozen ?? false
   const fullFileMap = useMemo(() => ({ ...baseFiles, ...editedFiles }), [baseFiles, editedFiles])
 
   /* ---------- workspace lease lifecycle (v3.6 section 6.2) ---------- */
@@ -499,6 +497,11 @@ export default function LevelWorkspace() {
     enabled: Boolean(ws) && editable,
   })
   const activeLease = leaseCtl.lease
+  // MINOR 8: frozen derives from the SERVER workspace status. The levels
+  // workspace response carries no frozen flag; the status travels on the
+  // lease record (refreshed on every renewal) and on the /v1/workspaces
+  // descriptor, and the freeze banner + markFrozen read from it.
+  const wsFrozen = workspaceFrozenFromView(leaseCtl)
   // Sync descriptor: the lease record first, the listed workspace descriptor
   // as fallback, then (only if both are absent) the optional levels fields.
   const syncWorkspaceId = activeLease?.workspace_id ?? leaseCtl.descriptor?.workspace_id ?? ws?.workspace_id ?? null
@@ -786,7 +789,6 @@ export default function LevelWorkspace() {
                     /* The server challenge_version_id keys the execution
                        allowlist + practice dispatch (CommandPanel). */
                     challengeVersionId={ws.challenge_id}
-                    degraded={runState === 'unavailable'}
                     onDocChange={(path, content) => {
                       if (path === activePath) onEdit(content)
                     }}
@@ -817,11 +819,7 @@ export default function LevelWorkspace() {
             {editable && (
               <Panel exhibit="EX-B" title="Build output and submission" className="ws-report" ariaLabel="Build panel">
                 <div className="stack">
-                  <BuildPanel
-                    runnerEnabled={configQ.data ? configQ.data.runner_enabled : null}
-                    runState={runState === 'unavailable' ? 'unavailable' : 'idle'}
-                    notice={runState === 'unavailable' ? 'The runner answered RUNNER_UNAVAILABLE. Saving and submission are unaffected.' : null}
-                  />
+                  <BuildPanel runnerEnabled={configQ.data ? configQ.data.runner_enabled : null} />
                   <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                     {artifact ? (
                       <Chip tone="ok">{`staged: ${artifact.filename} (${artifact.kind})`}</Chip>

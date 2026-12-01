@@ -1,8 +1,10 @@
 // DOM-level clipboard policy application for non-CodeMirror surfaces (the
 // file viewer, terminal toolbar area, and any container that should obey the
-// level policy). Blocked levels attach native listeners for copy, cut,
-// paste, drop, dragenter, dragover and contextmenu and preventDefault them;
-// the app itself never invokes clipboard APIs on the participant's behalf.
+// level policy). Blocked levels attach native listeners for copy, cut, paste,
+// drop, dragenter and dragover and preventDefault each of them (the in-editor
+// context menu is suppressed by the CodeMirror clipboard extension, not
+// here); the app itself never invokes clipboard APIs on the participant's
+// behalf.
 //
 // Selection, focus and screen-reader workflows are untouched: we only stop
 // the clipboard/drop event classes named in section 10.1.1.
@@ -48,7 +50,8 @@ export function useClipboardPolicyDom(options: ClipboardPolicyDomOptions): void 
     const handler = (event: Event): void => {
       const type = event.type
       if (!blockedEvents.has(type)) return
-      // contextmenu carries no clipboard action type; treat it as policy.
+      // dragenter/dragover carry no clipboard action type; they are blocked
+      // wholesale so external text can never enter the drop pipeline.
       event.preventDefault()
       if (type in POLICY_ACTION) {
         const action = POLICY_ACTION[type]

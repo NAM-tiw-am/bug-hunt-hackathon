@@ -189,6 +189,82 @@ export function makeHistoryEntry(
   }
 }
 
+/* ---------- mount consult (MAJOR B) ---------- */
+
+export interface StoredPendingSplit {
+  /** Stored pendings WITHOUT a durable receipt: these replay on mount (6.4). */
+  replayable: StoredPendingChange[]
+  /** Receipts proving the matching stored pendings were acknowledged. */
+  acked: ChangeReceipt[]
+}
+
+/**
+ * Split stored pending changes against the durable receipt consult (MAJOR B):
+ * a pending whose client_change_id already has a stored receipt was saved
+ * server-side, so replaying it again would only re-fetch the original receipt
+ * - and when a teammate (or a second tab) advanced the revision meanwhile,
+ * that original receipt would REGRESS the base revision. The consult reads
+ * the bounded receipt log plus the last sync-status receipt, because the log
+ * is pruned against the acked snapshot and the newest acknowledgment may
+ * survive only in the status record.
+ */
+export function splitStoredPending(
+  stored: StoredPendingChange[],
+  receipts: ChangeReceipt[],
+  lastReceipt: ChangeReceipt | null,
+): StoredPendingSplit {
+  const known = new Map<string, ChangeReceipt>()
+  for (const receipt of receipts) known.set(receipt.client_change_id, receipt)
+  if (lastReceipt) known.set(lastReceipt.client_change_id, lastReceipt)
+  const replayable: StoredPendingChange[] = []
+  const acked: ChangeReceipt[] = []
+  for (const entry of stored) {
+    const receipt = known.get(entry.client_change_id)
+    if (receipt) acked.push(receipt)
+    else replayable.push(entry)
+  }
+  return { replayable, acked }
+}
+
+export interface MountRestorePlan {
+  /** Replay entries for the engine: only pendings without a durable receipt. */
+  replayPlan: ReturnType<typeof planReplay>
+  /**
+   * Revision floor proved by the receipts of already-acked stored pendings;
+   * the mounted base revision must never sit below it.
+   */
+  ackedRevisionFloor: number
+}
+
+/**
+ * Mount-time restore decision (MAJOR B + MINOR 7): normalize the stored
+ * pending queue (legacy single-record stores included), drop pendings whose
+ * receipt is already durable (server-saved work never replays), and plan the
+ * 6.4 reconnect replay for the rest with the base refreshed from the server
+ * document (or the local fallback when the server is unreachable).
+ */
+export function planMountRestore(
+  stored: StoredPendingChange[] | StoredPendingChange | null,
+  receipts: ChangeReceipt[],
+  lastReceipt: ChangeReceipt | null,
+  serverDocument: ServerDocument | null,
+  localFallback: { workspace_id: string; revision: number; state_hash: string | null },
+): MountRestorePlan {
+  const list = Array.isArray(stored) ? stored : stored ? [stored] : []
+  const split = splitStoredPending(list, receipts, lastReceipt)
+  const ackedRevisionFloor = split.acked.reduce((max, receipt) => Math.max(max, receipt.revision), 0)
+  const base = serverDocument ?? {
+    workspace_id: localFallback.workspace_id,
+    revision: localFallback.revision,
+    state_hash: localFallback.state_hash ?? '',
+    files: {},
+  }
+  return {
+    replayPlan: split.replayable.length > 0 ? planReplay(split.replayable, base) : [],
+    ackedRevisionFloor,
+  }
+}
+
 /** Prune receipts that are older than the acked snapshot revision. */
 export function pruneAckedReceipts(receipts: ChangeReceipt[], acked: StoredAckedSnapshot): ChangeReceipt[] {
   return receipts.filter((receipt) => receipt.revision > acked.revision)

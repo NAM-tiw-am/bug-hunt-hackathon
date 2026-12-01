@@ -5,8 +5,10 @@
 //     map, and expose its snapshot for the status UI.
 //   - Persist pending changes / receipts / acked snapshots / history entries
 //     to the durable SyncKV (IndexedDB in the browser, memory under SSR).
-//   - On mount, load stored pending changes and replay them with refreshed
-//     base_revision values under the SAME client_change_id values (6.4).
+//   - On mount, load the stored pending queue, skip changes whose receipt is
+//     already durable (MAJOR B: server-saved work never replays), and replay
+//     the rest with refreshed base_revision values under the SAME
+//     client_change_id values (6.4).
 //   - Bind the online/offline events so the UI can honestly label edits
 //     `local only, not server-saved` while the VPS path is unreachable.
 //   - Provide takeServer / overwriteWithMine for the conflict dialog and the
@@ -21,7 +23,7 @@ import {
   SYNC_STATUS_KEY,
   createIdbSyncKV,
   makeHistoryEntry,
-  planReplay,
+  planMountRestore,
   recordReceipt,
 } from './pending-store'
 import type { StoredAckedSnapshot, StoredPendingChange, StoredSyncStatus, SyncKV } from './pending-store'
@@ -117,18 +119,23 @@ export function useWorkspaceSync(options: UseWorkspaceSyncOptions): WorkspaceSyn
       },
       onPersist: (persist) => {
         if (persist.pending !== undefined) {
+          // MINOR 7: the durable record mirrors the ENTIRE queue (oldest
+          // first), written on every enqueue or queue mutation. The head
+          // rides inside the array, so it is never persisted a second time;
+          // null or an empty array clears the record (its receipt arrived,
+          // the queue was discarded, or the server doc was adopted).
           const pending = persist.pending
-          if (pending === null) {
+          if (pending === null || pending.length === 0) {
             void kv.delete(PENDING_PREFIX + 'active').catch(() => undefined)
           } else {
-            const record: StoredPendingChange = {
-              client_change_id: pending.client_change_id,
-              files: pending.files,
+            const records: StoredPendingChange[] = pending.map((entry) => ({
+              client_change_id: entry.client_change_id,
+              files: entry.files,
               base_revision_at_queue: baseRevisionRef.current,
-              queued_at_ms: pending.queued_at_ms,
+              queued_at_ms: entry.queued_at_ms,
               attempts: 0,
-            }
-            void kv.put(PENDING_PREFIX + 'active', record).catch(() => undefined)
+            }))
+            void kv.put(PENDING_PREFIX + 'active', records).catch(() => undefined)
           }
         }
         if (persist.receipt) {
@@ -148,7 +155,10 @@ export function useWorkspaceSync(options: UseWorkspaceSyncOptions): WorkspaceSyn
             files: persist.acked.files,
             saved_at_ms: persist.acked.saved_at_ms,
           }
-          baseRevisionRef.current = persist.acked.revision
+          // MAJOR B: the acked snapshot records THIS change's revision; the
+          // mounted base may already sit higher (a teammate advanced the
+          // workspace, or a replayed original receipt arrived). Never regress.
+          baseRevisionRef.current = Math.max(baseRevisionRef.current, persist.acked.revision)
           void kv.put(ACKED_KEY, acked).catch(() => undefined)
         }
         // Bounded receipt log: append the fresh receipt, prune everything the
@@ -194,14 +204,22 @@ export function useWorkspaceSync(options: UseWorkspaceSyncOptions): WorkspaceSyn
     /* ---------- durable queue replay on mount ---------- */
     void (async () => {
       try {
-        const stored = await kv.get<StoredPendingChange>(PENDING_PREFIX + 'active')
-        if (stored && engineRef.current === engine) {
-          // Reconnect replay (6.4): planReplay refreshes base_revision from
-          // the server's CURRENT document when reachable (the client never
-          // assumes its local state is current) and orders the stored changes;
-          // the engine seals every replayed id so the ORIGINAL bytes are kept
-          // and concurrent edits mint new change ids behind the replay.
-          let serverDocument: ServerDocument | null = null
+        // MAJOR B (1): consult the durable receipts BEFORE replaying. A
+        // pending whose client_change_id already has a stored receipt was
+        // acknowledged server-side; replaying it would only re-fetch the
+        // original receipt, and when a teammate (or a second tab) advanced
+        // the revision meanwhile that original receipt would regress the
+        // base revision and guarantee a REVISION_CONFLICT on the next edit.
+        const [storedRaw, storedReceipts, status] = await Promise.all([
+          kv.get<StoredPendingChange[] | StoredPendingChange>(PENDING_PREFIX + 'active'),
+          kv.get<ChangeReceipt[]>(RECEIPTS_KEY).catch(() => null),
+          kv.get<StoredSyncStatus>(SYNC_STATUS_KEY).catch(() => null),
+        ])
+        // Reconnect replay (6.4): the replay base refreshes from the server's
+        // CURRENT document when reachable (the client never assumes its local
+        // state is current); an unreachable server replays on the local base.
+        let serverDocument: ServerDocument | null = null
+        if (storedRaw) {
           try {
             const doc = await fetchWorkspaceDocument(workspaceId)
             serverDocument = {
@@ -213,18 +231,29 @@ export function useWorkspaceSync(options: UseWorkspaceSyncOptions): WorkspaceSyn
           } catch {
             // Server unreachable: replay still runs on the local base revision.
           }
-          const plan = planReplay(
-            [stored],
-            serverDocument ?? {
-              workspace_id: workspaceId,
-              revision: baseRevisionRef.current,
-              state_hash: stateHashRef.current ?? '',
-              files: {},
-            },
-          )
-          engine.enqueueReplay(plan)
         }
-        const status = await kv.get<StoredSyncStatus>(SYNC_STATUS_KEY)
+        const restore = planMountRestore(
+          storedRaw,
+          storedReceipts ?? [],
+          status?.lastReceipt ?? null,
+          serverDocument,
+          { workspace_id: workspaceId, revision: baseRevisionRef.current, state_hash: stateHashRef.current },
+        )
+        if (engineRef.current === engine) {
+          // Already-acked pendings never replay. Their receipts still prove
+          // the workspace reached that revision: the mounted base never sits
+          // below one (no send needed).
+          if (restore.ackedRevisionFloor > engine.currentBaseRevision()) {
+            baseRevisionRef.current = Math.max(baseRevisionRef.current, restore.ackedRevisionFloor)
+            engine.adoptServerDocument({
+              workspace_id: workspaceId,
+              revision: restore.ackedRevisionFloor,
+              state_hash: '',
+              files: {},
+            })
+          }
+          if (restore.replayPlan.length > 0) engine.enqueueReplay(restore.replayPlan)
+        }
         if (status?.lastReceipt) {
           baseRevisionRef.current = Math.max(baseRevisionRef.current, status.lastReceipt.revision)
         }

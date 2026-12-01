@@ -52,9 +52,7 @@ export interface CommandJobView {
   job_id: string
   status: CommandJobStatus
   queue_position: number | null
-  degraded: boolean
   output: string
-  output_format: 'text' | 'markdown'
   truncated: boolean
   exit_code: number | null
   error: string | null
@@ -63,14 +61,12 @@ export interface CommandJobView {
 /**
  * Apply a poll result to the tracked job view. A poll for a different job
  * (stale timer after re-dispatch) is ignored. Terminal results clear the
- * queue position; degraded reflects the CURRENT transport state so the chip
- * is honest at render time.
+ * queue position.
  */
 export function applyJobPoll(current: CommandJobView | null, next: CommandJobView): CommandJobView | null {
   if (current !== null && next.job_id !== current.job_id) return current
   const merged: CommandJobView = {
     ...next,
-    degraded: current?.degraded ?? next.degraded,
     queue_position: isTerminalJobStatus(next.status) ? null : next.queue_position,
     // Output only ever grows into the cap; a poll must not erase earlier
     // output a bounded poll response omitted.
@@ -80,14 +76,12 @@ export function applyJobPoll(current: CommandJobView | null, next: CommandJobVie
 }
 
 /** Dispatch receipt -> initial job view (queued or running, with position). */
-export function initialJobView(input: { job_id: string; status: CommandJobStatus; queue_position: number | null; degraded: boolean }): CommandJobView {
+export function initialJobView(input: { job_id: string; status: CommandJobStatus; queue_position: number | null }): CommandJobView {
   return {
     job_id: input.job_id,
     status: input.status,
     queue_position: input.queue_position,
-    degraded: input.degraded,
     output: '',
-    output_format: 'text',
     truncated: false,
     exit_code: null,
     error: null,
