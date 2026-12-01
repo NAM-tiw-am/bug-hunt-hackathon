@@ -91,14 +91,17 @@ jobs:
           - group: admin-followups
             tests: >-
               tests/test_admin_5_1_followups.py
+              tests/test_review_followups.py
           - group: auth
             tests: >-
               tests/test_auth.py tests/test_auth_http_lifecycle.py
               tests/test_auth_security_primitives.py tests/test_root.py
+              tests/test_auth_session_ownership.py tests/test_virtual_paths.py
           - group: evaluator
             tests: >-
               tests/test_security_dependencies.py tests/test_evaluator_handlers.py
               tests/test_results_release.py tests/test_evaluator_matching.py tests/test_matching.py
+              tests/test_release_barrier_and_late_mutations.py
           - group: participant
             tests: >-
               tests/test_participant_challenges.py
@@ -107,14 +110,14 @@ jobs:
               tests/test_participant_review_announcements.py
               tests/test_participant_submission_responses.py
               tests/test_review_second_review.py tests/test_error_http.py
-              tests/test_authorization.py
+              tests/test_authorization.py tests/test_malpractice.py
           - group: admin-core
             tests: >-
               tests/test_admin_event_operations.py tests/test_admin_5_1_p0.py
               tests/test_admin_challenge_scoring.py tests/test_admin_levels.py
               tests/test_admin_scoring_operations.py tests/test_admin_setup_scoring.py
               tests/test_admin_managed_accounts.py tests/test_storage_adapter.py
-              tests/test_storage_sessions.py
+              tests/test_storage_sessions.py tests/test_feature_flags.py
           - group: flow-and-workers
             tests: >-
               tests/test_flow_uploads.py tests/test_flow_gates.py
