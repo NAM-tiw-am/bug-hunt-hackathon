@@ -6,20 +6,20 @@ The REM register in `docs/remediation/README.md` (with `scripts/findings/REM-*.j
 
 ## 1. Quick fixes from the second review of the codebase audit (untracked, small, real)
 
-- [ ] **Health detail endpoint cache header (audit Bug 8).** The middleware marks every `/health` response `Cache-Control: public, max-age=10`, including the staff-only `?detail=full` responses with job counts and lease owners (`backend/app/main.py`, the `/health` branch of the response-header block). Fix: apply the public directive only when `detail != "full"`; let the detailed branch keep `private, no-store`. Add a test.
-- [ ] **Stale security-architecture claims (audit Bug 9).** `docs/SECURITY_ARCHITECTURE.md` section 1 still states Argon2 `time_cost=2, memory_cost=19456, parallelism=1` (actual defaults in `backend/app/config.py`: 3 / 65536 / 2), and section 11 still says no automated dependency scanning is configured while CI runs `pip-audit` and `npm audit`. Update both sentences to current reality and cite the CI jobs.
-- [ ] **Coverage threshold mismatch (audit Bug 10).** `docs/TESTING_STRATEGY.md` and `docs/CI_CD_PIPELINE.md` say the combined gate is 85 percent; `ci.yml` enforces `coverage report --fail-under=65`. Decide the number (verify the 85 percent claim by running the combined report first), then make docs and workflow agree.
-- [ ] **Per-level gate on the hidden-test route (review finding 2).** `POST /levels/{level_no}/tests/run` in `backend/app/routers/levels.py` passes the client-supplied level number to the runner without checking the team's level pointer or level-active state. Reuse the level gate the level-content routes apply so the route is safe under any runner semantics.
-- [ ] **Access token persisted in localStorage (audit Bug 2).** `frontend/src/lib/api.ts` writes the rotated access token to `localStorage` under `auth:broadcast` on every refresh, contradicting the "memory only, no localStorage" claim in `docs/SECURITY_ARCHITECTURE.md`. Fix: `BroadcastChannel`, or broadcast a tokenless signal and let each tab refresh via the shared HttpOnly cookie; if localStorage stays as fallback, delete the key after adoption. Correct the doc sentence in the same commit.
-- [ ] **Implement or delete the promised Argon2 semaphore (audit Bug 3).** The comment in `backend/app/security.py` claims a bounded semaphore in the auth routers limits concurrent verification; none exists, and `max_concurrent_requests_per_user` (`backend/app/config.py`) is declared but unenforced. Implement a process-global bound around hash/verify in login and step-up, or remove the false comment and mark the gap in the security docs.
+- [x] **Health detail endpoint cache header (audit Bug 8).** The middleware marks every `/health` response `Cache-Control: public, max-age=10`, including the staff-only `?detail=full` responses with job counts and lease owners (`backend/app/main.py`, the `/health` branch of the response-header block). Fix: apply the public directive only when `detail != "full"`; let the detailed branch keep `private, no-store`. Add a test.
+- [x] **Stale security-architecture claims (audit Bug 9).** `docs/SECURITY_ARCHITECTURE.md` section 1 still states Argon2 `time_cost=2, memory_cost=19456, parallelism=1` (actual defaults in `backend/app/config.py`: 3 / 65536 / 2), and section 11 still says no automated dependency scanning is configured while CI runs `pip-audit` and `npm audit`. Update both sentences to current reality and cite the CI jobs.
+- [x] **Coverage threshold mismatch (audit Bug 10).** `docs/TESTING_STRATEGY.md` and `docs/CI_CD_PIPELINE.md` say the combined gate is 85 percent; `ci.yml` enforces `coverage report --fail-under=65`. Decide the number (verify the 85 percent claim by running the combined report first), then make docs and workflow agree.
+- [x] **Per-level gate on the hidden-test route (review finding 2).** `POST /levels/{level_no}/tests/run` in `backend/app/routers/levels.py` passes the client-supplied level number to the runner without checking the team's level pointer or level-active state. Reuse the level gate the level-content routes apply so the route is safe under any runner semantics.
+- [x] **Access token persisted in localStorage (audit Bug 2).** `frontend/src/lib/api.ts` writes the rotated access token to `localStorage` under `auth:broadcast` on every refresh, contradicting the "memory only, no localStorage" claim in `docs/SECURITY_ARCHITECTURE.md`. Fix: `BroadcastChannel`, or broadcast a tokenless signal and let each tab refresh via the shared HttpOnly cookie; if localStorage stays as fallback, delete the key after adoption. Correct the doc sentence in the same commit.
+- [x] **Implement or delete the promised Argon2 semaphore (audit Bug 3).** The comment in `backend/app/security.py` claims a bounded semaphore in the auth routers limits concurrent verification; none exists, and `max_concurrent_requests_per_user` (`backend/app/config.py`) is declared but unenforced. Implement a process-global bound around hash/verify in login and step-up, or remove the false comment and mark the gap in the security docs.
 - [ ] **Streaming request-size cap (review finding 1).** The middleware comment in `backend/app/main.py` calls the streaming read the authoritative guard but no byte counter exists; `backend/app/routers/admin.py` reads the whole challenge-file upload before checking 512 KiB. Wrap the receive channel with a counter that aborts at the route-aware limit, and stop reading the admin upload fully before the size check.
-- [ ] **CI shard doc nit (residue of audit Bug 6).** The Bug 6 fix (`db15d6e`) landed, but `test_malpractice.py` and `test_virtual_paths.py` now run in two shards each, so the "exactly once" wording in `docs/CI_CD_PIPELINE.md` is inaccurate. Reword on next touch.
+- [x] **CI shard doc nit (residue of audit Bug 6).** The Bug 6 fix (`db15d6e`) landed, but `test_malpractice.py` and `test_virtual_paths.py` now run in two shards each, so the "exactly once" wording in `docs/CI_CD_PIPELINE.md` is inaccurate. Reword on next touch.
 
 ## 2. Scheduled work (larger, tracked)
 
 - [ ] **Evaluator process split (audit Bug 1, REM-002 open blocker).** Stop running the GT credential in the participant API process: separate evaluator/GT process, deployment wiring, and a readiness-checklist item that enforces the split (current checklist only covers the DB-role grant, `backend/seed.py` readiness items).
-- [ ] **Artifact quota and lifecycle (audit Bug 5, REM-045).** Per-team quota at stage time, cleanup job for `staged` artifacts past their level window, and the staged-artifact status/delete surface named as follow-up in `backend/app/routers/levels.py` above `POST /uploads`.
-- [ ] **Four-level stack-level E2E journey (audit Bug 7, KNOWN_GAPS item 12).** Extend `scripts/e2e_journey.py` (or add a journey) covering repo lock, level gates, artifacts, submissions, publication and the four-level frontend against a running stack.
+- [x] **Artifact quota and lifecycle (audit Bug 5, REM-045).** Per-team quota at stage time, cleanup job for `staged` artifacts past their level window, and the staged-artifact status/delete surface named as follow-up in `backend/app/routers/levels.py` above `POST /uploads`.
+- [x] **Four-level stack-level E2E journey (audit Bug 7, KNOWN_GAPS item 12).** Extend `scripts/e2e_journey.py` (or add a journey) covering repo lock, level gates, artifacts, submissions, publication and the four-level frontend against a running stack.
 
 ## 3. Still-open items carried from the stale sha-f96eb5ca audit
 
@@ -28,10 +28,10 @@ Re-verified against `d81d725` on 2026-12-01. Of the 75 claim groups verified fro
 **Deployment and operations (Block D, nothing landed yet):**
 
 - [ ] F-D-01: process supervision is still nohup via `scripts/run_dev.sh`; no compose/systemd/Dockerfile.
-- [ ] F-D-02: auto-submit still holds the stage row lock across diff and artifact I/O (`backend/app/auto_submit.py`).
-- [ ] F-D-03: no PostgreSQL statement/lock/idle timeouts; only `connect_timeout` is set (`backend/app/db.py`).
+- [x] F-D-02: auto-submit still holds the stage row lock across diff and artifact I/O (`backend/app/auto_submit.py`).
+- [x] F-D-03: no PostgreSQL statement/lock/idle timeouts; only `connect_timeout` is set (`backend/app/db.py`).
 - [ ] F-D-06/07: `seed.py --reset` still TRUNCATEs without a guard, and `app_api` GRANT ALL (including TRUNCATE) persists across migrations; ledger protection is still trigger-only.
-- [ ] F-D-08: `scripts/migrate.sh` still runs migrations per-statement without a single transaction or advisory lock; 0001 is not re-runnable.
+- [x] F-D-08: `scripts/migrate.sh` still runs migrations per-statement without a single transaction or advisory lock; 0001 is not re-runnable.
 
 **Frontend state and UX (Blocks F and G):**
 
@@ -48,10 +48,10 @@ Re-verified against `d81d725` on 2026-12-01. Of the 75 claim groups verified fro
 **Auth residuals (Block A):**
 
 - [ ] F-A-02: all five token/hash families still derive from `jwt_secret` with no re-key path (`backend/app/security.py`).
-- [ ] F-A-11: refresh grace path re-select still omits the user status gate.
-- [ ] F-A-12: refresh still has no row lock or rate limit, and reuse-revocation still writes no audit row.
-- [ ] F-A-14: the rules version accepted from the client at rules-accept is still unclamped.
-- [ ] F-A-06 (partial): audit chain now takes an advisory lock, but the chain hash is still plain unkeyed SHA-256.
+- [x] F-A-11: refresh grace path re-select still omits the user status gate.
+- [x] F-A-12: refresh still has no row lock or rate limit, and reuse-revocation still writes no audit row.
+- [x] F-A-14: the rules version accepted from the client at rules-accept is still unclamped.
+- [x] F-A-06 (partial): audit chain now takes an advisory lock, but the chain hash is still plain unkeyed SHA-256.
 
 **Scoring and lifecycle residues (Blocks B and C):**
 

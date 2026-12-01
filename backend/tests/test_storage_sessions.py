@@ -108,10 +108,11 @@ def test_database_clock_and_identifier_helpers_are_well_formed(seeded_db):
     assert set("".join(codes)) <= set("ABCDEFGHJKMNPQRSTUVWXYZ23456789")
 
 
-def test_health_probe_reports_both_real_database_connections(seeded_db):
+def test_health_probe_reports_the_app_connection_and_gt_ownership(seeded_db):
+    """REM-002: the API process holds no gt credential, so it reports ownership."""
     probe = health_probe()
     assert probe["database_app"] == "up"
-    assert probe["database_gt"] == "up"
+    assert probe["database_gt"] == "owned-by-evaluator"
     assert probe["clock"] is not None
     assert "database_app_error" not in probe
     assert "database_gt_error" not in probe
