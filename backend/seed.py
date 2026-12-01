@@ -6,16 +6,16 @@ Creates deterministic demo data that exercises every role and state:
 - the "Fall Back" event with the official proposal preset (schedule, scoring
   weights, CTF policy) and readiness checklist
 - one stage with frozen rule set, challenge "papyrus" ingested from
-  ../challenge-app (the GENERATED participant tree; the file list comes from
-  challenge-app/PARTICIPANT_FILES.json, which never contains the answer key)
+  ../challenge-app (the clean Marina source by default, or MARINA_CHALLENGE_DIR
+  such as ../challenge-app-injected when seeding the injected tree; the file
+  list comes from its PARTICIPANT_FILES.json, which never contains the answer key)
 - a second challenge version "marina" ingested from ../challenge-app-option-b
   (the clean nginx + FastAPI + SQLite tree; its file list comes from
   challenge-app-option-b/PARTICIPANT_FILES.json through the same validation)
 - ground truth for option A seeded from organizer/gt-manifest.json (level
   scoped, pattern-resolved locations, DAT-06 anchor hashes) plus the side
-  quest flag hashes from organizer/sidequest-flags.json; option B (Marina) is
-  a clean source with no planted defects or flags, so its ground truth lists
-  are intentionally empty until defects are planted
+  quest flag hashes from organizer/sidequest-plaintext.json; option B (Marina)
+  has no planted defects yet (GT_BUGS_B = []) and shares the 8 side quest flags
 - rules document, announcements, admin-managed participants (no invitation tokens)
 
 Never run against a live deployment: known credentials are dev-only.
@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import secrets
 import sys
@@ -35,7 +36,19 @@ from pathlib import Path
 
 BACKEND = Path(__file__).resolve().parent
 REPO_ROOT = BACKEND.parent
-CHALLENGE_DIR = REPO_ROOT / "challenge-app"
+
+
+def _resolve_challenge_dir() -> Path:
+    override = os.environ.get("MARINA_CHALLENGE_DIR", "").strip()
+    if not override:
+        return REPO_ROOT / "challenge-app"
+    candidate = (REPO_ROOT / override).resolve() if not Path(override).is_absolute() else Path(override).resolve()
+    if not candidate.is_relative_to(REPO_ROOT.resolve()) or not candidate.is_dir():
+        raise SystemExit(f"invalid MARINA_CHALLENGE_DIR: {override!r}")
+    return candidate
+
+
+CHALLENGE_DIR = _resolve_challenge_dir()
 CHALLENGE_DIR_B = REPO_ROOT / "challenge-app-option-b"
 ORGANIZER_DIR = REPO_ROOT / "organizer"
 sys.path.insert(0, str(BACKEND))
@@ -45,6 +58,22 @@ from app.audit import audit_write  # noqa: E402
 from app.db import app_session, gt_session, uuid7  # noqa: E402
 from app.flow import init_participant_flow  # noqa: E402
 from sqlalchemy import text  # noqa: E402
+
+# Every seeded account shares one development password. Hashing it per user
+# costs about 150 ms of Argon2 work each, which dominated the per-test reset
+# (14 users, so roughly 2 s of every reseed). The hash is a pure function of
+# the password, so computing it once per process stores exactly the same value
+# and login verifies identically.
+_DEV_PASSWORD = "Dev-only!Passw0rd!"
+_dev_password_hash: str | None = None
+
+
+def _password_hash() -> str:
+    """Return the cached Argon2 hash of the shared development password."""
+    global _dev_password_hash
+    if _dev_password_hash is None:
+        _dev_password_hash = security.hash_password(_DEV_PASSWORD)
+    return _dev_password_hash
 
 
 # Participant-visible files for each challenge tree. Option A's list is a
@@ -207,7 +236,7 @@ def _load_sidequest_flags() -> list[dict]:
 GT_BUGS = _load_manifest_bugs()
 
 # Option A flags: the admin-corner flag (FLAG-1, obtainable through the
-# injected client-side admin gate) plus the five side quest hashes. The old
+# injected client-side admin gate) plus the eight side quest hashes. The old
 # FLAG-2 artifact (a base64 token inside a participant file) is banned by the
 # leakage rules for the generated tree, so it does not ship.
 GT_FLAGS = [
@@ -243,10 +272,11 @@ def _level_max_points(level_no: int) -> int:
     return sum(ticket_points[t] for t in REPAIR_SET_TICKETS)
 
 
-# Option B (Marina) ground truth. This tree is CLEAN: no defects are planted
-# yet, so both lists are intentionally empty. Keep the variables and the legacy
-# tuple shapes documented here so a future bug-planting pass can populate them
-# without changing _bug_to_dict or _seed_ground_truth:
+# Option B (Marina) ground truth. This tree has no planted defects yet
+# (GT_BUGS_B = []), while sharing the eight side quest flags (SQ-1..SQ-5 pack
+# plus SQ-6..SQ-8 audit routes) so both variants verify side quest submissions.
+# Keep the legacy tuple shapes documented here so a future bug-planting pass
+# can populate GT_BUGS_B without changing _bug_to_dict or _seed_ground_truth:
 #   bug tuple  = (code, filename, pattern, title, severity, category, points,
 #                 root_cause_group, explanation, aliases, extra_locations)
 #   flag tuple = (flag_key, plaintext, points, max_awards, note)
@@ -254,7 +284,7 @@ def _level_max_points(level_no: int) -> int:
 # hard failure, never a silent skip (see _seed_ground_truth).
 GT_BUGS_B = []
 
-GT_FLAGS_B = []
+GT_FLAGS_B = list(SIDEQUEST_FLAGS)
 
 # Four level stages with SYNTHETIC development windows (minutes). These are
 # NOT event times; the production schedule is an organizer configuration task.
@@ -466,7 +496,7 @@ def main(reset: bool) -> None:
                     "e": email,
                     "n": name,
                     "r": role,
-                    "p": security.hash_password("Dev-only!Passw0rd!"),
+                    "p": _password_hash(),
                 },
             )
 
@@ -530,36 +560,7 @@ def main(reset: bool) -> None:
             ),
             {"i": challenge_id, "e": event_id, "inst": instructions},
         )
-        line_index = []
-        for rel in PARTICIPANT_FILES:
-            path = CHALLENGE_DIR / rel
-            content = path.read_text()
-            sha = hashlib.sha256(content.encode()).hexdigest()
-            s.execute(
-                text(
-                    "INSERT INTO app.challenge_files (id, challenge_version_id, path, lang, content, sha256, size_bytes, line_count) "
-                    "VALUES (CAST(:i AS uuid), CAST(:c AS uuid), :p, :lang, :content, :sha, :size, :lines)"
-                ),
-                {
-                    "i": str(uuid7()),
-                    "c": challenge_id,
-                    "p": rel,
-                    "lang": _lang(rel),
-                    "content": content,
-                    "sha": sha,
-                    "size": len(content.encode()),
-                    "lines": content.count("\n") + 1,
-                },
-            )
-            for ln, line in enumerate(content.splitlines()[:5000], start=1):
-                line_index.append((rel, ln, line[:500]))
-        for rel, ln, txt in line_index:
-            s.execute(
-                text(
-                    "INSERT INTO app.challenge_file_lines (id, challenge_version_id, path, line_number, line_text) VALUES (CAST(:i AS uuid), CAST(:c AS uuid), :p, :ln, :lt)"
-                ),
-                {"i": str(uuid7()), "c": challenge_id, "p": rel, "ln": ln, "lt": txt},
-            )
+        _ingest_challenge(s, challenge_id, CHALLENGE_DIR, PARTICIPANT_FILES)
         s.execute(
             text(
                 "UPDATE app.challenge_versions SET status='published', content_hash=:h, frozen_at=now(), published_at=now() WHERE id = CAST(:i AS uuid)"
@@ -703,7 +704,7 @@ def main(reset: bool) -> None:
                         "t": tenant_id,
                         "e": email,
                         "n": email.split("@")[0].replace(".", " ").title(),
-                        "p": security.hash_password("Dev-only!Passw0rd!"),
+                        "p": _password_hash(),
                     },
                 )
                 s.execute(
@@ -766,7 +767,12 @@ def main(reset: bool) -> None:
             {
                 "i": str(uuid7()),
                 "c": challenge_b_id,
-                "p": json.dumps({"bugs": [b[0] for b in GT_BUGS_B], "flags": [f[0] for f in GT_FLAGS_B]}),
+                "p": json.dumps(
+                    {
+                        "bugs": [b[0] for b in GT_BUGS_B],
+                        "flags": [f["flag_key"] if isinstance(f, dict) else f[0] for f in GT_FLAGS_B],
+                    }
+                ),
             },
         )
 
@@ -778,7 +784,8 @@ def main(reset: bool) -> None:
         f"  ground truth: option A {len(GT_BUGS)} level-scoped bugs ({option_a_points} pts, "
         f"max_points L1={_level_max_points(1)} L2={_level_max_points(2)} L3={_level_max_points(3)} L4={_level_max_points(4)}), "
         f"option B clean source: {len(GT_BUGS_B)} planted bugs ({sum(b[6] for b in GT_BUGS_B)} pts), "
-        f"{len(GT_FLAGS) + len(SIDEQUEST_FLAGS)} flags for option A (incl. {len(SIDEQUEST_FLAGS)} side quests)"
+        f"{len(GT_FLAGS) + len(SIDEQUEST_FLAGS)} flags for option A (incl. {len(SIDEQUEST_FLAGS)} side quests), "
+        f"{len(GT_FLAGS_B)} flags for option B"
     )
     print("  staff: admin@ / organizer@ / reviewer1@ / reviewer2@ example.com - password Dev-only!Passw0rd!")
     print(
@@ -800,17 +807,19 @@ def _lang(rel: str) -> str:
 
 
 def _ingest_challenge(app_session_, challenge_id: str, base_dir: Path, files: list[str]) -> int:
-    """Insert participant-visible files and the search line index for one challenge version."""
+    """Insert participant-visible files and the search line index for one challenge version.
+
+    Both inserts are batched (one executemany per table). The per-file and
+    per-line round trips used to dominate the per-test reset; batching keeps
+    the exact same rows while cutting thousands of network round trips.
+    """
+    file_rows = []
     line_index = []
     for rel in files:
         path = base_dir / rel
         content = path.read_text()
         sha = hashlib.sha256(content.encode()).hexdigest()
-        app_session_.execute(
-            text(
-                "INSERT INTO app.challenge_files (id, challenge_version_id, path, lang, content, sha256, size_bytes, line_count) "
-                "VALUES (CAST(:i AS uuid), CAST(:c AS uuid), :p, :lang, :content, :sha, :size, :lines)"
-            ),
+        file_rows.append(
             {
                 "i": str(uuid7()),
                 "c": challenge_id,
@@ -820,16 +829,27 @@ def _ingest_challenge(app_session_, challenge_id: str, base_dir: Path, files: li
                 "sha": sha,
                 "size": len(content.encode()),
                 "lines": content.count("\n") + 1,
-            },
+            }
         )
         for ln, line in enumerate(content.splitlines()[:5000], start=1):
             line_index.append((rel, ln, line[:500]))
-    for rel, ln, txt in line_index:
+    # Guard the executemany calls so an empty tree stays a silent no-op (the
+    # behaviour of the original per-row loop) instead of emitting SQLAlchemy's
+    # empty-parameter-sequence deprecation warning.
+    if file_rows:
+        app_session_.execute(
+            text(
+                "INSERT INTO app.challenge_files (id, challenge_version_id, path, lang, content, sha256, size_bytes, line_count) "
+                "VALUES (CAST(:i AS uuid), CAST(:c AS uuid), :p, :lang, :content, :sha, :size, :lines)"
+            ),
+            file_rows,
+        )
+    if line_index:
         app_session_.execute(
             text(
                 "INSERT INTO app.challenge_file_lines (id, challenge_version_id, path, line_number, line_text) VALUES (CAST(:i AS uuid), CAST(:c AS uuid), :p, :ln, :lt)"
             ),
-            {"i": str(uuid7()), "c": challenge_id, "p": rel, "ln": ln, "lt": txt},
+            [{"i": str(uuid7()), "c": challenge_id, "p": rel, "ln": ln, "lt": txt} for rel, ln, txt in line_index],
         )
     return len(line_index)
 

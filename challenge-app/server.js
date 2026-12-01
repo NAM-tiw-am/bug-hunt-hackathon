@@ -19,6 +19,7 @@ const tagsRouter = require("./http/routes/tags");
 const bookmarksRouter = require("./http/routes/bookmarks");
 const profileRouter = require("./http/routes/profile");
 const adminRouter = require("./http/routes/admin");
+const auditRouter = require("./http/routes/audit");
 const healthRouter = require("./http/routes/health");
 const { startWorker } = require("./workers/digest");
 
@@ -65,6 +66,7 @@ function createApp() {
   app.use("/api/bookmarks", bookmarksRouter);
   app.use("/api/profile", profileRouter);
   app.use("/api/admin", adminRouter);
+  app.use("/api/audit", auditRouter);
   app.use("/api/health", healthRouter);
   app.get("/admin", (req, res) => {
     res.sendFile(path.join(__dirname, "public", "admin.html"));

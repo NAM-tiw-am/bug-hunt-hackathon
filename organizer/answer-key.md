@@ -294,3 +294,6 @@ Hidden tests: TC-P2-10
 - SQ-3: FLAG{ghost_commit_9a1c} (30 points) - ghost bundle
 - SQ-4: FLAG{vigenere_fallback_2b7d} (40 points) - notice board
 - SQ-5: FLAG{lsb_pixels_e64f} (40 points) - campus photo
+- SQ-6: FLAG{last_row_included_7c1d} (30 points) - audit pages
+- SQ-7: FLAG{retry_once_cursor_9f42} (40 points) - audit digest
+- SQ-8: FLAG{ist_due_boundary_3a8b} (30 points) - audit schedule

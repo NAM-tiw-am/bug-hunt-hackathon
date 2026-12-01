@@ -67,6 +67,15 @@ matching titles and bodies case-insensitively by substring.
 
 GET `/api/health` answers `{ok: true, uptime_s, version, db: "ok"}`.
 
+## Audit
+
+| Method | Path | Auth | Notes |
+| --- | --- | --- | --- |
+| GET | /api/audit/pages | none | Query: `first` (default `1`), `last` (default `3`), positive integers with `first <= last`. The upper bound is documented as inclusive. Returns `{first, last, total, promise, rows}`. |
+| GET | /api/audit/schedule | none | Query: optional ISO timestamp `now`. Campus deadlines are documented as `23:59 IST`. Returns `{now, promise, rows}`. |
+| POST | /api/audit/digest/reset | none | Resets the audit digest cursor and outbox; returns `{reset: true, cursor, outbox_count, entries}`. |
+| POST | /api/audit/digest/run | none | Body: `{event_id, title}` (strings: 2-40 and 2-80 chars). Returns `{event_id, emitted, reason, cursor, outbox_count, entries}`. |
+
 ## Errors
 
 Errors are JSON: `{error, detail, request_id}`. `request_id` is a UUID

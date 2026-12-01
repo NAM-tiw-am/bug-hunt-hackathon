@@ -979,3 +979,94 @@ def test_best_member_tie_does_not_churn_existing_award(seeded_db):
         # the later member's award entries stay live in the append-only ledger
         # until a strict overtake reverses them. Only flags and reversal
         # absence are asserted here; the team ledger total is not.
+
+
+def test_seeded_sidequests_include_round3_for_both_options(client):
+    """Both Option A and Option B seed SQ-1..SQ-8 and verify POST /v1/submissions ctf_flag."""
+    import json
+    from pathlib import Path
+
+    from app.db import app_session, gt_session
+    from conftest import participant_client
+
+    repo = Path(__file__).resolve().parents[2]
+    plain = json.loads((repo / "organizer" / "sidequest-plaintext.json").read_text(encoding="utf-8"))["flags"]
+    by_key = {row["flag_key"]: row["plaintext"] for row in plain}
+    assert set(by_key) == {f"SQ-{i}" for i in range(1, 9)}
+
+    with app_session() as s:
+        cv_ids = {
+            row.slug: str(row.id)
+            for row in s.execute(
+                text("SELECT id, slug FROM app.challenge_versions WHERE slug IN ('papyrus', 'marina')")
+            )
+            .mappings()
+            .all()
+        }
+        assert set(cv_ids) == {"papyrus", "marina"}
+        stage = s.execute(text("SELECT id, event_id FROM app.stages WHERE kind = 'main' LIMIT 1")).mappings().one()
+        stage_id, event_id = str(stage["id"]), str(stage["event_id"])
+        s.execute(text("UPDATE app.events SET status = 'live' WHERE id = CAST(:e AS uuid)"), {"e": event_id})
+        s.execute(
+            text(
+                "UPDATE app.stages SET status = 'active', starts_at = now() - interval '5 minutes', "
+                "ends_at = now() + interval '60 minutes', "
+                "config = jsonb_set(config, '{flag_cooldown_s}', '0'::jsonb, true) "
+                "WHERE id = CAST(:s AS uuid)"
+            ),
+            {"s": stage_id},
+        )
+        # Re-point team 1's main-stage assignment to Option B (marina) to test Option B flag verification.
+        team_id = str(
+            s.execute(
+                text(
+                    "SELECT tm.team_id FROM app.team_members tm JOIN app.users u ON u.id = tm.user_id "
+                    "WHERE u.email = 'p1.team1@example.com'"
+                )
+            ).scalar_one()
+        )
+        s.execute(
+            text(
+                "UPDATE app.assignments SET challenge_version_id = CAST(:cv AS uuid) WHERE stage_id = CAST(:s AS uuid)"
+            ),
+            {"cv": cv_ids["marina"], "s": stage_id},
+        )
+
+    with gt_session() as gts:
+        for slug, cv_id in cv_ids.items():
+            keys = set(
+                gts.execute(
+                    text("SELECT flag_key FROM gt.gt_flags WHERE challenge_version_id = CAST(:c AS uuid)"),
+                    {"c": cv_id},
+                )
+                .scalars()
+                .all()
+            )
+            assert {f"SQ-{i}" for i in range(1, 9)}.issubset(keys), f"{slug} missing side quests"
+
+    pc = participant_client(client, "p1.team1@example.com")
+    for key in ("SQ-6", "SQ-7", "SQ-8", "SQ-1"):
+        res = pc.post(
+            "/v1/submissions",
+            json={"kind": "ctf_flag", "flag_code": by_key[key], "title": f"sidequest {key}"},
+            headers={"Idempotency-Key": f"sq-{key}-{uuid.uuid4()}"},
+        )
+        assert res.status_code == 202, res.text
+    worker_drain()
+
+    with app_session() as s:
+        awards = (
+            s.execute(
+                text(
+                    "SELECT points, reason_code FROM app.score_ledger_entries "
+                    "WHERE stage_id = CAST(:s AS uuid) AND team_id = CAST(:t AS uuid) "
+                    "AND component = 'ctf_bonus' ORDER BY created_at"
+                ),
+                {"s": stage_id, "t": team_id},
+            )
+            .mappings()
+            .all()
+        )
+        assert len(awards) == 4
+        assert round(sum(float(a["points"]) for a in awards), 2) == 100.0
+        assert float(awards[-1]["points"]) == 0.0

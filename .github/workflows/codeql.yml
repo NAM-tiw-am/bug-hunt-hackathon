@@ -9,7 +9,7 @@ name: CodeQL (advisory)
 
 on:
   push:
-    branches: [main]
+    branches: [main, sidequests-wip]
   pull_request:
     branches: [main]
   schedule:

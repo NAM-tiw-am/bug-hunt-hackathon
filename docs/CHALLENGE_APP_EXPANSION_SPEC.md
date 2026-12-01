@@ -258,8 +258,10 @@ Each entry describes one award unit. The reference code stays untouched.
 4. Resolve each anchor pattern to a line range, store the matched three-line
    window hash, and write `organizer/gt-manifest.json`.
 5. Write `challenge-app-injected/PARTICIPANT_FILES.json` from the injected
-   tree. The clean `challenge-app/` keeps its own manifest for seeding, and
-   the answer key can never be included because it lives outside the tree.
+   tree and keep `challenge-app/PARTICIPANT_FILES.json` and
+   `challenge-app-option-b/PARTICIPANT_FILES.json` synced to the clean source
+   trees. The answer key can never be included because it lives outside the
+   tree.
 6. Generate the Level 1 test case runner and the hint sheet from the same
    manifest so ticket identifiers stay consistent.
 7. Print a diff summary for the two-reviewer audit.
@@ -505,24 +507,29 @@ The workspace ships `agent/AGENT_RULES.md`, `agent/PROMPT_TEMPLATE.md`, and
   agent" idea and it is fair to grade because it does not depend on model
   output.
 
-### 6.3 Side quests (unrelated to the repository)
+### 6.3 Side quests (offline pack + Marina audit routes)
 
-The side quest pack is a separate offline download, not part of the challenge
-file list. It is referenced by the Level 3 brief. All answers are stored only
-as HMAC hashes in the restricted flag manifest. No quest artifact contains
+The side quest pack (`SQ-1`..`SQ-5`) is a separate offline download, and
+`SQ-6`..`SQ-8` live on Marina's `/api/audit/*` endpoints (implemented identically
+in both Option A and Option B). All answers are stored only as HMAC hashes in
+the restricted flag manifest. No quest artifact or participant file contains
 literal flag text.
 
-| Quest | Artifact | Skill | Points |
+| Quest | Artifact / Surface | Skill | Points |
 | --- | --- | --- | --- |
 | SQ-1 | `sidequests/field-notes.txt` with three chained base64 fragments | Decoding | 30 |
 | SQ-2 | `sidequests/gateway.log`, 400 lines, token split across two headers | Log forensics | 30 |
 | SQ-3 | `sidequests/ghost.bundle`, a git bundle with a reverted commit | History archaeology | 30 |
 | SQ-4 | `sidequests/notice.txt`, short Vigenere text with a known crib | Cryptogram | 40 |
 | SQ-5 | `sidequests/campus.png` plus offline `decode_lsb.py` | Steganography | 40 |
+| SQ-6 | `/api/audit/pages` inclusive-bound omission | Boundary inspection | 30 |
+| SQ-7 | `/api/audit/digest/run` and `/reset` cursor + retry deduplication | Stateful API tracing | 40 |
+| SQ-8 | `/api/audit/schedule` IST vs UTC deadline comparison | Timezone semantics | 30 |
 
-Total nominal bonus is 170 points, above the 100 point cap, so the cap is a
-real constraint and teams must choose which quests to chase. Submission uses
-the existing flag-code endpoint. Wrong and duplicate codes are recorded.
+Total nominal bonus across the 8 side quests is 270 points, above the 100 point
+cap, so the cap is a real constraint and teams must choose which quests to
+chase. Submission uses `POST /v1/submissions` (`kind: "ctf_flag"`). Wrong and
+duplicate codes are recorded.
 
 ## 7. Level 4: tests and documentation
 
