@@ -206,7 +206,14 @@ def create_app() -> FastAPI:
             "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
             "font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'",
         )
-        if request.url.path.startswith("/v1/public") or request.url.path.startswith("/health"):
+        # /health is publicly cacheable so load balancer probes stay cheap,
+        # but the staff-only ?detail=full variant (REM-056) returns job
+        # counts, lease owners and scheduler-lock state: it keeps the default
+        # private no-store so an intermediary cache that ignores Authorization
+        # cannot serve one caller's staff detail to another requester.
+        if request.url.path.startswith("/v1/public") or (
+            request.url.path.startswith("/health") and request.query_params.get("detail") != "full"
+        ):
             response.headers["Cache-Control"] = "public, max-age=10"
         return response
 

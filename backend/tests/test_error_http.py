@@ -11,6 +11,7 @@ from app.config import settings
 from app.db import app_session
 from app.errors import ApiError, api_error_handler
 from app.main import create_app
+from conftest import organizer_client
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 from starlette.requests import Request
@@ -110,6 +111,28 @@ def test_health_returns_503_when_application_database_is_down(client, monkeypatc
     assert response.headers["X-Request-Id"]
     assert response.headers["Cache-Control"] == "public, max-age=10"
     assert response.headers["X-Content-Type-Options"] == "nosniff"
+
+
+def test_health_detail_full_is_not_publicly_cached(client):
+    """Staff-only /health?detail=full must keep private no-store (audit Bug 8).
+
+    The public 10-second cache policy is only for the unauthenticated probe:
+    the detailed response exposes job counts, lease owners and scheduler-lock
+    state, and a shared cache that ignores Authorization must never reuse it.
+    """
+    organizer = organizer_client(client)
+
+    response = organizer.get("/health?detail=full")
+
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "private, no-store"
+
+
+def test_health_detail_full_requires_staff(client):
+    response = client.get("/health?detail=full")
+
+    assert response.status_code == 401
+    assert response.headers["Cache-Control"] == "private, no-store"
 
 
 def test_public_event_returns_only_public_fields_with_public_cache_policy(client):
