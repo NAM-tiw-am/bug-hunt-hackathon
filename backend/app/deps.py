@@ -17,6 +17,7 @@ import jwt
 from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import text
+from starlette.requests import HTTPConnection
 
 from . import security
 from .config import cors_origins
@@ -130,7 +131,14 @@ _UUID_PATH_PARAMS = {
 }
 
 
-def validate_uuid_path_params(request: Request) -> None:
+def validate_uuid_path_params(request: HTTPConnection) -> None:
+    # An app-level dependency runs for *every* route, including WebSocket
+    # handshakes (e.g. /v1/workspaces/{workspace_id}/notify). FastAPI cannot
+    # inject an HTTP ``Request`` for a WebSocket, which previously raised
+    # "validate_uuid_path_params() missing 1 required positional argument:
+    # 'request'" and tore down every WSS connection. ``HTTPConnection`` is the
+    # shared base of ``Request`` and ``WebSocket`` and carries the path params
+    # for both, so the same validator now covers HTTP and WS routes.
     for name, value in request.path_params.items():
         if name not in _UUID_PATH_PARAMS or not isinstance(value, str):
             continue

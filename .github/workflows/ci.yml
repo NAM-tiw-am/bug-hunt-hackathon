@@ -96,7 +96,7 @@ jobs:
             tests: >-
               tests/test_auth.py tests/test_auth_http_lifecycle.py
               tests/test_auth_security_primitives.py tests/test_root.py
-              tests/test_auth_session_ownership.py
+              tests/test_auth_session_ownership.py tests/test_config.py
           - group: evaluator
             tests: >-
               tests/test_security_dependencies.py tests/test_evaluator_handlers.py
@@ -111,7 +111,7 @@ jobs:
               tests/test_participant_submission_responses.py
               tests/test_review_second_review.py tests/test_error_http.py
               tests/test_authorization.py
-              tests/test_review_followups.py
+              tests/test_review_followups.py tests/test_uuid_boundaries.py
           - group: admin-core
             tests: >-
               tests/test_admin_event_operations.py tests/test_admin_5_1_p0.py
@@ -137,7 +137,7 @@ jobs:
             tests: >-
               tests/test_architecture_harnesses.py tests/test_malpractice.py
               tests/test_submission_fence.py tests/test_virtual_paths.py
-              tests/test_workspace_service.py
+              tests/test_workspace_service.py tests/test_body_size_limits.py
     env:
       CI_DB: bughunt_test
       PGPORT: 5433

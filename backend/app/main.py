@@ -49,6 +49,39 @@ def _header_value(headers, name: bytes) -> str | None:
     return None
 
 
+def _body_size_limit(method: str, path: str) -> int:
+    """Route-aware request-body cap (architecture 7.3, §6.6).
+
+    Single source of truth shared by the ASGI ``BodySizeLimitMiddleware`` and
+    the HTTP ``request_context_middleware`` so the two guards can never drift.
+    Artifact uploads get the upload cap; the workspace full-document PATCH
+    (which carries the cache-miss/recovery window) gets the 8 MiB workspace
+    cap so that window is actually reachable over the wire -- the service's
+    32 KiB normal-admission check stays authoritative for non-recovery
+    bodies; everything else uses the global request cap.
+    """
+    if path == "/v1/uploads":
+        return settings.max_upload_bytes
+    if method == "PATCH" and path.startswith("/v1/workspaces/") and path.endswith("/changes"):
+        return settings.workspace_max_bytes
+    return settings.max_body_bytes
+
+
+def _body_size_error_code(method: str, path: str) -> str:
+    """Error code emitted when a body exceeds ``_body_size_limit``.
+
+    Mirrors the HTTP ``request_context_middleware`` so a client sees the same
+    code regardless of which guard (declared Content-Length vs streamed bytes)
+    fires. Workspace-change bodies are part of the submission contract, so
+    they surface ``SUBMISSION_INVALID``; every other route keeps the generic
+    ``PAYLOAD_TOO_LARGE`` envelope the global cap has always used (and which
+    ``test_body_size_limits.py`` asserts for ``/v1/auth/login``).
+    """
+    if method == "PATCH" and path.startswith("/v1/workspaces/") and path.endswith("/changes"):
+        return "SUBMISSION_INVALID"
+    return "PAYLOAD_TOO_LARGE"
+
+
 class _BodyTooLarge(Exception):
     """Raised by the counting receive when the streamed body exceeds the cap."""
 
@@ -65,7 +98,8 @@ class BodySizeLimitMiddleware:
         request_id = _header_value(headers, b"x-request-id") or uuid.uuid4().hex[:16]
         scope["headers"] = [(key, value) for key, value in headers if key.lower() != b"x-request-id"]
         scope["headers"].append((b"x-request-id", request_id.encode("latin-1")))
-        limit = settings.max_upload_bytes if scope.get("path") == "/v1/uploads" else settings.max_body_bytes
+        limit = _body_size_limit(scope.get("method", ""), scope.get("path", ""))
+        error_code = _body_size_error_code(scope.get("method", ""), scope.get("path", ""))
         declared = _header_value(headers, b"content-length")
         if declared is not None:
             try:
@@ -74,7 +108,7 @@ class BodySizeLimitMiddleware:
                 await error_response("VALIDATION_ERROR", request_id)(scope, receive, send)
                 return
             if declared_bytes > limit:
-                await error_response("PAYLOAD_TOO_LARGE", request_id)(scope, receive, send)
+                await error_response(error_code, request_id)(scope, receive, send)
                 return
         # Stream bodies through instead of buffering them (REM-083): chunks are
         # forwarded to the app as they arrive and only the running byte total
@@ -103,7 +137,7 @@ class BodySizeLimitMiddleware:
             # sequence. No current route streams a response while reading the
             # body; a route that ever does must drain the body first, or this
             # catch must grow a response-started guard.
-            await error_response("PAYLOAD_TOO_LARGE", request_id)(scope, receive, send)
+            await error_response(error_code, request_id)(scope, receive, send)
 
 
 async def data_error_handler(request: Request, _: DataError) -> JSONResponse:
@@ -228,24 +262,17 @@ def create_app() -> FastAPI:
                     "Your app version is no longer supported. Please refresh.",
                 )
 
-        # body size limit (architecture 7.3). Route-aware caps: artifact
-        # uploads get the upload cap; the workspace full-document PATCH gets
-        # the 8 MiB workspace cap so the advertised cache-miss/recovery
-        # window (§6.6) is actually reachable over the wire (the service's
-        # 32 KiB normal-admission check stays authoritative for non-recovery
-        # bodies); everything else uses the global request cap.
-        is_upload = request.url.path == "/v1/uploads"
-        is_workspace_change = (
-            request.method == "PATCH"
-            and request.url.path.startswith("/v1/workspaces/")
-            and request.url.path.endswith("/changes")
-        )
-        if is_upload:
-            limit = settings.max_upload_bytes
-        elif is_workspace_change:
-            limit = settings.workspace_max_bytes
-        else:
-            limit = settings.max_body_bytes
+        # body size limit (architecture 7.3). Route-aware caps resolved by the
+        # shared ``_body_size_limit`` helper so this guard and the ASGI
+        # ``BodySizeLimitMiddleware`` enforce the same limit per route. The
+        # outermost HTTP middleware runs *before* the ASGI body guard, so a
+        # declared over-limit body is shed here; the error code must match what
+        # the ASGI guard would emit for the same route (``_body_size_error_code``)
+        # or a client sees one code when it sends Content-Length and another
+        # when it streams -- e.g. an oversized /v1/auth/login body returned
+        # SUBMISSION_INVALID here while the ASGI guard returned PAYLOAD_TOO_LARGE.
+        limit = _body_size_limit(request.method, request.url.path)
+        error_code = _body_size_error_code(request.method, request.url.path)
         cl = request.headers.get("content-length")
         if cl:
             # Content-Length is client-controlled and only a hint; we still
@@ -256,7 +283,7 @@ def create_app() -> FastAPI:
             except ValueError:
                 return _error_response(request_id, 400, "VALIDATION_ERROR", "Invalid Content-Length.")
             if cl_int > limit:
-                return _error_response(request_id, 413, "SUBMISSION_INVALID", "Request body too large.")
+                return _error_response(request_id, 413, error_code, "Request body too large.")
 
         response = await call_next(request)
         response.headers["X-Request-Id"] = request_id
