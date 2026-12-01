@@ -7,11 +7,11 @@ Steps (spec 3.2):
   1. wipe + copy the reference tree
   2. apply injection-manifest.json patches in order (loud failure on drift)
   3. generate the Level 1 test-case runner, hints and repair set from the manifest
-  4. run the leakage lint over the participant tree
-  5. write challenge-app/PARTICIPANT_FILES.json from the actual tree
+  4. run the leakage lint over the participant trees
+  5. write PARTICIPANT_FILES.json for challenge-app-injected/, challenge-app/, and challenge-app-option-b/
   6. resolve anchors to line ranges + 3-line window hashes -> organizer/gt-manifest.json
   7. generate organizer/hidden_tests/ and organizer/answer-key.md
-  8. build the side quest pack + HMAC flag manifest
+  8. build the side quest pack + HMAC flag manifests (8 quests: SQ-1..SQ-8)
   9. run the gates (npm test on both trees, hidden tests red/green)
  10. print the diff summary for the two-reviewer audit
 
@@ -34,8 +34,10 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 REFERENCE = REPO / "challenge-app"
+OPTION_B = REPO / "challenge-app-option-b"
 OUTPUT = REPO / "challenge-app-injected"
 ORGANIZER = REPO / "organizer"
+FRONTEND = REPO / "frontend"
 MANIFEST_PATH = ORGANIZER / "injection-manifest.json"
 BACKEND = REPO / "backend"
 
@@ -99,13 +101,24 @@ line. Match the hint number to the check number from `npm run tc:l1`.
 """
 
 
+NPM_BIN = shutil.which("npm") or "npm"
+
+
 def fail(msg: str) -> None:
     print(f"BUILD FAILED: {msg}", file=sys.stderr)
     sys.exit(1)
 
 
 def run(cmd: list[str], cwd: Path, env: dict | None = None, check: bool = True) -> subprocess.CompletedProcess:
-    proc = subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True)
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
     if check and proc.returncode != 0:
         fail(f"command {' '.join(cmd)} exited {proc.returncode} in {cwd}\n{proc.stdout[-2000:]}\n{proc.stderr[-2000:]}")
     return proc
@@ -127,9 +140,9 @@ def copy_tree() -> None:
     (OUTPUT / "REPAIR_SET.md").unlink(missing_ok=True)
     # The generated tree gets its own dependency install so every gate (and
     # every hidden test run) exercises real code, never module-not-found.
-    proc = run(["npm", "ci", "--no-audit", "--no-fund"], cwd=OUTPUT, check=False)
+    proc = run([NPM_BIN, "ci", "--no-audit", "--no-fund"], cwd=OUTPUT, check=False)
     if proc.returncode != 0:
-        run(["npm", "install", "--no-audit", "--no-fund"], cwd=OUTPUT)
+        run([NPM_BIN, "install", "--no-audit", "--no-fund"], cwd=OUTPUT)
 
 
 def apply_patches(manifest: dict) -> list[dict]:
@@ -232,23 +245,65 @@ def leakage_lint() -> None:
         fail("leakage lint:\n" + "\n".join(hits))
 
 
-def participant_files() -> list[str]:
+def sidequest_participant_leakage_lint() -> None:
+    """Keep new side-quest answers and organizer filenames out of participant trees."""
+    banned = (
+        "FLAG{",
+        "sidequest-plaintext.json",
+        "sidequest-flags.json",
+        "SIDEQUESTS_ROUND3.md",
+        "answer-key.md",
+        "gt-manifest.json",
+    )
+    skip = LINT_SKIP_DIRS | {"dist", "__pycache__", ".venv"}
+    roots = (REFERENCE, OPTION_B, FRONTEND / "src", FRONTEND / "public")
+    hits = []
+    for root in roots:
+        if not root.exists():
+            continue
+        for path in sorted(root.rglob("*")):
+            if not path.is_file() or any(part in skip for part in path.parts):
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for token in banned:
+                if token in text:
+                    hits.append(f"{path.relative_to(REPO)}: contains restricted token {token!r}")
+    if hits:
+        fail("side-quest leakage lint:\n" + "\n".join(hits))
+
+
+def write_participant_manifest(root: Path, *, generated_by: str) -> list[str]:
+    skip_dirs = LINT_SKIP_DIRS | {"__pycache__", ".pytest_cache", ".venv"}
     skip_files = {"PARTICIPANT_FILES.json"}
     files = []
-    for path in sorted(OUTPUT.rglob("*")):
+    for path in root.rglob("*"):
         if not path.is_file():
             continue
-        rel = path.relative_to(OUTPUT).as_posix()
-        if any(part in LINT_SKIP_DIRS for part in path.parts):
+        if any(part in skip_dirs for part in path.parts):
             continue
+        if path.suffix in {".pyc", ".log"}:
+            continue
+        rel = path.relative_to(root).as_posix()
         if rel in skip_files:
             continue
         files.append(rel)
-    (OUTPUT / "PARTICIPANT_FILES.json").write_text(
-        json.dumps({"generated_by": "scripts/build_marina_challenge.py", "files": files}, indent=2) + "\n",
+    files.sort()
+    (root / "PARTICIPANT_FILES.json").write_text(
+        json.dumps({"generated_by": generated_by, "files": files}, indent=2) + "\n",
         encoding="utf-8",
     )
     return files
+
+
+def write_source_participant_manifests() -> None:
+    write_participant_manifest(REFERENCE, generated_by="scripts/build_marina_challenge.py")
+    if OPTION_B.exists():
+        write_participant_manifest(OPTION_B, generated_by="scripts/build_marina_challenge.py")
+
+
+def participant_files() -> list[str]:
+    write_source_participant_manifests()
+    return write_participant_manifest(OUTPUT, generated_by="scripts/build_marina_challenge.py")
 
 
 def anchor_hash(path: Path, lineno: int) -> str:
@@ -426,6 +481,27 @@ def build_sidequests() -> list[dict]:
             "max_awards": 99,
             "position_label": "campus photo",
         },
+        {
+            "flag_key": "SQ-6",
+            "plaintext": "FLAG{last_row_included_7c1d}",
+            "points": 30,
+            "max_awards": 99,
+            "position_label": "audit pages",
+        },
+        {
+            "flag_key": "SQ-7",
+            "plaintext": "FLAG{retry_once_cursor_9f42}",
+            "points": 40,
+            "max_awards": 99,
+            "position_label": "audit digest",
+        },
+        {
+            "flag_key": "SQ-8",
+            "plaintext": "FLAG{ist_due_boundary_3a8b}",
+            "points": 30,
+            "max_awards": 99,
+            "position_label": "audit schedule",
+        },
     ]
     pack = ORGANIZER / "sidequest-pack"
     if pack.exists():
@@ -487,9 +563,10 @@ def build_sidequests() -> list[dict]:
         git("bundle", "create", str(pack / "ghost.bundle"), "--all")
     (pack / "README.md").write_text(
         "# Side quest pack (Fall Back)\n\n"
-        "Optional, offline, unrelated to the challenge repository. Submit decoded\n"
-        "phrases through the flag-code endpoint. Wrong and duplicate codes are\n"
-        "recorded. Bonus is capped per team.\n",
+        "Optional bonus challenges (8 quests total across the offline pack SQ-1..SQ-5\n"
+        "and the Marina /api/audit/* routes SQ-6..SQ-8). Submit decoded FLAG{...}\n"
+        "strings through POST /v1/submissions (kind: ctf_flag). Wrong and duplicate\n"
+        "codes are recorded. Bonus is capped at 100 points per team.\n",
         encoding="utf-8",
     )
 
@@ -614,11 +691,11 @@ def write_flag_manifest(flags: list[dict]) -> None:
 
 
 def npm_test(tree: Path) -> subprocess.CompletedProcess:
-    return run(["npm", "test"], cwd=tree, check=False)
+    return run([NPM_BIN, "test"], cwd=tree, check=False)
 
 
 def run_hidden(hidden_id: str, tree: Path) -> subprocess.CompletedProcess:
-    env = {"PATH": "/usr/bin:/bin:/usr/local/bin", "APP_ROOT": str(tree.resolve()), "HOME": str(Path.home())}
+    env = {**os.environ, "APP_ROOT": str(tree.resolve())}
     return run(
         ["node", "--test", str((ORGANIZER / "hidden_tests" / f"{hidden_id}.test.js").resolve())],
         cwd=REPO,
@@ -647,12 +724,15 @@ def run_gates(manifest: dict) -> None:
             if injected.returncode == 0:
                 failures.append(f"{hidden_id}: expected FAIL on injected build, passed")
             if reference.returncode != 0:
-                failures.append(f"{hidden_id}: expected PASS on reference build, failed:\n{reference.stdout[-800:]}")
+                failures.append(
+                    f"{hidden_id}: expected PASS on reference build, failed:\n"
+                    f"{reference.stdout[-800:]}\n{reference.stderr[-400:]}"
+                )
     if failures:
         fail("hidden-test gate:\n" + "\n".join(failures))
 
     print("gate: injected test:all fails only at the strict search integration test")
-    proc = run(["npm", "run", "test:all"], cwd=OUTPUT, check=False)
+    proc = run([NPM_BIN, "run", "test:all"], cwd=OUTPUT, check=False)
     failing = [
         line.strip()[2:].split(" (")[0].strip()
         for line in proc.stdout.splitlines()
@@ -685,6 +765,8 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.sidequests_only:
+        sidequest_participant_leakage_lint()
+        write_source_participant_manifests()
         flags = build_sidequests()
         write_flag_manifest(flags)
         generate_answer_key(json.loads(MANIFEST_PATH.read_text()), flags)
@@ -699,6 +781,7 @@ def main() -> None:
     apply_patches(manifest)
     generate_level1_files(manifest)
     leakage_lint()
+    sidequest_participant_leakage_lint()
     files = participant_files()
     resolve_anchors(manifest)
     flags = build_sidequests()
@@ -710,7 +793,7 @@ def main() -> None:
         run_gates(manifest)
 
     diff_summary(manifest, files)
-    print("\nbuild complete: challenge-app/ regenerated deterministically")
+    print("\nbuild complete: challenge-app-injected/ regenerated deterministically")
 
 
 if __name__ == "__main__":

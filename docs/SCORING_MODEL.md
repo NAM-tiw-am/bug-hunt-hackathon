@@ -16,13 +16,13 @@ platform produces. The implementation doc pair is
 
 ## 1. Principles
 
-1. Award units. The scoreable objects are the ten ground-truth bugs (275
-   points total) and the two CTF flags (60 bonus points) of the Marina
-   challenge. A team can claim each bug award unit once: the database
-   enforces uniqueness on (stage_id, team_id, award_unit_id), so concurrent
-   evaluations cannot double-award (DAT-01). Extra reports of an already
-   claimed unit resolve to duplicate status and pay nothing, and are not
-   counted as invalid.
+1. Award units. The scoreable objects are the ground-truth bugs and the
+   optional CTF flags (`FLAG-1` plus side quests `SQ-1`..`SQ-8`, capped at 100
+   bonus points per team per stage) of the Marina challenge. A team can claim
+   each bug award unit once: the database enforces uniqueness on (stage_id,
+   team_id, award_unit_id), so concurrent evaluations cannot double-award
+   (DAT-01). Extra reports of an already claimed unit resolve to duplicate
+   status and pay nothing, and are not counted as invalid.
 2. Immutable ledger. Every score is a row in `app.score_ledger_entries`:
    tenant, event, stage, team, submission, award unit, component, kind,
    points (2 decimals), reason_code, actor, note. The ledger is append-only.

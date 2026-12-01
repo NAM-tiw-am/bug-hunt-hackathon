@@ -39,6 +39,7 @@ These promises are covered by the test suite:
 - Bookmark notes: duplicate adds never create a second row, removal works,
   and your profile shows your own counts (not the whole campus).
 - The admin corner answers only to admin sessions; everyone else gets 403.
+- The audit surface (`/api/audit/pages`, `/api/audit/schedule`, `/api/audit/digest/*`) honors inclusive page bounds, `23:59 IST` schedule deadlines, and single-emission digest cursor rules.
 
 ## Checks and tests
 

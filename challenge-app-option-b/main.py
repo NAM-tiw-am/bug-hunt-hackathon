@@ -10,7 +10,7 @@ from http.middleware.error_handler import error_response, register_error_handler
 from http.middleware.rate_limit import RateLimitMiddleware
 from http.middleware.session import session_middleware
 from http.middleware.validate import http_error
-from http.routes import admin, auth, bookmarks, comments, health, notes, profile, search, tags
+from http.routes import admin, audit, auth, bookmarks, comments, health, notes, profile, search, tags
 from pathlib import Path
 from typing import Any
 
@@ -143,7 +143,7 @@ def create_app() -> FastAPI:
         filename = HTML_FILES.get(request.url.path) if request.method in ("GET", "HEAD") else None
         if filename is None:
             return await call_next(request)
-        html = (PUBLIC_DIR / filename).read_text(encoding="utf-8").replace(ASSET_TOKEN, VERSION)
+        html = (PUBLIC_DIR / filename).read_bytes().decode("utf-8").replace(ASSET_TOKEN, VERSION)
         return HTMLResponse(content="" if request.method == "HEAD" else html)
 
     app.add_middleware(RateLimitMiddleware)
@@ -160,6 +160,7 @@ def create_app() -> FastAPI:
         bookmarks.router,
         profile.router,
         admin.router,
+        audit.router,
         health.router,
     )
     for router in routers:
