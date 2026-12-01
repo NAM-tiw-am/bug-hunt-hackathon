@@ -1027,8 +1027,7 @@ def test_seeded_sidequests_include_round3_for_both_options(client):
         )
         s.execute(
             text(
-                "UPDATE app.assignments SET challenge_version_id = CAST(:cv AS uuid) "
-                "WHERE stage_id = CAST(:s AS uuid)"
+                "UPDATE app.assignments SET challenge_version_id = CAST(:cv AS uuid) WHERE stage_id = CAST(:s AS uuid)"
             ),
             {"cv": cv_ids["marina"], "s": stage_id},
         )

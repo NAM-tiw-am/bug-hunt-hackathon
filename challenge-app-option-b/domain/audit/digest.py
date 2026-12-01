@@ -23,9 +23,7 @@ def snapshot() -> dict[str, Any]:
     return {
         "cursor": state["cursor"],
         "outbox_count": len(state["outbox"]),
-        "entries": [
-            {"event_id": entry["event_id"], "fragment": entry["fragment"]} for entry in state["outbox"]
-        ],
+        "entries": [{"event_id": entry["event_id"], "fragment": entry["fragment"]} for entry in state["outbox"]],
     }
 
 
