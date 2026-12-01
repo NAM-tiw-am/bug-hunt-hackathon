@@ -177,9 +177,11 @@ def create_app() -> FastAPI:
             limit = settings.max_body_bytes
         cl = request.headers.get("content-length")
         if cl:
-            # Content-Length is client-controlled and only a hint; we still
-            # enforce it early to shed obvious abuse, but the streaming read
-            # below is the authoritative guard (REM-024).
+            # Content-Length is client-controlled and only a hint; enforce it
+            # early to shed obvious abuse. Route handlers additionally bound
+            # their own reads (e.g. the admin upload aborts past 512 KiB), so a
+            # lying or absent Content-Length cannot buffer an unbounded body
+            # into a handler (REM-024).
             try:
                 cl_int = int(cl)
             except ValueError:
