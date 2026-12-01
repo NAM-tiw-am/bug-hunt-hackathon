@@ -35,11 +35,13 @@ Recommended order: G-AUD-001 → G-AUD-002 → G-AUD-003 → G-AUD-004 → (deci
 units = session.execute(
     text("SELECT unit_id, points FROM gt.bugs WHERE level_no = :lvl"),
     {"lvl": sub["level_no"]},
-).fetchall()   # gt.bugs is the level-scoped GT table read by the L1/L2 path
+).fetchall()  # gt.bugs is the level-scoped GT table read by the L1/L2 path
 for unit_id, points in units:
     session.execute(
-        text("INSERT INTO app.award_claims (submission_id, award_unit_id, state) "
-             "VALUES (CAST(:s AS uuid), :u, 'claimed') ON CONFLICT DO NOTHING"),
+        text(
+            "INSERT INTO app.award_claims (submission_id, award_unit_id, state) "
+            "VALUES (CAST(:s AS uuid), :u, 'claimed') ON CONFLICT DO NOTHING"
+        ),
         {"s": submission_id, "u": str(unit_id)},
     )
 ```
@@ -128,7 +130,7 @@ with `_gt_unit_count` a small SELECT count on the GT tables (mirror how `matchin
 class AnnouncementIn(BaseModel):
     severity: str = Field(default="info", pattern="^(info|warning|critical)$")
     body: str = Field(min_length=3, max_length=1000)
-    audience: str = Field(default="all", pattern="^(all|participants|staff)$")   # AUD-008
+    audience: str = Field(default="all", pattern="^(all|participants|staff)$")  # AUD-008
 ```
 and pass `audience=body.audience` into the INSERT a few lines below (the `app.announcements` table already stores `audience` — the read side at `announcements.py:70` filters on it). **Test:** extend the existing announcement suite: create with `audience='staff'` → participant `GET /v1/announcements` does not see it, staff does. **Acceptance:** the Dashboard selector (Dashboard.tsx:473-479) round-trips.
 
