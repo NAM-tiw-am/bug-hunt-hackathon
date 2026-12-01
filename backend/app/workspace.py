@@ -338,8 +338,7 @@ def _workspace_deadline(session: Session, stage: dict) -> datetime | None:
 def _initial_document_from_challenge(session: Session, challenge_version_id: str) -> dict[str, dict]:
     rows = session.execute(
         text(
-            "SELECT path, content FROM app.challenge_files "
-            "WHERE challenge_version_id = CAST(:c AS uuid) ORDER BY path"
+            "SELECT path, content FROM app.challenge_files WHERE challenge_version_id = CAST(:c AS uuid) ORDER BY path"
         ),
         {"c": challenge_version_id},
     ).all()
@@ -690,9 +689,7 @@ def document_summary(session: Session, workspace_id: str) -> dict:
     return {"revision": revision, "state_hash": state_hash, "snapshot_revision": int(row["snapshot_revision"])}
 
 
-def reconstruct_workspace_state(
-    session: Session, workspace_id: str, *, upto_revision: int | None = None
-) -> dict:
+def reconstruct_workspace_state(session: Session, workspace_id: str, *, upto_revision: int | None = None) -> dict:
     """§7.3 steps 2-3 (reusable for the materialization component).
 
     Loads the current complete snapshot plus every retained revision with
@@ -710,14 +707,18 @@ def reconstruct_workspace_state(
     watermark = int(row["revision"]) if upto_revision is None else int(upto_revision)
     if watermark < 0 or watermark > int(row["revision"]):
         raise ApiError("WORKSPACE_STATE_CORRUPT", details={"reason": "watermark beyond current revision"})
-    snap = session.execute(
-        text(
-            "SELECT snapshot_revision, state_bytes, state_hash FROM app.workspace_snapshots "
-            "WHERE workspace_id = CAST(:w AS uuid) AND snapshot_revision <= :r "
-            "ORDER BY snapshot_revision DESC LIMIT 1"
-        ),
-        {"w": str(workspace_id), "r": watermark},
-    ).mappings().first()
+    snap = (
+        session.execute(
+            text(
+                "SELECT snapshot_revision, state_bytes, state_hash FROM app.workspace_snapshots "
+                "WHERE workspace_id = CAST(:w AS uuid) AND snapshot_revision <= :r "
+                "ORDER BY snapshot_revision DESC LIMIT 1"
+            ),
+            {"w": str(workspace_id), "r": watermark},
+        )
+        .mappings()
+        .first()
+    )
     if snap is None:
         raise ApiError("WORKSPACE_STATE_CORRUPT", details={"reason": "no snapshot at or below the watermark"})
     payload = json.loads(snap["state_bytes"])
@@ -747,7 +748,9 @@ def reconstruct_workspace_state(
             )
         body = str(rev["change_bytes"])
         if sha256_hex(body) != str(rev["change_hash"]):
-            raise ApiError("WORKSPACE_STATE_CORRUPT", details={"revision": int(rev["revision"]), "reason": "hash mismatch"})
+            raise ApiError(
+                "WORKSPACE_STATE_CORRUPT", details={"revision": int(rev["revision"]), "reason": "hash mismatch"}
+            )
         files = decode_document(body)["files"]
         _, expected_hash, _ = encode_document(files)
         revision = int(rev["revision"])
@@ -895,13 +898,17 @@ def accept_change(
         # checks so a retried lost response with the original key returns the
         # original receipt even after the workspace was fenced (finding:
         # idempotency ordering; §6.3 steps 5 and 10).
-        existing = s.execute(
-            text(
-                "SELECT client_change_id, workspace_id, revision, actor_id, change_hash, committed_at "
-                "FROM app.workspace_receipts WHERE client_change_id = CAST(:c AS uuid)"
-            ),
-            {"c": client_change_id},
-        ).mappings().first()
+        existing = (
+            s.execute(
+                text(
+                    "SELECT client_change_id, workspace_id, revision, actor_id, change_hash, committed_at "
+                    "FROM app.workspace_receipts WHERE client_change_id = CAST(:c AS uuid)"
+                ),
+                {"c": client_change_id},
+            )
+            .mappings()
+            .first()
+        )
         maybe_fault("replay_conflict", workspace_id)
         if existing is not None:
             if str(existing["workspace_id"]) != str(workspace_id) or str(existing["change_hash"]) != change_hash:
@@ -1071,14 +1078,18 @@ def compact_workspace(
         s.execute(text("SET LOCAL synchronous_commit = on"))
         lock_workspace_mutex(s, workspace_id)
         ws = lock_workspace_row(s, workspace_id)
-        stage = s.execute(
-            text(
-                "SELECT st.status, st.results_published_at, e.status AS event_status FROM app.stages st "
-                "JOIN app.events e ON e.id = st.event_id WHERE st.event_id = CAST(:e AS uuid) "
-                "AND st.kind = 'level' AND st.ordinal = :l"
-            ),
-            {"e": str(ws["event_id"]), "l": int(ws["level_no"])},
-        ).mappings().first()
+        stage = (
+            s.execute(
+                text(
+                    "SELECT st.status, st.results_published_at, e.status AS event_status FROM app.stages st "
+                    "JOIN app.events e ON e.id = st.event_id WHERE st.event_id = CAST(:e AS uuid) "
+                    "AND st.kind = 'level' AND st.ordinal = :l"
+                ),
+                {"e": str(ws["event_id"]), "l": int(ws["level_no"])},
+            )
+            .mappings()
+            .first()
+        )
         if ws["status"] != "frozen":
             raise ApiError("COMPACT_BLOCKED", message="The workspace is not frozen; the level is not fully fenced.")
         if stage is None:
@@ -1104,15 +1115,15 @@ def compact_workspace(
             {"i": str(uuid7()), "w": str(workspace_id), "sr": boundary, "sb": state_bytes, "sh": state_hash},
         )
         s.execute(
-            text("UPDATE app.workspace_state SET snapshot_revision = :sr, updated_at = now() WHERE workspace_id = CAST(:w AS uuid)"),
+            text(
+                "UPDATE app.workspace_state SET snapshot_revision = :sr, updated_at = now() WHERE workspace_id = CAST(:w AS uuid)"
+            ),
             {"sr": boundary, "w": str(workspace_id)},
         )
         # The DB trigger rejects any delete above the boundary; the guarded
         # delete below stays within it even if the trigger ever changes.
         s.execute(
-            text(
-                "DELETE FROM app.workspace_revisions WHERE workspace_id = CAST(:w AS uuid) AND revision <= :sr"
-            ),
+            text("DELETE FROM app.workspace_revisions WHERE workspace_id = CAST(:w AS uuid) AND revision <= :sr"),
             {"w": str(workspace_id), "sr": boundary},
         )
         verified = reconstruct_workspace_state(s, workspace_id)
@@ -1153,26 +1164,36 @@ def _initialize_level4_from_frozen(s, *, event_id: str, team_id: str, level_no: 
     l3_ws = get_team_workspace(s, event_id, team_id, 3)
     if l3_ws is None:
         raise ApiError("WORKSPACE_NOT_READY", message="Level 3 has no workspace to freeze.")
-    submission = s.execute(
-        text(
-            "SELECT id, revision_watermark, base_commit, artifact_sha256, artifact_git_commit, "
-            "materialization_state FROM app.submissions WHERE workspace_id = CAST(:w AS uuid) "
-            "ORDER BY received_at DESC LIMIT 1"
-        ),
-        {"w": str(l3_ws["workspace_id"])},
-    ).mappings().first()
+    submission = (
+        s.execute(
+            text(
+                "SELECT id, revision_watermark, base_commit, artifact_sha256, artifact_git_commit, "
+                "materialization_state FROM app.submissions WHERE workspace_id = CAST(:w AS uuid) "
+                "ORDER BY received_at DESC LIMIT 1"
+            ),
+            {"w": str(l3_ws["workspace_id"])},
+        )
+        .mappings()
+        .first()
+    )
     if submission is None or submission["materialization_state"] != "frozen":
         raise ApiError("WORKSPACE_NOT_READY", message="Level 4 opens only after the Level 3 artifact is frozen.")
     state = reconstruct_workspace_state(s, l3_ws["workspace_id"], upto_revision=int(submission["revision_watermark"]))
-    base_commit = submission["artifact_git_commit"] or submission["base_commit"] or (
-        f"l3:{submission['id']}@{int(submission['revision_watermark'])}"
+    base_commit = (
+        submission["artifact_git_commit"]
+        or submission["base_commit"]
+        or (f"l3:{submission['id']}@{int(submission['revision_watermark'])}")
     )
-    stage = s.execute(
-        text(
-            "SELECT id, ends_at FROM app.stages WHERE event_id = CAST(:e AS uuid) AND kind = 'level' AND ordinal = 4"
-        ),
-        {"e": event_id},
-    ).mappings().first()
+    stage = (
+        s.execute(
+            text(
+                "SELECT id, ends_at FROM app.stages WHERE event_id = CAST(:e AS uuid) AND kind = 'level' AND ordinal = 4"
+            ),
+            {"e": event_id},
+        )
+        .mappings()
+        .first()
+    )
     deadline = _workspace_deadline(s, dict(stage)) if stage else None
     ws = create_workspace(
         s,
@@ -1208,5 +1229,7 @@ def verify_base_manifest(session: Session, ws_row: dict) -> dict:
     if snap is None:
         raise ApiError("WORKSPACE_BASE_MISMATCH", details={"reason": "missing revision-0 snapshot"})
     if str(snap[0]) != str(ws_row["base_tree_hash"]):
-        raise ApiError("WORKSPACE_BASE_MISMATCH", details={"base": str(ws_row["base_tree_hash"]), "found": str(snap[0])})
+        raise ApiError(
+            "WORKSPACE_BASE_MISMATCH", details={"base": str(ws_row["base_tree_hash"]), "found": str(snap[0])}
+        )
     return {"checked": True, "state_hash": str(snap[0])}

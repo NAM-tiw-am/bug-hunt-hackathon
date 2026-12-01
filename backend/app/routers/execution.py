@@ -91,10 +91,16 @@ def admit_session(body: SessionAdmitIn, p: Principal = Depends(get_principal)):
     with app_session() as s:
         member = _member_context(s, p.id, p.tenant_id)
         workspace_id = _uuid(body.workspace_id, "workspace_id")
-        ws = s.execute(
-            text("SELECT team_id, event_id, level_no, auth_version, write_epoch, revision, status FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"),
-            {"w": workspace_id},
-        ).mappings().first()
+        ws = (
+            s.execute(
+                text(
+                    "SELECT team_id, event_id, level_no, auth_version, write_epoch, revision, status FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"
+                ),
+                {"w": workspace_id},
+            )
+            .mappings()
+            .first()
+        )
         if ws is None or str(ws["team_id"]) != str(member["team_id"]):
             raise ApiError("NOT_FOUND")
         if str(ws["status"]) != "open":
@@ -140,7 +146,9 @@ def session_lease(body: SessionLeaseIn, p: Principal = Depends(get_principal)):
 def challenge_commands(challenge_version_id: str, p: Principal = Depends(get_principal)):
     _member(p)
     with app_session() as s:
-        commands = practice.list_challenge_commands(s, _uuid(challenge_version_id, "challenge_version_id"), enabled_only=True)
+        commands = practice.list_challenge_commands(
+            s, _uuid(challenge_version_id, "challenge_version_id"), enabled_only=True
+        )
     return {"commands": commands}
 
 
@@ -260,13 +268,17 @@ def execution_health_view(p: Principal = Depends(require_organizer)):
 @router.get("/admin/execution/toolchains")
 def list_toolchains(p: Principal = Depends(require_organizer)):
     with app_session() as s:
-        rows = s.execute(
-            text(
-                "SELECT toolchain_profile_id, toolchain_id, architecture, base_image_digest, "
-                "base_image_digest_verified, command_template, wall_limit_official_s, wall_limit_practice_s, "
-                "status, config_digest FROM app.toolchain_profiles ORDER BY toolchain_profile_id"
+        rows = (
+            s.execute(
+                text(
+                    "SELECT toolchain_profile_id, toolchain_id, architecture, base_image_digest, "
+                    "base_image_digest_verified, command_template, wall_limit_official_s, wall_limit_practice_s, "
+                    "status, config_digest FROM app.toolchain_profiles ORDER BY toolchain_profile_id"
+                )
             )
-        ).mappings().all()
+            .mappings()
+            .all()
+        )
     return {
         "toolchains": [
             {
@@ -366,26 +378,34 @@ def _testing_gate() -> None:
 def testing_official_jobs(p: Principal = Depends(require_organizer)):
     _testing_gate()
     with app_session() as s:
-        jobs = s.execute(
-            text(
-                "SELECT j.job_id, j.submission_id, j.pass_label, j.status, j.attempt_count, j.created_at, "
-                "j.artifact_digest, v.verdict, v.agreement, v.points, v.feedback_released "
-                "FROM app.execution_jobs j "
-                "LEFT JOIN app.judging_verdicts v ON v.submission_id = j.submission_id "
-                "WHERE j.task_type = 'official_deterministic' ORDER BY j.created_at"
+        jobs = (
+            s.execute(
+                text(
+                    "SELECT j.job_id, j.submission_id, j.pass_label, j.status, j.attempt_count, j.created_at, "
+                    "j.artifact_digest, v.verdict, v.agreement, v.points, v.feedback_released "
+                    "FROM app.execution_jobs j "
+                    "LEFT JOIN app.judging_verdicts v ON v.submission_id = j.submission_id "
+                    "WHERE j.task_type = 'official_deterministic' ORDER BY j.created_at"
+                )
             )
-        ).mappings().all()
+            .mappings()
+            .all()
+        )
         out = []
         for job in jobs:
-            attempts = s.execute(
-                text(
-                    "SELECT l.attempt_number, l.created_at AS dispatched_at, r.accepted_at, r.status AS result_status, r.exit_code "
-                    "FROM app.execution_leases l LEFT JOIN app.execution_results r "
-                    "ON r.job_id = l.job_id AND r.attempt_number = l.attempt_number "
-                    "WHERE l.job_id = CAST(:j AS uuid) ORDER BY l.attempt_number"
-                ),
-                {"j": str(job["job_id"])},
-            ).mappings().all()
+            attempts = (
+                s.execute(
+                    text(
+                        "SELECT l.attempt_number, l.created_at AS dispatched_at, r.accepted_at, r.status AS result_status, r.exit_code "
+                        "FROM app.execution_leases l LEFT JOIN app.execution_results r "
+                        "ON r.job_id = l.job_id AND r.attempt_number = l.attempt_number "
+                        "WHERE l.job_id = CAST(:j AS uuid) ORDER BY l.attempt_number"
+                    ),
+                    {"j": str(job["job_id"])},
+                )
+                .mappings()
+                .all()
+            )
             out.append(
                 {
                     "id": str(job["job_id"]),
@@ -432,18 +452,28 @@ def testing_queue_state(p: Principal = Depends(require_organizer)):
 @router.get("/admin/execution/submissions/{submission_id}/passes")
 def submission_passes(submission_id: str, p: Principal = Depends(require_organizer)):
     with app_session() as s:
-        rows = s.execute(
-            text(
-                "SELECT pass_label, exit_code, output_hash, image_digest, test_bundle_digest, "
-                "container_config_hash, receipt_signature, accepted_at FROM app.judging_passes "
-                "WHERE submission_id = CAST(:s AS uuid) ORDER BY pass_label"
-            ),
-            {"s": _uuid(submission_id, "submission_id")},
-        ).mappings().all()
-        verdict = s.execute(
-            text("SELECT verdict, agreement, points, review_signature, feedback_released FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"),
-            {"s": _uuid(submission_id, "submission_id")},
-        ).mappings().first()
+        rows = (
+            s.execute(
+                text(
+                    "SELECT pass_label, exit_code, output_hash, image_digest, test_bundle_digest, "
+                    "container_config_hash, receipt_signature, accepted_at FROM app.judging_passes "
+                    "WHERE submission_id = CAST(:s AS uuid) ORDER BY pass_label"
+                ),
+                {"s": _uuid(submission_id, "submission_id")},
+            )
+            .mappings()
+            .all()
+        )
+        verdict = (
+            s.execute(
+                text(
+                    "SELECT verdict, agreement, points, review_signature, feedback_released FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"
+                ),
+                {"s": _uuid(submission_id, "submission_id")},
+            )
+            .mappings()
+            .first()
+        )
     return {
         "passes": [
             {
@@ -455,7 +485,9 @@ def submission_passes(submission_id: str, p: Principal = Depends(require_organiz
                 "container_config_hash": r["container_config_hash"],
                 "receipt_signature": r["receipt_signature"],
                 "accepted_at": r["accepted_at"].isoformat() if r["accepted_at"] else None,
-                "receipt_signature_valid": judging.verify_pass_receipt(s, _uuid(submission_id, "submission_id"), str(r["pass_label"])),
+                "receipt_signature_valid": judging.verify_pass_receipt(
+                    s, _uuid(submission_id, "submission_id"), str(r["pass_label"])
+                ),
             }
             for r in rows
         ],

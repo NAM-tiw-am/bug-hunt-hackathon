@@ -150,10 +150,16 @@ def submit_workspace_level(
         # --- stage resolution BEFORE any lock (workspace row is not locked yet,
         # so reading its level here cannot violate the stage-before-workspace
         # lock order) ----------------------------------------------------------
-        ws_pre = s.execute(
-            text("SELECT level_no, team_id, event_id FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"),
-            {"w": str(workspace_id)},
-        ).mappings().first()
+        ws_pre = (
+            s.execute(
+                text(
+                    "SELECT level_no, team_id, event_id FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"
+                ),
+                {"w": str(workspace_id)},
+            )
+            .mappings()
+            .first()
+        )
         if ws_pre is None:
             raise ApiError("NOT_FOUND")
         level_no = int(ws_pre["level_no"])
@@ -175,13 +181,17 @@ def submit_workspace_level(
             payload_hash = security.canonical_payload_hash(
                 {"workspace_id": str(workspace_id), "trigger": trigger, "level_no": level_no}
             )
-        existing = s.execute(
-            text(
-                "SELECT id, receipt_code, received_at, status, payload_hash FROM app.submissions "
-                "WHERE author_id = CAST(:u AS uuid) AND idempotency_key = :k"
-            ),
-            {"u": author_id, "k": idempotency_key},
-        ).mappings().first()
+        existing = (
+            s.execute(
+                text(
+                    "SELECT id, receipt_code, received_at, status, payload_hash FROM app.submissions "
+                    "WHERE author_id = CAST(:u AS uuid) AND idempotency_key = :k"
+                ),
+                {"u": author_id, "k": idempotency_key},
+            )
+            .mappings()
+            .first()
+        )
         if existing is not None:
             if existing["payload_hash"] != payload_hash:
                 raise ApiError("IDEMPOTENCY_CONFLICT")
@@ -200,10 +210,14 @@ def submit_workspace_level(
         # _close_team_level AFTER the workspace row (deterministic order).
         if trigger == "manual":
             flow.init_participant_flow(s, event_id, actor_id)
-        stage_row = s.execute(
-            text("SELECT id, status, ends_at FROM app.stages WHERE id = CAST(:s AS uuid) FOR UPDATE"),
-            {"s": str(stage["id"])},
-        ).mappings().first()
+        stage_row = (
+            s.execute(
+                text("SELECT id, status, ends_at FROM app.stages WHERE id = CAST(:s AS uuid) FOR UPDATE"),
+                {"s": str(stage["id"])},
+            )
+            .mappings()
+            .first()
+        )
         if stage_row is None:
             raise ApiError("LEVEL_NOT_OPEN")
         now = s.execute(text("SELECT clock_timestamp()")).scalar_one()  # the ONLY acceptance clock
@@ -273,9 +287,7 @@ def submit_workspace_level(
         # identical semantics to _workspace_deadline) re-read under the stage
         # lock; the frozen ws.deadline stays only as a display snapshot and as
         # the fallback for a stage without a window.
-        effective_deadline = _workspace_deadline(
-            s, {"id": str(stage_row["id"]), "ends_at": stage_row["ends_at"]}
-        )
+        effective_deadline = _workspace_deadline(s, {"id": str(stage_row["id"]), "ends_at": stage_row["ends_at"]})
         if effective_deadline is None:
             effective_deadline = ws["deadline"]
 
@@ -422,10 +434,23 @@ def submit_workspace_level(
             entity_type="submission",
             entity_id=submission_id,
             request_id=request_id,
-            details={"level": level_no, "receipt": receipt, "kind": "level_artifact", "workspace_id": str(workspace_id)},
+            details={
+                "level": level_no,
+                "receipt": receipt,
+                "kind": "level_artifact",
+                "workspace_id": str(workspace_id),
+            },
             event_scope=f"event:{event_id}",
         )
-        _close_team_level(s, event_id=event_id, team_id=team_id, level_no=level_no, submission_id=submission_id, at=now, trigger=trigger)
+        _close_team_level(
+            s,
+            event_id=event_id,
+            team_id=team_id,
+            level_no=level_no,
+            submission_id=submission_id,
+            at=now,
+            trigger=trigger,
+        )
         result = {
             "submission_id": submission_id,
             "receipt_code": receipt,
@@ -482,7 +507,9 @@ def _close_team_level(
         if current_status in flow.DONE_STATUSES:
             continue
         if int(ptr[0]) == level_no and str(ptr[1]) in ("explain", "exec"):
-            flow.set_level_status(s, str(member_user_id), level_no, status, submission_id=submission_id, submitted_at=at)
+            flow.set_level_status(
+                s, str(member_user_id), level_no, status, submission_id=submission_id, submitted_at=at
+            )
             flow.advance_pointer(s, str(member_user_id), nxt[0], nxt[1])
             if nxt[1] == "explain" and nxt[0] <= flow.LEVEL_COUNT:
                 flow.set_level_status(s, str(member_user_id), nxt[0], "locked")
@@ -490,7 +517,9 @@ def _close_team_level(
             # member is ahead of this level already (cannot happen through the
             # gates) or behind it; record the per-level outcome without moving
             # a pointer that does not belong to this level
-            flow.set_level_status(s, str(member_user_id), level_no, status, submission_id=submission_id, submitted_at=at)
+            flow.set_level_status(
+                s, str(member_user_id), level_no, status, submission_id=submission_id, submitted_at=at
+            )
 
 
 # --- §7.3 step 7: the frozen transition hook (driven by the materialization component)
@@ -542,7 +571,12 @@ def mark_submission_frozen(
     if row["materialization_state"] == "frozen":
         if str(row["artifact_sha256"]) != artifact_sha256:
             raise ApiError("ARTIFACT_INVALID", details={"reason": "submission is frozen with a different digest"})
-        return {"submission_id": submission_id, "materialization_state": "frozen", "frozen_at": None, "idempotent": True}
+        return {
+            "submission_id": submission_id,
+            "materialization_state": "frozen",
+            "frozen_at": None,
+            "idempotent": True,
+        }
     if row["materialization_state"] != "materializing":
         raise ApiError("VALIDATION_ERROR", details={"materialization_state": row["materialization_state"]})
     now = session.execute(text("SELECT clock_timestamp()")).scalar_one()

@@ -44,13 +44,17 @@ def _frozen(client) -> dict:
 
 def _pass_jobs(submission_id: str) -> dict:
     with app_session() as s:
-        rows = s.execute(
-            text(
-                "SELECT job_id, pass_label, status, COALESCE((output_policy->>'held')::boolean, false) AS held "
-                "FROM app.execution_jobs WHERE submission_id = CAST(:s AS uuid) AND pass_label IS NOT NULL"
-            ),
-            {"s": submission_id},
-        ).mappings().all()
+        rows = (
+            s.execute(
+                text(
+                    "SELECT job_id, pass_label, status, COALESCE((output_policy->>'held')::boolean, false) AS held "
+                    "FROM app.execution_jobs WHERE submission_id = CAST(:s AS uuid) AND pass_label IS NOT NULL"
+                ),
+                {"s": submission_id},
+            )
+            .mappings()
+            .all()
+        )
     out: dict = {}
     for r in rows:
         d = dict(r)
@@ -74,8 +78,7 @@ def test_pass_b_gating_auto_finalize_and_receipt(client, execution_env):
         lease_id, nonce = str(uuid.uuid4()), uuid.uuid4().hex[:24]
         s.execute(
             text(
-                "UPDATE app.execution_jobs SET status = 'dispatched', attempt_count = 1 "
-                "WHERE job_id = CAST(:j AS uuid)"
+                "UPDATE app.execution_jobs SET status = 'dispatched', attempt_count = 1 WHERE job_id = CAST(:j AS uuid)"
             ),
             {"j": job_a},
         )
@@ -209,11 +212,14 @@ def test_materialization_failure_ceiling(client, monkeypatch):
             {"s": ctx["submission_id"]},
         ).scalar_one()
         attempts = s.execute(
-            text("SELECT count(*) FROM app.artifact_materializations WHERE submission_id = CAST(:s AS uuid) AND outcome = 'failed'"),
+            text(
+                "SELECT count(*) FROM app.artifact_materializations WHERE submission_id = CAST(:s AS uuid) AND outcome = 'failed'"
+            ),
             {"s": ctx["submission_id"]},
         ).scalar_one()
     assert state == "failed", "ceiling must flip the submission to terminal failed"
     assert int(attempts) >= artifacts.MATERIALIZATION_FAILURE_CEILING
+
     # a hard crash (non-ApiError) in one target is isolated and logged, not raised
     def _explode(session, submission_id):
         raise RuntimeError("poison target")
@@ -271,12 +277,16 @@ def test_toolchain_profile_all_optional_insert(seeded_db):
     with app_session() as s:
         out = control.record_toolchain_profile(s, toolchain_profile_id="tc-optional", toolchain_id="node20")
         assert out["status"] == "draft"
-        row = s.execute(
-            text(
-                "SELECT base_image_digest_verified, wall_limit_official_s, wall_limit_practice_s "
-                "FROM app.toolchain_profiles WHERE toolchain_profile_id = 'tc-optional'"
+        row = (
+            s.execute(
+                text(
+                    "SELECT base_image_digest_verified, wall_limit_official_s, wall_limit_practice_s "
+                    "FROM app.toolchain_profiles WHERE toolchain_profile_id = 'tc-optional'"
+                )
             )
-        ).mappings().first()
+            .mappings()
+            .first()
+        )
         assert row["base_image_digest_verified"] is False
         assert row["wall_limit_official_s"] == 60 and row["wall_limit_practice_s"] == 10
 
@@ -291,8 +301,11 @@ def test_preset_queue_bound_is_operative(seeded_db):
             event = setup.execute(text("SELECT id FROM app.events LIMIT 1")).scalar_one()
             for _ in range(settings.execution_queue_bound_preset):
                 control.enqueue_execution_job(
-                    setup, event_id=str(event), task_type="official_deterministic",
-                    priority_class="P1_OFFICIAL_DETERMINISTIC", team_id=str(team),
+                    setup,
+                    event_id=str(event),
+                    task_type="official_deterministic",
+                    priority_class="P1_OFFICIAL_DETERMINISTIC",
+                    team_id=str(team),
                 )
         with pytest.raises(ApiError) as exc:
             control.check_practice_bounds(s, str(team))
@@ -308,16 +321,25 @@ def test_requeue_endpoint_gates(client, organizer_client):
     with app_session() as s:
         event = s.execute(text("SELECT id FROM app.events LIMIT 1")).scalar_one()
         job_id = control.enqueue_execution_job(
-            s, event_id=str(event), task_type="artifact_verification", priority_class="P0_CORE",
-            command_digest="d", command_spec={"command": ["true"]},
+            s,
+            event_id=str(event),
+            task_type="artifact_verification",
+            priority_class="P0_CORE",
+            command_digest="d",
+            command_spec={"command": ["true"]},
         )
-        s.execute(text("UPDATE app.execution_jobs SET status = 'failed' WHERE job_id = CAST(:j AS uuid)"), {"j": job_id})
+        s.execute(
+            text("UPDATE app.execution_jobs SET status = 'failed' WHERE job_id = CAST(:j AS uuid)"), {"j": job_id}
+        )
     r = organizer_client.post(f"/v1/admin/execution/jobs/{job_id}/requeue")
     assert r.status_code == 200 and r.json()["requeued"] is True
     with app_session() as s:
-        assert s.execute(
-            text("SELECT status FROM app.execution_jobs WHERE job_id = CAST(:j AS uuid)"), {"j": job_id}
-        ).scalar_one() == "queued"
+        assert (
+            s.execute(
+                text("SELECT status FROM app.execution_jobs WHERE job_id = CAST(:j AS uuid)"), {"j": job_id}
+            ).scalar_one()
+            == "queued"
+        )
 
 
 def test_harness_endpoints_double_gated(client, organizer_client, monkeypatch):

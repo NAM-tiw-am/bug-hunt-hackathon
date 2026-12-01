@@ -62,12 +62,17 @@ def _fenced_submission(client: TestClient, team: list[str] = TEAM1) -> dict:
     sub = pc.post(
         f"/v1/workspaces/{data['workspace_id']}/submit",
         json={"confirm": True},
-        headers={"Idempotency-Key": "artifacts-materialize-key-0001"},
+        headers={"Idempotency-Key": "artifacts-materialize-key-0001"},  # gitleaks:allow (test fixture)
     )
     assert sub.status_code == 202, sub.text
     receipt = sub.json()
     assert receipt["status"] == "materializing"
-    return {"submission_id": receipt["submission_id"], "workspace_id": data["workspace_id"], "pc": pc, "receipt": receipt}
+    return {
+        "submission_id": receipt["submission_id"],
+        "workspace_id": data["workspace_id"],
+        "pc": pc,
+        "receipt": receipt,
+    }
 
 
 # --- §8 canonical-map rejection matrix (no DB needed) -----------------------------
@@ -106,7 +111,9 @@ def test_canonical_map_rejection_matrix(file_map, reason):
 
 
 def test_canonical_map_accepts_approved_modes():
-    out = artifacts.validate_canonical_file_map({"src/a.py": {"content": "a", "mode": "100755"}, "b.md": {"content": "b"}})
+    out = artifacts.validate_canonical_file_map(
+        {"src/a.py": {"content": "a", "mode": "100755"}, "b.md": {"content": "b"}}
+    )
     assert set(out) == {"src/a.py", "b.md"}
     assert out["src/a.py"]["mode"] == "100755"
 
@@ -120,18 +127,28 @@ def test_materialization_freezes_manifest_tree_and_store(client):
         result = artifacts.materialize_submission(s, ctx["submission_id"])
     assert result["outcome"] == "frozen", result
     with app_session() as s:
-        sub = s.execute(
-            text(
-                "SELECT materialization_state, artifact_sha256, artifact_tree_sha, artifact_git_commit, frozen_at "
-                "FROM app.submissions WHERE id = CAST(:s AS uuid)"
-            ),
-            {"s": ctx["submission_id"]},
-        ).mappings().first()
+        sub = (
+            s.execute(
+                text(
+                    "SELECT materialization_state, artifact_sha256, artifact_tree_sha, artifact_git_commit, frozen_at "
+                    "FROM app.submissions WHERE id = CAST(:s AS uuid)"
+                ),
+                {"s": ctx["submission_id"]},
+            )
+            .mappings()
+            .first()
+        )
         assert sub["materialization_state"] == "frozen" and sub["frozen_at"] is not None
-        manifest_row = s.execute(
-            text("SELECT manifest, file_count, total_bytes, canonical_tree_sha, artifact_sha256, artifact_byte_length, git_commit_pending FROM app.artifact_manifests WHERE submission_id = CAST(:s AS uuid)"),
-            {"s": ctx["submission_id"]},
-        ).mappings().first()
+        manifest_row = (
+            s.execute(
+                text(
+                    "SELECT manifest, file_count, total_bytes, canonical_tree_sha, artifact_sha256, artifact_byte_length, git_commit_pending FROM app.artifact_manifests WHERE submission_id = CAST(:s AS uuid)"
+                ),
+                {"s": ctx["submission_id"]},
+            )
+            .mappings()
+            .first()
+        )
         files = manifest_row["manifest"]["files"]
         assert len(files) == int(manifest_row["file_count"]) >= 1
         # §8 manifest fields: normalized path, mode, byte length, per-file sha256
@@ -171,13 +188,19 @@ def test_materialization_idempotent_and_crash_convergent(client):
     from app.security import sha256_hex
 
     with app_session() as s:
-        state = s.execute(
-            text("SELECT revision_watermark FROM app.submissions WHERE id = CAST(:s AS uuid)"),
-            {"s": ctx["submission_id"]},
-        ).mappings().first()
+        state = (
+            s.execute(
+                text("SELECT revision_watermark FROM app.submissions WHERE id = CAST(:s AS uuid)"),
+                {"s": ctx["submission_id"]},
+            )
+            .mappings()
+            .first()
+        )
         from app.workspace import reconstruct_workspace_state
 
-        reconstructed = reconstruct_workspace_state(s, ctx["workspace_id"], upto_revision=int(state["revision_watermark"]))
+        reconstructed = reconstruct_workspace_state(
+            s, ctx["workspace_id"], upto_revision=int(state["revision_watermark"])
+        )
         files = artifacts.validate_canonical_file_map(reconstructed["files"])
         manifest = artifacts.build_manifest(files)
         bundle = artifacts.artifact_bundle_bytes(files, manifest)
@@ -188,7 +211,17 @@ def test_materialization_idempotent_and_crash_convergent(client):
                 "artifact_sha256, artifact_byte_length, artifact_ref, lock_hash) "
                 "VALUES (CAST(:s AS uuid), CAST(:m AS jsonb), :fc, :tb, :ct, :ad, :al, :ar, :lh)"
             ),
-            {"s": ctx["submission_id"], "m": jsonlib.dumps(manifest), "fc": len(manifest["files"]), "tb": manifest["total_bytes"], "ct": artifacts.canonical_tree_hash(manifest), "ad": digest, "al": length, "ar": f"artifact:{digest}", "lh": reconstructed["state_hash"]},
+            {
+                "s": ctx["submission_id"],
+                "m": jsonlib.dumps(manifest),
+                "fc": len(manifest["files"]),
+                "tb": manifest["total_bytes"],
+                "ct": artifacts.canonical_tree_hash(manifest),
+                "ad": digest,
+                "al": length,
+                "ar": f"artifact:{digest}",
+                "lh": reconstructed["state_hash"],
+            },
         )
         assert sha256_hex(bundle) == digest
 
@@ -228,10 +261,14 @@ def test_tampered_artifact_bytes_fail_verification_before_judging(client):
             artifacts.verify_artifact_bundle(s, ctx["submission_id"])
     assert exc.value.code == "ARTIFACT_INVALID"
     with app_session() as s:
-        sub = s.execute(
-            text("SELECT materialization_state, artifact_sha256 FROM app.submissions WHERE id = CAST(:s AS uuid)"),
-            {"s": ctx["submission_id"]},
-        ).mappings().first()
+        sub = (
+            s.execute(
+                text("SELECT materialization_state, artifact_sha256 FROM app.submissions WHERE id = CAST(:s AS uuid)"),
+                {"s": ctx["submission_id"]},
+            )
+            .mappings()
+            .first()
+        )
     # the submission identity/digest is untouched: the tampered bytes cannot
     # silently re-freeze or reach a judging container
     assert sub["materialization_state"] == "frozen" and str(sub["artifact_sha256"]) == digest
@@ -243,8 +280,13 @@ def test_canonical_map_rejects_manifest_drift(client):
     with app_session() as s:
         artifacts.materialize_submission(s, ctx["submission_id"])
         s.execute(
-            text("UPDATE app.artifact_manifests SET manifest = CAST(:m AS jsonb) WHERE submission_id = CAST(:s AS uuid)"),
-            {"m": json.dumps({"files": [{"path": "x.py", "mode": "100644", "byte_length": 1, "sha256": "0" * 64}]}), "s": ctx["submission_id"]},
+            text(
+                "UPDATE app.artifact_manifests SET manifest = CAST(:m AS jsonb) WHERE submission_id = CAST(:s AS uuid)"
+            ),
+            {
+                "m": json.dumps({"files": [{"path": "x.py", "mode": "100644", "byte_length": 1, "sha256": "0" * 64}]}),
+                "s": ctx["submission_id"],
+            },
         )
     with app_session() as s:
         with pytest.raises(Exception) as exc:
@@ -257,7 +299,10 @@ def test_scan_gated_by_flag_and_enqueues_two_pass_jobs(client, monkeypatch):
     two deterministic pass jobs; dormant while the flag ceiling is off."""
     ctx = _fenced_submission(client)
     with app_session() as s:
-        s.execute(text("UPDATE app.submissions SET materialization_state = 'materializing' WHERE id = CAST(:s AS uuid)"), {"s": ctx["submission_id"]})
+        s.execute(
+            text("UPDATE app.submissions SET materialization_state = 'materializing' WHERE id = CAST(:s AS uuid)"),
+            {"s": ctx["submission_id"]},
+        )
     # Finding 4: the scan is VPS-core work gated by flag_submissions_enabled
     # (no execution dependency, §12.4); ONLY the official-judging enqueue
     # stays behind flag_execution_enabled.
@@ -266,15 +311,29 @@ def test_scan_gated_by_flag_and_enqueues_two_pass_jobs(client, monkeypatch):
     monkeypatch.setattr(feature_flags, "is_enabled", lambda name: name == "flag_submissions_enabled")
     assert artifacts.scan_materializations() == 1
     with app_session() as s:
-        assert s.execute(
-            text("SELECT materialization_state FROM app.submissions WHERE id = CAST(:s AS uuid)"),
-            {"s": ctx["submission_id"]},
-        ).scalar_one() == "frozen"
-        assert int(s.execute(text("SELECT count(*) FROM app.execution_jobs WHERE submission_id = CAST(:s AS uuid)"), {"s": ctx["submission_id"]}).scalar_one()) == 0
+        assert (
+            s.execute(
+                text("SELECT materialization_state FROM app.submissions WHERE id = CAST(:s AS uuid)"),
+                {"s": ctx["submission_id"]},
+            ).scalar_one()
+            == "frozen"
+        )
+        assert (
+            int(
+                s.execute(
+                    text("SELECT count(*) FROM app.execution_jobs WHERE submission_id = CAST(:s AS uuid)"),
+                    {"s": ctx["submission_id"]},
+                ).scalar_one()
+            )
+            == 0
+        )
     # execution gate ON: re-deriving the artifact enqueues both pass jobs
     monkeypatch.setattr(feature_flags, "is_enabled", lambda name: True)
     with app_session() as s:
-        s.execute(text("UPDATE app.submissions SET materialization_state = 'materializing' WHERE id = CAST(:s AS uuid)"), {"s": ctx["submission_id"]})
+        s.execute(
+            text("UPDATE app.submissions SET materialization_state = 'materializing' WHERE id = CAST(:s AS uuid)"),
+            {"s": ctx["submission_id"]},
+        )
     frozen = artifacts.scan_materializations()
     assert frozen == 1
     with app_session() as s:
@@ -290,7 +349,15 @@ def test_scan_gated_by_flag_and_enqueues_two_pass_jobs(client, monkeypatch):
     # idempotent: a second scan creates no duplicate pass jobs
     assert artifacts.scan_materializations() == 0
     with app_session() as s:
-        assert int(s.execute(text("SELECT count(*) FROM app.execution_jobs WHERE submission_id = CAST(:s AS uuid)"), {"s": ctx["submission_id"]}).scalar_one()) == 2
+        assert (
+            int(
+                s.execute(
+                    text("SELECT count(*) FROM app.execution_jobs WHERE submission_id = CAST(:s AS uuid)"),
+                    {"s": ctx["submission_id"]},
+                ).scalar_one()
+            )
+            == 2
+        )
 
 
 def test_scan_unjudged_artifacts_backfills_after_flag_flip(client, monkeypatch):
@@ -303,18 +370,29 @@ def test_scan_unjudged_artifacts_backfills_after_flag_flip(client, monkeypatch):
         result = artifacts.materialize_submission(s, ctx["submission_id"])
     assert result["outcome"] == "frozen", result
     with app_session() as s:
-        assert s.execute(
-            text("SELECT count(*) FROM app.execution_jobs WHERE submission_id = CAST(:s AS uuid)"), {"s": ctx["submission_id"]}
-        ).scalar_one() == 0
+        assert (
+            s.execute(
+                text("SELECT count(*) FROM app.execution_jobs WHERE submission_id = CAST(:s AS uuid)"),
+                {"s": ctx["submission_id"]},
+            ).scalar_one()
+            == 0
+        )
         # flag off -> the scan is dormant
         assert artifacts.scan_unjudged_artifacts() == 0
     monkeypatch.setattr(settings, "execution_enabled", True)
     assert artifacts.scan_unjudged_artifacts() == 1
     with app_session() as s:
         jobs = s.execute(
-            text("SELECT count(*) FROM app.execution_jobs WHERE submission_id = CAST(:s AS uuid)"), {"s": ctx["submission_id"]}
+            text("SELECT count(*) FROM app.execution_jobs WHERE submission_id = CAST(:s AS uuid)"),
+            {"s": ctx["submission_id"]},
         ).scalar_one()
-        labels = {str(r[0]) for r in s.execute(text("SELECT pass_label FROM app.execution_jobs WHERE submission_id = CAST(:s AS uuid)"), {"s": ctx["submission_id"]}).all()}
+        labels = {
+            str(r[0])
+            for r in s.execute(
+                text("SELECT pass_label FROM app.execution_jobs WHERE submission_id = CAST(:s AS uuid)"),
+                {"s": ctx["submission_id"]},
+            ).all()
+        }
     assert int(jobs) == 2 and labels == {"pass_a", "pass_b"}
     # idempotent: a second scan enqueues nothing
     assert artifacts.scan_unjudged_artifacts() == 0

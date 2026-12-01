@@ -288,9 +288,7 @@ def test_durability_main_fails_without_backend(tmp_path):
     assert result["backend_unavailable"] is True
     assert result["status"] == "fail"
     assert any(
-        g["outcome"] == "backend_unavailable"
-        for g in result["gates"].values()
-        for g in list(g["dimensions"].values())
+        g["outcome"] == "backend_unavailable" for g in result["gates"].values() for g in list(g["dimensions"].values())
     )
     evidence_record = json.loads((tmp_path / "durability" / "evidence.json").read_text())
     assert evidence_record["status"] == "fail"

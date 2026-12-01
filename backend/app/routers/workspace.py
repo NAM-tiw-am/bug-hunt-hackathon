@@ -221,7 +221,9 @@ def current_revision(workspace_id: str, p: Principal = Depends(get_principal)):
 
 
 @router.post("/workspaces/{workspace_id}/submit", status_code=202)
-def submit_workspace(workspace_id: str, body: WorkspaceSubmitIn, request: Request, p: Principal = Depends(get_principal)):
+def submit_workspace(
+    workspace_id: str, body: WorkspaceSubmitIn, request: Request, p: Principal = Depends(get_principal)
+):
     require_rules_accepted(p)
     rate_limit(f"ws_submit:{p.id}", limit=10, window_s=60)
     idempotency_key = request.headers.get("Idempotency-Key")
@@ -387,10 +389,14 @@ def workspace_state(workspace_id: str, p: Principal = Depends(get_principal)):
         member = _member(s, p)
         _own_workspace(s, workspace_id, member)
         summary = workspace.document_summary(s, workspace_id)
-        row = s.execute(
-            text("SELECT status FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"),
-            {"w": str(workspace_id)},
-        ).mappings().first()
+        row = (
+            s.execute(
+                text("SELECT status FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"),
+                {"w": str(workspace_id)},
+            )
+            .mappings()
+            .first()
+        )
         if row is None:
             raise ApiError("NOT_FOUND")
     return {
@@ -431,13 +437,17 @@ def workspace_revisions(workspace_id: str, p: Principal = Depends(get_principal)
     with app_session() as s:
         member = _member(s, p)
         _own_workspace(s, workspace_id, member)
-        rows = s.execute(
-            text(
-                "SELECT revision, client_change_id, base_revision, change_hash, byte_length "
-                "FROM app.workspace_revisions WHERE workspace_id = CAST(:w AS uuid) ORDER BY revision LIMIT 500"
-            ),
-            {"w": str(workspace_id)},
-        ).mappings().all()
+        rows = (
+            s.execute(
+                text(
+                    "SELECT revision, client_change_id, base_revision, change_hash, byte_length "
+                    "FROM app.workspace_revisions WHERE workspace_id = CAST(:w AS uuid) ORDER BY revision LIMIT 500"
+                ),
+                {"w": str(workspace_id)},
+            )
+            .mappings()
+            .all()
+        )
     return {
         "workspace_id": str(workspace_id),
         "revisions": [

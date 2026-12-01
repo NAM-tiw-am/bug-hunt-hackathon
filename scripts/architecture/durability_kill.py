@@ -144,7 +144,9 @@ class WorkspaceClient:
         resp.raise_for_status()
         return resp.json().get("counts", {})
 
-    def send_change(self, client_change_id: str, base_revision: int, content: str, *, recovery: bool = False) -> httpx.Response:
+    def send_change(
+        self, client_change_id: str, base_revision: int, content: str, *, recovery: bool = False
+    ) -> httpx.Response:
         """PATCH /v1/workspaces/{id}/changes with the shipped §6.3 contract.
 
         change_bytes is the canonical full-document string (mirrors
@@ -744,9 +746,7 @@ def main(argv: list[str] | None = None) -> int:
     run = EvidenceRun(script="durability_kill", run_id=evidence.new_run_id("durability"))
     run.operator = "unrecorded"
     run.thresholds = {
-        k: v
-        for k, v in evidence.THRESHOLDS.items()
-        if k.startswith(("durable", "reconnect")) or "receipt" in k
+        k: v for k, v in evidence.THRESHOLDS.items() if k.startswith(("durable", "reconnect")) or "receipt" in k
     }
     run.required_endpoints = [
         "POST /v1/testing/faults",

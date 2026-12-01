@@ -49,9 +49,7 @@ logger = logging.getLogger(__name__)
 # §8 rejection matrix segments: Windows reserved device names (case-insensitive,
 # with or without an extension).
 WINDOWS_DEVICE_NAMES = frozenset(
-    {"con", "prn", "aux", "nul"}
-    | {f"com{i}" for i in range(1, 10)}
-    | {f"lpt{i}" for i in range(1, 10)}
+    {"con", "prn", "aux", "nul"} | {f"com{i}" for i in range(1, 10)} | {f"lpt{i}" for i in range(1, 10)}
 )
 
 
@@ -95,7 +93,9 @@ def validate_canonical_file_map(files: dict[str, dict]) -> dict[str, dict]:
                     "PATH_INVALID", details={"path": normalized[:80], "reason": "Windows reserved device name."}
                 )
         if segments[0].lower() == ".git" or ".git" in segments:
-            raise ArtifactValidationError("PATH_INVALID", details={"path": normalized[:80], "reason": "Reserved .git path."})
+            raise ArtifactValidationError(
+                "PATH_INVALID", details={"path": normalized[:80], "reason": "Reserved .git path."}
+            )
         lowered = normalized.lower()
         if lowered in seen_lower:
             raise ArtifactValidationError(
@@ -103,7 +103,9 @@ def validate_canonical_file_map(files: dict[str, dict]) -> dict[str, dict]:
             )
         seen_lower[lowered] = normalized
         if not isinstance(entry, dict) or not isinstance(entry.get("content"), str):
-            raise ArtifactValidationError("VALIDATION_ERROR", details={"path": normalized[:80], "content": "Text content expected."})
+            raise ArtifactValidationError(
+                "VALIDATION_ERROR", details={"path": normalized[:80], "content": "Text content expected."}
+            )
         mode = str(entry.get("mode", "100644"))
         if mode not in APPROVED_MODES:
             raise ArtifactValidationError(
@@ -217,7 +219,11 @@ def derive_git_commit(files: dict[str, dict], manifest: dict, *, base_commit: st
             _run_git(["init", "--bare", "--quiet", "."], cwd=tmp)
             entries = []
             for entry in manifest["files"]:
-                blob = _run_git(["hash-object", "-w", "--stdin"], cwd=tmp, input_bytes=files[entry["path"]]["content"].encode("utf-8"))
+                blob = _run_git(
+                    ["hash-object", "-w", "--stdin"],
+                    cwd=tmp,
+                    input_bytes=files[entry["path"]]["content"].encode("utf-8"),
+                )
                 entries.append({"path": entry["path"], "mode": entry["mode"], "blob": blob})
             tree = _mktree_nested(entries, tmp)
             commit = None
@@ -228,11 +234,17 @@ def derive_git_commit(files: dict[str, dict], manifest: dict, *, base_commit: st
                 # parentless commit: the recorded base_commit SHA stays the
                 # lineage reference on the submission row.
                 try:
-                    commit = _run_git([*identity, "commit-tree", tree, "-p", base_commit, "-m", "artifact materialization"], cwd=tmp, input_bytes=b"")
+                    commit = _run_git(
+                        [*identity, "commit-tree", tree, "-p", base_commit, "-m", "artifact materialization"],
+                        cwd=tmp,
+                        input_bytes=b"",
+                    )
                 except subprocess.SubprocessError:
                     commit = None
             if commit is None:
-                commit = _run_git([*identity, "commit-tree", tree, "-m", "artifact materialization"], cwd=tmp, input_bytes=b"")
+                commit = _run_git(
+                    [*identity, "commit-tree", tree, "-m", "artifact materialization"], cwd=tmp, input_bytes=b""
+                )
         return {"git_tree_sha": tree, "git_commit_sha": commit, "git_commit_pending": False}
     except (subprocess.SubprocessError, OSError):
         # A transient git failure degrades to manifest-only, never a lost receipt.
@@ -285,21 +297,31 @@ def verify_artifact_bundle(session: Session, submission_id: str) -> dict:
     (tampered bytes, missing file, tree drift) raises ARTIFACT_INVALID so a
     corrupt artifact can never reach a judging container.
     """
-    sub = session.execute(
-        text(
-            "SELECT artifact_sha256, artifact_tree_sha, artifact_git_commit, materialization_state "
-            "FROM app.submissions WHERE id = CAST(:s AS uuid)"
-        ),
-        {"s": submission_id},
-    ).mappings().first()
+    sub = (
+        session.execute(
+            text(
+                "SELECT artifact_sha256, artifact_tree_sha, artifact_git_commit, materialization_state "
+                "FROM app.submissions WHERE id = CAST(:s AS uuid)"
+            ),
+            {"s": submission_id},
+        )
+        .mappings()
+        .first()
+    )
     if sub is None:
         raise ApiError("NOT_FOUND")
     if sub["materialization_state"] != "frozen":
         raise ApiError("ARTIFACT_INVALID", details={"reason": "submission is not frozen"})
-    manifest_row = session.execute(
-        text("SELECT manifest, canonical_tree_sha, artifact_sha256 FROM app.artifact_manifests WHERE submission_id = CAST(:s AS uuid)"),
-        {"s": submission_id},
-    ).mappings().first()
+    manifest_row = (
+        session.execute(
+            text(
+                "SELECT manifest, canonical_tree_sha, artifact_sha256 FROM app.artifact_manifests WHERE submission_id = CAST(:s AS uuid)"
+            ),
+            {"s": submission_id},
+        )
+        .mappings()
+        .first()
+    )
     if manifest_row is None:
         raise ApiError("ARTIFACT_INVALID", details={"reason": "manifest missing"})
     stored = str(sub["artifact_sha256"] or "")
@@ -346,7 +368,14 @@ def _record_attempt(
             "INSERT INTO app.artifact_materializations (id, submission_id, attempt, outcome, error_code, detail) "
             "VALUES (CAST(:i AS uuid), CAST(:s AS uuid), :a, :o, :e, CAST(:d AS jsonb)) ON CONFLICT (submission_id, attempt) DO NOTHING"
         ),
-        {"i": str(uuid7()), "s": submission_id, "a": attempt, "o": outcome, "e": error_code, "d": json.dumps(detail or {})},
+        {
+            "i": str(uuid7()),
+            "s": submission_id,
+            "a": attempt,
+            "o": outcome,
+            "e": error_code,
+            "d": json.dumps(detail or {}),
+        },
     )
 
 
@@ -359,14 +388,18 @@ def materialize_submission(session: Session, submission_id: str) -> dict:
     frozen digest, or a skipped/failed outcome record (never raises for
     per-submission content problems - one bad submission must not stop the scan).
     """
-    sub = session.execute(
-        text(
-            "SELECT id, workspace_id, revision_watermark, materialization_state, base_commit, "
-            "event_id, team_id, challenge_version_id, trigger_kind, freeze_epoch, author_id "
-            "FROM app.submissions WHERE id = CAST(:s AS uuid) FOR UPDATE"
-        ),
-        {"s": submission_id},
-    ).mappings().first()
+    sub = (
+        session.execute(
+            text(
+                "SELECT id, workspace_id, revision_watermark, materialization_state, base_commit, "
+                "event_id, team_id, challenge_version_id, trigger_kind, freeze_epoch, author_id "
+                "FROM app.submissions WHERE id = CAST(:s AS uuid) FOR UPDATE"
+            ),
+            {"s": submission_id},
+        )
+        .mappings()
+        .first()
+    )
     if sub is None:
         return {"submission_id": submission_id, "outcome": "skipped", "reason": "not_found"}
     if sub["workspace_id"] is None:
@@ -377,7 +410,9 @@ def materialize_submission(session: Session, submission_id: str) -> dict:
         return {"submission_id": submission_id, "outcome": "skipped", "reason": f"state_{sub['materialization_state']}"}
     attempt = _next_attempt(session, submission_id)
     try:
-        state = reconstruct_workspace_state(session, str(sub["workspace_id"]), upto_revision=int(sub["revision_watermark"] or 0))
+        state = reconstruct_workspace_state(
+            session, str(sub["workspace_id"]), upto_revision=int(sub["revision_watermark"] or 0)
+        )
         if int(state["revision"]) != int(sub["revision_watermark"] or 0):
             raise ArtifactValidationError("ARTIFACT_INVALID", details={"reason": "reconstruction watermark mismatch"})
         files = validate_canonical_file_map(state["files"])
@@ -545,10 +580,14 @@ def _resolve_toolchain_profile(session: Session, challenge_version_id: str | Non
     ``SELECT *`` column-name sniffing)."""
     if not challenge_version_id:
         return None
-    row = session.execute(
-        text("SELECT participant_manifest FROM app.challenge_versions WHERE id = CAST(:c AS uuid)"),
-        {"c": challenge_version_id},
-    ).mappings().first()
+    row = (
+        session.execute(
+            text("SELECT participant_manifest FROM app.challenge_versions WHERE id = CAST(:c AS uuid)"),
+            {"c": challenge_version_id},
+        )
+        .mappings()
+        .first()
+    )
     if row is None:
         return None
     manifest = row["participant_manifest"] or {}
@@ -655,14 +694,18 @@ def backfill_git_commits(limit: int = 5) -> int:
     if not _git_available():
         return 0
     with app_session() as session:
-        rows = session.execute(
-            text(
-                "SELECT m.submission_id, m.manifest, m.artifact_sha256, s.base_commit "
-                "FROM app.artifact_manifests m JOIN app.submissions s ON s.id = m.submission_id "
-                "WHERE m.git_commit_pending AND s.materialization_state = 'frozen' LIMIT :n"
-            ),
-            {"n": limit},
-        ).mappings().all()
+        rows = (
+            session.execute(
+                text(
+                    "SELECT m.submission_id, m.manifest, m.artifact_sha256, s.base_commit "
+                    "FROM app.artifact_manifests m JOIN app.submissions s ON s.id = m.submission_id "
+                    "WHERE m.git_commit_pending AND s.materialization_state = 'frozen' LIMIT :n"
+                ),
+                {"n": limit},
+            )
+            .mappings()
+            .all()
+        )
         done = 0
         for row in rows:
             try:

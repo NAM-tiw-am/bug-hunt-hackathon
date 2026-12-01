@@ -29,7 +29,10 @@ def practice_env(monkeypatch):
             text(
                 "INSERT INTO app.toolchain_profiles (toolchain_profile_id, toolchain_id, base_image_digest, "
                 "base_image_digest_verified, command_template, status) "
-                "VALUES ('node20', 'node20', 'localhost/bh-test@sha256:" + "0" * 64 + "', true, 'python3 -c print(42)', 'ready') "
+                "VALUES ('node20', 'node20', 'localhost/bh-test@sha256:"
+                + "0"
+                * 64
+                + "', true, 'python3 -c print(42)', 'ready') "
                 "ON CONFLICT (toolchain_profile_id) DO UPDATE SET base_image_digest = EXCLUDED.base_image_digest, "
                 "base_image_digest_verified = true, command_template = EXCLUDED.command_template, status = 'ready'"
             )
@@ -62,10 +65,16 @@ def _workspace_with_revision(client: TestClient) -> dict:
     )
     assert r.status_code == 200, r.text
     with app_session() as s:
-        ws = s.execute(
-            text("SELECT level_no, auth_version, write_epoch, revision FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"),
-            {"w": data["workspace_id"]},
-        ).mappings().first()
+        ws = (
+            s.execute(
+                text(
+                    "SELECT level_no, auth_version, write_epoch, revision FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"
+                ),
+                {"w": data["workspace_id"]},
+            )
+            .mappings()
+            .first()
+        )
         s.execute(
             text("SELECT team_id FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"),
             {"w": data["workspace_id"]},
@@ -76,15 +85,28 @@ def _workspace_with_revision(client: TestClient) -> dict:
         write_epoch=int(ws["write_epoch"]),
         revision=int(ws["revision"]),
     )
-    return {"pc": pc, "workspace_id": data["workspace_id"], "auth_version": data["auth_version"], "write_epoch": data["write_epoch"], "revision": data["revision"]}
+    return {
+        "pc": pc,
+        "workspace_id": data["workspace_id"],
+        "auth_version": data["auth_version"],
+        "write_epoch": data["write_epoch"],
+        "revision": data["revision"],
+    }
 
 
-def _register_command(client: TestClient, workspace_id: str, command_key: str = "run-public-suite", template: str = "python3 -c \"print('public suite ok')\"") -> str:
+def _register_command(
+    client: TestClient,
+    workspace_id: str,
+    command_key: str = "run-public-suite",
+    template: str = "python3 -c \"print('public suite ok')\"",
+) -> str:
     oc = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": STAFF_PW}).json()
     with app_session() as s:
         challenge_version_id = str(
             s.execute(
-                text("SELECT challenge_version_id FROM app.team_repo_choices WHERE team_id = (SELECT team_id FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid))"),
+                text(
+                    "SELECT challenge_version_id FROM app.team_repo_choices WHERE team_id = (SELECT team_id FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid))"
+                ),
                 {"w": workspace_id},
             ).first()[0]
         )
@@ -92,7 +114,12 @@ def _register_command(client: TestClient, workspace_id: str, command_key: str = 
     organizer.headers.update({"Authorization": f"Bearer {oc['access_token']}"})
     r = organizer.post(
         f"/v1/admin/execution/challenges/{challenge_version_id}/commands",
-        json={"command_key": command_key, "command_template": template, "display_name": "Run public suite", "toolchain_profile_id": "node20"},
+        json={
+            "command_key": command_key,
+            "command_template": template,
+            "display_name": "Run public suite",
+            "toolchain_profile_id": "node20",
+        },
     )
     assert r.status_code == 200, r.text
     return challenge_version_id
@@ -136,14 +163,24 @@ def test_practice_happy_path_allowlist_and_capped_output(client, practice_env):
     # a command outside the allowlist is rejected before dispatch (§10.0)
     r = pc.post(
         "/v1/execution/practice",
-        json={"session_id": session_id, "challenge_version_id": challenge_version_id, "command_key": "rm -rf /", "lease_token": token},
+        json={
+            "session_id": session_id,
+            "challenge_version_id": challenge_version_id,
+            "command_key": "rm -rf /",
+            "lease_token": token,
+        },
     )
     assert r.status_code == 422
     assert r.json()["error"]["code"] == "COMMAND_NOT_ALLOWED"
 
     r = pc.post(
         "/v1/execution/practice",
-        json={"session_id": session_id, "challenge_version_id": challenge_version_id, "command_key": "run-public-suite", "lease_token": token},
+        json={
+            "session_id": session_id,
+            "challenge_version_id": challenge_version_id,
+            "command_key": "run-public-suite",
+            "lease_token": token,
+        },
     )
     assert r.status_code == 202, r.text
     job_id = r.json()["job_id"]
@@ -167,7 +204,10 @@ def test_practice_happy_path_allowlist_and_capped_output(client, practice_env):
     assert "public suite ok" in body["output"]
     # §15.3 output index holds the retained replay window
     with app_session() as s:
-        indexed = s.execute(text("SELECT payload, truncated FROM app.execution_output_index WHERE job_id = CAST(:j AS uuid)"), {"j": job_id}).first()
+        indexed = s.execute(
+            text("SELECT payload, truncated FROM app.execution_output_index WHERE job_id = CAST(:j AS uuid)"),
+            {"j": job_id},
+        ).first()
         assert indexed is not None and indexed[0] == body["output"]
 
 
@@ -187,10 +227,18 @@ def test_session_lease_binds_team_and_stale_watermark_rejected(client, practice_
 
     # advance the workspace convergence point so the session watermark is stale
     with app_session() as s:
-        s.execute(text("UPDATE app.workspace_state SET revision = revision + 1 WHERE workspace_id = CAST(:w AS uuid)"), {"w": ctx["workspace_id"]})
+        s.execute(
+            text("UPDATE app.workspace_state SET revision = revision + 1 WHERE workspace_id = CAST(:w AS uuid)"),
+            {"w": ctx["workspace_id"]},
+        )
     r = pc.post(
         "/v1/execution/practice",
-        json={"session_id": session_id, "challenge_version_id": challenge_version_id, "command_key": "run-public-suite", "lease_token": token},
+        json={
+            "session_id": session_id,
+            "challenge_version_id": challenge_version_id,
+            "command_key": "run-public-suite",
+            "lease_token": token,
+        },
     )
     assert r.status_code == 422
     assert "stale watermark" in r.json()["error"]["details"]["workspace_watermark"]
@@ -248,14 +296,26 @@ def test_edit_renew_refreshes_watermark_then_queue_succeeds(client, practice_env
         )
     stale = pc.post(
         "/v1/execution/practice",
-        json={"session_id": session_id, "challenge_version_id": challenge_version_id, "command_key": "run-public-suite", "lease_token": stale_lease},
+        json={
+            "session_id": session_id,
+            "challenge_version_id": challenge_version_id,
+            "command_key": "run-public-suite",
+            "lease_token": stale_lease,
+        },
     )
-    assert stale.status_code == 422 and "stale watermark" in stale.json()["error"]["details"]["workspace_watermark"], stale.text
+    assert stale.status_code == 422 and "stale watermark" in stale.json()["error"]["details"]["workspace_watermark"], (
+        stale.text
+    )
     # renew: a fresh session lease refreshes the watermark
     _lease_token(pc, session_id)
     ok = pc.post(
         "/v1/execution/practice",
-        json={"session_id": session_id, "challenge_version_id": challenge_version_id, "command_key": "run-public-suite", "lease_token": _lease_token(pc, session_id)},
+        json={
+            "session_id": session_id,
+            "challenge_version_id": challenge_version_id,
+            "command_key": "run-public-suite",
+            "lease_token": _lease_token(pc, session_id),
+        },
     )
     assert ok.status_code == 202, ok.text
     assert ok.json()["status"] == "queued"
@@ -272,7 +332,9 @@ def test_session_lease_refused_after_auth_version_change(client, practice_env):
 
     with app_session() as s:
         s.execute(
-            text("UPDATE app.workspace_state SET auth_version = auth_version + 1 WHERE workspace_id = CAST(:w AS uuid)"),
+            text(
+                "UPDATE app.workspace_state SET auth_version = auth_version + 1 WHERE workspace_id = CAST(:w AS uuid)"
+            ),
             {"w": ctx["workspace_id"]},
         )
     r = pc.post("/v1/execution/sessions/lease", json={"session_id": session_id})
@@ -285,14 +347,23 @@ def test_practice_wall_limit_produces_failed_status(client, practice_env):
     the capped panel vocabulary, never completed."""
     ctx = _workspace_with_revision(client)
     with app_session() as s:
-        s.execute(text("UPDATE app.toolchain_profiles SET wall_limit_practice_s = 1 WHERE toolchain_profile_id = 'node20'"))
-    challenge_version_id = _register_command(client, ctx["workspace_id"], "sleep-cmd", "python3 -c \"import time; time.sleep(3)\"")
+        s.execute(
+            text("UPDATE app.toolchain_profiles SET wall_limit_practice_s = 1 WHERE toolchain_profile_id = 'node20'")
+        )
+    challenge_version_id = _register_command(
+        client, ctx["workspace_id"], "sleep-cmd", 'python3 -c "import time; time.sleep(3)"'
+    )
     pc = ctx["pc"]
     session_id = _admit(pc, ctx["workspace_id"])
     token = _lease_token(pc, session_id)
     r = pc.post(
         "/v1/execution/practice",
-        json={"session_id": session_id, "challenge_version_id": challenge_version_id, "command_key": "sleep-cmd", "lease_token": token},
+        json={
+            "session_id": session_id,
+            "challenge_version_id": challenge_version_id,
+            "command_key": "sleep-cmd",
+            "lease_token": token,
+        },
     )
     assert r.status_code == 202, r.text
     job_id = r.json()["job_id"]
@@ -328,7 +399,9 @@ def test_testing_official_jobs_and_queue_state_contract(client, practice_env, mo
 
     ctx = _frozen_submission(client)
     with app_session() as s:
-        judging.ensure_official_judging_jobs(s, submission_id=ctx["submission_id"], artifact_digest=ctx["artifact_sha256"], toolchain_profile_id="node20")
+        judging.ensure_official_judging_jobs(
+            s, submission_id=ctx["submission_id"], artifact_digest=ctx["artifact_sha256"], toolchain_profile_id="node20"
+        )
     oc = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": STAFF_PW}).json()
     organizer = TestClient(client.app)
     organizer.headers.update({"Authorization": f"Bearer {oc['access_token']}"})

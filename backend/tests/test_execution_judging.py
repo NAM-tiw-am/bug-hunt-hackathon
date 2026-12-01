@@ -29,7 +29,10 @@ def judging_env(monkeypatch, seeded_db):
             text(
                 "INSERT INTO app.toolchain_profiles (toolchain_profile_id, toolchain_id, base_image_digest, "
                 "base_image_digest_verified, command_template, status) "
-                "VALUES ('node20', 'node20', 'localhost/bh-test@sha256:" + "0" * 64 + "', true, 'python3 -c print(42)', 'ready') "
+                "VALUES ('node20', 'node20', 'localhost/bh-test@sha256:"
+                + "0"
+                * 64
+                + "', true, 'python3 -c print(42)', 'ready') "
                 "ON CONFLICT (toolchain_profile_id) DO UPDATE SET base_image_digest = EXCLUDED.base_image_digest, "
                 "base_image_digest_verified = true, command_template = EXCLUDED.command_template, status = 'ready'"
             )
@@ -88,10 +91,16 @@ def _run_pass(monkeypatch, outputs: list[str], exit_codes: list[int] | None = No
 
 def _passes(submission_id: str) -> dict:
     with app_session() as s:
-        rows = s.execute(
-            text("SELECT pass_label, exit_code, output_hash, image_digest, test_bundle_digest, container_config_hash, receipt_signature FROM app.judging_passes WHERE submission_id = CAST(:s AS uuid)"),
-            {"s": submission_id},
-        ).mappings().all()
+        rows = (
+            s.execute(
+                text(
+                    "SELECT pass_label, exit_code, output_hash, image_digest, test_bundle_digest, container_config_hash, receipt_signature FROM app.judging_passes WHERE submission_id = CAST(:s AS uuid)"
+                ),
+                {"s": submission_id},
+            )
+            .mappings()
+            .all()
+        )
     return {str(r["pass_label"]): dict(r) for r in rows}
 
 
@@ -103,7 +112,9 @@ def test_two_agreeing_passes_record_verdict(client, monkeypatch, judging_env):
 
     ctx = _frozen_submission(client)
     with app_session() as s:
-        created = judging.ensure_official_judging_jobs(s, submission_id=ctx["submission_id"], artifact_digest=ctx["artifact_sha256"], toolchain_profile_id="node20")
+        created = judging.ensure_official_judging_jobs(
+            s, submission_id=ctx["submission_id"], artifact_digest=ctx["artifact_sha256"], toolchain_profile_id="node20"
+        )
     assert len(created["created"]) == 2
 
     out = "ALL TESTS PASSED\n" + _json.dumps({"points": 0})
@@ -121,10 +132,16 @@ def test_two_agreeing_passes_record_verdict(client, monkeypatch, judging_env):
         verdict = judging.finalize_verdict_if_complete(s, ctx["submission_id"])
     assert verdict is not None and verdict["verdict"] == "pass" and verdict["agreement"] is True
     with app_session() as s:
-        row = s.execute(
-            text("SELECT verdict, agreement, pass_a_id, pass_b_id, review_signature, feedback_released FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"),
-            {"s": ctx["submission_id"]},
-        ).mappings().first()
+        row = (
+            s.execute(
+                text(
+                    "SELECT verdict, agreement, pass_a_id, pass_b_id, review_signature, feedback_released FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"
+                ),
+                {"s": ctx["submission_id"]},
+            )
+            .mappings()
+            .first()
+        )
         assert row["verdict"] == "pass" and row["agreement"] is True
         assert row["pass_a_id"] is not None and row["pass_b_id"] is not None
         # §13.3: feedback releases only after BOTH passes AND a reviewer signature
@@ -137,7 +154,9 @@ def test_two_agreeing_passes_record_verdict(client, monkeypatch, judging_env):
 def test_pass_b_dispatches_only_after_pass_a_accepts(client, judging_env):
     ctx = _frozen_submission(client)
     with app_session() as s:
-        judging.ensure_official_judging_jobs(s, submission_id=ctx["submission_id"], artifact_digest=ctx["artifact_sha256"], toolchain_profile_id="node20")
+        judging.ensure_official_judging_jobs(
+            s, submission_id=ctx["submission_id"], artifact_digest=ctx["artifact_sha256"], toolchain_profile_id="node20"
+        )
     # single slot + official-first: pass_a goes first; pass_b waits queued
     with app_session() as s:
         control.record_worker_heartbeat(s, "fallback-vm")
@@ -164,14 +183,23 @@ def test_pass_mismatch_needs_review_and_no_preferred_result(client, monkeypatch,
     by choosing the preferred result."""
     ctx = _frozen_submission(client)
     with app_session() as s:
-        judging.ensure_official_judging_jobs(s, submission_id=ctx["submission_id"], artifact_digest=ctx["artifact_sha256"], toolchain_profile_id="node20")
+        judging.ensure_official_judging_jobs(
+            s, submission_id=ctx["submission_id"], artifact_digest=ctx["artifact_sha256"], toolchain_profile_id="node20"
+        )
     _run_pass(monkeypatch, ["ALL TESTS PASSED\n"])  # pass_a
     _run_pass(monkeypatch, ["FLAKY OUTPUT\n"])  # pass_b: differs -> unexplained nondeterminism
     with app_session() as s:
         verdict = judging.finalize_verdict_if_complete(s, ctx["submission_id"])
     assert verdict is not None and verdict["verdict"] == "needs_review" and verdict["agreement"] is False
     with app_session() as s:
-        row = s.execute(text("SELECT verdict, points FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"), {"s": ctx["submission_id"]}).mappings().first()
+        row = (
+            s.execute(
+                text("SELECT verdict, points FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"),
+                {"s": ctx["submission_id"]},
+            )
+            .mappings()
+            .first()
+        )
         assert row["verdict"] == "needs_review" and int(row["points"]) == 0
 
 
@@ -180,7 +208,9 @@ def test_receipts_verifiable_and_reproducibility_recorded(client, monkeypatch, j
 
     ctx = _frozen_submission(client)
     with app_session() as s:
-        judging.ensure_official_judging_jobs(s, submission_id=ctx["submission_id"], artifact_digest=ctx["artifact_sha256"], toolchain_profile_id="node20")
+        judging.ensure_official_judging_jobs(
+            s, submission_id=ctx["submission_id"], artifact_digest=ctx["artifact_sha256"], toolchain_profile_id="node20"
+        )
     out = "PASS\n" + _json.dumps({"points": 0})
     _run_pass(monkeypatch, [out])
     _run_pass(monkeypatch, [out, out])
@@ -191,13 +221,17 @@ def test_receipts_verifiable_and_reproducibility_recorded(client, monkeypatch, j
     # §12.6/§9: each accepted pass keeps a signed attempt receipt
     with app_session() as s:
         for label, row in passes.items():
-            result_row = s.execute(
-                text(
-                    "SELECT receipt_payload FROM app.execution_results r JOIN app.execution_jobs j ON j.job_id = r.job_id "
-                    "WHERE j.submission_id = CAST(:s AS uuid) AND j.pass_label = :p AND r.status = 'accepted'"
-                ),
-                {"s": ctx["submission_id"], "p": label},
-            ).mappings().first()
+            result_row = (
+                s.execute(
+                    text(
+                        "SELECT receipt_payload FROM app.execution_results r JOIN app.execution_jobs j ON j.job_id = r.job_id "
+                        "WHERE j.submission_id = CAST(:s AS uuid) AND j.pass_label = :p AND r.status = 'accepted'"
+                    ),
+                    {"s": ctx["submission_id"], "p": label},
+                )
+                .mappings()
+                .first()
+            )
             assert result_row is not None
             assert control.verify_receipt(dict(result_row["receipt_payload"]), row["receipt_signature"]) is True
 
@@ -219,7 +253,9 @@ def test_review_signature_releases_feedback(client, monkeypatch, judging_env):
 
     ctx = _frozen_submission(client)
     with app_session() as s:
-        judging.ensure_official_judging_jobs(s, submission_id=ctx["submission_id"], artifact_digest=ctx["artifact_sha256"], toolchain_profile_id="node20")
+        judging.ensure_official_judging_jobs(
+            s, submission_id=ctx["submission_id"], artifact_digest=ctx["artifact_sha256"], toolchain_profile_id="node20"
+        )
     out = "PASS\n" + _json.dumps({"points": 0})
     _run_pass(monkeypatch, [out])
     with pytest.raises(Exception) as exc:
@@ -232,10 +268,22 @@ def test_review_signature_releases_feedback(client, monkeypatch, judging_env):
         result = judging.sign_official_run(s, ctx["submission_id"], reviewer_id="reviewer-1")
     assert result["feedback_released"] is True and result["review_signature"]
     with app_session() as s:
-        row = s.execute(text("SELECT review_signature, feedback_released FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"), {"s": ctx["submission_id"]}).mappings().first()
+        row = (
+            s.execute(
+                text(
+                    "SELECT review_signature, feedback_released FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"
+                ),
+                {"s": ctx["submission_id"]},
+            )
+            .mappings()
+            .first()
+        )
         assert row["feedback_released"] is True and row["review_signature"]
         # the signature is verifiable (HMAC with the server secret)
-        assert control.verify_receipt({"submission_id": ctx["submission_id"], "reviewer_id": "reviewer-1", "kind": "official_run_review"}, row["review_signature"])
+        assert control.verify_receipt(
+            {"submission_id": ctx["submission_id"], "reviewer_id": "reviewer-1", "kind": "official_run_review"},
+            row["review_signature"],
+        )
 
 
 # --- §13.3 drain arithmetic ----------------------------------------------------------
@@ -264,7 +312,9 @@ def test_run_and_record_dev_double_round_trip(client, judging_env):
     the result is validated + provenance-recorded."""
     ctx = _frozen_submission(client)
     with app_session() as s:
-        judging.ensure_official_judging_jobs(s, submission_id=ctx["submission_id"], artifact_digest=ctx["artifact_sha256"], toolchain_profile_id="node20")
+        judging.ensure_official_judging_jobs(
+            s, submission_id=ctx["submission_id"], artifact_digest=ctx["artifact_sha256"], toolchain_profile_id="node20"
+        )
     _ready(control)
     with app_session() as s:
         envelope = control.dispatch_one(s)
@@ -275,13 +325,17 @@ def test_run_and_record_dev_double_round_trip(client, judging_env):
     assert set(passes) == {"pass_a"}
     assert passes["pass_a"]["exit_code"] == 0  # print(42) -> exit 0
     with app_session() as s:
-        prov = s.execute(
-            text(
-                "SELECT p.worker_id, p.runtime_image_digest, p.canonical_result_hash FROM app.execution_provenance p "
-                "JOIN app.execution_jobs j ON j.job_id = p.job_id WHERE j.submission_id = CAST(:s AS uuid)"
-            ),
-            {"s": ctx["submission_id"]},
-        ).mappings().first()
+        prov = (
+            s.execute(
+                text(
+                    "SELECT p.worker_id, p.runtime_image_digest, p.canonical_result_hash FROM app.execution_provenance p "
+                    "JOIN app.execution_jobs j ON j.job_id = p.job_id WHERE j.submission_id = CAST(:s AS uuid)"
+                ),
+                {"s": ctx["submission_id"]},
+            )
+            .mappings()
+            .first()
+        )
         assert prov is not None and prov["worker_id"] == "fallback-vm"
         assert prov["canonical_result_hash"]
 
@@ -301,7 +355,9 @@ def test_official_run_signature_route_releases_feedback(client, monkeypatch, jud
     import json as _json
 
     with app_session() as s:
-        judging.ensure_official_judging_jobs(s, submission_id=ctx["submission_id"], artifact_digest=ctx["artifact_sha256"], toolchain_profile_id="node20")
+        judging.ensure_official_judging_jobs(
+            s, submission_id=ctx["submission_id"], artifact_digest=ctx["artifact_sha256"], toolchain_profile_id="node20"
+        )
     route = f"/v1/execution/submissions/{ctx['submission_id']}/official-run-signature"
     # unauthenticated -> 401 (AUTH_TOKEN_EXPIRED: no bearer credentials)
     unauth = client.post(route, json={})
@@ -318,13 +374,28 @@ def test_official_run_signature_route_releases_feedback(client, monkeypatch, jud
     r = organizer.post(route, json={"reviewer_id": "spoofed-reviewer"})
     assert r.status_code == 200 and r.json()["feedback_released"] is True and r.json()["review_signature"], r.text
     with app_session() as s:
-        row = s.execute(text("SELECT feedback_released, review_signature FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"), {"s": ctx["submission_id"]}).mappings().first()
+        row = (
+            s.execute(
+                text(
+                    "SELECT feedback_released, review_signature FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"
+                ),
+                {"s": ctx["submission_id"]},
+            )
+            .mappings()
+            .first()
+        )
         assert row["feedback_released"] is True and row["review_signature"] == r.json()["review_signature"]
         principal_id = s.execute(text("SELECT id FROM app.users WHERE email = 'organizer@example.com'")).scalar_one()
-        audit = s.execute(
-            text("SELECT details, request_id FROM audit.entries WHERE action = 'judging.official_run_signed' AND entity_id = :s"),
-            {"s": ctx["submission_id"]},
-        ).mappings().first()
+        audit = (
+            s.execute(
+                text(
+                    "SELECT details, request_id FROM audit.entries WHERE action = 'judging.official_run_signed' AND entity_id = :s"
+                ),
+                {"s": ctx["submission_id"]},
+            )
+            .mappings()
+            .first()
+        )
         assert audit is not None
         # the audit record attributes the signature to the token principal
         assert audit["details"]["reviewer_id"] == str(principal_id), audit["details"]
@@ -351,9 +422,11 @@ def test_official_run_signature_rejects_foreign_tenant_submission(client):
     organizer.post("/v1/auth/step-up", json={"password": STAFF_PW}).raise_for_status()
     ctx = _frozen_submission(client)
     with app_session() as s:
-        src = s.execute(
-            text("SELECT * FROM app.submissions WHERE id = CAST(:s AS uuid)"), {"s": ctx["submission_id"]}
-        ).mappings().first()
+        src = (
+            s.execute(text("SELECT * FROM app.submissions WHERE id = CAST(:s AS uuid)"), {"s": ctx["submission_id"]})
+            .mappings()
+            .first()
+        )
         assert src is not None
         other_tenant = str(uuidlib.uuid4())
         s.execute(
@@ -383,8 +456,12 @@ def test_official_run_signature_rejects_foreign_tenant_submission(client):
     assert r.status_code == 404 and r.json()["error"]["code"] == "NOT_FOUND", r.text
     with app_session() as s:
         # and nothing was written: no verdict change, no audit entry
-        verdict = s.execute(text("SELECT count(*) FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"), {"s": foreign_sub}).scalar_one()
-        audits = s.execute(text("SELECT count(*) FROM audit.entries WHERE entity_id = :s"), {"s": foreign_sub}).scalar_one()
+        verdict = s.execute(
+            text("SELECT count(*) FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"), {"s": foreign_sub}
+        ).scalar_one()
+        audits = s.execute(
+            text("SELECT count(*) FROM audit.entries WHERE entity_id = :s"), {"s": foreign_sub}
+        ).scalar_one()
     assert int(verdict) == 0 and int(audits) == 0
 
 
@@ -397,22 +474,38 @@ def test_per_test_points_flow_to_verdict(client, monkeypatch, judging_env):
 
     ctx = _frozen_submission(client)
     with app_session() as s:
-        judging.ensure_official_judging_jobs(s, submission_id=ctx["submission_id"], artifact_digest=ctx["artifact_sha256"], toolchain_profile_id="node20")
-    good = "verdict line\n" + _json.dumps({"points": 7, "per_test": {"t1": {"verdict": "pass"}, "t2": {"verdict": "fail"}}})
+        judging.ensure_official_judging_jobs(
+            s, submission_id=ctx["submission_id"], artifact_digest=ctx["artifact_sha256"], toolchain_profile_id="node20"
+        )
+    good = "verdict line\n" + _json.dumps(
+        {"points": 7, "per_test": {"t1": {"verdict": "pass"}, "t2": {"verdict": "fail"}}}
+    )
     _run_pass(monkeypatch, [good])
     _run_pass(monkeypatch, [good, good])
     with app_session() as s:
         verdict = judging.finalize_verdict_if_complete(s, ctx["submission_id"])
     assert verdict is not None and verdict["verdict"] == "pass" and verdict["points"] == 7
     with app_session() as s:
-        row = s.execute(text("SELECT per_test, points FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"), {"s": ctx["submission_id"]}).mappings().first()
+        row = (
+            s.execute(
+                text("SELECT per_test, points FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"),
+                {"s": ctx["submission_id"]},
+            )
+            .mappings()
+            .first()
+        )
         assert int(row["points"]) == 7 and row["per_test"]["t1"]["verdict"] == "pass"
 
     # malformed per_test key: dropped, valid points kept (validate_judge_block
     # contract); a second team because a team's repo-lock choice is final (spec 7.1)
     ctx2 = _frozen_submission(client, team=TEAM2)
     with app_session() as s:
-        judging.ensure_official_judging_jobs(s, submission_id=ctx2["submission_id"], artifact_digest=ctx2["artifact_sha256"], toolchain_profile_id="node20")
+        judging.ensure_official_judging_jobs(
+            s,
+            submission_id=ctx2["submission_id"],
+            artifact_digest=ctx2["artifact_sha256"],
+            toolchain_profile_id="node20",
+        )
     bad = _json.dumps({"points": 5, "per_test": {"t1": "not-a-dict"}})
     _run_pass(monkeypatch, [bad])
     _run_pass(monkeypatch, [bad, bad])
@@ -420,7 +513,14 @@ def test_per_test_points_flow_to_verdict(client, monkeypatch, judging_env):
         verdict2 = judging.finalize_verdict_if_complete(s, ctx2["submission_id"])
     assert verdict2 is not None and verdict2["verdict"] == "pass" and verdict2["points"] == 5
     with app_session() as s:
-        row2 = s.execute(text("SELECT per_test, points FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"), {"s": ctx2["submission_id"]}).mappings().first()
+        row2 = (
+            s.execute(
+                text("SELECT per_test, points FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"),
+                {"s": ctx2["submission_id"]},
+            )
+            .mappings()
+            .first()
+        )
         assert int(row2["points"]) == 5 and row2["per_test"] == {}
 
 
@@ -431,7 +531,9 @@ def test_missing_judge_block_routes_to_needs_review_with_signal(client, monkeypa
     explicit ``judge_block: missing`` signal, never a silent pass/0."""
     ctx = _frozen_submission(client)
     with app_session() as s:
-        jobs = judging.ensure_official_judging_jobs(s, submission_id=ctx["submission_id"], artifact_digest=ctx["artifact_sha256"], toolchain_profile_id="node20")
+        jobs = judging.ensure_official_judging_jobs(
+            s, submission_id=ctx["submission_id"], artifact_digest=ctx["artifact_sha256"], toolchain_profile_id="node20"
+        )
         # the expectation is recorded on the pass jobs
         eos = s.execute(
             text("SELECT expected_output_schema FROM app.execution_jobs WHERE job_id = CAST(:j AS uuid)"),
@@ -445,7 +547,16 @@ def test_missing_judge_block_routes_to_needs_review_with_signal(client, monkeypa
         verdict = judging.finalize_verdict_if_complete(s, ctx["submission_id"])
     assert verdict is not None and verdict["verdict"] == "needs_review" and verdict["points"] == 0
     with app_session() as s:
-        row = s.execute(text("SELECT verdict, per_test, points FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"), {"s": ctx["submission_id"]}).mappings().first()
+        row = (
+            s.execute(
+                text(
+                    "SELECT verdict, per_test, points FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"
+                ),
+                {"s": ctx["submission_id"]},
+            )
+            .mappings()
+            .first()
+        )
         assert row["verdict"] == "needs_review" and int(row["points"]) == 0
         assert row["per_test"] == {"judge_block": "missing"}
 
@@ -459,7 +570,9 @@ def test_garbled_judge_block_also_routes_to_needs_review(client, monkeypatch, ju
 
     ctx = _frozen_submission(client)
     with app_session() as s:
-        judging.ensure_official_judging_jobs(s, submission_id=ctx["submission_id"], artifact_digest=ctx["artifact_sha256"], toolchain_profile_id="node20")
+        judging.ensure_official_judging_jobs(
+            s, submission_id=ctx["submission_id"], artifact_digest=ctx["artifact_sha256"], toolchain_profile_id="node20"
+        )
     garbled = "verdict line\n" + _json.dumps({"points": -1, "per_test": {"t1": "nope"}})
     _run_pass(monkeypatch, [garbled])
     _run_pass(monkeypatch, [garbled, garbled])
@@ -467,7 +580,16 @@ def test_garbled_judge_block_also_routes_to_needs_review(client, monkeypatch, ju
         verdict = judging.finalize_verdict_if_complete(s, ctx["submission_id"])
     assert verdict is not None and verdict["verdict"] == "needs_review"
     with app_session() as s:
-        row = s.execute(text("SELECT verdict, per_test, points FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"), {"s": ctx["submission_id"]}).mappings().first()
+        row = (
+            s.execute(
+                text(
+                    "SELECT verdict, per_test, points FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"
+                ),
+                {"s": ctx["submission_id"]},
+            )
+            .mappings()
+            .first()
+        )
         assert row["verdict"] == "needs_review" and row["per_test"] == {"judge_block": "missing"}
 
 
@@ -479,7 +601,9 @@ def test_partial_judge_block_keeps_drop_invalid_semantics(client, monkeypatch, j
 
     ctx = _frozen_submission(client)
     with app_session() as s:
-        judging.ensure_official_judging_jobs(s, submission_id=ctx["submission_id"], artifact_digest=ctx["artifact_sha256"], toolchain_profile_id="node20")
+        judging.ensure_official_judging_jobs(
+            s, submission_id=ctx["submission_id"], artifact_digest=ctx["artifact_sha256"], toolchain_profile_id="node20"
+        )
     partial = _json.dumps({"points": 6, "per_test": {"t1": "not-a-dict"}})
     _run_pass(monkeypatch, [partial])
     _run_pass(monkeypatch, [partial, partial])
@@ -487,5 +611,12 @@ def test_partial_judge_block_keeps_drop_invalid_semantics(client, monkeypatch, j
         verdict = judging.finalize_verdict_if_complete(s, ctx["submission_id"])
     assert verdict is not None and verdict["verdict"] == "pass" and verdict["points"] == 6
     with app_session() as s:
-        row = s.execute(text("SELECT per_test, points FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"), {"s": ctx["submission_id"]}).mappings().first()
+        row = (
+            s.execute(
+                text("SELECT per_test, points FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"),
+                {"s": ctx["submission_id"]},
+            )
+            .mappings()
+            .first()
+        )
         assert int(row["points"]) == 6 and row["per_test"] == {}

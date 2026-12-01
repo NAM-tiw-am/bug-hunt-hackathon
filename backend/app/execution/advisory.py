@@ -39,7 +39,16 @@ from ..db import db_now, uuid7
 from ..errors import ApiError
 from ..security import sha256_hex
 
-ADVISORY_STATES = ("queued", "running", "retry_wait", "accepted_advisory", "rejected", "stale", "cancelled", "needs_human")
+ADVISORY_STATES = (
+    "queued",
+    "running",
+    "retry_wait",
+    "accepted_advisory",
+    "rejected",
+    "stale",
+    "cancelled",
+    "needs_human",
+)
 
 # Keys that must NEVER leave the VPS (§12.9 payload controls). Matching is
 # case-insensitive on the key name; values are dropped before hashing.
@@ -97,7 +106,21 @@ def register_provider(
             "max_rpm = EXCLUDED.max_rpm, max_rpd = EXCLUDED.max_rpd, max_tpm = EXCLUDED.max_tpm, "
             "max_tpd = EXCLUDED.max_tpd, payload_policy = EXCLUDED.payload_policy"
         ),
-        {"a": provider_account_id, "p": provider, "m": model, "v": api_version, "u": base_url, "ap": approved, "ai": approval_id, "ad": approval_date, "r1": max_rpm, "r2": max_rpd, "r3": max_tpm, "r4": max_tpd, "pp": json.dumps(payload_policy or {})},
+        {
+            "a": provider_account_id,
+            "p": provider,
+            "m": model,
+            "v": api_version,
+            "u": base_url,
+            "ap": approved,
+            "ai": approval_id,
+            "ad": approval_date,
+            "r1": max_rpm,
+            "r2": max_rpd,
+            "r3": max_tpm,
+            "r4": max_tpd,
+            "pp": json.dumps(payload_policy or {}),
+        },
     )
     session.execute(
         text(
@@ -109,13 +132,17 @@ def register_provider(
 
 
 def _registry_row(session: Session, provider_account_id: str) -> dict:
-    row = session.execute(
-        text(
-            "SELECT provider_account_id, provider, model, api_version, base_url, approved, max_rpm, max_rpd, max_tpm, max_tpd "
-            "FROM app.advisory_provider_registry WHERE provider_account_id = :a"
-        ),
-        {"a": provider_account_id},
-    ).mappings().first()
+    row = (
+        session.execute(
+            text(
+                "SELECT provider_account_id, provider, model, api_version, base_url, approved, max_rpm, max_rpd, max_tpm, max_tpd "
+                "FROM app.advisory_provider_registry WHERE provider_account_id = :a"
+            ),
+            {"a": provider_account_id},
+        )
+        .mappings()
+        .first()
+    )
     if row is None:
         # Not in the fixed registry = a client-supplied endpoint: rejected (§12.9).
         raise ApiError("PROVIDER_NOT_APPROVED")
@@ -165,10 +192,14 @@ def enqueue_advisory_job(
     durably recorded; the queue is durable and never gates core work."""
     _require_flag()
     now = now or db_now(session)
-    sub = session.execute(
-        text("SELECT artifact_sha256, materialization_state FROM app.submissions WHERE id = CAST(:s AS uuid)"),
-        {"s": submission_id},
-    ).mappings().first()
+    sub = (
+        session.execute(
+            text("SELECT artifact_sha256, materialization_state FROM app.submissions WHERE id = CAST(:s AS uuid)"),
+            {"s": submission_id},
+        )
+        .mappings()
+        .first()
+    )
     if sub is None:
         raise ApiError("NOT_FOUND")
     # §12.8: advisory work starts only after the deterministic result is
@@ -191,7 +222,18 @@ def enqueue_advisory_job(
             "input_bytes, output_bytes) "
             "VALUES (CAST(:i AS uuid), CAST(:s AS uuid), :ad, :ph, :rh, :pa, :pm, :pt, 'v1', :n, 'queued', :ib, 0)"
         ),
-        {"i": job_id, "s": submission_id, "ad": str(sub["artifact_sha256"] or ""), "ph": body["payload_hash"], "rh": rubric_hash, "pa": provider_account_id, "pm": f"{provider['provider']}:{provider['model']}", "pt": prompt_template_hash, "n": uuid7().hex, "ib": len(json.dumps(body))},
+        {
+            "i": job_id,
+            "s": submission_id,
+            "ad": str(sub["artifact_sha256"] or ""),
+            "ph": body["payload_hash"],
+            "rh": rubric_hash,
+            "pa": provider_account_id,
+            "pm": f"{provider['provider']}:{provider['model']}",
+            "pt": prompt_template_hash,
+            "n": uuid7().hex,
+            "ib": len(json.dumps(body)),
+        },
     )
     return {"advisory_job_id": job_id, "payload_hash": body["payload_hash"], "state": "queued"}
 
@@ -207,19 +249,23 @@ def _check_budget(session: Session, provider: dict) -> bool:
     at the UTC day rollover. Without the rollover any nonzero limit would
     permanently exhaust the account after its first window (finding 10).
     Returns False when any budget is exhausted (the job stays durable)."""
-    row = session.execute(
-        text(
-            "UPDATE app.advisory_budget SET "
-            "rpm_counter = CASE WHEN clock_timestamp() >= window_reset_at + interval '60 seconds' THEN 0 ELSE rpm_counter END, "
-            "tpm_counter = CASE WHEN clock_timestamp() >= window_reset_at + interval '60 seconds' THEN 0 ELSE tpm_counter END, "
-            "rpd_counter = CASE WHEN clock_timestamp() >= date_trunc('day', window_reset_at) + interval '1 day' THEN 0 ELSE rpd_counter END, "
-            "tpd_counter = CASE WHEN clock_timestamp() >= date_trunc('day', window_reset_at) + interval '1 day' THEN 0 ELSE tpd_counter END, "
-            "window_reset_at = clock_timestamp(), updated_at = clock_timestamp() "
-            "WHERE provider_account_id = :a "
-            "RETURNING rpm_counter, rpd_counter, tpm_counter, tpd_counter"
-        ),
-        {"a": provider["provider_account_id"]},
-    ).mappings().first()
+    row = (
+        session.execute(
+            text(
+                "UPDATE app.advisory_budget SET "
+                "rpm_counter = CASE WHEN clock_timestamp() >= window_reset_at + interval '60 seconds' THEN 0 ELSE rpm_counter END, "
+                "tpm_counter = CASE WHEN clock_timestamp() >= window_reset_at + interval '60 seconds' THEN 0 ELSE tpm_counter END, "
+                "rpd_counter = CASE WHEN clock_timestamp() >= date_trunc('day', window_reset_at) + interval '1 day' THEN 0 ELSE rpd_counter END, "
+                "tpd_counter = CASE WHEN clock_timestamp() >= date_trunc('day', window_reset_at) + interval '1 day' THEN 0 ELSE tpd_counter END, "
+                "window_reset_at = clock_timestamp(), updated_at = clock_timestamp() "
+                "WHERE provider_account_id = :a "
+                "RETURNING rpm_counter, rpd_counter, tpm_counter, tpd_counter"
+            ),
+            {"a": provider["provider_account_id"]},
+        )
+        .mappings()
+        .first()
+    )
     if row is None:
         return True
     return bool(
@@ -302,7 +348,13 @@ def _validate_structured_output(body: dict) -> dict | None:
         return None
     if len(str(body["rationale"])) > 4000:
         return None
-    return {"rubric_item": str(body["rubric_item"]), "evidence_spans": spans, "confidence": confidence, "rationale": str(body["rationale"]), "recommendation": str(body.get("recommendation", ""))[:1000]}
+    return {
+        "rubric_item": str(body["rubric_item"]),
+        "evidence_spans": spans,
+        "confidence": confidence,
+        "rationale": str(body["rationale"]),
+        "recommendation": str(body.get("recommendation", ""))[:1000],
+    }
 
 
 def _backoff_seconds(attempt_number: int) -> float:
@@ -349,16 +401,20 @@ def scan_advisory(session: Session, *, now: datetime | None = None, provider_cal
     # --- phase 1: claim + mark running (one transaction, committed below) ---
     claimed: list[dict] = []
     with app_session() as claim:
-        rows = claim.execute(
-            text(
-                "SELECT a.advisory_job_id, a.attempt_number, a.payload_hash, a.provider_account_id, a.input_bytes "
-                "FROM app.advisory_jobs a WHERE (a.state IN ('queued','retry_wait') "
-                "AND (a.next_attempt_at IS NULL OR a.next_attempt_at <= :n)) "
-                "OR (a.state = 'running' AND a.lease_expires_at IS NOT NULL AND a.lease_expires_at < :n) "
-                "ORDER BY a.created_at LIMIT 5 FOR UPDATE OF a SKIP LOCKED"
-            ),
-            {"n": now},
-        ).mappings().all()
+        rows = (
+            claim.execute(
+                text(
+                    "SELECT a.advisory_job_id, a.attempt_number, a.payload_hash, a.provider_account_id, a.input_bytes "
+                    "FROM app.advisory_jobs a WHERE (a.state IN ('queued','retry_wait') "
+                    "AND (a.next_attempt_at IS NULL OR a.next_attempt_at <= :n)) "
+                    "OR (a.state = 'running' AND a.lease_expires_at IS NOT NULL AND a.lease_expires_at < :n) "
+                    "ORDER BY a.created_at LIMIT 5 FOR UPDATE OF a SKIP LOCKED"
+                ),
+                {"n": now},
+            )
+            .mappings()
+            .all()
+        )
         for row in rows:
             job_id = str(row["advisory_job_id"])
             provider = _registry_row(claim, str(row["provider_account_id"]))
@@ -371,7 +427,9 @@ def scan_advisory(session: Session, *, now: datetime | None = None, provider_cal
             attempt = int(row["attempt_number"]) + 1
             if attempt > settings.advisory_max_attempts:
                 claim.execute(
-                    text("UPDATE app.advisory_jobs SET state = 'needs_human', updated_at = :n WHERE advisory_job_id = CAST(:i AS uuid)"),
+                    text(
+                        "UPDATE app.advisory_jobs SET state = 'needs_human', updated_at = :n WHERE advisory_job_id = CAST(:i AS uuid)"
+                    ),
                     {"n": now, "i": job_id},
                 )
                 processed["needs_human"] += 1
@@ -433,24 +491,38 @@ def scan_advisory(session: Session, *, now: datetime | None = None, provider_cal
             # call above may have taken seconds, so every post-call write
             # (backoff next_attempt_at, updated_at) re-reads the DB clock.
             rec_now = db_now(rec)
-            row = rec.execute(
-                text(
-                    "SELECT state, lease_expires_at FROM app.advisory_jobs "
-                    "WHERE advisory_job_id = CAST(:i AS uuid)"
-                ),
-                {"i": job_id},
-            ).mappings().first()
-            if row is None or str(row["state"]) != "running" or row["lease_expires_at"] is None or rec_now > row["lease_expires_at"]:
+            row = (
+                rec.execute(
+                    text(
+                        "SELECT state, lease_expires_at FROM app.advisory_jobs WHERE advisory_job_id = CAST(:i AS uuid)"
+                    ),
+                    {"i": job_id},
+                )
+                .mappings()
+                .first()
+            )
+            if (
+                row is None
+                or str(row["state"]) != "running"
+                or row["lease_expires_at"] is None
+                or rec_now > row["lease_expires_at"]
+            ):
                 # lost lease: the job expired (or was re-claimed) while the
                 # provider call was in flight; a later scan retries it. The
                 # request WAS sent though, so the §12.9 quota counters must
                 # still record it here - quota accounting never lags.
-                _bump_budget(rec, provider["provider_account_id"], tokens=int(body.get("tokens", 0)) if isinstance(body, dict) else 0)
+                _bump_budget(
+                    rec,
+                    provider["provider_account_id"],
+                    tokens=int(body.get("tokens", 0)) if isinstance(body, dict) else 0,
+                )
                 processed["lost_lease"] += 1
                 continue
             # §12.9: local RPM/RPD/TPM/TPD counters count REQUESTS sent to the
             # provider (success or failure) - quota accounting never lags.
-            _bump_budget(rec, provider["provider_account_id"], tokens=int(body.get("tokens", 0)) if isinstance(body, dict) else 0)
+            _bump_budget(
+                rec, provider["provider_account_id"], tokens=int(body.get("tokens", 0)) if isinstance(body, dict) else 0
+            )
             if 200 <= status_code < 300:
                 validated = _validate_structured_output(body)
                 _record_provider_outcome(rec, provider["provider_account_id"], success=True)
@@ -465,7 +537,13 @@ def scan_advisory(session: Session, *, now: datetime | None = None, provider_cal
                             "UPDATE app.advisory_jobs SET state = :st, next_attempt_at = :na, actual_model_response = :r, updated_at = :n "
                             "WHERE advisory_job_id = CAST(:i AS uuid)"
                         ),
-                        {"st": next_state, "na": rec_now + timedelta(seconds=_backoff_seconds(attempt)), "r": json.dumps(body)[:2000], "n": rec_now, "i": job_id},
+                        {
+                            "st": next_state,
+                            "na": rec_now + timedelta(seconds=_backoff_seconds(attempt)),
+                            "r": json.dumps(body)[:2000],
+                            "n": rec_now,
+                            "i": job_id,
+                        },
                     )
                     if next_state == "needs_human":
                         processed["needs_human"] += 1
@@ -478,7 +556,13 @@ def scan_advisory(session: Session, *, now: datetime | None = None, provider_cal
                             "actual_model_response = :r, output_bytes = :ob, review_state = 'pending_review', updated_at = :n "
                             "WHERE advisory_job_id = CAST(:i AS uuid)"
                         ),
-                        {"h": sha256_hex(json.dumps(validated, sort_keys=True)), "r": json.dumps(body)[:2000], "ob": len(json.dumps(validated)), "n": rec_now, "i": job_id},
+                        {
+                            "h": sha256_hex(json.dumps(validated, sort_keys=True)),
+                            "r": json.dumps(body)[:2000],
+                            "ob": len(json.dumps(validated)),
+                            "n": rec_now,
+                            "i": job_id,
+                        },
                     )
                     processed["accepted"] += 1
             elif status_code in (429,) or status_code >= 500:
@@ -491,7 +575,12 @@ def scan_advisory(session: Session, *, now: datetime | None = None, provider_cal
                         "UPDATE app.advisory_jobs SET state = :st, next_attempt_at = :na, updated_at = :n "
                         "WHERE advisory_job_id = CAST(:i AS uuid)"
                     ),
-                    {"st": next_state, "na": rec_now + timedelta(seconds=_backoff_seconds(attempt)), "n": rec_now, "i": job_id},
+                    {
+                        "st": next_state,
+                        "na": rec_now + timedelta(seconds=_backoff_seconds(attempt)),
+                        "n": rec_now,
+                        "i": job_id,
+                    },
                 )
                 if next_state == "needs_human":
                     processed["needs_human"] += 1
@@ -514,7 +603,10 @@ def advisory_health(session: Session, *, now: datetime | None = None) -> dict:
     """§15.5 advisory evaluator health: queue depth, oldest job age, circuit
     states, quota headroom. Never alters deterministic results."""
     now = now or db_now(session)
-    counts = {str(r[0]): int(r[1]) for r in session.execute(text("SELECT state, count(*) FROM app.advisory_jobs GROUP BY state")).all()}
+    counts = {
+        str(r[0]): int(r[1])
+        for r in session.execute(text("SELECT state, count(*) FROM app.advisory_jobs GROUP BY state")).all()
+    }
     oldest = session.execute(
         text("SELECT min(created_at) FROM app.advisory_jobs WHERE state IN ('queued','retry_wait')")
     ).scalar_one()

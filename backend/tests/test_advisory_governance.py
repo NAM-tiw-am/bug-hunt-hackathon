@@ -54,11 +54,22 @@ def _insert_frozen_submission(idempotency_key: str, *, with_verdict: bool) -> st
                 "(SELECT id FROM app.users WHERE role = 'participant' LIMIT 1), 'level_artifact', "
                 ":idem, CAST(:p AS jsonb), :ph, 'received', :rc, 't', clock_timestamp(), 'frozen', :ad)"
             ),
-            {"i": submission_id, "ev": event_id, "t": team_id, "idem": idempotency_key, "p": json.dumps({}), "ph": "0" * 64, "rc": receipt_code, "ad": "a" * 64},
+            {
+                "i": submission_id,
+                "ev": event_id,
+                "t": team_id,
+                "idem": idempotency_key,
+                "p": json.dumps({}),
+                "ph": "0" * 64,
+                "rc": receipt_code,
+                "ad": "a" * 64,
+            },
         )
         if with_verdict:
             s.execute(
-                text("INSERT INTO app.judging_verdicts (submission_id, verdict, agreement) VALUES (CAST(:i AS uuid), 'pass', true)"),
+                text(
+                    "INSERT INTO app.judging_verdicts (submission_id, verdict, agreement) VALUES (CAST(:i AS uuid), 'pass', true)"
+                ),
                 {"i": submission_id},
             )
     return submission_id
@@ -85,7 +96,9 @@ def test_flagged_off_dormancy(advisory_env, monkeypatch):
     submission_id = _insert_frozen_submission("dormancy-" + next_uuid(), with_verdict=True)
     with app_session() as s:
         with pytest.raises(ApiError) as exc:
-            advisory.enqueue_advisory_job(s, submission_id=submission_id, provider_account_id=PROVIDER, payload={"diff": "x"})
+            advisory.enqueue_advisory_job(
+                s, submission_id=submission_id, provider_account_id=PROVIDER, payload={"diff": "x"}
+            )
         assert exc.value.code == "ADVISORY_DISABLED"
     monkeypatch.setattr(settings, "advisory_judging_enabled", True)
     with app_session() as s:
@@ -109,13 +122,29 @@ def test_participant_supplied_endpoint_rejected(advisory_env, monkeypatch):
         assert exc.value.code == "PROVIDER_NOT_APPROVED"
         # a registered but unapproved provider is also rejected
         with app_session() as s2:
-            advisory.register_provider(s2, provider_account_id="unapproved", provider="x", model="m", base_url="https://api.x.example/v1", approved=False)
+            advisory.register_provider(
+                s2,
+                provider_account_id="unapproved",
+                provider="x",
+                model="m",
+                base_url="https://api.x.example/v1",
+                approved=False,
+            )
         with pytest.raises(ApiError) as exc:
-            advisory.enqueue_advisory_job(s, submission_id=submission_id, provider_account_id="unapproved", payload={"diff": "x"})
+            advisory.enqueue_advisory_job(
+                s, submission_id=submission_id, provider_account_id="unapproved", payload={"diff": "x"}
+            )
         assert exc.value.code == "PROVIDER_NOT_APPROVED"
         # non-https base URLs never enter the registry (§12.9)
         with pytest.raises(ApiError):
-            advisory.register_provider(s, provider_account_id="http", provider="x", model="m", base_url="http://api.x.example/v1", approved=True)
+            advisory.register_provider(
+                s,
+                provider_account_id="http",
+                provider="x",
+                model="m",
+                base_url="http://api.x.example/v1",
+                approved=True,
+            )
 
 
 def test_requires_deterministic_result_first(advisory_env, monkeypatch):
@@ -136,10 +165,19 @@ def test_requires_deterministic_result_first(advisory_env, monkeypatch):
                 "(SELECT id FROM app.users WHERE role = 'participant' LIMIT 1), 'level_artifact', :idem, CAST(:p AS jsonb), :ph, "
                 "'received', 'RC', 't', clock_timestamp(), 'frozen')"
             ),
-            {"i": submission_id, "ev": event_id, "t": team_id, "idem": "no-verdict-" + submission_id, "p": json.dumps({}), "ph": "0" * 64},
+            {
+                "i": submission_id,
+                "ev": event_id,
+                "t": team_id,
+                "idem": "no-verdict-" + submission_id,
+                "p": json.dumps({}),
+                "ph": "0" * 64,
+            },
         )
         with pytest.raises(ApiError) as exc:
-            advisory.enqueue_advisory_job(s, submission_id=submission_id, provider_account_id=PROVIDER, payload={"diff": "x"})
+            advisory.enqueue_advisory_job(
+                s, submission_id=submission_id, provider_account_id=PROVIDER, payload={"diff": "x"}
+            )
         assert exc.value.code == "VALIDATION_ERROR"
 
 
@@ -192,7 +230,9 @@ def test_budget_exhaustion_and_circuit_breaker(advisory_env, monkeypatch):
     monkeypatch.setattr(settings, "advisory_circuit_failure_threshold", 3)
     submission_id = _frozen_submission_with_verdict()
     with app_session() as s:
-        advisory.enqueue_advisory_job(s, submission_id=submission_id, provider_account_id=PROVIDER, payload={"diff": "- old\n+ new"})
+        advisory.enqueue_advisory_job(
+            s, submission_id=submission_id, provider_account_id=PROVIDER, payload={"diff": "- old\n+ new"}
+        )
 
     def failing_call(request):
         return 500, {"error": "provider down"}
@@ -208,13 +248,21 @@ def test_budget_exhaustion_and_circuit_breaker(advisory_env, monkeypatch):
         with app_session() as s:
             summaries.append(advisory.scan_advisory(s, provider_call=failing_call))
     with app_session() as s:
-        row = s.execute(text("SELECT circuit_state, consecutive_failures FROM app.advisory_budget WHERE provider_account_id = :a"), {"a": PROVIDER}).first()
+        row = s.execute(
+            text("SELECT circuit_state, consecutive_failures FROM app.advisory_budget WHERE provider_account_id = :a"),
+            {"a": PROVIDER},
+        ).first()
         assert row[0] == "open" and int(row[1]) >= 3
-        job = s.execute(text("SELECT state FROM app.advisory_jobs WHERE submission_id = CAST(:s AS uuid)"), {"s": submission_id}).first()
+        job = s.execute(
+            text("SELECT state FROM app.advisory_jobs WHERE submission_id = CAST(:s AS uuid)"), {"s": submission_id}
+        ).first()
         # durable: still queued/retry_wait, never lost, never failed silently
         assert job[0] in ("queued", "retry_wait")
         # budget counters advanced with every attempt
-        budget = s.execute(text("SELECT rpm_counter, tpd_counter FROM app.advisory_budget WHERE provider_account_id = :a"), {"a": PROVIDER}).first()
+        budget = s.execute(
+            text("SELECT rpm_counter, tpd_counter FROM app.advisory_budget WHERE provider_account_id = :a"),
+            {"a": PROVIDER},
+        ).first()
         assert int(budget[0]) >= 3
     # the open circuit skips further provider calls without touching the job
     with app_session() as s:
@@ -223,7 +271,12 @@ def test_budget_exhaustion_and_circuit_breaker(advisory_env, monkeypatch):
 
     # success closes the circuit and accepts the next valid result
     def good_call(request):
-        return 200, {"rubric_item": "R1", "evidence_spans": ["diff line 3"], "confidence": 0.9, "rationale": "evidenced"}
+        return 200, {
+            "rubric_item": "R1",
+            "evidence_spans": ["diff line 3"],
+            "confidence": 0.9,
+            "rationale": "evidenced",
+        }
 
     with app_session() as s:
         s.execute(text("UPDATE app.advisory_budget SET circuit_state = 'half_open'"))
@@ -233,10 +286,26 @@ def test_budget_exhaustion_and_circuit_breaker(advisory_env, monkeypatch):
         summary = advisory.scan_advisory(s, provider_call=good_call)
     assert summary["accepted"] == 1
     with app_session() as s:
-        row = s.execute(text("SELECT circuit_state, consecutive_failures FROM app.advisory_budget WHERE provider_account_id = :a"), {"a": PROVIDER}).first()
+        row = s.execute(
+            text("SELECT circuit_state, consecutive_failures FROM app.advisory_budget WHERE provider_account_id = :a"),
+            {"a": PROVIDER},
+        ).first()
         assert row[0] == "closed" and int(row[1]) == 0
-        job = s.execute(text("SELECT state, accepted_result_hash, review_state FROM app.advisory_jobs WHERE submission_id = CAST(:s AS uuid)"), {"s": submission_id}).mappings().first()
-        assert job["state"] == "accepted_advisory" and job["accepted_result_hash"] and job["review_state"] == "pending_review"
+        job = (
+            s.execute(
+                text(
+                    "SELECT state, accepted_result_hash, review_state FROM app.advisory_jobs WHERE submission_id = CAST(:s AS uuid)"
+                ),
+                {"s": submission_id},
+            )
+            .mappings()
+            .first()
+        )
+        assert (
+            job["state"] == "accepted_advisory"
+            and job["accepted_result_hash"]
+            and job["review_state"] == "pending_review"
+        )
 
 
 def test_repeated_invalid_output_goes_to_human(advisory_env, monkeypatch):
@@ -246,7 +315,9 @@ def test_repeated_invalid_output_goes_to_human(advisory_env, monkeypatch):
     monkeypatch.setattr(settings, "advisory_max_attempts", 2)
     submission_id = _frozen_submission_with_verdict()
     with app_session() as s:
-        advisory.enqueue_advisory_job(s, submission_id=submission_id, provider_account_id=PROVIDER, payload={"diff": "d"})
+        advisory.enqueue_advisory_job(
+            s, submission_id=submission_id, provider_account_id=PROVIDER, payload={"diff": "d"}
+        )
 
     def invalid_call(request):
         return 200, {"garbage": True}
@@ -261,7 +332,9 @@ def test_repeated_invalid_output_goes_to_human(advisory_env, monkeypatch):
         summary = advisory.scan_advisory(s, provider_call=invalid_call)
     assert summary["needs_human"] == 1
     with app_session() as s:
-        job = s.execute(text("SELECT state FROM app.advisory_jobs WHERE submission_id = CAST(:s AS uuid)"), {"s": submission_id}).first()
+        job = s.execute(
+            text("SELECT state FROM app.advisory_jobs WHERE submission_id = CAST(:s AS uuid)"), {"s": submission_id}
+        ).first()
         assert job[0] == "needs_human"
 
 
@@ -276,7 +349,9 @@ def test_retry_after_429_stays_durable(advisory_env, monkeypatch):
     monkeypatch.setattr(settings, "advisory_judging_enabled", True)
     submission_id = _frozen_submission_with_verdict()
     with app_session() as s:
-        advisory.enqueue_advisory_job(s, submission_id=submission_id, provider_account_id=PROVIDER, payload={"diff": "d"})
+        advisory.enqueue_advisory_job(
+            s, submission_id=submission_id, provider_account_id=PROVIDER, payload={"diff": "d"}
+        )
 
     def rate_limited(request):
         return 429, {"error": "quota exceeded", "retry_after": 60}
@@ -285,9 +360,18 @@ def test_retry_after_429_stays_durable(advisory_env, monkeypatch):
         summary = advisory.scan_advisory(s, provider_call=rate_limited)
     assert summary["retry_wait"] == 1
     with app_session() as s:
-        job = s.execute(text("SELECT state, next_attempt_at FROM app.advisory_jobs WHERE submission_id = CAST(:s AS uuid)"), {"s": submission_id}).mappings().first()
+        job = (
+            s.execute(
+                text("SELECT state, next_attempt_at FROM app.advisory_jobs WHERE submission_id = CAST(:s AS uuid)"),
+                {"s": submission_id},
+            )
+            .mappings()
+            .first()
+        )
         assert job["state"] == "retry_wait" and job["next_attempt_at"] is not None
-        budget = s.execute(text("SELECT circuit_state FROM app.advisory_budget WHERE provider_account_id = :a"), {"a": PROVIDER}).first()
+        budget = s.execute(
+            text("SELECT circuit_state FROM app.advisory_budget WHERE provider_account_id = :a"), {"a": PROVIDER}
+        ).first()
         assert budget[0] in ("closed", "open")
 
 
@@ -295,7 +379,9 @@ def test_advisory_health_view(advisory_env, monkeypatch):
     monkeypatch.setattr(settings, "advisory_judging_enabled", True)
     submission_id = _frozen_submission_with_verdict()
     with app_session() as s:
-        advisory.enqueue_advisory_job(s, submission_id=submission_id, provider_account_id=PROVIDER, payload={"diff": "d"})
+        advisory.enqueue_advisory_job(
+            s, submission_id=submission_id, provider_account_id=PROVIDER, payload={"diff": "d"}
+        )
         health = advisory.advisory_health(s)
     assert health["jobs"]["queued"] >= 1
     assert PROVIDER in health["providers"]
@@ -343,7 +429,9 @@ def test_provider_crash_after_claim_leaves_job_running_with_lease(advisory_env, 
     monkeypatch.setattr(settings, "advisory_judging_enabled", True)
     submission_id = _frozen_submission_with_verdict()
     with app_session() as s:
-        advisory.enqueue_advisory_job(s, submission_id=submission_id, provider_account_id=PROVIDER, payload={"diff": "d"})
+        advisory.enqueue_advisory_job(
+            s, submission_id=submission_id, provider_account_id=PROVIDER, payload={"diff": "d"}
+        )
 
     class WorkerCrash(BaseException):
         pass
@@ -355,7 +443,16 @@ def test_provider_crash_after_claim_leaves_job_running_with_lease(advisory_env, 
         with app_session() as s:
             advisory.scan_advisory(s, provider_call=crashing_call, timeout=20.0)
     with app_session() as s:
-        row = s.execute(text("SELECT state, lease_expires_at, attempt_number FROM app.advisory_jobs WHERE submission_id = CAST(:s AS uuid)"), {"s": submission_id}).mappings().first()
+        row = (
+            s.execute(
+                text(
+                    "SELECT state, lease_expires_at, attempt_number FROM app.advisory_jobs WHERE submission_id = CAST(:s AS uuid)"
+                ),
+                {"s": submission_id},
+            )
+            .mappings()
+            .first()
+        )
         assert row["state"] == "running" and row["lease_expires_at"] is not None
         assert int(row["attempt_number"]) == 1  # claimed exactly once before the crash
         lease = row["lease_expires_at"]
@@ -371,7 +468,9 @@ def test_provider_crash_after_claim_leaves_job_running_with_lease(advisory_env, 
         retry = advisory.scan_advisory(s, provider_call=lambda request: (500, {"error": "down"}))
     assert retry["attempted"] == 1 and retry["retry_wait"] == 1
     with app_session() as s:
-        row = s.execute(text("SELECT state FROM app.advisory_jobs WHERE submission_id = CAST(:s AS uuid)"), {"s": submission_id}).first()
+        row = s.execute(
+            text("SELECT state FROM app.advisory_jobs WHERE submission_id = CAST(:s AS uuid)"), {"s": submission_id}
+        ).first()
         assert row[0] == "retry_wait"
     assert lease is not None
 
@@ -388,7 +487,9 @@ def test_lost_lease_still_counts_budget_and_uses_fresh_clock(advisory_env, monke
     monkeypatch.setattr(settings, "advisory_backoff_base_s", 0)
     submission_id = _frozen_submission_with_verdict()
     with app_session() as s:
-        advisory.enqueue_advisory_job(s, submission_id=submission_id, provider_account_id=PROVIDER, payload={"diff": "d"})
+        advisory.enqueue_advisory_job(
+            s, submission_id=submission_id, provider_account_id=PROVIDER, payload={"diff": "d"}
+        )
 
     def expire_mid_call(request):
         # expire the lease while the call is in flight (phase 2 has no open
@@ -418,7 +519,9 @@ def test_lost_lease_still_counts_budget_and_uses_fresh_clock(advisory_env, monke
     # clock, i.e. strictly after the pre-scan clock by the call duration
     submission_id2 = _insert_frozen_submission("advisory-fresh-clock-" + next_uuid(), with_verdict=True)
     with app_session() as s:
-        advisory.enqueue_advisory_job(s, submission_id=submission_id2, provider_account_id=PROVIDER, payload={"diff": "d"})
+        advisory.enqueue_advisory_job(
+            s, submission_id=submission_id2, provider_account_id=PROVIDER, payload={"diff": "d"}
+        )
     with app_session() as s:
         t0 = advisory.db_now(s)
 

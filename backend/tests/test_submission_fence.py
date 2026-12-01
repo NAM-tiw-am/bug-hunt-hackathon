@@ -72,31 +72,45 @@ def test_manual_fence_single_clock_epoch_watermark_and_shell(client):
     assert receipt["revision_watermark"] == 1  # the acknowledged revision is the cutoff
     assert receipt["freeze_epoch"] == 1 and receipt["write_epoch"] == 2
     with app_session() as s:
-        sub = s.execute(
-            text(
-                "SELECT workspace_id, freeze_epoch, revision_watermark, trigger_kind, trigger_actor_id, "
-                "trigger_request_id, materialization_state, status, base_commit, received_at "
-                "FROM app.submissions WHERE id = CAST(:sid AS uuid)"
-            ),
-            {"sid": receipt["submission_id"]},
-        ).mappings().first()
+        sub = (
+            s.execute(
+                text(
+                    "SELECT workspace_id, freeze_epoch, revision_watermark, trigger_kind, trigger_actor_id, "
+                    "trigger_request_id, materialization_state, status, base_commit, received_at "
+                    "FROM app.submissions WHERE id = CAST(:sid AS uuid)"
+                ),
+                {"sid": receipt["submission_id"]},
+            )
+            .mappings()
+            .first()
+        )
         assert str(sub["workspace_id"]) == data["workspace_id"]
         assert int(sub["freeze_epoch"]) == 1 and int(sub["revision_watermark"]) == 1
         assert sub["trigger_kind"] == "manual" and sub["trigger_actor_id"] is not None
         assert sub["materialization_state"] == "materializing" and sub["status"] == "received"
-        ws = s.execute(
-            text("SELECT write_epoch, status, revision FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"),
-            {"w": data["workspace_id"]},
-        ).mappings().first()
+        ws = (
+            s.execute(
+                text(
+                    "SELECT write_epoch, status, revision FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"
+                ),
+                {"w": data["workspace_id"]},
+            )
+            .mappings()
+            .first()
+        )
         assert int(ws["write_epoch"]) == 2 and ws["status"] == "materializing" and int(ws["revision"]) == 1
         # evaluation job + outbox + append-only attempt audit in the same commit
         job = s.execute(
-            text("SELECT count(*) FROM app.jobs WHERE payload ->> 'submission_id' = :sid AND kind = 'evaluate_level_submission'"),
+            text(
+                "SELECT count(*) FROM app.jobs WHERE payload ->> 'submission_id' = :sid AND kind = 'evaluate_level_submission'"
+            ),
             {"sid": receipt["submission_id"]},
         ).scalar_one()
         assert job == 1
         outbox = s.execute(
-            text("SELECT count(*) FROM app.outbox_events WHERE payload ->> 'submission_id' = :sid AND event_type = 'level_submission'"),
+            text(
+                "SELECT count(*) FROM app.outbox_events WHERE payload ->> 'submission_id' = :sid AND event_type = 'level_submission'"
+            ),
             {"sid": receipt["submission_id"]},
         ).scalar_one()
         assert outbox == 1
@@ -317,13 +331,22 @@ def test_frozen_hook_second_transaction_and_l4_gate(client):
     with app_session() as s:
         state = reconstruct_workspace_state(s, data["workspace_id"])
         out = mark_submission_frozen(
-            s, submission_id=shell["submission_id"], artifact_sha256=state["state_hash"], artifact_tree_sha=state["state_hash"]
+            s,
+            submission_id=shell["submission_id"],
+            artifact_sha256=state["state_hash"],
+            artifact_tree_sha=state["state_hash"],
         )
         assert out["materialization_state"] == "frozen"
-        sub = s.execute(
-            text("SELECT frozen_at, artifact_sha256, materialization_state FROM app.submissions WHERE id = CAST(:sid AS uuid)"),
-            {"sid": shell["submission_id"]},
-        ).mappings().first()
+        sub = (
+            s.execute(
+                text(
+                    "SELECT frozen_at, artifact_sha256, materialization_state FROM app.submissions WHERE id = CAST(:sid AS uuid)"
+                ),
+                {"sid": shell["submission_id"]},
+            )
+            .mappings()
+            .first()
+        )
         assert sub["materialization_state"] == "frozen" and sub["frozen_at"] is not None
         ws_status = s.execute(
             text("SELECT status FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"),
@@ -424,9 +447,11 @@ def test_ended_stage_auto_fence_completes_the_submission(client):
         "ends_at = now() - interval '1 minute' WHERE kind = 'level' AND ordinal = 3"
     )
     with app_session() as s:
-        st = s.execute(
-            text("SELECT status, ends_at FROM app.stages WHERE kind = 'level' AND ordinal = 3")
-        ).mappings().first()
+        st = (
+            s.execute(text("SELECT status, ends_at FROM app.stages WHERE kind = 'level' AND ordinal = 3"))
+            .mappings()
+            .first()
+        )
         assert st["status"] == "ended"
         ws = s.execute(
             text("SELECT status FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"),

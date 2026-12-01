@@ -52,9 +52,17 @@ def _ready_level3_workspace(client: TestClient) -> tuple[TestClient, dict]:
     return pc, data
 
 
-def _send_change(pc: TestClient, data: dict, files: dict[str, str], *, base_revision: int | None = None,
-                 client_change_id: str | None = None, recovery: bool = False, force_normal: bool = False,
-                 change_hash: str | None = None):
+def _send_change(
+    pc: TestClient,
+    data: dict,
+    files: dict[str, str],
+    *,
+    base_revision: int | None = None,
+    client_change_id: str | None = None,
+    recovery: bool = False,
+    force_normal: bool = False,
+    change_hash: str | None = None,
+):
     body = _client_doc(pc, data["workspace_id"], files)
     payload = {
         "client_change_id": client_change_id or str(uuid.uuid4()),
@@ -63,7 +71,9 @@ def _send_change(pc: TestClient, data: dict, files: dict[str, str], *, base_revi
         "change_hash": change_hash or sha256_hex(body),
         # a full document above the 32 KiB normal window is admitted through
         # the separate recovery window (spec 6.6), as a real client would
-        "recovery": False if force_normal else (recovery or len(body.encode("utf-8")) > settings.workspace_normal_admission_bytes),
+        "recovery": False
+        if force_normal
+        else (recovery or len(body.encode("utf-8")) > settings.workspace_normal_admission_bytes),
     }
     return pc.patch(
         f"/v1/workspaces/{data['workspace_id']}/changes",
@@ -86,15 +96,23 @@ def test_commit_before_ack_durability_and_exactly_once_receipts(client):
     assert receipt["workspace_id"] == data["workspace_id"]
 
     # retry with the SAME key and the SAME document: original receipt, no second append
-    r2 = _send_change(pc, {"revision": 1, "workspace_id": data["workspace_id"], "lease_token": data["lease_token"]},
-                      {"docs/notes.md": "first edit"}, client_change_id=cid)
+    r2 = _send_change(
+        pc,
+        {"revision": 1, "workspace_id": data["workspace_id"], "lease_token": data["lease_token"]},
+        {"docs/notes.md": "first edit"},
+        client_change_id=cid,
+    )
     assert r2.status_code == 200, r2.text
     assert r2.json()["revision"] == 1 and r2.json()["replay"] is True
     assert r2.json()["client_change_id"] == receipt["client_change_id"]
 
     # same key with a DIFFERENT document: stable IDEMPOTENCY_CONFLICT, appends nothing
-    r3 = _send_change(pc, {"revision": 1, "workspace_id": data["workspace_id"], "lease_token": data["lease_token"]},
-                      {"docs/notes.md": "different content"}, client_change_id=cid)
+    r3 = _send_change(
+        pc,
+        {"revision": 1, "workspace_id": data["workspace_id"], "lease_token": data["lease_token"]},
+        {"docs/notes.md": "different content"},
+        client_change_id=cid,
+    )
     assert r3.status_code == 409 and r3.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT", r3.text
 
     # exactly one revision and one receipt exist for the two acknowledged calls
@@ -225,15 +243,24 @@ def test_quota_errors_preserve_durable_state(client):
     r = _send_change(pc, data, {"docs/big.md": big}, force_normal=True)
     assert r.status_code == 429 and r.json()["error"]["code"] == "WORKSPACE_QUOTA_EXCEEDED", r.text
     # the same document through the recovery window is admitted
-    r2 = _send_change(pc, {"revision": 0, "workspace_id": data["workspace_id"], "lease_token": data["lease_token"]},
-                      {"docs/big.md": big}, recovery=True)
+    r2 = _send_change(
+        pc,
+        {"revision": 0, "workspace_id": data["workspace_id"], "lease_token": data["lease_token"]},
+        {"docs/big.md": big},
+        recovery=True,
+    )
     assert r2.status_code == 200, r2.text
     # path safety: traversal and reserved .git paths are rejected pre-append
     for bad in ("../escape.md", "/abs.md", ".git/config", "a\\b.md"):
         body, digest = _make_doc({bad: "nope"})
         rr = pc.patch(
             f"/v1/workspaces/{data['workspace_id']}/changes",
-            json={"client_change_id": str(uuid.uuid4()), "base_revision": 1, "change_bytes": body, "change_hash": digest},
+            json={
+                "client_change_id": str(uuid.uuid4()),
+                "base_revision": 1,
+                "change_bytes": body,
+                "change_hash": digest,
+            },
             headers={"X-Workspace-Lease": data["lease_token"]},
         )
         assert rr.status_code == 400 and rr.json()["error"]["code"] == "PATH_INVALID", (bad, rr.text)
@@ -242,7 +269,13 @@ def test_quota_errors_preserve_durable_state(client):
     body, digest = _make_doc(many)
     rr = pc.patch(
         f"/v1/workspaces/{data['workspace_id']}/changes",
-        json={"client_change_id": str(uuid.uuid4()), "base_revision": 1, "change_bytes": body, "change_hash": digest, "recovery": True},
+        json={
+            "client_change_id": str(uuid.uuid4()),
+            "base_revision": 1,
+            "change_bytes": body,
+            "change_hash": digest,
+            "recovery": True,
+        },
         headers={"X-Workspace-Lease": data["lease_token"]},
     )
     assert rr.status_code == 429 and rr.json()["error"]["code"] == "WORKSPACE_QUOTA_EXCEEDED", rr.text
@@ -250,10 +283,13 @@ def test_quota_errors_preserve_durable_state(client):
     from sqlalchemy import text
 
     with app_session() as s:
-        assert s.execute(
-            text("SELECT revision FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"),
-            {"w": data["workspace_id"]},
-        ).scalar_one() == 1
+        assert (
+            s.execute(
+                text("SELECT revision FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"),
+                {"w": data["workspace_id"]},
+            ).scalar_one()
+            == 1
+        )
 
 
 def test_wss_notification_and_polling_fallback(client):
@@ -308,10 +344,14 @@ def test_level4_continuity_requires_frozen_l3_and_matching_manifest(client):
 
     # the materialization component's frozen transition (same digest replay = idempotent)
     with app_session() as s:
-        row = s.execute(
-            text("SELECT revision_watermark FROM app.submissions WHERE id = CAST(:sid AS uuid)"),
-            {"sid": shell["submission_id"]},
-        ).mappings().first()
+        row = (
+            s.execute(
+                text("SELECT revision_watermark FROM app.submissions WHERE id = CAST(:sid AS uuid)"),
+                {"sid": shell["submission_id"]},
+            )
+            .mappings()
+            .first()
+        )
         assert int(row["revision_watermark"]) == 1
     from app.workspace import reconstruct_workspace_state
     from app.workspace_submissions import mark_submission_frozen
@@ -338,16 +378,24 @@ def test_level4_continuity_requires_frozen_l3_and_matching_manifest(client):
     l4_data = l4.json()
     assert l4_data["workspace_id"] != data["workspace_id"]
     with app_session() as s:
-        row = s.execute(
-            text("SELECT base_commit, base_tree_hash, snapshot_revision, revision FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"),
-            {"w": l4_data["workspace_id"]},
-        ).mappings().first()
+        row = (
+            s.execute(
+                text(
+                    "SELECT base_commit, base_tree_hash, snapshot_revision, revision FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"
+                ),
+                {"w": l4_data["workspace_id"]},
+            )
+            .mappings()
+            .first()
+        )
         assert row["base_commit"].startswith("deadbeef") or row["base_commit"].startswith("l3:")
         assert row["base_tree_hash"] == state["state_hash"]
         assert int(row["snapshot_revision"]) == 0 and int(row["revision"]) == 0
         # the initialized L4 revision-0 manifest equals the L3 frozen tree
         snap = s.execute(
-            text("SELECT state_bytes FROM app.workspace_snapshots WHERE workspace_id = CAST(:w AS uuid) AND snapshot_revision = 0"),
+            text(
+                "SELECT state_bytes FROM app.workspace_snapshots WHERE workspace_id = CAST(:w AS uuid) AND snapshot_revision = 0"
+            ),
             {"w": l4_data["workspace_id"]},
         ).scalar_one()
         assert json.loads(snap)["files"]["docs/l3-edit.md"]["content"] == "final tree"
@@ -358,7 +406,9 @@ def test_level4_continuity_requires_frozen_l3_and_matching_manifest(client):
     with app_session() as s:
         try:
             s.execute(
-                text("UPDATE app.workspace_snapshots SET state_hash = :h WHERE workspace_id = CAST(:w AS uuid) AND snapshot_revision = 0"),
+                text(
+                    "UPDATE app.workspace_snapshots SET state_hash = :h WHERE workspace_id = CAST(:w AS uuid) AND snapshot_revision = 0"
+                ),
                 {"h": "cc" * 32, "w": l4_data["workspace_id"]},
             )
             raise AssertionError("snapshot UPDATE must be rejected by the immutability trigger")
@@ -370,10 +420,16 @@ def test_level4_continuity_requires_frozen_l3_and_matching_manifest(client):
             text("DELETE FROM app.workspace_snapshots WHERE workspace_id = CAST(:w AS uuid) AND snapshot_revision = 0"),
             {"w": l4_data["workspace_id"]},
         )
-        ws_row = s.execute(
-            text("SELECT workspace_id, base_tree_hash FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"),
-            {"w": l4_data["workspace_id"]},
-        ).mappings().first()
+        ws_row = (
+            s.execute(
+                text(
+                    "SELECT workspace_id, base_tree_hash FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"
+                ),
+                {"w": l4_data["workspace_id"]},
+            )
+            .mappings()
+            .first()
+        )
         try:
             verify_base_manifest(s, dict(ws_row))
             raise AssertionError("missing base manifest must refuse verification")
@@ -391,8 +447,14 @@ def test_compaction_gated_and_never_deletes_above_boundary(client):
     reset_admission_state()
     pc, data = _ready_level3_workspace(client)
     assert _send_change(pc, data, {"docs/c.md": "one"}).status_code == 200
-    assert _send_change(pc, {"revision": 1, "workspace_id": data["workspace_id"], "lease_token": data["lease_token"]},
-                        {"docs/c.md": "two"}).status_code == 200
+    assert (
+        _send_change(
+            pc,
+            {"revision": 1, "workspace_id": data["workspace_id"], "lease_token": data["lease_token"]},
+            {"docs/c.md": "two"},
+        ).status_code
+        == 200
+    )
 
     org = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": STAFF_PW}).json()
     oc = TestClient(client.app)
@@ -426,7 +488,9 @@ def test_compaction_gated_and_never_deletes_above_boundary(client):
     from app import feature_flags
 
     settings.workspace_compaction_enabled = True
-    feature_flags.set_flag("flag_workspace_compaction_enabled", True, "test: post-event compaction", uuid.uuid4().__str__())
+    feature_flags.set_flag(
+        "flag_workspace_compaction_enabled", True, "test: post-event compaction", uuid.uuid4().__str__()
+    )
     r = oc.post(f"/v1/admin/workspaces/{data['workspace_id']}/compact", json={})
     assert r.status_code == 200, r.text
     body = r.json()
@@ -443,16 +507,25 @@ def test_compaction_gated_and_never_deletes_above_boundary(client):
         ).scalar_one()
         assert kept == 2  # receipts are append-only audit records, retained
         snap = s.execute(
-            text("SELECT state_hash FROM app.workspace_snapshots WHERE workspace_id = CAST(:w AS uuid) AND snapshot_revision = 2"),
+            text(
+                "SELECT state_hash FROM app.workspace_snapshots WHERE workspace_id = CAST(:w AS uuid) AND snapshot_revision = 2"
+            ),
             {"w": data["workspace_id"]},
         ).scalar_one()
         assert snap == state["state_hash"]
         # the invariant under test: a DELETE above the snapshot boundary is
         # rejected by the database even to a raw role
-        s.execute(text("INSERT INTO app.workspace_revisions (workspace_id, revision, client_change_id, base_revision, actor_id, change_bytes, change_hash, byte_length) "
-                       "VALUES (CAST(:w AS uuid), 3, CAST(:c AS uuid), 2, (SELECT user_id FROM app.team_members WHERE team_id = (SELECT team_id FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)) LIMIT 1), :cb, :ch, 2)"),
-                  {"w": data["workspace_id"], "c": str(uuid.uuid4()), "cb": "{}", "ch": sha256_hex("{}")})
-        s.execute(text("UPDATE app.workspace_state SET revision = 3 WHERE workspace_id = CAST(:w AS uuid)"), {"w": data["workspace_id"]})
+        s.execute(
+            text(
+                "INSERT INTO app.workspace_revisions (workspace_id, revision, client_change_id, base_revision, actor_id, change_bytes, change_hash, byte_length) "
+                "VALUES (CAST(:w AS uuid), 3, CAST(:c AS uuid), 2, (SELECT user_id FROM app.team_members WHERE team_id = (SELECT team_id FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)) LIMIT 1), :cb, :ch, 2)"
+            ),
+            {"w": data["workspace_id"], "c": str(uuid.uuid4()), "cb": "{}", "ch": sha256_hex("{}")},
+        )
+        s.execute(
+            text("UPDATE app.workspace_state SET revision = 3 WHERE workspace_id = CAST(:w AS uuid)"),
+            {"w": data["workspace_id"]},
+        )
         try:
             s.execute(
                 text("DELETE FROM app.workspace_revisions WHERE workspace_id = CAST(:w AS uuid) AND revision = 3"),
@@ -588,9 +661,7 @@ def test_lease_and_fence_reject_non_editable_levels(client):
 
     user_id = pc.get("/v1/me").json()["id"]
     with pytest.raises(ApiError) as exc:
-        ws_service.issue_workspace_lease(
-            principal_id=user_id, tenant_id=None, level_no=1, request_id="test"
-        )
+        ws_service.issue_workspace_lease(principal_id=user_id, tenant_id=None, level_no=1, request_id="test")
     assert exc.value.code == "AUTH_FORBIDDEN"
 
     # the fence refuses a planted Level 2 workspace row; no submission row, no
@@ -602,18 +673,27 @@ def test_lease_and_fence_reject_non_editable_levels(client):
             trigger="manual",
             actor_id=user_id,
             actor_role="participant",
-            idempotency_key="l2-fence-attempt-key-0001",
+            idempotency_key="l2-fence-attempt-key-0001",  # gitleaks:allow (test fixture, not a secret)
             request_id="test",
         )
     assert exc2.value.code == "AUTH_FORBIDDEN"
     with app_session() as s:
-        assert s.execute(
-            text("SELECT count(*) FROM app.submissions WHERE workspace_id = CAST(:w AS uuid)"), {"w": l2}
-        ).scalar_one() == 0
-        row = s.execute(
-            text("SELECT status, write_epoch, revision FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"),
-            {"w": l2},
-        ).mappings().first()
+        assert (
+            s.execute(
+                text("SELECT count(*) FROM app.submissions WHERE workspace_id = CAST(:w AS uuid)"), {"w": l2}
+            ).scalar_one()
+            == 0
+        )
+        row = (
+            s.execute(
+                text(
+                    "SELECT status, write_epoch, revision FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"
+                ),
+                {"w": l2},
+            )
+            .mappings()
+            .first()
+        )
         assert row["status"] == "open" and int(row["write_epoch"]) == 1 and int(row["revision"]) == 0
 
 
@@ -628,7 +708,9 @@ def test_accept_change_rejected_while_stage_paused(client):
     # lease issue is gated the same way
     r2 = pc.post("/v1/workspaces/lease", json={"level_no": 3})
     assert r2.status_code == 409 and r2.json()["error"]["code"] == "ROUND_PAUSED", r2.text
-    db_exec("UPDATE app.stages SET status = 'active', ends_at = now() + interval '30 minutes' WHERE kind = 'level' AND ordinal = 3")
+    db_exec(
+        "UPDATE app.stages SET status = 'active', ends_at = now() + interval '30 minutes' WHERE kind = 'level' AND ordinal = 3"
+    )
     assert _send_change(pc, data, {"docs/resumed.md": "after resume"}).status_code == 200
 
 
@@ -695,7 +777,9 @@ def test_replay_after_fence_returns_original_receipt(client):
         "recovery": len(body.encode("utf-8")) > settings.workspace_normal_admission_bytes,
     }
     first = pc.patch(
-        f"/v1/workspaces/{data['workspace_id']}/changes", json=payload, headers={"X-Workspace-Lease": data["lease_token"]}
+        f"/v1/workspaces/{data['workspace_id']}/changes",
+        json=payload,
+        headers={"X-Workspace-Lease": data["lease_token"]},
     )
     assert first.status_code == 200, first.text
     receipt = first.json()
@@ -709,7 +793,9 @@ def test_replay_after_fence_returns_original_receipt(client):
     assert submit.status_code == 202, submit.text
     # replay the SAME key: the original receipt wins over the fence
     replay = pc.patch(
-        f"/v1/workspaces/{data['workspace_id']}/changes", json=payload, headers={"X-Workspace-Lease": data["lease_token"]}
+        f"/v1/workspaces/{data['workspace_id']}/changes",
+        json=payload,
+        headers={"X-Workspace-Lease": data["lease_token"]},
     )
     assert replay.status_code == 200, replay.text
     body_json = replay.json()
@@ -718,10 +804,13 @@ def test_replay_after_fence_returns_original_receipt(client):
     assert body_json["revision"] == receipt["revision"]
     assert body_json["change_hash"] == receipt["change_hash"]
     with app_session() as s:
-        assert s.execute(
-            text("SELECT count(*) FROM app.workspace_revisions WHERE workspace_id = CAST(:w AS uuid)"),
-            {"w": data["workspace_id"]},
-        ).scalar_one() == 1
+        assert (
+            s.execute(
+                text("SELECT count(*) FROM app.workspace_revisions WHERE workspace_id = CAST(:w AS uuid)"),
+                {"w": data["workspace_id"]},
+            ).scalar_one()
+            == 1
+        )
 
 
 def test_wss_rejects_garbage_and_foreign_lease(client):
@@ -737,9 +826,7 @@ def test_wss_rejects_garbage_and_foreign_lease(client):
             pass
     assert exc.value.code == 4403
     with pytest.raises(WebSocketDisconnect) as exc2:
-        with client.websocket_connect(
-            f"/v1/workspaces/{uuid.uuid4()}/notify?token={data['lease_token']}"
-        ):
+        with client.websocket_connect(f"/v1/workspaces/{uuid.uuid4()}/notify?token={data['lease_token']}"):
             pass
     assert exc2.value.code == 4403
 
@@ -762,9 +849,12 @@ def test_drill_endpoints_double_gated_and_contracts(client, monkeypatch):
     assert oc.post("/v1/testing/lease", json={"workspace_id": data["workspace_id"], "ttl_s": 60}).status_code == 403
     assert oc.post("/v1/testing/revoke-membership", json={"workspace_id": data["workspace_id"]}).status_code == 403
     assert oc.get("/v1/testing/compaction/status").status_code == 403
-    assert oc.post(
-        "/v1/testing/compaction", json={"workspace_id": data["workspace_id"], "boundary_revision": 0}
-    ).status_code == 403
+    assert (
+        oc.post(
+            "/v1/testing/compaction", json={"workspace_id": data["workspace_id"], "boundary_revision": 0}
+        ).status_code
+        == 403
+    )
 
     monkeypatch.setattr(settings, "allow_fault_injection", True)
     # drill lease: a real workspace lease the autosave accepts
@@ -796,7 +886,9 @@ def test_drill_endpoints_double_gated_and_contracts(client, monkeypatch):
     assert comp2.status_code == 422, comp2.text
 
     # revoked-membership drill: auth_version bumps and the stale lease dies
-    revoked = oc.post("/v1/testing/revoke-membership", json={"workspace_id": data["workspace_id"], "principal": "rehearsal-client"})
+    revoked = oc.post(
+        "/v1/testing/revoke-membership", json={"workspace_id": data["workspace_id"], "principal": "rehearsal-client"}
+    )
     assert revoked.status_code == 200 and revoked.json()["revoked"] is True, revoked.text
     assert int(revoked.json()["auth_version"]) == int(data["auth_version"]) + 1
     dead = _send_change(pc, data, {"docs/after-revoke.md": "rejected"})
@@ -859,7 +951,9 @@ def _cap_test_team(s) -> tuple[str, str]:
     event_id = str(s.execute(text("SELECT id FROM app.events ORDER BY created_at LIMIT 1")).scalar_one())
     team_id = str(uuid.uuid4())
     s.execute(
-        text("INSERT INTO app.teams (id, event_id, name, join_code) VALUES (CAST(:i AS uuid), CAST(:e AS uuid), :n, :jc)"),
+        text(
+            "INSERT INTO app.teams (id, event_id, name, join_code) VALUES (CAST(:i AS uuid), CAST(:e AS uuid), :n, :jc)"
+        ),
         {"i": team_id, "e": event_id, "n": "Cap Test Team", "jc": "JOINCAP1"},
     )
     return event_id, team_id

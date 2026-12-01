@@ -31,9 +31,15 @@ def official_reserve(measured_slots: int) -> int:
 def execution_health(session: Session) -> dict:
     now = db_now(session)
     capacity = current_capacity_state(session, now=now)
-    rows = session.execute(
-        text("SELECT scope, scope_key, state, reason, laptop_capacity_slots, fallback_healthy, last_transition_at FROM app.execution_capacity_state")
-    ).mappings().all()
+    rows = (
+        session.execute(
+            text(
+                "SELECT scope, scope_key, state, reason, laptop_capacity_slots, fallback_healthy, last_transition_at FROM app.execution_capacity_state"
+            )
+        )
+        .mappings()
+        .all()
+    )
     states = [
         {
             "scope": r["scope"],
@@ -58,13 +64,17 @@ def execution_health(session: Session) -> dict:
         text("SELECT min(created_at) FROM app.execution_jobs WHERE status = 'queued' AND priority_class <> 'P0_CORE'")
     ).scalar_one()
     oldest_age_s = int((now - oldest_row).total_seconds()) if oldest_row else None
-    slot = session.execute(
-        text(
-            "SELECT j.job_id, j.task_type, j.priority_class, l.lease_id, l.lease_expires_at, l.attempt_number "
-            "FROM app.execution_leases l JOIN app.execution_jobs j ON j.job_id = l.job_id "
-            "WHERE l.state = 'active' AND j.status IN ('dispatched','running') LIMIT 1"
+    slot = (
+        session.execute(
+            text(
+                "SELECT j.job_id, j.task_type, j.priority_class, l.lease_id, l.lease_expires_at, l.attempt_number "
+                "FROM app.execution_leases l JOIN app.execution_jobs j ON j.job_id = l.job_id "
+                "WHERE l.state = 'active' AND j.status IN ('dispatched','running') LIMIT 1"
+            )
         )
-    ).mappings().first()
+        .mappings()
+        .first()
+    )
     fallback_slot = None
     if slot is not None:
         fallback_slot = {
@@ -77,15 +87,21 @@ def execution_health(session: Session) -> dict:
         }
     official_submissions = int(
         session.execute(
-            text("SELECT count(*) FROM app.submissions WHERE materialization_state = 'frozen' AND workspace_id IS NOT NULL")
+            text(
+                "SELECT count(*) FROM app.submissions WHERE materialization_state = 'frozen' AND workspace_id IS NOT NULL"
+            )
         ).scalar_one()
     )
-    workers = session.execute(
-        text(
-            "SELECT worker_id, vm_role, compute_state, execution_slots, last_heartbeat_at FROM app.execution_workers "
-            "ORDER BY worker_id"
+    workers = (
+        session.execute(
+            text(
+                "SELECT worker_id, vm_role, compute_state, execution_slots, last_heartbeat_at FROM app.execution_workers "
+                "ORDER BY worker_id"
+            )
         )
-    ).mappings().all()
+        .mappings()
+        .all()
+    )
     return {
         "capacity": {
             "global": capacity["global"],

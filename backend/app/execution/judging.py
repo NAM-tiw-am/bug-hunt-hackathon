@@ -70,11 +70,15 @@ def drain_estimate(submission_count: int) -> dict:
         "with_overhead_s": attempts * (settings.execution_wall_limit_official_s + OVERHEAD_S),
         "window_s": JUDGING_WINDOW_S,
         "breakeven_per_attempt_s": round(breakeven, 2) if breakeven is not None else None,
-        "within_window": bool(attempts == 0 or attempts * (settings.execution_wall_limit_official_s + OVERHEAD_S) <= JUDGING_WINDOW_S),
+        "within_window": bool(
+            attempts == 0 or attempts * (settings.execution_wall_limit_official_s + OVERHEAD_S) <= JUDGING_WINDOW_S
+        ),
     }
 
 
-def ensure_official_judging_jobs(session: Session, *, submission_id: str, artifact_digest: str, toolchain_profile_id: str | None = None) -> dict:
+def ensure_official_judging_jobs(
+    session: Session, *, submission_id: str, artifact_digest: str, toolchain_profile_id: str | None = None
+) -> dict:
     """Create the two deterministic pass jobs for a frozen submission (§9).
 
     Idempotent (unique partial index on submission_id+pass_label). pass_a is
@@ -85,19 +89,23 @@ def ensure_official_judging_jobs(session: Session, *, submission_id: str, artifa
     without one fails stably at dispatch (TOOLCHAIN_UNAVAILABLE) until the
     profile is recorded.
     """
-    sub = session.execute(
-        text("SELECT event_id, team_id, workspace_id, revision_watermark, artifact_sha256 FROM app.submissions WHERE id = CAST(:s AS uuid)"),
-        {"s": submission_id},
-    ).mappings().first()
+    sub = (
+        session.execute(
+            text(
+                "SELECT event_id, team_id, workspace_id, revision_watermark, artifact_sha256 FROM app.submissions WHERE id = CAST(:s AS uuid)"
+            ),
+            {"s": submission_id},
+        )
+        .mappings()
+        .first()
+    )
     if sub is None:
         raise ApiError("NOT_FOUND")
     digest = artifact_digest or str(sub["artifact_sha256"] or "")
     created = []
     for label in PASSES:
         existing = session.execute(
-            text(
-                "SELECT job_id FROM app.execution_jobs WHERE submission_id = CAST(:s AS uuid) AND pass_label = :p"
-            ),
+            text("SELECT job_id FROM app.execution_jobs WHERE submission_id = CAST(:s AS uuid) AND pass_label = :p"),
             {"s": submission_id, "p": label},
         ).first()
         if existing is not None:
@@ -230,10 +238,14 @@ def handle_pass_terminal_failure(session: Session, job_id: str, reason: str) -> 
     """Finding 5b: a pass job that terminally fails (needs_review/failed) never
     dispatches its sibling pass_b; the submission is surfaced as needs_review
     evidence in the judging/audit trail instead of silently stalling."""
-    job = session.execute(
-        text("SELECT submission_id, pass_label, event_id FROM app.execution_jobs WHERE job_id = CAST(:j AS uuid)"),
-        {"j": job_id},
-    ).mappings().first()
+    job = (
+        session.execute(
+            text("SELECT submission_id, pass_label, event_id FROM app.execution_jobs WHERE job_id = CAST(:j AS uuid)"),
+            {"j": job_id},
+        )
+        .mappings()
+        .first()
+    )
     if job is None or job["submission_id"] is None:
         return
     session.execute(
@@ -327,14 +339,18 @@ def finalize_verdict_if_complete(session: Session, submission_id: str, *, now=No
     structured result; points are test-defined and equal across agreeing
     passes).
     """
-    rows = session.execute(
-        text(
-            "SELECT id, job_id, pass_label, exit_code, structured_result, output_hash, image_digest, test_bundle_digest, "
-            "container_config_hash, receipt_signature FROM app.judging_passes "
-            "WHERE submission_id = CAST(:s AS uuid) ORDER BY pass_label"
-        ),
-        {"s": submission_id},
-    ).mappings().all()
+    rows = (
+        session.execute(
+            text(
+                "SELECT id, job_id, pass_label, exit_code, structured_result, output_hash, image_digest, test_bundle_digest, "
+                "container_config_hash, receipt_signature FROM app.judging_passes "
+                "WHERE submission_id = CAST(:s AS uuid) ORDER BY pass_label"
+            ),
+            {"s": submission_id},
+        )
+        .mappings()
+        .all()
+    )
     by_label = {str(r["pass_label"]): dict(r) for r in rows}
     if not all(label in by_label for label in PASSES):
         return None
@@ -381,27 +397,35 @@ def finalize_verdict_if_complete(session: Session, submission_id: str, *, now=No
 def verify_pass_receipt(session: Session, submission_id: str, pass_label: str) -> bool:
     """Finding 2: signed attempt receipt verification (HMAC, server secret).
 
-    Verification uses the EXACT stored ``execution_results.receipt_payload``  - 
+    Verification uses the EXACT stored ``execution_results.receipt_payload``  -
     the bytes submit_result signed  -  never a rebuilt 7-field shape. Only if no
     execution result row exists does the record_accepted_pass receipt shape
     apply, with the attempt number taken from the result audit when present."""
-    row = session.execute(
-        text(
-            "SELECT job_id, pass_label, exit_code, output_hash, image_digest, test_bundle_digest, "
-            "container_config_hash, receipt_signature FROM app.judging_passes "
-            "WHERE submission_id = CAST(:s AS uuid) AND pass_label = :p"
-        ),
-        {"s": submission_id, "p": pass_label},
-    ).mappings().first()
+    row = (
+        session.execute(
+            text(
+                "SELECT job_id, pass_label, exit_code, output_hash, image_digest, test_bundle_digest, "
+                "container_config_hash, receipt_signature FROM app.judging_passes "
+                "WHERE submission_id = CAST(:s AS uuid) AND pass_label = :p"
+            ),
+            {"s": submission_id, "p": pass_label},
+        )
+        .mappings()
+        .first()
+    )
     if row is None:
         return False
-    result_row = session.execute(
-        text(
-            "SELECT attempt_number, receipt_payload, receipt_signature FROM app.execution_results "
-            "WHERE job_id = CAST(:j AS uuid) AND status = 'accepted' ORDER BY attempt_number DESC LIMIT 1"
-        ),
-        {"j": str(row["job_id"])},
-    ).mappings().first()
+    result_row = (
+        session.execute(
+            text(
+                "SELECT attempt_number, receipt_payload, receipt_signature FROM app.execution_results "
+                "WHERE job_id = CAST(:j AS uuid) AND status = 'accepted' ORDER BY attempt_number DESC LIMIT 1"
+            ),
+            {"j": str(row["job_id"])},
+        )
+        .mappings()
+        .first()
+    )
     if result_row is not None:
         payload = dict(result_row["receipt_payload"] or {})
         # The exact stored payload bytes the control plane signed.
@@ -431,13 +455,19 @@ def sign_official_run(session: Session, submission_id: str, *, reviewer_id: str)
     ).scalar_one()
     if int(rows) < len(PASSES):
         raise ApiError("VALIDATION_ERROR", details={"reason": "both passes must be accepted before review signature"})
-    verdict_row = session.execute(
-        text("SELECT verdict FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"),
-        {"s": submission_id},
-    ).mappings().first()
+    verdict_row = (
+        session.execute(
+            text("SELECT verdict FROM app.judging_verdicts WHERE submission_id = CAST(:s AS uuid)"),
+            {"s": submission_id},
+        )
+        .mappings()
+        .first()
+    )
     if verdict_row is None:
         raise ApiError("VALIDATION_ERROR", details={"reason": "no recorded verdict"})
-    signature = sign_receipt({"submission_id": submission_id, "reviewer_id": reviewer_id, "kind": "official_run_review"})
+    signature = sign_receipt(
+        {"submission_id": submission_id, "reviewer_id": reviewer_id, "kind": "official_run_review"}
+    )
     session.execute(
         text(
             "UPDATE app.judging_verdicts SET review_signature = :sig, feedback_released = true "

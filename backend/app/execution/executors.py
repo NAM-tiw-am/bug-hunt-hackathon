@@ -159,10 +159,7 @@ def validate_judge_block(block: dict) -> dict | None:
         if (
             isinstance(pt, dict)
             and pt
-            and all(
-                isinstance(v, dict) and isinstance(v.get("verdict"), str) and v.get("verdict")
-                for v in pt.values()
-            )
+            and all(isinstance(v, dict) and isinstance(v.get("verdict"), str) and v.get("verdict") for v in pt.values())
         ):
             out["per_test"] = pt
     return out or None
@@ -259,9 +256,7 @@ class PodmanProfile(Executor):
             else:
                 raise ApiError(
                     "VALIDATION_ERROR",
-                    details={
-                        "artifact_ref": "logical artifact reference was not resolved to a host bundle directory"
-                    },
+                    details={"artifact_ref": "logical artifact reference was not resolved to a host bundle directory"},
                 )
         return [
             self.binary,
@@ -400,7 +395,10 @@ class SubprocessSandboxTestDouble(Executor):
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
             cwd=cwd,
-            env={"PATH": "/usr/bin:/bin", **{k: v for k, v in request.env.items() if isinstance(v, str) and k not in ("LD_PRELOAD",)}},
+            env={
+                "PATH": "/usr/bin:/bin",
+                **{k: v for k, v in request.env.items() if isinstance(v, str) and k not in ("LD_PRELOAD",)},
+            },
         )
         self.last_invocation = {"argv": list(request.command), "cwd": cwd, "bundle_host_dir": request.bundle_host_dir}
         with _REGISTRY_LOCK:

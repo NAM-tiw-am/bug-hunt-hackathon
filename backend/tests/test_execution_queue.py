@@ -36,7 +36,9 @@ def exec_env(monkeypatch, seeded_db):
             text(
                 "INSERT INTO app.toolchain_profiles (toolchain_profile_id, toolchain_id, base_image_digest, "
                 "base_image_digest_verified, command_template, status) "
-                "VALUES ('node20', 'node20', 'localhost/bh-test@" + FRESH_DIGEST + "', true, 'python3 -c print(42)', 'ready') "
+                "VALUES ('node20', 'node20', 'localhost/bh-test@"
+                + FRESH_DIGEST
+                + "', true, 'python3 -c print(42)', 'ready') "
                 "ON CONFLICT (toolchain_profile_id) DO UPDATE SET base_image_digest = EXCLUDED.base_image_digest, "
                 "base_image_digest_verified = true, command_template = EXCLUDED.command_template, status = 'ready'"
             )
@@ -50,7 +52,9 @@ def _env_event_id() -> str:
         return str(s.execute(text(EVENT_ID_SQL)).first()[0])
 
 
-def _enqueue(task_type: str, priority: str, *, team_id: str | None = None, profile: str = "node20", command: list | None = None) -> str:
+def _enqueue(
+    task_type: str, priority: str, *, team_id: str | None = None, profile: str = "node20", command: list | None = None
+) -> str:
     with app_session() as s:
         return control.enqueue_execution_job(
             s,
@@ -65,13 +69,21 @@ def _enqueue(task_type: str, priority: str, *, team_id: str | None = None, profi
 
 def _job(job_id: str) -> dict:
     with app_session() as s:
-        row = s.execute(text("SELECT * FROM app.execution_jobs WHERE job_id = CAST(:j AS uuid)"), {"j": job_id}).mappings().one()
+        row = (
+            s.execute(text("SELECT * FROM app.execution_jobs WHERE job_id = CAST(:j AS uuid)"), {"j": job_id})
+            .mappings()
+            .one()
+        )
     return dict(row)
 
 
 def _lease(job_id: str) -> dict:
     with app_session() as s:
-        row = s.execute(text("SELECT * FROM app.execution_leases WHERE job_id = CAST(:j AS uuid)"), {"j": job_id}).mappings().first()
+        row = (
+            s.execute(text("SELECT * FROM app.execution_leases WHERE job_id = CAST(:j AS uuid)"), {"j": job_id})
+            .mappings()
+            .first()
+        )
     return dict(row) if row else {}
 
 
@@ -90,7 +102,9 @@ def _ready() -> None:
 def _expire_lease(lease_id: str) -> None:
     with app_session() as s:
         s.execute(
-            text("UPDATE app.execution_leases SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE lease_id = CAST(:l AS uuid)"),
+            text(
+                "UPDATE app.execution_leases SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE lease_id = CAST(:l AS uuid)"
+            ),
             {"l": lease_id},
         )
 
@@ -144,7 +158,9 @@ def test_unready_toolchain_profile_fails_job_stably(exec_env):
     assert envelope is None
     assert _job(job)["status"] == "failed"
     with app_session() as s:
-        events = s.execute(text("SELECT to_status, detail FROM app.execution_job_events WHERE job_id = CAST(:j AS uuid)"), {"j": job}).all()
+        events = s.execute(
+            text("SELECT to_status, detail FROM app.execution_job_events WHERE job_id = CAST(:j AS uuid)"), {"j": job}
+        ).all()
         assert any(st == "failed" and d.get("reason") == "TOOLCHAIN_UNAVAILABLE" for st, d in events)
 
 
@@ -231,7 +247,12 @@ def test_expired_lease_sweep_requeues_with_new_attempt(exec_env):
     assert validation["status"] == "stale"
     assert _job(job)["status"] == "queued"
     with app_session() as s:
-        row = s.execute(text("SELECT status, output_text FROM app.execution_results WHERE job_id = CAST(:j AS uuid) AND attempt_number = 1"), {"j": job}).first()
+        row = s.execute(
+            text(
+                "SELECT status, output_text FROM app.execution_results WHERE job_id = CAST(:j AS uuid) AND attempt_number = 1"
+            ),
+            {"j": job},
+        ).first()
         assert row[0] == "stale" and row[1] == "late output"
 
 
@@ -308,19 +329,33 @@ def test_accepted_result_on_valid_lease(exec_env):
         )
     assert validation["status"] == "accepted"
     with app_session() as s:
-        row = s.execute(
-            text("SELECT status, exit_code, receipt_signature, receipt_payload, accepted_at, validation FROM app.execution_results WHERE job_id = CAST(:j AS uuid)"),
-            {"j": job},
-        ).mappings().first()
+        row = (
+            s.execute(
+                text(
+                    "SELECT status, exit_code, receipt_signature, receipt_payload, accepted_at, validation FROM app.execution_results WHERE job_id = CAST(:j AS uuid)"
+                ),
+                {"j": job},
+            )
+            .mappings()
+            .first()
+        )
         assert row["status"] == "accepted" and row["exit_code"] == 0 and row["accepted_at"] is not None
         # the signed receipt (§12.6) binds job/attempt/lease/nonce to the
         # result: the VPS verifies the signature over the stored payload
         stored_receipt = dict(row["receipt_payload"])
         assert control.verify_receipt(stored_receipt, row["receipt_signature"]) is True
         assert stored_receipt["attempt_number"] == 1 and stored_receipt["nonce"] == envelope["nonce"]
-        assert control.verify_receipt({**stored_receipt, "runtime_image_digest": "tampered"}, row["receipt_signature"]) is False
+        assert (
+            control.verify_receipt({**stored_receipt, "runtime_image_digest": "tampered"}, row["receipt_signature"])
+            is False
+        )
         assert row["validation"]["stale_reason"] is None
-        prov = s.execute(text("SELECT canonical_result_hash, container_config_hash FROM app.execution_provenance WHERE job_id = CAST(:j AS uuid)"), {"j": job}).first()
+        prov = s.execute(
+            text(
+                "SELECT canonical_result_hash, container_config_hash FROM app.execution_provenance WHERE job_id = CAST(:j AS uuid)"
+            ),
+            {"j": job},
+        ).first()
         assert prov is not None and prov[1] == "cc"
         assert _lease(job)["state"] == "completed"
         assert _job(job)["status"] == "accepted"
@@ -341,7 +376,9 @@ def test_preemption_cancels_active_practice_when_official_arrives(exec_env):
     assert _job(practice)["status"] == "cancelled"
     assert _lease(practice)["state"] == "revoked"
     with app_session() as s:
-        events = s.execute(text("SELECT to_status FROM app.execution_job_events WHERE job_id = CAST(:j AS uuid)"), {"j": practice}).all()
+        events = s.execute(
+            text("SELECT to_status FROM app.execution_job_events WHERE job_id = CAST(:j AS uuid)"), {"j": practice}
+        ).all()
         assert "cancelled" in {e[0] for e in events}
 
 
@@ -380,14 +417,24 @@ def test_global_queue_bound_cap(exec_env, monkeypatch):
         team_b = str(s.execute(text("SELECT id FROM app.teams ORDER BY name DESC LIMIT 1")).first()[0])
     with app_session() as s:
         control.enqueue_execution_job(
-            s, event_id=_env_event_id(), task_type="practice_command", priority_class="P2_PRACTICE", team_id=team_a,
-            toolchain_profile_id="node20", command_spec={"command": ["python3", "-c", "print(1)"]},
+            s,
+            event_id=_env_event_id(),
+            task_type="practice_command",
+            priority_class="P2_PRACTICE",
+            team_id=team_a,
+            toolchain_profile_id="node20",
+            command_spec={"command": ["python3", "-c", "print(1)"]},
         )
         # per-team rule passes for the first queued job...
         control.check_practice_bounds(s, team_a)
         control.enqueue_execution_job(
-            s, event_id=_env_event_id(), task_type="practice_command", priority_class="P2_PRACTICE", team_id=team_b,
-            toolchain_profile_id="node20", command_spec={"command": ["python3", "-c", "print(1)"]},
+            s,
+            event_id=_env_event_id(),
+            task_type="practice_command",
+            priority_class="P2_PRACTICE",
+            team_id=team_b,
+            toolchain_profile_id="node20",
+            command_spec={"command": ["python3", "-c", "print(1)"]},
         )
         # ...but the global bound is now full for any team
         with pytest.raises(Exception) as exc:
@@ -429,7 +476,11 @@ def test_capacity_states_with_laptops_absent_normal_means_healthy_fallback(exec_
         state = control.evaluate_capacity(s)
         assert state["global"] == "normal"
         # heartbeat goes stale: 20+ s detection
-        s.execute(text("UPDATE app.execution_workers SET last_heartbeat_at = clock_timestamp() - interval '21 seconds' WHERE worker_id = 'fallback-vm'"))
+        s.execute(
+            text(
+                "UPDATE app.execution_workers SET last_heartbeat_at = clock_timestamp() - interval '21 seconds' WHERE worker_id = 'fallback-vm'"
+            )
+        )
         state = control.evaluate_capacity(s)
         assert state["global"] == "unavailable"
     with app_session() as s:
@@ -439,9 +490,17 @@ def test_capacity_states_with_laptops_absent_normal_means_healthy_fallback(exec_
 
 def test_capacity_19s_heartbeat_still_healthy(exec_env):
     with app_session() as s:
-        s.execute(text("UPDATE app.execution_workers SET last_heartbeat_at = clock_timestamp() - interval '19 seconds' WHERE worker_id = 'fallback-vm'"))
+        s.execute(
+            text(
+                "UPDATE app.execution_workers SET last_heartbeat_at = clock_timestamp() - interval '19 seconds' WHERE worker_id = 'fallback-vm'"
+            )
+        )
         assert control.fallback_healthy(s) is True
-        s.execute(text("UPDATE app.execution_workers SET last_heartbeat_at = clock_timestamp() - interval '21 seconds' WHERE worker_id = 'fallback-vm'"))
+        s.execute(
+            text(
+                "UPDATE app.execution_workers SET last_heartbeat_at = clock_timestamp() - interval '21 seconds' WHERE worker_id = 'fallback-vm'"
+            )
+        )
         assert control.fallback_healthy(s) is False
 
 
@@ -460,21 +519,37 @@ def test_capacity_states_laptop_tier_modeled(exec_env, monkeypatch):
 
     # laptop disappears: no laptop capacity, healthy fallback -> fallback state
     with app_session() as s:
-        s.execute(text("UPDATE app.execution_workers SET last_heartbeat_at = clock_timestamp() - interval '60 seconds' WHERE worker_id = 'laptop-1'"))
+        s.execute(
+            text(
+                "UPDATE app.execution_workers SET last_heartbeat_at = clock_timestamp() - interval '60 seconds' WHERE worker_id = 'laptop-1'"
+            )
+        )
         state = control.evaluate_capacity(s)
     assert state["global"] == "fallback"
     assert state["keys"]["node20"]["state"] == "fallback"
 
     # fallback also lost -> unavailable (two missed heartbeats, ~20 s)
     with app_session() as s:
-        s.execute(text("UPDATE app.execution_workers SET last_heartbeat_at = clock_timestamp() - interval '21 seconds' WHERE worker_id = 'fallback-vm'"))
+        s.execute(
+            text(
+                "UPDATE app.execution_workers SET last_heartbeat_at = clock_timestamp() - interval '21 seconds' WHERE worker_id = 'fallback-vm'"
+            )
+        )
         state = control.evaluate_capacity(s)
     assert state["global"] == "unavailable"
 
     # laptop returns at REDUCED capacity: below the approved reserve -> degraded
     with app_session() as s:
-        s.execute(text("UPDATE app.execution_workers SET last_heartbeat_at = clock_timestamp() WHERE worker_id = 'fallback-vm'"))
-        s.execute(text("UPDATE app.execution_workers SET execution_slots = 1, last_heartbeat_at = clock_timestamp() WHERE worker_id = 'laptop-1'"))
+        s.execute(
+            text(
+                "UPDATE app.execution_workers SET last_heartbeat_at = clock_timestamp() WHERE worker_id = 'fallback-vm'"
+            )
+        )
+        s.execute(
+            text(
+                "UPDATE app.execution_workers SET execution_slots = 1, last_heartbeat_at = clock_timestamp() WHERE worker_id = 'laptop-1'"
+            )
+        )
         state = control.evaluate_capacity(s)
     assert state["keys"]["node20"]["state"] == "degraded"
     assert state["global"] == "degraded"
@@ -494,33 +569,62 @@ def test_podman_profile_argument_set(monkeypatch, tmp_path):
     contained.mkdir()
     podman = executors.PodmanProfile()
     request = AttemptRequest(
-        job_id="j", attempt_number=1, lease_id="l", nonce="n", artifact_ref=str(contained),
-        toolchain_profile_id="node20", image_ref="registry.example/node20@" + FRESH_DIGEST,
-        command=["python3", "-c", "print(1)"], wall_limit_s=60, output_cap_bytes=1024 * 1024,
+        job_id="j",
+        attempt_number=1,
+        lease_id="l",
+        nonce="n",
+        artifact_ref=str(contained),
+        toolchain_profile_id="node20",
+        image_ref="registry.example/node20@" + FRESH_DIGEST,
+        command=["python3", "-c", "print(1)"],
+        wall_limit_s=60,
+        output_cap_bytes=1024 * 1024,
     )
     args = podman.container_args(request)
     joined = " ".join(args)
     for flag in (
-        "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-        "--pids-limit=128", "--memory=1073741824", "--cpus=1", "--tmpfs=/tmp:", "--user=", "--ulimit=core=0",
+        "--network=none",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--pids-limit=128",
+        "--memory=1073741824",
+        "--cpus=1",
+        "--tmpfs=/tmp:",
+        "--user=",
+        "--ulimit=core=0",
     ):
         assert flag in joined, flag
     # verified submission bytes mounted read-only; no docker socket / host home
     assert "/workspace:ro" in joined and "docker.sock" not in joined and "/home" not in joined
     # §9 step 7: an unpinned image (no digest) never runs
     unpinned = AttemptRequest(
-        job_id="j", attempt_number=1, lease_id="l", nonce="n", artifact_ref=str(contained),
-        toolchain_profile_id="node20", image_ref="node:20",
-        command=["x"], wall_limit_s=60, output_cap_bytes=1024,
+        job_id="j",
+        attempt_number=1,
+        lease_id="l",
+        nonce="n",
+        artifact_ref=str(contained),
+        toolchain_profile_id="node20",
+        image_ref="node:20",
+        command=["x"],
+        wall_limit_s=60,
+        output_cap_bytes=1024,
     )
     with pytest.raises(ApiError):
         podman.container_args(unpinned)
     # a direct path outside the authorized bases is refused (finding: the
     # executor must never bind-mount /, /etc or the host repo read-only)
     outside = AttemptRequest(
-        job_id="j", attempt_number=1, lease_id="l", nonce="n", artifact_ref="/srv/artifact",
-        toolchain_profile_id="node20", image_ref="registry.example/node20@" + FRESH_DIGEST,
-        command=["python3", "-c", "print(1)"], wall_limit_s=60, output_cap_bytes=1024 * 1024,
+        job_id="j",
+        attempt_number=1,
+        lease_id="l",
+        nonce="n",
+        artifact_ref="/srv/artifact",
+        toolchain_profile_id="node20",
+        image_ref="registry.example/node20@" + FRESH_DIGEST,
+        command=["python3", "-c", "print(1)"],
+        wall_limit_s=60,
+        output_cap_bytes=1024 * 1024,
     )
     with pytest.raises(ApiError) as exc:
         podman.container_args(outside)
@@ -531,8 +635,16 @@ def test_subprocess_double_refuses_without_gate(monkeypatch):
     monkeypatch.setattr(settings, "allow_insecure_local_runner", False)
     double = SubprocessSandboxTestDouble()
     request = AttemptRequest(
-        job_id="j", attempt_number=1, lease_id="l", nonce="n", artifact_ref="a",
-        toolchain_profile_id="p", image_ref="dev", command=["true"], wall_limit_s=5, output_cap_bytes=1024,
+        job_id="j",
+        attempt_number=1,
+        lease_id="l",
+        nonce="n",
+        artifact_ref="a",
+        toolchain_profile_id="p",
+        image_ref="dev",
+        command=["true"],
+        wall_limit_s=5,
+        output_cap_bytes=1024,
     )
     with pytest.raises(Exception) as exc:
         double.run_attempt(request)
@@ -543,9 +655,16 @@ def test_subprocess_double_output_cap_and_truncation_marker(monkeypatch):
     monkeypatch.setattr(settings, "allow_insecure_local_runner", True)
     double = SubprocessSandboxTestDouble()
     request = AttemptRequest(
-        job_id=str(uuidlib.uuid4()), attempt_number=1, lease_id="l", nonce="n", artifact_ref="a",
-        toolchain_profile_id="p", image_ref="dev", command=["python3", "-c", "print('x' * 500000)"],
-        wall_limit_s=15, output_cap_bytes=1024,
+        job_id=str(uuidlib.uuid4()),
+        attempt_number=1,
+        lease_id="l",
+        nonce="n",
+        artifact_ref="a",
+        toolchain_profile_id="p",
+        image_ref="dev",
+        command=["python3", "-c", "print('x' * 500000)"],
+        wall_limit_s=15,
+        output_cap_bytes=1024,
     )
     result = double.run_attempt(request)
     assert result.output_truncated is True
@@ -557,9 +676,16 @@ def test_subprocess_double_wall_limit(monkeypatch):
     monkeypatch.setattr(settings, "allow_insecure_local_runner", True)
     double = SubprocessSandboxTestDouble()
     request = AttemptRequest(
-        job_id=str(uuidlib.uuid4()), attempt_number=1, lease_id="l", nonce="n", artifact_ref="a",
-        toolchain_profile_id="p", image_ref="dev", command=["python3", "-c", "import time; time.sleep(3)"],
-        wall_limit_s=1, output_cap_bytes=4096,
+        job_id=str(uuidlib.uuid4()),
+        attempt_number=1,
+        lease_id="l",
+        nonce="n",
+        artifact_ref="a",
+        toolchain_profile_id="p",
+        image_ref="dev",
+        command=["python3", "-c", "import time; time.sleep(3)"],
+        wall_limit_s=1,
+        output_cap_bytes=4096,
     )
     result = double.run_attempt(request)
     assert result.timed_out is True and result.exit_code is None
@@ -596,7 +722,10 @@ def test_resolver_materializes_artifact_bundle(exec_env):
 
     from app import artifacts
 
-    files = {"src/a.py": {"content": "print(1)\n", "mode": "100644"}, "docs/readme.md": {"content": "hi", "mode": "100644"}}
+    files = {
+        "src/a.py": {"content": "print(1)\n", "mode": "100644"},
+        "docs/readme.md": {"content": "hi", "mode": "100644"},
+    }
     manifest = artifacts.build_manifest(artifacts.validate_canonical_file_map(files))
     with app_session() as s:
         digest, _len = artifacts.store_artifact_object(s, artifacts.artifact_bundle_bytes(files, manifest))
@@ -627,15 +756,22 @@ def test_dispatch_rejects_unresolvable_reference(exec_env):
     with app_session() as s:
         event_id = str(s.execute(text(EVENT_ID_SQL)).first()[0])
         job_id = control.enqueue_execution_job(
-            s, event_id=event_id, task_type="official_deterministic", priority_class="P1_OFFICIAL_DETERMINISTIC",
-            toolchain_profile_id="node20", command_spec={"command": ["python3", "-c", "print(1)"]},
+            s,
+            event_id=event_id,
+            task_type="official_deterministic",
+            priority_class="P1_OFFICIAL_DETERMINISTIC",
+            toolchain_profile_id="node20",
+            command_spec={"command": ["python3", "-c", "print(1)"]},
             input_reference="artifact:" + "f" * 64,
         )
     _ready()
     assert _dispatch() is None
     assert _job(job_id)["status"] == "failed"
     with app_session() as s:
-        events = s.execute(text("SELECT to_status, detail FROM app.execution_job_events WHERE job_id = CAST(:j AS uuid)"), {"j": job_id}).all()
+        events = s.execute(
+            text("SELECT to_status, detail FROM app.execution_job_events WHERE job_id = CAST(:j AS uuid)"),
+            {"j": job_id},
+        ).all()
         assert any(st == "failed" and d.get("reason") == "UNRESOLVABLE_INPUT" for st, d in events)
 
 
@@ -669,15 +805,22 @@ def test_resolver_rejects_direct_host_path_outside_authorized_bases(exec_env):
     with app_session() as s:
         event_id = str(s.execute(text(EVENT_ID_SQL)).first()[0])
         job_id = control.enqueue_execution_job(
-            s, event_id=event_id, task_type="official_deterministic", priority_class="P1_OFFICIAL_DETERMINISTIC",
-            toolchain_profile_id="node20", command_spec={"command": ["python3", "-c", "print(1)"]},
+            s,
+            event_id=event_id,
+            task_type="official_deterministic",
+            priority_class="P1_OFFICIAL_DETERMINISTIC",
+            toolchain_profile_id="node20",
+            command_spec={"command": ["python3", "-c", "print(1)"]},
             input_reference="/etc",
         )
     _ready()
     assert _dispatch() is None
     assert _job(job_id)["status"] == "failed"
     with app_session() as s:
-        events = s.execute(text("SELECT to_status, detail FROM app.execution_job_events WHERE job_id = CAST(:j AS uuid)"), {"j": job_id}).all()
+        events = s.execute(
+            text("SELECT to_status, detail FROM app.execution_job_events WHERE job_id = CAST(:j AS uuid)"),
+            {"j": job_id},
+        ).all()
         assert any(st == "failed" and d.get("reason") == "UNRESOLVABLE_INPUT" for st, d in events)
 
 
@@ -698,8 +841,12 @@ def test_dispatch_ceiling_check_runs_before_bundle_resolution(exec_env, monkeypa
         digest, _len = artifacts.store_artifact_object(s, artifacts.artifact_bundle_bytes(files, manifest))
         event_id = str(s.execute(text(EVENT_ID_SQL)).first()[0])
         job_id = control.enqueue_execution_job(
-            s, event_id=event_id, task_type="official_deterministic", priority_class="P1_OFFICIAL_DETERMINISTIC",
-            toolchain_profile_id="node20", command_spec={"command": ["python3", "-c", "print(1)"]},
+            s,
+            event_id=event_id,
+            task_type="official_deterministic",
+            priority_class="P1_OFFICIAL_DETERMINISTIC",
+            toolchain_profile_id="node20",
+            command_spec={"command": ["python3", "-c", "print(1)"]},
             input_reference=f"artifact:{digest}",
         )
         # the next attempt would exceed the ceiling
@@ -723,9 +870,17 @@ def test_dev_double_runs_in_resolved_bundle_dir(monkeypatch):
     bundle = tempfile.mkdtemp(prefix="bh-attempt-test-")
     double = SubprocessSandboxTestDouble()
     request = AttemptRequest(
-        job_id=str(uuidlib.uuid4()), attempt_number=1, lease_id="l", nonce="n", artifact_ref="artifact:x",
-        bundle_host_dir=bundle, toolchain_profile_id="p", image_ref="dev",
-        command=["python3", "-c", "import os; print(os.getcwd())"], wall_limit_s=10, output_cap_bytes=4096,
+        job_id=str(uuidlib.uuid4()),
+        attempt_number=1,
+        lease_id="l",
+        nonce="n",
+        artifact_ref="artifact:x",
+        bundle_host_dir=bundle,
+        toolchain_profile_id="p",
+        image_ref="dev",
+        command=["python3", "-c", "import os; print(os.getcwd())"],
+        wall_limit_s=10,
+        output_cap_bytes=4096,
     )
     result = double.run_attempt(request)
     assert result.structured_output is None
@@ -739,13 +894,18 @@ def test_judge_block_contract_validation():
     dropped, valid ones kept, and a non-JSON tail is ignored."""
     from app.execution.executors import parse_judge_block, validate_judge_block
 
-    assert validate_judge_block({"points": 7, "per_test": {"t1": {"verdict": "pass"}}}) == {"points": 7, "per_test": {"t1": {"verdict": "pass"}}}
+    assert validate_judge_block({"points": 7, "per_test": {"t1": {"verdict": "pass"}}}) == {
+        "points": 7,
+        "per_test": {"t1": {"verdict": "pass"}},
+    }
     assert validate_judge_block({"points": True}) is None
     assert validate_judge_block({"points": -1}) is None
     assert validate_judge_block({"per_test": {"t1": {"verdict": ""}}}) is None
     assert validate_judge_block({"per_test": {"t1": "pass"}}) is None
     assert validate_judge_block({"per_test": {}}) is None
-    assert parse_judge_block("noise\n" + __import__("json").dumps({"points": 3, "per_test": {"t1": {"verdict": "fail"}}})) == {"points": 3, "per_test": {"t1": {"verdict": "fail"}}}
+    assert parse_judge_block(
+        "noise\n" + __import__("json").dumps({"points": 3, "per_test": {"t1": {"verdict": "fail"}}})
+    ) == {"points": 3, "per_test": {"t1": {"verdict": "fail"}}}
     assert parse_judge_block("plain output") is None
     assert parse_judge_block(__import__("json").dumps({"exit_code": 0})) is None  # no judge keys -> None
 
@@ -757,13 +917,26 @@ def test_toolchain_partial_update_stays_ready(exec_env):
 
     with app_session() as s:
         control.record_toolchain_profile(
-            s, toolchain_profile_id="tc-partial", toolchain_id="node20",
-            base_image_digest="localhost/x@" + FRESH_DIGEST, digest_verified=True,
+            s,
+            toolchain_profile_id="tc-partial",
+            toolchain_id="node20",
+            base_image_digest="localhost/x@" + FRESH_DIGEST,
+            digest_verified=True,
             command_template="python3 -c print(1)",
         )
-        out = control.record_toolchain_profile(s, toolchain_profile_id="tc-partial", toolchain_id="node20", env_allowlist=["PATH"])
+        out = control.record_toolchain_profile(
+            s, toolchain_profile_id="tc-partial", toolchain_id="node20", env_allowlist=["PATH"]
+        )
         assert out["status"] == "ready", out
-        row = s.execute(text("SELECT status, env_allowlist, base_image_digest FROM app.toolchain_profiles WHERE toolchain_profile_id = 'tc-partial'")).mappings().first()
+        row = (
+            s.execute(
+                text(
+                    "SELECT status, env_allowlist, base_image_digest FROM app.toolchain_profiles WHERE toolchain_profile_id = 'tc-partial'"
+                )
+            )
+            .mappings()
+            .first()
+        )
         assert row["status"] == "ready"
         assert row["base_image_digest"] == "localhost/x@" + FRESH_DIGEST
 
