@@ -219,7 +219,7 @@ def record_toolchain_profile(
     val_sql = ", ".join(f":{v}" for _, v in pairs)
     session.execute(
         text(
-            f"INSERT INTO app.toolchain_profiles ({col_sql}) VALUES ({val_sql}) "
+            f"INSERT INTO app.toolchain_profiles ({col_sql}) VALUES ({val_sql}) "  # nosec B608 - columns are a code-built whitelist, values are :bind placeholders
             "ON CONFLICT (toolchain_profile_id) DO UPDATE SET "
             + ", ".join(set_parts)
             + ", updated_at = clock_timestamp()"
@@ -1082,7 +1082,7 @@ def _laptop_capacity(session: Session, toolchain_key: str | None = None) -> floa
         params["k"] = toolchain_key
     row = session.execute(
         text(
-            "SELECT COALESCE(sum(w.execution_slots), 0) FROM app.execution_workers w "
+            "SELECT COALESCE(sum(w.execution_slots), 0) FROM app.execution_workers w "  # nosec B608 - key_filter is "" or the fixed "AND c.toolchain_key = :k" fragment; the value binds as a param
             "JOIN app.execution_worker_capabilities c ON c.worker_id = w.worker_id "
             "WHERE w.vm_role = 'laptop' AND w.compute_state IN ('ready','busy') "
             "AND w.execution_slots > 0 AND w.no_inference_attested "

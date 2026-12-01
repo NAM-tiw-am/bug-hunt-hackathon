@@ -120,7 +120,7 @@ def list_challenge_commands(session: Session, challenge_version_id: str, *, enab
     rows = (
         session.execute(
             text(
-                "SELECT id, command_key, display_name, command_template, toolchain_profile_id, cwd, enabled "
+                "SELECT id, command_key, display_name, command_template, toolchain_profile_id, cwd, enabled "  # nosec B608 - extra is "" or the fixed "AND enabled" literal
                 f"FROM app.challenge_commands WHERE challenge_version_id = CAST(:c AS uuid){extra} ORDER BY command_key"
             ),
             {"c": challenge_version_id},

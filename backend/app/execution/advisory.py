@@ -318,7 +318,7 @@ def _record_provider_outcome(session: Session, provider_account_id: str, *, succ
     opened_at = "clock_timestamp()" if new_state == "open" else "circuit_opened_at"
     session.execute(
         text(
-            "UPDATE app.advisory_budget SET consecutive_failures = :f, circuit_state = :s, "
+            "UPDATE app.advisory_budget SET consecutive_failures = :f, circuit_state = :s, "  # nosec B608 - fragment is one of two fixed SQL literals; every value binds as a param
             f"circuit_opened_at = {opened_at}, "
             "updated_at = clock_timestamp() WHERE provider_account_id = :a"
         ),
