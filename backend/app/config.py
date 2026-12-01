@@ -32,6 +32,13 @@ class Settings(BaseSettings):
     db_statement_timeout_ms: int = 30000
     db_lock_timeout_ms: int = 10000
     db_idle_in_transaction_timeout_ms: int = 60000
+    # F-A-02: versioned key derivation for the keyed token/hash families.
+    # Version 0 is the legacy behaviour (key = jwt_secret) so existing tokens,
+    # flags and receipts keep verifying. To rotate, set security_key_version to
+    # the new version and list the retired secrets (oldest first) in
+    # jwt_secret_rotated; verification accepts the current and rotated keys.
+    security_key_version: int = 0
+    jwt_secret_rotated: str = ""
     # REM-002 (CRITICAL): this process currently holds BOTH DB roles -- app_api
     # for the participant surface and gt_admin for the admin/GT routers -- so
     # the answer-key trust boundary is process-level, not only SQL-role-level.

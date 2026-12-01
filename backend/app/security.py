@@ -81,6 +81,22 @@ def sha256_hex(data: str | bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+# F-A-02: versioned key material for the keyed families (receipts, flags, IP
+# hashes, audit chain). Version 0 returns jwt_secret unchanged, so existing
+# rows verify byte-for-byte; version N>0 uses the Nth retired secret (oldest
+# first) from jwt_secret_rotated. Rotation is therefore a config change plus a
+# version bump, with a verification path that also tries the retired keys.
+def key_material(version: int | None = None) -> bytes:
+    version = settings.security_key_version if version is None else version
+    if version <= 0:
+        return settings.jwt_secret.encode()
+    rotated = [s.strip() for s in settings.jwt_secret_rotated.split(",") if s.strip()]
+    idx = version - 1
+    if 0 <= idx < len(rotated):
+        return rotated[idx].encode()
+    return settings.jwt_secret.encode()
+
+
 # F-A-06: domain-separated key for the keyed audit-chain hash. The key is
 # derived from JWT_SECRET so a single secret rotation re-keys the chain; the
 # 'audit-chain-v1' label prevents cross-use with any other HMAC family.
@@ -171,21 +187,31 @@ def decode_access_token(token: str) -> dict:
 def receipt_code(submission_id: str, received_at: datetime) -> str:
     """HMAC-derived verifiable receipt (spec 10.4): organizers can confirm a participant-held receipt."""
     material = f"{submission_id}|{received_at.isoformat()}"
-    digest = hmac.new(settings.jwt_secret.encode(), material.encode(), hashlib.sha256).hexdigest().upper()
+    digest = hmac.new(key_material(), material.encode(), hashlib.sha256).hexdigest().upper()
     alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
     take = "".join(alphabet[int(digest[i : i + 2], 16) % len(alphabet)] for i in range(0, 16, 2))
     return f"{take[:4]}-{take[4:]}"
 
 
-def flag_code_hash(code: str) -> str:
+def flag_code_hash(code: str, version: int | None = None) -> str:
     """HMAC hash of a CTF flag; plaintext flags never rest in the app schema."""
-    return hmac.new(settings.jwt_secret.encode(), code.strip().encode(), hashlib.sha256).hexdigest()
+    return hmac.new(key_material(version), code.strip().encode(), hashlib.sha256).hexdigest()
+
+
+def flag_code_hash_candidates(code: str) -> list[str]:
+    """Hashes for the current and every retired key version (F-A-02 rotation)."""
+    seen: list[str] = []
+    for version in range(settings.security_key_version + 1):
+        digest = flag_code_hash(code, version)
+        if digest not in seen:
+            seen.append(digest)
+    return seen
 
 
 def ip_hash(ip: str | None) -> str | None:
     if not ip:
         return None
-    return hmac.new(settings.jwt_secret.encode(), ip.encode(), hashlib.sha256).hexdigest()[:32]
+    return hmac.new(key_material(), ip.encode(), hashlib.sha256).hexdigest()[:32]
 
 
 def canonical_payload_hash(payload: dict) -> str:
