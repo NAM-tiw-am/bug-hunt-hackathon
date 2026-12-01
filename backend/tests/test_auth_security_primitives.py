@@ -259,6 +259,51 @@ def test_canonical_payload_hash_ignores_object_order_but_not_array_order_or_valu
     assert security.canonical_payload_hash(changed_value) != canonical_hash
 
 
+def test_argon2_work_is_bounded_by_a_process_global_semaphore(monkeypatch):
+    """REM-072: concurrent hash/verify work must not exceed the configured cap."""
+    import threading
+    import time
+
+    limit = 4
+    monkeypatch.setattr(security, "_argon2_slots", threading.BoundedSemaphore(limit))
+
+    state = {"cur": 0, "max": 0, "lock": threading.Lock()}
+    real_hasher = security._ph
+
+    class SlowHasher:
+        """Wraps the real hasher to observe in-flight concurrency."""
+
+        def hash(self, password: str) -> str:
+            with state["lock"]:
+                state["cur"] += 1
+                state["max"] = max(state["max"], state["cur"])
+            time.sleep(0.05)
+            try:
+                return real_hasher.hash(password)
+            finally:
+                with state["lock"]:
+                    state["cur"] -= 1
+
+    monkeypatch.setattr(security, "_ph", SlowHasher())
+
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            security.hash_password("Correct-Horse-Battery-Staple!")
+        except BaseException as exc:  # noqa: BLE001 - reported below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(10)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert not errors
+    assert state["max"] <= limit, f"observed {state['max']} concurrent hashes, cap is {limit}"
+
+
 def test_sidequest_manifests_and_participant_trees_are_consistent():
     import hashlib
     import hmac

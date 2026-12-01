@@ -24,6 +24,7 @@ PARTICIPANT_PW = "Dev-only!Passw0rd!"
 STAFF_PW = "Dev-only!Passw0rd!"
 
 results: list[tuple[str, bool, str]] = []
+c: httpx.Client
 
 
 def check(name: str, ok: bool, detail: str = "") -> None:
@@ -32,9 +33,14 @@ def check(name: str, ok: bool, detail: str = "") -> None:
 
 
 def login(client: httpx.Client, email: str, password: str) -> str:
-    r = client.post(f"{BASE}/v1/auth/login", json={"email": email, "password": password})
-    r.raise_for_status()
-    return r.json()["access_token"]
+    """Log in, retrying briefly while the per-IP login limiter is saturated."""
+    deadline = time.time() + 60
+    while True:
+        r = client.post(f"{BASE}/v1/auth/login", json={"email": email, "password": password})
+        if r.status_code != 429 or time.time() > deadline:
+            r.raise_for_status()
+            return r.json()["access_token"]
+        time.sleep(3)
 
 
 def drain_jobs(client: httpx.Client, seconds: float = 10.0) -> None:
@@ -42,8 +48,258 @@ def drain_jobs(client: httpx.Client, seconds: float = 10.0) -> None:
     time.sleep(seconds)
 
 
+TEAM1 = ["p1.team1@example.com", "p2.team1@example.com", "p3.team1@example.com", "p4.team1@example.com"]
+TEAM2 = [
+    "p1.team2@example.com",
+    "p2.team2@example.com",
+    "p3.team2@example.com",
+    "p4.team2@example.com",
+    "p5.team2@example.com",
+]
+
+
+_clients: dict[str, httpx.Client] = {}
+
+
+def participant(email: str) -> httpx.Client:
+    """A signed-in participant client with rules accepted (cached per email).
+
+    Caching matters: the platform caps live sessions per user and rate-limits
+    login, so re-creating a client for the same account would evict the older
+    session and eventually trip the login limiter.
+    """
+    if email in _clients:
+        return _clients[email]
+    token = login(c, email, PARTICIPANT_PW)
+    pc = httpx.Client(timeout=15, headers={"Authorization": f"Bearer {token}"})
+    me = pc.get(f"{BASE}/v1/me").json()
+    if not me.get("rules_accepted"):
+        pc.post(f"{BASE}/v1/me/acceptances", json={}).raise_for_status()
+    _clients[email] = pc
+    return pc
+
+
+def level_catalog(pc: httpx.Client) -> dict[int, dict]:
+    data = pc.get(f"{BASE}/v1/levels").json()
+    if "levels" not in data:
+        raise RuntimeError(f"level catalog unavailable: {str(data)[:200]}")
+    return {int(row["level_no"]): row for row in data["levels"]}
+
+
+def enter_workspace(pc: httpx.Client, level_no: int) -> httpx.Response:
+    """Enter the execution node (gate enforced server-side, pointer -> exec)."""
+    return pc.get(f"{BASE}/v1/levels/{level_no}/workspace")
+
+
+def ensure_level_active(oc: httpx.Client, level_no: int) -> bool:
+    """Drive a level stage draft -> sealed -> armed -> active (idempotent).
+
+    The organizer control route is step-up gated, so confirm identity first;
+    the gate ignores ``starts_at`` once the stage is active.
+    """
+    oc.post(f"{BASE}/v1/auth/step-up", json={"password": STAFF_PW})
+    lead = participant(TEAM1[0])
+    status = level_catalog(lead).get(level_no, {}).get("status")
+    for action, required in (("seal", "draft"), ("arm", "sealed"), ("start", "armed")):
+        if status == "active":
+            break
+        if status != required:
+            continue
+        stage_id = level_catalog(lead)[level_no]["stage_id"]
+        oc.post(
+            f"{BASE}/v1/admin/stages/{stage_id}/control",
+            json={"action": action, "reason": "e2e four-level rehearsal"},
+        )
+        status = level_catalog(lead).get(level_no, {}).get("status")
+    return level_catalog(lead).get(level_no, {}).get("status") == "active"
+
+
+def four_level_journey(oc: httpx.Client, event_id: str) -> None:
+    """Audit Bug 7: repo lock, level gates, artifacts, submissions, publication.
+
+    Each step logs in fresh: the platform caps live sessions per user, so a
+    long-lived client would be evicted by its own later logins.
+    """
+    print("== four-level journey ==")
+    oc.post(f"{BASE}/v1/auth/step-up", json={"password": STAFF_PW})
+
+    lead = participant(TEAM1[0])
+    non_lead = participant(TEAM1[1])
+    catalog = level_catalog(lead)
+    check("four-level: catalog has four levels", len(catalog) == 4, str(sorted(catalog)))
+    l1_stage = catalog[1]["stage_id"]
+
+    # --- repo lock -----------------------------------------------------------
+    r = non_lead.post(
+        f"{BASE}/v1/team/repo-lock",
+        json={"option": "A", "confirm": True},
+        headers={"Idempotency-Key": "e2e-four-level-nonlead"},
+    )
+    check("four-level: non-lead cannot lock the repo", r.status_code == 403, f"{r.status_code}")
+    r = lead.post(
+        f"{BASE}/v1/team/repo-lock",
+        json={"option": "A", "confirm": True},
+        headers={"Idempotency-Key": "e2e-four-level-lock"},
+    )
+    check("four-level: lead locks the repo", r.status_code == 200, r.text[:200])
+    r = participant(TEAM1[0]).post(
+        f"{BASE}/v1/team/repo-lock",
+        json={"option": "A", "confirm": True},
+        headers={"Idempotency-Key": "e2e-four-level-lock"},
+    )
+    check("four-level: repo lock replay is idempotent", r.status_code == 200, r.text[:150])
+    r = participant(TEAM2[0]).post(
+        f"{BASE}/v1/team/repo-lock",
+        json={"option": "A", "confirm": True},
+        headers={"Idempotency-Key": "e2e-four-level-lock-team2"},
+    )
+    check("four-level: team 2 locks the repo", r.status_code == 200, r.text[:150])
+
+    # --- level 1 gate + content ---------------------------------------------
+    gate = participant(TEAM1[0]).get(f"{BASE}/v1/levels/1/gate").json()
+    check("four-level: level 1 gate open after lock", gate.get("allowed") is True, str(gate)[:200])
+    content = participant(TEAM1[0]).get(f"{BASE}/v1/levels/1/content")
+    check(
+        "four-level: level 1 content readable",
+        content.status_code == 200 and bool(content.json().get("explain_markdown")),
+        content.text[:150],
+    )
+    check("four-level: level 1 active", ensure_level_active(oc, 1), str(level_catalog(participant(TEAM1[0])).get(1)))
+
+    # --- level 1 submissions (whole event, so publication is unblocked) ------
+    for email in TEAM1 + TEAM2:
+        pc = participant(email)
+        enter_workspace(pc, 1).raise_for_status()
+        r = pc.post(
+            f"{BASE}/v1/levels/1/submit",
+            json={"flags": [], "confirm_empty": True},
+            headers={"Idempotency-Key": f"e2e-l1-{email}"},
+        )
+        check(f"four-level: level 1 empty submit ({email})", r.status_code == 202, r.text[:150])
+    drain_jobs(c, 2.0)
+
+    # --- level 2 gate + submissions (team 1) --------------------------------
+    check("four-level: level 2 active", ensure_level_active(oc, 2), str(level_catalog(participant(TEAM1[0])).get(2)))
+    gate2 = participant(TEAM1[0]).get(f"{BASE}/v1/levels/2/gate").json()
+    check("four-level: level 2 gate open after team finished L1", gate2.get("allowed") is True, str(gate2)[:200])
+    for email in TEAM1:
+        pc = participant(email)
+        enter_workspace(pc, 2).raise_for_status()
+        r = pc.post(
+            f"{BASE}/v1/levels/2/submit",
+            json={"flags": [], "confirm_empty": True},
+            headers={"Idempotency-Key": f"e2e-l2-{email}"},
+        )
+        check(f"four-level: level 2 empty submit ({email})", r.status_code == 202, r.text[:150])
+    drain_jobs(c, 2.0)
+
+    # --- level 3: artifact upload + submission ------------------------------
+    check("four-level: level 3 active", ensure_level_active(oc, 3), str(level_catalog(participant(TEAM1[0])).get(3)))
+    bad = participant(TEAM1[0]).post(
+        f"{BASE}/v1/uploads",
+        params={"level": 3},
+        files={"file": ("notes.txt", b"not an artifact")},
+    )
+    check(
+        "four-level: artifact extension enforced",
+        bad.status_code == 422 and bad.json()["error"]["code"] == "ARTIFACT_INVALID",
+        f"{bad.status_code} {bad.text[:120]}",
+    )
+    for email in TEAM1:
+        pc = participant(email)
+        enter_workspace(pc, 3).raise_for_status()
+        up = pc.post(
+            f"{BASE}/v1/uploads",
+            params={"level": 3},
+            files={"file": ("fix.patch", b"--- a/app.js\n+++ b/app.js\n@@ -1 +1 @@\n-old\n+new\n")},
+        )
+        check(f"four-level: level 3 artifact staged ({email})", up.status_code == 200, up.text[:150])
+        r = pc.post(
+            f"{BASE}/v1/levels/3/submit",
+            json={"artifact_id": up.json().get("artifact_id"), "flags": []},
+            headers={"Idempotency-Key": f"e2e-l3-{email}"},
+        )
+        check(f"four-level: level 3 artifact submit ({email})", r.status_code == 202, r.text[:150])
+    drain_jobs(c, 2.0)
+
+    # --- level 4: artifact upload + submission ------------------------------
+    check("four-level: level 4 active", ensure_level_active(oc, 4), str(level_catalog(participant(TEAM1[0])).get(4)))
+    for email in TEAM1:
+        pc = participant(email)
+        enter_workspace(pc, 4).raise_for_status()
+        up = pc.post(
+            f"{BASE}/v1/uploads",
+            params={"level": 4},
+            files={"file": ("verify.patch", b"--- a/test.js\n+++ b/test.js\n@@ -1 +1 @@\n-a\n+b\n")},
+        )
+        check(f"four-level: level 4 artifact staged ({email})", up.status_code == 200, up.text[:150])
+        r = pc.post(
+            f"{BASE}/v1/levels/4/submit",
+            json={"artifact_id": up.json().get("artifact_id"), "flags": []},
+            headers={"Idempotency-Key": f"e2e-l4-{email}"},
+        )
+        check(f"four-level: level 4 artifact submit ({email})", r.status_code == 202, r.text[:150])
+    drain_jobs(c, 3.0)
+
+    pointer = participant(TEAM1[0]).get(f"{BASE}/v1/levels").json().get("pointer")
+    check("four-level: lead pointer reached level 4", (pointer or {}).get("level_no") == 4, str(pointer))
+
+    # --- publication of level 1 ---------------------------------------------
+    # The level 3/4 artifact submissions produced review work; the release
+    # preflight blocks on any open item in the event, so clear the queue first.
+    rev = httpx.Client(
+        timeout=15,
+        headers={"Authorization": f"Bearer {login(c, 'reviewer1@example.com', STAFF_PW)}"},
+    )
+    for _ in range(10):
+        items = rev.get(f"{BASE}/v1/review/queue").json()["items"]
+        if not items:
+            break
+        for item in items:
+            if rev.post(f"{BASE}/v1/review/items/{item['review_item_id']}/claim").status_code != 200:
+                continue
+            rev.post(
+                f"{BASE}/v1/review/items/{item['review_item_id']}/decision",
+                json={"decision": "accept_full", "rubric": {"accuracy": 1, "specificity": 1}},
+            )
+        drain_jobs(c, 2.0)
+
+    r = oc.post(f"{BASE}/v1/admin/stages/{l1_stage}/control", json={"action": "end", "reason": "e2e four-level end"})
+    check("four-level: level 1 ended", r.status_code == 200, r.text[:150])
+    r = oc.post(f"{BASE}/v1/admin/stages/{l1_stage}/release", json={"action": "evaluate", "reason": "e2e four-level"})
+    check("four-level: level 1 evaluating", r.status_code == 200, r.text[:150])
+    drain_jobs(c, 2.0)
+    r = oc.post(f"{BASE}/v1/admin/stages/{l1_stage}/release", json={"action": "release", "reason": "e2e four-level"})
+    check("four-level: level 1 released", r.status_code == 200, r.text[:200])
+    drain_jobs(c, 3.0)
+
+    res = participant(TEAM1[0]).get(f"{BASE}/v1/results/{l1_stage}")
+    check(
+        "four-level: level 1 results published",
+        res.status_code == 200 and res.json().get("released") is True,
+        res.text[:200],
+    )
+    lb = participant(TEAM1[0]).get(f"{BASE}/v1/leaderboard/{l1_stage}")
+    check(
+        "four-level: level 1 leaderboard visible",
+        lb.status_code == 200 and lb.json().get("visible") is True,
+        lb.text[:150],
+    )
+    score = participant(TEAM1[0]).get(f"{BASE}/v1/team/score").json()
+    check(
+        "four-level: team score published (not null)",
+        score.get("released_total") is not None or score.get("total") is not None,
+        str(score)[:200],
+    )
+    check(
+        "four-level: level 1 marked complete for the lead",
+        level_catalog(participant(TEAM1[0])).get(1, {}).get("participant_status") in ("done", "submitted"),
+        str(level_catalog(participant(TEAM1[0])).get(1, {}).get("participant_status")),
+    )
+
+
 def main() -> int:
-    global BASE
+    global BASE, c
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default=BASE)
     args = ap.parse_args()
@@ -345,6 +601,9 @@ def main() -> int:
         },
     )
     check("dispute resolved", r.status_code == 200, r.text[:200])
+
+    # --- 10. four-level stack journey (audit Bug 7) ---------------------------
+    four_level_journey(oc, event_id)
 
     print("== journey summary ==")
     failed = [n for n, ok, _ in results if not ok]

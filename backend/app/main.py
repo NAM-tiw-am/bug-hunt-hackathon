@@ -177,9 +177,11 @@ def create_app() -> FastAPI:
             limit = settings.max_body_bytes
         cl = request.headers.get("content-length")
         if cl:
-            # Content-Length is client-controlled and only a hint; we still
-            # enforce it early to shed obvious abuse, but the streaming read
-            # below is the authoritative guard (REM-024).
+            # Content-Length is client-controlled and only a hint; enforce it
+            # early to shed obvious abuse. Route handlers additionally bound
+            # their own reads (e.g. the admin upload aborts past 512 KiB), so a
+            # lying or absent Content-Length cannot buffer an unbounded body
+            # into a handler (REM-024).
             try:
                 cl_int = int(cl)
             except ValueError:
@@ -206,7 +208,13 @@ def create_app() -> FastAPI:
             "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
             "font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'",
         )
-        if request.url.path.startswith("/v1/public") or request.url.path.startswith("/health"):
+        # Public, cacheable surfaces: the static public event/rules reads and the
+        # lightweight liveness probe. The staff-only ?detail=full health response
+        # carries job counts and lease owners, so it must stay private and
+        # uncached (audit Bug 8); the setdefault above already pins it to
+        # "private, no-store".
+        is_public_path = request.url.path.startswith("/v1/public") or request.url.path.startswith("/health")
+        if is_public_path and request.query_params.get("detail") != "full":
             response.headers["Cache-Control"] = "public, max-age=10"
         return response
 
