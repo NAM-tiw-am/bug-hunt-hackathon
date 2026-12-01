@@ -111,6 +111,7 @@ jobs:
               tests/test_participant_submission_responses.py
               tests/test_review_second_review.py tests/test_error_http.py
               tests/test_authorization.py tests/test_malpractice.py
+              tests/test_hidden_test_route.py
           - group: admin-core
             tests: >-
               tests/test_admin_event_operations.py tests/test_admin_5_1_p0.py
