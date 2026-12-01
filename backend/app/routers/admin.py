@@ -402,7 +402,25 @@ def revise_config(event_id: str, body: ConfigIn, request: Request, p: Principal 
         raise ApiError("VALIDATION_ERROR", details={"config": "Values must be valid JSON (NaN rejected)."}) from None
     rule_set_hash = "sha256:" + hashlib.sha256(canonical.encode()).hexdigest()
     with app_session() as s:
+        # Lock the event row for the read-modify-write below (same pattern as
+        # accept_rules): without FOR UPDATE, two concurrent freezes can both
+        # compare against the same pre-change config snapshot and both compute
+        # rules_bump = 1, bumping rules_version twice and forcing every
+        # participant to re-accept the same rules twice.
         ev = require_event_in_tenant(s, event_id, p.tenant_id)  # REM-001 tenant scope
+        ev = (
+            s.execute(
+                text(
+                    "SELECT config FROM app.events WHERE id = CAST(:e AS uuid) AND tenant_id = CAST(:t AS uuid) "
+                    "FOR UPDATE"
+                ),
+                {"e": event_id, "t": p.tenant_id},
+            )
+            .mappings()
+            .first()
+        )
+        if ev is None:
+            raise ApiError("NOT_FOUND")
         current_config = json.dumps(ev["config"] or {}, sort_keys=True, separators=(",", ":"), allow_nan=False)
         rules_bump = int(body.freeze and current_config != canonical)
         ver = s.execute(

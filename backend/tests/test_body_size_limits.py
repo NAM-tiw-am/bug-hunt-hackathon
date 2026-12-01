@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 
+import pytest
 from app.config import settings
 from app.main import BodySizeLimitMiddleware
 
@@ -114,6 +115,91 @@ def test_malformed_content_length_uses_error_envelope():
     status, headers, body = _response(messages)
     _assert_envelope(status, headers, body, "VALIDATION_ERROR")
     assert "body" not in captured
+
+
+def test_streamed_over_limit_reuses_outer_request_id():
+    """Request-id correlation: when the outer middleware has already stamped a
+    request_id into scope["state"], the streamed 413 envelope must carry the
+    SAME id (the X-Request-Id header the outer middleware sets and the server
+    logs use), not a freshly minted one."""
+    messages = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"z" * (settings.max_body_bytes + 1), "more_body": False}
+
+    async def send(message):
+        messages.append(message)
+
+    async def inner(_scope, inner_receive, inner_send):
+        while True:
+            message = await inner_receive()
+            if not message.get("more_body", False):
+                break
+        await inner_send({"type": "http.response.start", "status": 200, "headers": []})
+        await inner_send({"type": "http.response.body", "body": b"ok"})
+
+    # Emulate the outer request_context_middleware having run first: it
+    # stores the id in scope["state"]["request_id"] before the ASGI guard.
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/auth/login",
+        "raw_path": b"/v1/auth/login",
+        "query_string": b"",
+        "headers": [(b"transfer-encoding", b"chunked")],
+        "client": ("testclient", 1234),
+        "server": ("testserver", 80),
+        "state": {"request_id": "outer-middleware-id"},
+    }
+    asyncio.run(BodySizeLimitMiddleware(inner)(scope, receive, send))
+    status, headers, body = _response(messages)
+    _assert_envelope(status, headers, body, "PAYLOAD_TOO_LARGE")
+    # The envelope's request_id (and the x-request-id header the middleware
+    # re-injects) must be the outer middleware's id, not a fresh uuid.
+    assert b"outer-middleware-id" in dict(headers).get(b"x-request-id", b"")
+
+
+def test_response_started_guard_prevents_double_response():
+    """If a future route ever starts its response before the body limit fires,
+    the guard must not emit a second (illegal) response start; the original
+    _BodyTooLarge propagates instead."""
+    from app.main import BodySizeLimitMiddleware, _BodyTooLarge
+
+    async def receive():
+        return {"type": "http.request", "body": b"z" * (settings.max_body_bytes + 1), "more_body": False}
+
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    async def inner(_scope, inner_receive, inner_send):
+        # Pathological app: answers FIRST, then keeps reading the body.
+        await inner_send({"type": "http.response.start", "status": 200, "headers": []})
+        await inner_send({"type": "http.response.body", "body": b"ok"})
+        await inner_receive()
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/auth/login",
+        "raw_path": b"/v1/auth/login",
+        "query_string": b"",
+        "headers": [(b"transfer-encoding", b"chunked")],
+        "client": ("testclient", 1234),
+        "server": ("testserver", 80),
+    }
+    with pytest.raises(_BodyTooLarge):
+        asyncio.run(BodySizeLimitMiddleware(inner)(scope, receive, send))
+    # Exactly one response start reached the server, from the app itself.
+    starts = [m for m in sent if m["type"] == "http.response.start"]
+    assert len(starts) == 1 and starts[0]["status"] == 200
 
 
 def test_normal_request_processing_is_preserved(client):

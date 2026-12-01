@@ -14,7 +14,10 @@ from app.errors import ApiError
 def test_stale_keys_are_evicted(_clear_rate_limits, monkeypatch):
     clock = SimpleNamespace(now=100.0)
     monkeypatch.setattr(deps.time, "monotonic", lambda: clock.now)
-    monkeypatch.setattr(deps, "_BUCKET_KEY_TTL_S", 10.0)
+    # Shrink the widest-window bound so "stale" (11s old) is beyond every
+    # window in use and must be losslessly evicted (the constant stands in
+    # for "no window can count this key any more").
+    monkeypatch.setattr(deps, "_MAX_WINDOW_S", 10.0)
 
     deps.rate_limit("stale", limit=2, window_s=5)
     clock.now = 111.0
@@ -27,7 +30,6 @@ def test_stale_keys_are_evicted(_clear_rate_limits, monkeypatch):
 def test_active_keys_survive_eviction_sweep(_clear_rate_limits, monkeypatch):
     clock = SimpleNamespace(now=100.0)
     monkeypatch.setattr(deps.time, "monotonic", lambda: clock.now)
-    monkeypatch.setattr(deps, "_BUCKET_KEY_TTL_S", 10.0)
 
     deps.rate_limit("active", limit=3, window_s=5)
     clock.now = 109.0
@@ -35,7 +37,7 @@ def test_active_keys_survive_eviction_sweep(_clear_rate_limits, monkeypatch):
     clock.now = 111.0
     deps.rate_limit("other", limit=3, window_s=5)
 
-    assert deps._bucket["active"][0] == [109.0]
+    assert deps._bucket["active"] == [109.0]
     assert "other" in deps._bucket
 
 
@@ -58,7 +60,7 @@ def test_high_cardinality_fails_open_without_evicting_active_keys(_clear_rate_li
     deps.rate_limit("key-0", limit=2, window_s=60)
     with pytest.raises(ApiError):
         deps.rate_limit("key-0", limit=2, window_s=60)
-    assert deps._bucket["key-0"][0] == [100.0, 100.0]
+    assert deps._bucket["key-0"] == [100.0, 100.0]
 
 
 def test_cap_sweeps_window_stale_keys_before_failing_open(_clear_rate_limits, monkeypatch):
@@ -111,7 +113,7 @@ def test_limiter_above_sixty_trips(_clear_rate_limits, monkeypatch):
 
     for _ in range(120):
         deps.rate_limit("wide", limit=120, window_s=60)
-    assert len(deps._bucket["wide"][0]) == 120
+    assert len(deps._bucket["wide"]) == 120
 
     with pytest.raises(ApiError) as caught:
         deps.rate_limit("wide", limit=120, window_s=60)
@@ -122,7 +124,7 @@ def test_limiter_above_sixty_trips(_clear_rate_limits, monkeypatch):
 def test_expired_keys_release_capacity(_clear_rate_limits, monkeypatch):
     clock = SimpleNamespace(now=100.0)
     monkeypatch.setattr(deps.time, "monotonic", lambda: clock.now)
-    monkeypatch.setattr(deps, "_BUCKET_KEY_TTL_S", 10.0)
+    monkeypatch.setattr(deps, "_MAX_WINDOW_S", 10.0)
     monkeypatch.setattr(deps, "_MAX_BUCKET_KEYS", 2)
 
     deps.rate_limit("first", limit=2, window_s=5)
@@ -154,4 +156,22 @@ def test_concurrent_calls_never_exceed_limit(_clear_rate_limits, monkeypatch):
 
     assert outcomes.count("accepted") == 5
     assert outcomes.count("limited") == 7
-    assert len(deps._bucket["concurrent"][0]) == 5
+    assert len(deps._bucket["concurrent"]) == 5
+
+
+def test_oversized_window_warning_emitted_once(_clear_rate_limits, monkeypatch, caplog):
+    """A call site passing window_s > _MAX_WINDOW_S logs exactly one warning
+    (the check is idempotent under the lock); repeated calls stay silent."""
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(deps.time, "monotonic", lambda: clock.now)
+    deps._oversized_windows.clear()
+
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger="app.deps"):
+        deps.rate_limit("wide-window", limit=2, window_s=deps._MAX_WINDOW_S + 1)
+        deps.rate_limit("wide-window", limit=2, window_s=deps._MAX_WINDOW_S + 1)
+
+    warnings = [r for r in caplog.records if "exceeds _MAX_WINDOW_S" in r.message]
+    assert len(warnings) == 1
+    deps._oversized_windows.clear()

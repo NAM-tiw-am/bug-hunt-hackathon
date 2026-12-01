@@ -226,10 +226,21 @@ def _validate_production_jwt_secret(config: Settings) -> None:
         or "changeme" in normalized
         or "replace_me" in normalized
         or "replace-me" in normalized
-        or normalized.startswith(("dev-only", "example-", "example_", "placeholder", "your-"))
+        or normalized.startswith(("dev-only", "example-", "example_", "placeholder", "your-", "your_"))
     )
     if placeholder or len(secret.encode("utf-8")) < JWT_SECRET_MIN_BYTES:
-        raise ValueError("JWT_SECRET configuration is invalid for production")
+        # Name the failed rule without ever embedding the configured value
+        # (a secret must not be echoed back, even in a startup error): a
+        # bare "invalid" forces an operator to guess between the blocklist
+        # and the byte floor during an outage-window deployment.
+        reason = (
+            "it matches a known insecure default" if placeholder else f"it is shorter than {JWT_SECRET_MIN_BYTES} bytes"
+        )
+        raise ValueError(
+            f"JWT_SECRET configuration is invalid for production: {reason}. "
+            "Set a unique random secret of at least "
+            f"{JWT_SECRET_MIN_BYTES} bytes (e.g. `openssl rand -base64 48`)."
+        )
 
 
 @lru_cache

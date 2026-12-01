@@ -85,7 +85,7 @@ def _request() -> Request:
 
 
 def _hits(key: str) -> list[float]:
-    return deps._bucket[key][0]
+    return deps._bucket[key]
 
 
 def test_rate_limit_uses_frozen_monotonic_window_and_isolates_keys(_clear_rate_limits, monkeypatch):

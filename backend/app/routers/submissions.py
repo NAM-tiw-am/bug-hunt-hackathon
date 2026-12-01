@@ -236,8 +236,6 @@ def create_submission(
             ).first()
             if f is None:
                 raise ApiError("FILE_NOT_FOUND")
-
-        if body.kind == "bug_report":
             # caps + cooldown (INT-01/INT-05)
             max_per_file = int(cfg.get("max_reports_per_file", 12))
             per_file = s.execute(

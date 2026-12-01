@@ -95,7 +95,16 @@ class BodySizeLimitMiddleware:
             await self.app(scope, receive, send)
             return
         headers = scope.get("headers", [])
-        request_id = _header_value(headers, b"x-request-id") or uuid.uuid4().hex[:16]
+        # Request-id correlation: reuse the id the outer HTTP middleware
+        # already stamped into scope["state"] (it runs before this ASGI
+        # guard and injects it into request.state for logging) instead of
+        # minting a fresh one. A streamed 413 envelope previously carried a
+        # different request_id from the X-Request-Id response header, and
+        # neither matched the server logs - defeating the correlation the id
+        # exists for.
+        state = scope.setdefault("state", {})
+        request_id = state.get("request_id") or _header_value(headers, b"x-request-id") or uuid.uuid4().hex[:16]
+        state["request_id"] = request_id
         scope["headers"] = [(key, value) for key, value in headers if key.lower() != b"x-request-id"]
         scope["headers"].append((b"x-request-id", request_id.encode("latin-1")))
         limit = _body_size_limit(scope.get("method", ""), scope.get("path", ""))
@@ -117,6 +126,18 @@ class BodySizeLimitMiddleware:
         # which pinned ~max_upload_bytes per in-flight request and turned the
         # artifact-upload burst at event start into an OOM-shaped hazard.
         transferred = 0
+        response_started = False
+
+        async def send_wrapper(message):
+            # Track whether the app has already begun its response so the
+            # _BodyTooLarge catch below can never emit a second (illegal)
+            # response start. Reading the body and streaming a response
+            # concurrently is not a pattern any current route uses; this
+            # guard makes that invariant structural instead of documented.
+            nonlocal response_started
+            if message["type"] in ("http.response.start", "http.response.body"):
+                response_started = True
+            await send(message)
 
         async def counting_receive():
             nonlocal transferred
@@ -130,13 +151,19 @@ class BodySizeLimitMiddleware:
             return message
 
         try:
-            await self.app(scope, counting_receive, send)
+            await self.app(scope, counting_receive, send_wrapper)
         except _BodyTooLarge:
-            # Invariant: the app had not started a response (it was still
-            # reading the body), so emitting the envelope here is a legal ASGI
-            # sequence. No current route streams a response while reading the
-            # body; a route that ever does must drain the body first, or this
-            # catch must grow a response-started guard.
+            # Invariant enforced above: the app had not started a response
+            # (it was still reading the body), so emitting the envelope here
+            # is a legal ASGI sequence. If a future route ever streams a
+            # response while reading the body, we log loudly instead of
+            # corrupting the exchange with a second response.
+            if response_started:
+                log.error(
+                    "body-size guard hit after response start (request_id=%s); cannot send the over-limit envelope",
+                    request_id,
+                )
+                raise
             await error_response(error_code, request_id)(scope, receive, send)
 
 

@@ -40,6 +40,10 @@ def test_malformed_participant_uuids_use_validation_envelope(client):
     _assert_validation(pc.get("/v1/leaderboard/not-a-uuid"), "stage_id")
     _assert_validation(pc.get("/v1/submissions/not-a-uuid"), "submission_id")
     _assert_validation(pc.delete("/v1/me/sessions/not-a-uuid"), "session_id")
+    # workspace routes: a malformed workspace_id previously surfaced as a DB
+    # CAST DataError instead of the stable envelope.
+    _assert_validation(pc.get("/v1/workspaces/not-a-uuid/document"), "workspace_id")
+    _assert_validation(pc.get("/v1/workspaces/not-a-uuid/revisions/current"), "workspace_id")
 
 
 def test_malformed_staff_uuid_uses_validation_envelope(client):

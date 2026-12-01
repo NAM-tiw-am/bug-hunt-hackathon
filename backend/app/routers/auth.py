@@ -615,9 +615,16 @@ def revoke_session(session_id: str, request: Request, p: Principal = Depends(get
             # Non-enumerating: a foreign or missing session id looks identical
             # to the caller, so session existence is not leaked.
             raise ApiError("NOT_FOUND")
+        # Re-revoking an already-revoked session is a no-op that must NOT
+        # overwrite the original revoked_at (the forensic timestamp of when
+        # the session actually died): the WHERE ... AND revoked_at IS NULL
+        # guard makes the second attempt fail the rowcount check and return
+        # the same non-enumerating 404 as a foreign/missing session id. The
+        # refresh-token family was already revoked with the first call.
         result = s.execute(
             text(
-                "UPDATE app.sessions SET revoked_at = now() WHERE id = CAST(:sid AS uuid) AND user_id = CAST(:u AS uuid)"
+                "UPDATE app.sessions SET revoked_at = now() "
+                "WHERE id = CAST(:sid AS uuid) AND user_id = CAST(:u AS uuid) AND revoked_at IS NULL"
             ),
             {"sid": session_id, "u": p.id},
         )

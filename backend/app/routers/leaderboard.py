@@ -58,7 +58,7 @@ def leaderboard(
         # A published board is still event-private. A participant must
         # belong to a team in this exact event and tenant before any snapshot
         # is read. UUID secrecy is not authorization.
-        if p.role == "participant":
+        if is_participant:
             membership = s.execute(
                 text(
                     "SELECT 1 FROM app.team_members tm "

@@ -17,7 +17,9 @@ import jwt
 from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import text
+from starlette.exceptions import WebSocketException
 from starlette.requests import HTTPConnection
+from starlette.websockets import WebSocket
 
 from . import security
 from .config import cors_origins
@@ -37,9 +39,8 @@ _bearer = HTTPBearer(auto_error=False)
 # (REM-082). At the map cap we sweep, and if the cap still binds a brand-new
 # key is served untracked (fail open) instead of locking every new identity
 # out of the platform for an hour.
-_bucket: dict[str, tuple[list[float], float]] = {}
+_bucket: dict[str, list[float]] = {}
 _bucket_lock = threading.Lock()
-_BUCKET_KEY_TTL_S = 3600.0
 _MAX_BUCKET_KEYS = 10000
 # Largest window_s any rate_limit call site passes (step-up uses 300s). Hits
 # older than this can never count toward any window again. rate_limit logs a
@@ -48,24 +49,25 @@ _MAX_BUCKET_KEYS = 10000
 _MAX_WINDOW_S = 300.0
 _oversized_windows: set[float] = set()
 # The eviction sweep walks the whole map; small maps sweep on every call and
-# stay deterministic, large maps sweep at most once per second.
+# stay deterministic, large maps sweep at most once per second. The sweep
+# runs under the single global lock, so a hot path pays an O(map) walk on
+# every call until the map crosses the threshold - fine at hackathon scale
+# (~hundreds of keys); revisit with a probabilistic sweep before any
+# high-traffic deployment.
 _SWEEP_FULL_MAP_KEYS = 512
 _SWEEP_MIN_INTERVAL_S = 1.0
 _sweep_last = 0.0
 
 
 def _evict_expired(now: float) -> None:
-    for key, (hits, last_seen) in list(_bucket.items()):
-        if hits and now - hits[-1] >= _MAX_WINDOW_S:
+    # A key whose newest hit is older than _MAX_WINDOW_S behaves exactly like
+    # a brand-new key (no window can count it), so dropping it is lossless.
+    # The entry tuple is just the retained hit list; there is no separate
+    # last-seen or TTL to track (a previous revision carried a dead 3600s
+    # TTL filter that could never bind, since keys die at _MAX_WINDOW_S).
+    for key, hits in list(_bucket.items()):
+        if not hits or now - hits[-1] >= _MAX_WINDOW_S:
             del _bucket[key]
-            continue
-        live = [t for t in hits if now - t < _BUCKET_KEY_TTL_S]
-        if not live:
-            # An entry with no live hits carries no state; keeping it would
-            # only occupy a slot in the bounded map.
-            del _bucket[key]
-        elif len(live) != len(hits):
-            _bucket[key] = (live, last_seen)
 
 
 def rate_limit(key: str, limit: int, window_s: float) -> None:
@@ -79,25 +81,30 @@ def rate_limit(key: str, limit: int, window_s: float) -> None:
     can honour ``Retry-After`` instead of guessing.
     """
     now = time.monotonic()
-    if window_s > _MAX_WINDOW_S and window_s not in _oversized_windows:
-        _oversized_windows.add(window_s)
-        log.warning(
-            "rate_limit window_s=%s exceeds _MAX_WINDOW_S=%s; window-based eviction "
-            "would drop hits that still count - widen _MAX_WINDOW_S with this call site",
-            window_s,
-            _MAX_WINDOW_S,
-        )
     global _sweep_last
     with _bucket_lock:
+        # Window-size sanity check inside the same critical section so every
+        # piece of limiter state follows one locking discipline; the set
+        # membership + add is idempotent, the worst case without the lock was
+        # a duplicate warning, but consistency in a security-sensitive path
+        # is worth the microsecond.
+        if window_s > _MAX_WINDOW_S and window_s not in _oversized_windows:
+            _oversized_windows.add(window_s)
+            log.warning(
+                "rate_limit window_s=%s exceeds _MAX_WINDOW_S=%s; window-based eviction "
+                "would drop hits that still count - widen _MAX_WINDOW_S with this call site",
+                window_s,
+                _MAX_WINDOW_S,
+            )
         # Throttle the O(map-size) sweep once the map grows past the threshold.
         if len(_bucket) < _SWEEP_FULL_MAP_KEYS or now - _sweep_last >= _SWEEP_MIN_INTERVAL_S:
             _evict_expired(now)
             _sweep_last = now
         known = key in _bucket
-        hits = list(_bucket[key][0]) if known else []
+        hits = list(_bucket[key]) if known else []
         hits = [t for t in hits if now - t < window_s]
         if len(hits) >= limit:
-            _bucket[key] = (hits[-max(limit, 60) :], now)
+            _bucket[key] = hits[-max(limit, 60) :]
             retry_after = max(1, round(hits[0] + window_s - now))
             raise ApiError("AUTH_RATE_LIMITED", details={"n": int(window_s), "retry_after_s": retry_after})
         if not known and len(_bucket) >= _MAX_BUCKET_KEYS and now - _sweep_last >= _SWEEP_MIN_INTERVAL_S:
@@ -114,7 +121,7 @@ def rate_limit(key: str, limit: int, window_s: float) -> None:
             # limits and the attacker cannot pin stale keys (REM-082).
             return
         hits.append(now)
-        _bucket[key] = (hits[-max(limit, 60) :], now)
+        _bucket[key] = hits[-max(limit, 60) :]
 
 
 _UUID_PATH_PARAMS = {
@@ -128,6 +135,12 @@ _UUID_PATH_PARAMS = {
     "submission_id",
     "team_id",
     "user_id",
+    # Workspace routes: a malformed workspace_id used to surface as a DB
+    # CAST error (500/traceback on the WS handshake, DataError 422 on HTTP)
+    # before the SQL ever ran; validating it up front gives HTTP routes the
+    # stable 422 VALIDATION_ERROR envelope and the WS handshake a clean
+    # 4400 close.
+    "workspace_id",
 }
 
 
@@ -145,6 +158,16 @@ def validate_uuid_path_params(request: HTTPConnection) -> None:
         try:
             uuid.UUID(value)
         except (TypeError, ValueError, AttributeError):
+            if isinstance(request, WebSocket):
+                # A malformed UUID on a WebSocket handshake cannot use the
+                # ApiError envelope: our app-wide ApiError handler renders a
+                # JSONResponse, which is unspeakable over a websocket scope
+                # and turns a client error into a server-side protocol
+                # traceback. Starlette's built-in WebSocketException handler
+                # closes the handshake cleanly; 4400 mirrors the 4xxx close
+                # codes ws_notify already uses (4403/4404/4401) for its
+                # other failure modes.
+                raise WebSocketException(code=4400, reason="workspace_id must be a UUID.") from None
             raise ApiError("VALIDATION_ERROR", details={name: "Must be a UUID."}) from None
 
 
