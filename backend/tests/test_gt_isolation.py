@@ -85,3 +85,45 @@ def test_prerelease_submission_status_masked(client):
     by_receipt = {s["receipt_code"]: s for s in subs}
     assert by_receipt["RCPT-1"]["status"] == "received"
     assert by_receipt["RCPT-2"]["status"] == "received"
+
+
+def _run_isolated(code: str):
+    """Run a snippet in a fresh interpreter (no test-order gt materialization)."""
+    import os
+    import subprocess
+    import sys
+
+    from conftest import BACKEND
+
+    return subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(BACKEND),
+        env={**os.environ},
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_participant_api_import_does_not_construct_gt_engine():
+    """REM-002: creating the participant app must not build the gt engine."""
+    code = (
+        "import app.main as m; m.create_app(); "
+        "from app import db; "
+        "assert db._gt_engine is None, 'gt engine was constructed in the API process'; "
+        "print('ok')"
+    )
+    result = _run_isolated(code)
+    assert result.returncode == 0, result.stderr
+
+
+def test_health_probe_does_not_construct_gt_engine():
+    """REM-002: the API health probe reports gt ownership without connecting."""
+    code = (
+        "from app.db import health_probe; p = health_probe(); "
+        "from app import db; "
+        "assert db._gt_engine is None, 'health probe constructed the gt engine'; "
+        "assert p['database_gt'] == 'owned-by-evaluator', p; "
+        "print('ok')"
+    )
+    result = _run_isolated(code)
+    assert result.returncode == 0, result.stderr
