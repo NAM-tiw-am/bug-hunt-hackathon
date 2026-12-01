@@ -34,7 +34,15 @@ os.environ["JWT_SECRET"] = "test-secret-not-for-production-0123456789abcdef32byt
 
 @pytest.fixture(scope="session")
 def _test_db():
-    """Create and migrate the test database once per session."""
+    """Create and migrate the test database once per session.
+
+    In CI the workflow already creates the database, roles, schemas and applies
+    migrations before pytest starts, so the bootstrap here is skipped when
+    CI_PREPARED_DB=1. Locally (no such flag) this fixture does the full
+    bootstrap via dev_db.sh + migrate.sh so a bare `pytest` just works.
+    """
+    if os.environ.get("CI_PREPARED_DB") == "1":
+        return TEST_DB
     env = {**os.environ, "DB": TEST_DB, "PGUSER": "pgadmin", "PGPASSWORD": ""}
     subprocess.run(["bash", str(REPO_ROOT / "scripts" / "dev_db.sh")], check=True, env=env, capture_output=True)
     subprocess.run(

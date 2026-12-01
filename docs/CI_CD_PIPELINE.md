@@ -25,7 +25,7 @@ Runs `gitleaks/gitleaks-action` with `fetch-depth: 0` so PR commits are availabl
 
 ### Job 2: backend-quality
 
-Runs `ruff check .`, `ruff format --check .`, `bandit -q -r backend/app -ll` and `pip-audit` on Python 3.12 with both runtime and dev requirements installed.
+Runs `ruff check .`, `ruff format --check .`, `bandit -q -r backend/app -ll` and `pip-audit` on Python 3.12 with both runtime and dev requirements installed. Dependencies come from a backend virtualenv cached under `backend/.venv` and keyed on `backend/requirements*.txt`; the same cache is restored by the test shards and the e2e job, so the install runs once per requirements change instead of once per job.
 
 ### Job 3: backend-test-shards (six matrix runners)
 
@@ -33,10 +33,10 @@ Purpose: run the pytest suite against a real PostgreSQL 17, because the suite's 
 
 Each runner:
 
-1. Checks out and sets up Python 3.12 with the runtime and dev requirements.
+1. Checks out, sets up Python 3.12, and restores the cached backend virtualenv (`backend/.venv`, keyed on `backend/requirements*.txt`, shared with the quality and e2e jobs); the install step runs only on a cache miss.
 2. Starts a PostgreSQL 17 service container on `127.0.0.1:5433` with trust auth and a health check.
-3. Creates `bughunt_test`, the three schemas and the `app_api` / `gt_admin` / `scheduler` roles plus grants directly on the service.
-4. Applies `backend/migrations/` in order with `scripts/migrate.sh`.
+3. Creates `bughunt_test`, the three schemas and the `app_api` / `gt_admin` / `scheduler` roles plus grants via the shared `scripts/ci_bootstrap_db.sh` (single source of truth with the e2e job).
+4. Applies `backend/migrations/` in order with `scripts/migrate.sh` once. The session fixture in `tests/conftest.py` skips its own `dev_db.sh` + `migrate.sh` bootstrap when `CI_PREPARED_DB=1` (set by this job), so migrations are no longer applied twice per runner.
 5. Runs `python -m pytest <shard paths> -q --cov=app --cov-branch --timeout=120` from `backend/`. `COVERAGE_FILE` is `coverage.<group>` so each runner writes its own data file, uploaded as a `coverage.<group>` artifact.
    - `tests/conftest.py` sets a test-only `JWT_SECRET` and dev role passwords for the throwaway database, so no repository secrets are needed for these runners.
    - The shard paths are literals in the workflow `include` list and cover every `backend/tests/test_*.py` file exactly once. Adding a test file requires adding it to a shard.
@@ -47,7 +47,7 @@ This job keeps the original `Backend tests (pytest + coverage)` check name so br
 
 ### Job 5: backend-e2e
 
-PostgreSQL 17 service on port 5433, roles and migrations as in the shard runners, `python seed.py --reset`, API on `127.0.0.1:8100` and `worker.py`, a health wait loop, then `python scripts/e2e_journey.py`. The script exits nonzero when a check fails. The job is active, not a future item.
+PostgreSQL 17 service on port 5433, the shared `scripts/ci_bootstrap_db.sh` for roles and schemas and `scripts/migrate.sh` for migrations as in the shard runners (same cached virtualenv), `python seed.py --reset`, API on `127.0.0.1:8100` and `worker.py`, a health wait loop, then `python scripts/e2e_journey.py`. The script exits nonzero when a check fails. The job is active, not a future item.
 
 ### Job 6: frontend-quality
 
