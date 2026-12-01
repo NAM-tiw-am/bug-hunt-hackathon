@@ -300,6 +300,9 @@ def register(
 @router.post("/auth/refresh")
 def refresh(request: Request, response: Response):
     check_csrf(request)
+    # F-A-12: refresh is unauthenticated but mutates token state, so bound it
+    # per client IP to blunt brute-force/replay probing.
+    rate_limit(f"refresh:{request.client.host if request.client else ''}", limit=30, window_s=60)
     raw = request.cookies.get(REFRESH_COOKIE)
     if not raw:
         raise ApiError("AUTH_SESSION_REVOKED")
@@ -316,7 +319,8 @@ def refresh(request: Request, response: Response):
                 text(
                     "SELECT rt.id, rt.session_id, rt.user_id, rt.status AS rt_status, rt.expires_at, rt.successor_encrypted, "
                     "rt.rotated_at, u.role, u.token_version "
-                    "FROM app.refresh_tokens rt JOIN app.users u ON u.id = rt.user_id WHERE rt.token_hash = :th"
+                    "FROM app.refresh_tokens rt JOIN app.users u ON u.id = rt.user_id WHERE rt.token_hash = :th "
+                    "FOR UPDATE OF rt"
                 ),
                 {"th": th},
             )
@@ -340,6 +344,18 @@ def refresh(request: Request, response: Response):
                     "WHERE session_id = CAST(:sid AS uuid) AND user_id = CAST(:u AS uuid)"
                 ),
                 {"sid": str(row["session_id"]), "u": str(row["user_id"])},
+            )
+            # F-A-12: reuse-revocation is a security event and must be audited.
+            audit_write(
+                s,
+                actor_id=str(row["user_id"]),
+                actor_role="system",
+                action="auth.refresh_reuse_revoked",
+                entity_type="session",
+                entity_id=str(row["session_id"]),
+                request_id=request.state.request_id,
+                details={"reason": "session-owner-mismatch"},
+                event_scope="global",
             )
             s.commit()  # persist the revocation before surfacing the failure
             raise ApiError("AUTH_SESSION_REVOKED")
@@ -388,6 +404,18 @@ def refresh(request: Request, response: Response):
             s.execute(
                 text("UPDATE app.sessions SET revoked_at = :now WHERE id = CAST(:sid AS uuid)"),
                 {"now": now, "sid": str(row["session_id"])},
+            )
+            # F-A-12: reuse outside the grace window is a security event.
+            audit_write(
+                s,
+                actor_id=str(row["user_id"]),
+                actor_role="system",
+                action="auth.refresh_reuse_revoked",
+                entity_type="session",
+                entity_id=str(row["session_id"]),
+                request_id=request.state.request_id,
+                details={"reason": "reuse-outside-grace"},
+                event_scope="global",
             )
             # app_session() rolls back when an exception escapes its context.
             # Commit the security response before raising so replay revocation persists.

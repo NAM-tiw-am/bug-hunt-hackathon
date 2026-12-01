@@ -49,7 +49,7 @@ Re-verified against `d81d725` on 2026-12-01. Of the 75 claim groups verified fro
 
 - [ ] F-A-02: all five token/hash families still derive from `jwt_secret` with no re-key path (`backend/app/security.py`).
 - [x] F-A-11: refresh grace path re-select still omits the user status gate.
-- [ ] F-A-12: refresh still has no row lock or rate limit, and reuse-revocation still writes no audit row.
+- [x] F-A-12: refresh still has no row lock or rate limit, and reuse-revocation still writes no audit row.
 - [ ] F-A-14: the rules version accepted from the client at rules-accept is still unclamped.
 - [ ] F-A-06 (partial): audit chain now takes an advisory lock, but the chain hash is still plain unkeyed SHA-256.
 

@@ -866,3 +866,30 @@ def test_refresh_grace_path_rejects_an_absent_user(client, monkeypatch):
     client.cookies.set(REFRESH_COOKIE, old_raw)
     retry = client.post("/v1/auth/refresh", headers=CSRF_HEADERS)
     _assert_error(retry, 401, "AUTH_SESSION_REVOKED")
+
+
+def test_refresh_reuse_revocation_is_audited(client, monkeypatch):
+    """F-A-12: reuse outside grace revokes the family AND writes an audit row."""
+    login = _login(client, "p1.team1@example.com")
+    old_raw = _refresh_cookie(login).value
+    session_id = security.decode_access_token(login.json()["access_token"])["sid"]
+    rotation = client.post("/v1/auth/refresh", headers=CSRF_HEADERS)
+    assert rotation.status_code == 200, rotation.text
+    old_row = next(row for row in _refresh_rows(session_id) if row["token_hash"] == security.token_hash(old_raw))
+    _FrozenDateTime.current = old_row["rotated_at"] + timedelta(seconds=settings.refresh_reuse_grace_s + 1)
+    monkeypatch.setattr(auth_router, "datetime", _FrozenDateTime)
+    client.cookies.clear()
+    client.cookies.set(REFRESH_COOKIE, old_raw)
+
+    reuse = client.post("/v1/auth/refresh", headers=CSRF_HEADERS)
+
+    _assert_error(reuse, 401, "AUTH_SESSION_REVOKED")
+    with app_session() as session:
+        count = session.execute(
+            text(
+                "SELECT count(*) FROM audit.entries "
+                "WHERE action = 'auth.refresh_reuse_revoked' AND entity_id = :sid"
+            ),
+            {"sid": session_id},
+        ).scalar_one()
+    assert count == 1
