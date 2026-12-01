@@ -185,3 +185,13 @@ def test_cors_preflight_allows_only_the_configured_exact_origin(client):
     assert response.headers["Access-Control-Allow-Credentials"] == "true"
     assert response.headers["Access-Control-Max-Age"] == "600"
     assert "Content-Type" in response.headers["Access-Control-Allow-Headers"]
+
+
+def test_malformed_uuid_path_param_is_404(client):
+    """F-C-10: a malformed UUID path param is a missing object, not a 500."""
+    organizer = organizer_client(client)
+
+    response = organizer.get("/v1/admin/events/not-a-uuid/live")
+
+    assert response.status_code == 404, response.text
+    assert response.json()["error"]["code"] == "NOT_FOUND"
