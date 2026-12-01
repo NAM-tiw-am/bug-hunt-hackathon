@@ -49,11 +49,14 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0 (actions/cache)
         with:
           path: backend/.venv
-          key: backend-venv-${{ runner.os }}-py3.12-${{ hashFiles('backend/requirements.txt', 'backend/requirements-dev.txt') }}
+          key: backend-venv-${{ runner.os }}-py3.12-v2-${{ hashFiles('backend/requirements.txt', 'backend/requirements-dev.txt') }}
       - name: Create backend virtualenv
         if: steps.backend-venv.outputs.cache-hit != 'true'
         run: |
           python -m venv backend/.venv
+          # venvs are born with the runner image's pip, which PYSEC-2026-3721
+          # flags (< 26.2.0); upgrade it so the cached venv audits clean.
+          backend/.venv/bin/pip install --upgrade 'pip>=26.2.0'
           backend/.venv/bin/pip install -r backend/requirements.txt -r backend/requirements-dev.txt
       - name: Activate backend virtualenv
         run: echo "$PWD/backend/.venv/bin" >> "$GITHUB_PATH"
@@ -64,7 +67,12 @@ jobs:
       - name: Security lint (bandit, medium+ severity)
         run: bandit -q -r backend/app -ll
       - name: Dependency vulnerability audit (pip-audit)
-        run: pip-audit
+        run: |
+          # The audited environment may still carry the runner image's pip,
+          # which PYSEC-2026-3721 flags; upgrade it first so this gate stays
+          # about the project dependencies, not about bootstrapping tools.
+          pip install --upgrade 'pip>=26.2.0'
+          pip-audit
 
   # ------------------------------------------------------- backend tests -----
   # The suite reseeds the database before every test, so it cannot run in
@@ -159,11 +167,14 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0 (actions/cache)
         with:
           path: backend/.venv
-          key: backend-venv-${{ runner.os }}-py3.12-${{ hashFiles('backend/requirements.txt', 'backend/requirements-dev.txt') }}
+          key: backend-venv-${{ runner.os }}-py3.12-v2-${{ hashFiles('backend/requirements.txt', 'backend/requirements-dev.txt') }}
       - name: Create backend virtualenv
         if: steps.backend-venv.outputs.cache-hit != 'true'
         run: |
           python -m venv backend/.venv
+          # venvs are born with the runner image's pip, which PYSEC-2026-3721
+          # flags (< 26.2.0); upgrade it so the cached venv audits clean.
+          backend/.venv/bin/pip install --upgrade 'pip>=26.2.0'
           backend/.venv/bin/pip install -r backend/requirements.txt -r backend/requirements-dev.txt
       - name: Activate backend virtualenv
         run: echo "$PWD/backend/.venv/bin" >> "$GITHUB_PATH"
@@ -260,11 +271,14 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0 (actions/cache)
         with:
           path: backend/.venv
-          key: backend-venv-${{ runner.os }}-py3.12-${{ hashFiles('backend/requirements.txt', 'backend/requirements-dev.txt') }}
+          key: backend-venv-${{ runner.os }}-py3.12-v2-${{ hashFiles('backend/requirements.txt', 'backend/requirements-dev.txt') }}
       - name: Create backend virtualenv
         if: steps.backend-venv.outputs.cache-hit != 'true'
         run: |
           python -m venv backend/.venv
+          # venvs are born with the runner image's pip, which PYSEC-2026-3721
+          # flags (< 26.2.0); upgrade it so the cached venv audits clean.
+          backend/.venv/bin/pip install --upgrade 'pip>=26.2.0'
           backend/.venv/bin/pip install -r backend/requirements.txt -r backend/requirements-dev.txt
       - name: Activate backend virtualenv
         run: echo "$PWD/backend/.venv/bin" >> "$GITHUB_PATH"
