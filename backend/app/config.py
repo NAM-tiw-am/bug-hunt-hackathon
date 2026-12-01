@@ -94,6 +94,10 @@ class Settings(BaseSettings):
     # headroom for multipart encoding. Configurable per deployment.
     max_upload_bytes: int = 6 * 1024 * 1024
     artifact_storage_dir: str = ""  # empty = <repo>/data/artifacts (D0 local; gitignored)
+    # REM-045: per-team artifact quota (server-owned). Sum of non-abandoned
+    # artifact bytes across the team's members; a staged upload that would
+    # cross this ceiling is rejected with ARTIFACT_QUOTA_EXCEEDED.
+    artifact_team_quota_bytes: int = 64 * 1024 * 1024
 
     # --- feature switches (kill switches, degradation order) ----------------
     runner_enabled: bool = False  # ADR-010 fallback: disabled unless an isolated runner VM exists

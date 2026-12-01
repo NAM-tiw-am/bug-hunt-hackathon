@@ -480,12 +480,10 @@ def create_app() -> FastAPI:
 
         probe = health_probe()
         checks: dict[str, str] = {"database_app": probe.get("database_app", "down")}
-        # Pre-split profile (REM-002): this process still runs evaluation jobs,
-        # so readiness includes the GT connection: an API that is "up" but
-        # cannot evaluate is not ready to serve the event. Liveness on /health
-        # deliberately stays app-surface only so a GT outage does not pull
-        # the API out of load balancing for static flows.
-        checks["database_gt"] = probe.get("database_gt", "down")
+        # REM-002 (post-split): this process holds no gt credential and does
+        # not run evaluation, so readiness is the app surface only (app DB,
+        # schema, jobs). The evaluator/GT process reports its own readiness;
+        # a GT outage must not pull the participant API out of load balancing.
         if checks["database_app"] == "up":
             try:
                 with app_session() as s:
@@ -500,7 +498,7 @@ def create_app() -> FastAPI:
                 checks["schema"] = "down"
         else:
             checks["schema"] = "unknown"
-        ready = checks["database_app"] == "up" and checks["database_gt"] == "up" and checks.get("schema") == "up"
+        ready = checks["database_app"] == "up" and checks.get("schema") == "up"
         return JSONResponse(
             status_code=200 if ready else 503,
             content={"status": "ready" if ready else "not-ready", "checks": checks},

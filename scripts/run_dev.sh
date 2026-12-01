@@ -3,7 +3,10 @@
 #   1. PostgreSQL (auto-detected binaries) + roles/schemas
 #   2. Migrations
 #   3. Seed (dev-only demo data; pass --no-seed to skip)
-#   4. API server (port 8100) and the durable job worker
+#   4. API server (port 8100) and the evaluator/GT worker.
+#      REM-002: the API process holds NO gt credential (the gt engine is lazy
+#      and only the worker/seed materialize it). The worker is the evaluator/GT
+#      process; evaluator_worker.py is an alias entry point for the same loop.
 #
 # Usage: scripts/run_dev.sh [--no-seed] [--reset-seed]
 set -euo pipefail
@@ -39,3 +42,4 @@ mkdir -p "$REPO_ROOT/logs"
 sleep 2
 curl -s http://127.0.0.1:8100/health | head -c 400; echo
 echo "API: http://127.0.0.1:8100  (logs: logs/api.log, logs/worker.log)"
+echo "Evaluator/GT process: worker.py (evaluator_worker.py alias) - holds the gt credential"

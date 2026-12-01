@@ -171,7 +171,7 @@ The API uses the following stable response codes:
 - Round and submission lifecycle: `ROUND_NOT_ACTIVE` (409), `ROUND_PAUSED` (409), `ROUND_ENDED` (409), `SUBMISSION_INVALID` (422), `SUBMISSION_CAP_REACHED` (429), `SUBMISSION_COOLDOWN` (429), `IDEMPOTENCY_CONFLICT` (409), `DRAFT_VERSION_CONFLICT` (412), `NOT_FOUND` (404), `VALIDATION_ERROR` (422), `RELEASE_BLOCKED` (409), `REASON_REQUIRED` (422), `RESCORE_NOT_AVAILABLE` (409), `FINALIZE_BLOCKED` (409), `CLIENT_VERSION_UNSUPPORTED` (426), `AUDIT_CHAIN_BROKEN` (409).
 - Transport: `PAYLOAD_TOO_LARGE` (413).
 - Repository and level flow: `REPO_ALREADY_LOCKED` (409), `REPO_NOT_LOCKED` (409), `LEVEL_NOT_OPEN` (409), `TEAM_GATE_BLOCKED` (409), `LEVEL_ALREADY_SUBMITTED` (409), `TEAM_FULL` (409).
-- Artifact and location input: `ARTIFACT_INVALID` (422), `ARTIFACT_REQUIRED` (422), `LOCATION_INVALID` (422), `FILE_NOT_FOUND` (404), `PATH_INVALID` (400).
+- Artifact and location input: `ARTIFACT_INVALID` (422), `ARTIFACT_REQUIRED` (422), `ARTIFACT_QUOTA_EXCEEDED` (429), `LOCATION_INVALID` (422), `FILE_NOT_FOUND` (404), `PATH_INVALID` (400).
 - Runner and service: `RUN_RATE_LIMITED` (429), `RUN_LANGUAGE_UNSUPPORTED` (422), `RUNNER_UNAVAILABLE` (503), `KEY_NOT_AVAILABLE` (425), `SERVICE_DEGRADED` (503), `HIDDEN_TESTS_UNAVAILABLE` (501).
 - Ground-truth and flags: `GROUND_TRUTH_LOCKED` (409), `FLAG_INVALID` (422), `FLAG_ALREADY_SUBMITTED` (409).
 - Feature flags and kill switches: `FEATURE_FLAG_INVALID` (422), `SUBMISSIONS_DISABLED` (503), `DISPUTES_DISABLED` (503).
@@ -206,7 +206,10 @@ admin boundary.
 | POST `/v1/team/repo-lock` | participant (lead only) | `{option, confirm:true}` + `Idempotency-Key`; 403 non-lead, 409 `REPO_ALREADY_LOCKED` on conflicting choice, idempotent replay |
 | GET `/v1/team/score` | auth | Cumulative `points` plus per-level `points`, evaluation `score`, `max_points`, and `evaluation_status` (`not_released`, `not_submitted`, `evaluating`, `complete`). REM-009: point-bearing fields (`total`, `points`, `score`, per-level `total`/`points`/`score`, `components`) are `null` until that stage's results are published, never zero. Points include every ledger entry; level score excludes `ctf_bonus`. Legacy `total` remains an alias for points, and `released_total` keeps its existing release-gated meaning |
 | GET `/v1/repo/tree`, GET `/v1/repo/files/{path}` | participant | Read-only delivery of the team's locked option only; the repo path passes the strict REM-024 segment guard (`_safe_repo_path`) and is canonicalized with the same shared `normalize_virtual_path` helper as challenge file reads, so traversal/backslash/dot-segment keys raise `PATH_INVALID` and the read resolves the same canonical key on every platform; levels above the pointer are 409 |
-| POST `/v1/uploads` | participant | `.zip/.diff/.patch` staging for the current level; central-directory-only ZIP inspection (no extraction in the API process): absolute paths, `..`, duplicate names, symlink/device entries, entry-count and decompression caps rejected |
+| POST `/v1/uploads` | participant | `.zip/.diff/.patch` staging for the current level; central-directory-only ZIP inspection (no extraction in the API process): absolute paths, `..`, duplicate names, symlink/device entries, entry-count and decompression caps rejected. Enforces the server-owned per-team artifact quota (`ARTIFACT_QUOTA_EXCEEDED` 429) before the bytes are stored |
+| GET `/v1/uploads` | participant | Lists the caller's own artifacts with lifecycle status (`staged`, `submitted`, `used`, `abandoned`); optional `?status=` filter; returns `{artifacts, used_bytes, quota_bytes}` (REM-045) |
+| GET `/v1/uploads/{artifact_id}` | participant | Status of one of the caller's own artifacts; 404 for a foreign or unknown id (REM-045) |
+| DELETE `/v1/uploads/{artifact_id}` | participant | Deletes one of the caller's own `staged` artifacts (metadata row and stored object); a `submitted`/`used` artifact is immutable and rejected with `ARTIFACT_INVALID` (REM-045) |
 | POST `/v1/runs`, GET `/v1/runs/{id}` | participant | Runner disabled (ADR-010): 503 `RUNNER_UNAVAILABLE`; saving and submission continue |
 | POST `/v1/admin/teams/{id}/repo-lock` | organizer + step_up | Audited set/override with reason; `lock_source=admin_override` |
 | POST `/v1/admin/events/{id}/repo-options` | organizer + step_up | Data-driven option registration bound to a challenge version |
@@ -216,7 +219,7 @@ admin boundary.
 
 New error codes: `REPO_ALREADY_LOCKED` 409, `REPO_NOT_LOCKED` 409,
 `LEVEL_NOT_OPEN` 409, `TEAM_GATE_BLOCKED` 409, `LEVEL_ALREADY_SUBMITTED` 409,
-`ARTIFACT_INVALID` 422, `ARTIFACT_REQUIRED` 422, `LOCATION_INVALID` 422.
+`ARTIFACT_INVALID` 422, `ARTIFACT_REQUIRED` 422, `ARTIFACT_QUOTA_EXCEEDED` 429, `LOCATION_INVALID` 422.
 `RUNNER_UNAVAILABLE` is now actually raised by the run endpoints (was
 spec-only before this branch).
 

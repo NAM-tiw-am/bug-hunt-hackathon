@@ -924,7 +924,7 @@ def test_live_ops_reports_persisted_counts_stage_order_and_real_health(client):
     assert dead_entry["updated_at"]
     assert live["review_backlog"] == 1
     assert live["health"]["database_app"] == "up"
-    assert live["health"]["database_gt"] == "up"
+    assert live["health"]["database_gt"] == "owned-by-evaluator"
     assert live["kill_switches"] == {
         "runner_enabled": settings.runner_enabled,
         "ai_assessment_enabled": settings.ai_assessment_enabled,
@@ -1066,7 +1066,7 @@ def test_system_health_reports_real_database_and_queue_state(client):
     response = organizer.get("/v1/admin/system/health")
     assert response.status_code == 200, response.text
     health = response.json()
-    assert health["databases"] == {"app": "up", "gt": "up"}
+    assert health["databases"] == {"app": "up", "gt": "owned-by-evaluator"}
     assert health["jobs"] == expected_jobs
     assert health["jobs"]["queued"] == 1
     assert health["oldest_queued_job_age_s"] >= 0
