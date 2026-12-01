@@ -39,7 +39,7 @@ Each runner:
 4. Applies `backend/migrations/` in order with `scripts/migrate.sh` once. The session fixture in `tests/conftest.py` skips its own `dev_db.sh` + `migrate.sh` bootstrap when `CI_PREPARED_DB=1` (set by this job), so migrations are no longer applied twice per runner.
 5. Runs `python -m pytest <shard paths> -q --cov=app --cov-branch --timeout=120` from `backend/`. `COVERAGE_FILE` is `coverage.<group>` so each runner writes its own data file, uploaded as a `coverage.<group>` artifact.
    - `tests/conftest.py` sets a test-only `JWT_SECRET` and dev role passwords for the throwaway database, so no repository secrets are needed for these runners.
-   - The shard paths are literals in the workflow `include` list and cover every `backend/tests/test_*.py` file exactly once. Adding a test file requires adding it to a shard.
+   - The shard paths are literals in the workflow `include` list and cover every `backend/tests/test_*.py` file at least once; two shared files (`test_malpractice.py` and `test_virtual_paths.py`) are listed in two shards, so they run twice. Adding a test file requires adding it to a shard.
 
 ### Job 4: backend-tests (coverage gate, required check)
 
