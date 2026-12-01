@@ -21,6 +21,7 @@ import time
 from types import FrameType
 
 from app import (
+    artifact_lifecycle,
     artifacts,
     auto_submit,
     evaluator,  # noqa: F401  (registers all handlers)
@@ -170,6 +171,13 @@ def _run_auto_submit_scan_if_leader() -> None:
             log.info("backfilled judging jobs for %d unjudged submission(s)", backfilled_jobs)
     except Exception:
         log.exception("unjudged artifact scan failed")
+    # REM-045: reap staged artifacts whose level window has closed. The scan
+    # enqueues at most one cleanup job, so it is safe on every leader cycle.
+    try:
+        if artifact_lifecycle.scan_and_cleanup():
+            log.info("queued stale-artifact cleanup")
+    except Exception:
+        log.exception("artifact cleanup scan failed")
     # finding 33: bounded backfill so hosts that gain git later complete the
     # §8 derived history without blocking the manifest-only receipt path.
     try:

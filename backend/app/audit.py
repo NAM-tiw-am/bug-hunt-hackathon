@@ -19,7 +19,7 @@ import uuid
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from .security import sha256_hex
+from . import security
 
 
 def _scope_lock_key(event_scope: str) -> int:
@@ -66,14 +66,15 @@ def audit_write(
     entry_material = (
         f"{prev_hash}|{actor_id}|{actor_role}|{action}|{entity_type}|{entity_id}|{request_id}|{details_json}"
     )
-    entry_hash = sha256_hex(entry_material)
+    # F-A-06: new rows use the keyed HMAC chain; historical rows stay SHA-256.
+    entry_hash = security.audit_chain_hash(entry_material, "hmac")
     new_id = str(uuid.uuid4())
     session.execute(
         text(
             "INSERT INTO audit.entries (id, event_scope, seq, actor_id, actor_role, action, "
-            "entity_type, entity_id, request_id, details, prev_hash, hash) "
+            "entity_type, entity_id, request_id, details, prev_hash, hash, hash_algo) "
             "VALUES (:id, :scope, nextval('audit.entries_seq'), :actor_id, :actor_role, :action, "
-            ":entity_type, :entity_id, :request_id, CAST(:details AS jsonb), :prev_hash, :hash)"
+            ":entity_type, :entity_id, :request_id, CAST(:details AS jsonb), :prev_hash, :hash, 'hmac')"
         ),
         {
             "id": new_id,
@@ -130,7 +131,7 @@ def audit_verify(session: Session, event_scope: str | None = None, limit: int = 
             rows = session.execute(
                 text(
                     "SELECT id, seq, actor_id, actor_role, action, entity_type, entity_id, "
-                    "request_id, details, prev_hash, hash FROM audit.entries "
+                    "request_id, details, prev_hash, hash, hash_algo FROM audit.entries "
                     "WHERE event_scope = :s AND seq > :after ORDER BY seq LIMIT :n"
                 ),
                 {"s": scope, "after": after_seq, "n": limit},
@@ -142,7 +143,7 @@ def audit_verify(session: Session, event_scope: str | None = None, limit: int = 
                     f"{prev}|{r.actor_id}|{r.actor_role}|{r.action}|{r.entity_type}|{r.entity_id}|"
                     f"{r.request_id}|{json.dumps(r.details, sort_keys=True, separators=(',', ':'), default=str)}"
                 )
-                expected = sha256_hex(material)
+                expected = security.audit_chain_hash(material, r.hash_algo)
                 if expected != r.hash:
                     broken_at = str(r.id)
                     broken_scope = scope
