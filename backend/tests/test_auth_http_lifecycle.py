@@ -844,6 +844,7 @@ def test_acceptance_records_the_current_version_once_and_opens_the_rules_gate(cl
 
 def test_refresh_grace_path_rejects_an_absent_user(client, monkeypatch):
     """F-A-11: the grace re-select must not 500 when the user row is gone."""
+    from conftest import PGPORT, TEST_DB
     from sqlalchemy import create_engine
     from sqlalchemy import text as _text
 
@@ -857,7 +858,7 @@ def test_refresh_grace_path_rejects_an_absent_user(client, monkeypatch):
     monkeypatch.setattr(auth_router, "datetime", _FrozenDateTime)
 
     # Remove the user row (FKs/triggers bypassed) to simulate the absent-user case.
-    admin = create_engine("postgresql+psycopg://pgadmin@127.0.0.1:5434/bughunt_test")
+    admin = create_engine(f"postgresql+psycopg://pgadmin@127.0.0.1:{PGPORT}/{TEST_DB}")
     with admin.begin() as conn:
         conn.execute(_text("SET session_replication_role = 'replica'"))
         conn.execute(_text("DELETE FROM app.users WHERE email = 'p1.team1@example.com'"))
