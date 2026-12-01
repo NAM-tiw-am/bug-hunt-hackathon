@@ -76,7 +76,7 @@ jobs:
 
   # ------------------------------------------------------- backend tests -----
   # The suite reseeds the database before every test, so it cannot run in
-  # parallel processes against one database. Six matrix jobs give each shard
+  # parallel processes against one database. Eight matrix jobs give each shard
   # its own PostgreSQL service (and therefore its own bughunt_test database),
   # so the slow work happens at the same time without cross-shard interference.
   # The shard paths below are literals defined in this file, not user input.
@@ -204,7 +204,7 @@ jobs:
           if-no-files-found: error
 
   # Single required check for branch protection: it aggregates the shards and
-  # enforces the same 65% total coverage gate the one-job suite enforced.
+  # enforces the 80% total coverage gate (measured combined total is 84%).
   backend-tests:
     name: Backend tests (pytest + coverage)
     runs-on: ubuntu-latest
@@ -253,7 +253,7 @@ jobs:
       - name: Combine coverage and enforce the 65% gate
         run: |
           python -m coverage combine coverage-data
-          python -m coverage report --fail-under=65
+          python -m coverage report --fail-under=80
 
   # ------------------------------------------------------------- backend e2e ---
   backend-e2e:
