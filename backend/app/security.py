@@ -81,6 +81,23 @@ def sha256_hex(data: str | bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+# F-A-06: domain-separated key for the keyed audit-chain hash. The key is
+# derived from JWT_SECRET so a single secret rotation re-keys the chain; the
+# 'audit-chain-v1' label prevents cross-use with any other HMAC family.
+_audit_chain_key = hashlib.sha256(b"audit-chain-v1|" + settings.jwt_secret.encode()).digest()
+
+
+def audit_chain_hash(material: str, algo: str = "hmac") -> str:
+    """Hash one audit chain link with the row's algorithm.
+
+    ``hmac`` (new rows) is keyed; ``sha256`` (historical rows) is the legacy
+    unkeyed digest, kept so existing chains still verify after the upgrade.
+    """
+    if algo == "hmac":
+        return hmac.new(_audit_chain_key, material.encode(), hashlib.sha256).hexdigest()
+    return hashlib.sha256(material.encode()).hexdigest()
+
+
 def token_hash(raw_token: str) -> str:
     return sha256_hex(raw_token)
 
