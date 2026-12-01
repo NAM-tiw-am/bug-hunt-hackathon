@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from http.middleware.validate import http_error
 
 from db.seeds.audit import AUDIT_NOW, AUDIT_SCHEDULE_ROWS
-from http.middleware.validate import http_error
 
 
 def _parse(value: str) -> datetime:
