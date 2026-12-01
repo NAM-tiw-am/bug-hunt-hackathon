@@ -11,7 +11,7 @@ Status: dataset provenance record, prepared 2026-11-27 against audit baseline `f
 
 ## What this file represents
 
-`findings_all.json` is an aggregate, machine-readable set of observations from the audit workstreams. It is not a live scan of the current branch. The narrative audit is stored under `sha-f96eb5ca/`; the review of that audit is stored alongside it. The aggregate includes outputs from multiple workstreams and therefore is not numerically identical to the 227 findings summarized in the narrative report.
+`findings_all.json` is an aggregate, machine-readable set of observations from the audit workstreams. It is not a live scan of the current branch. The narrative audit is stored under `audit/`; the review of that audit is stored under `audit_review/`. The aggregate includes outputs from multiple workstreams and therefore is not numerically identical to the 227 findings summarized in the narrative report.
 
 The records commonly contain `id`, `agent`, `area`, `severity`, `title`, `evidence`, `impact`, `fix`, `spec_ref` and `_src`. The source data is not perfectly schema-homogeneous: consumers must tolerate absent optional fields and should not assume every record contains `impact` or `spec_ref`.
 
