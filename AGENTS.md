@@ -61,6 +61,18 @@ This file governs any AI agent or human contributor working in
 10. Every user-visible claim of capacity, performance or security must be
     measured or marked provisional. Never fabricate test results.
 
+## Open work tracking
+
+- `TODO.md` in the repository root is the live list of accepted open work
+  items: audit-review findings with suggested fixes, remediation follow-ups,
+  and the closed-item list you must not reopen without new evidence. Check it
+  at the start of every task; if your task touches one of those areas, read
+  the referenced audit sections first and tick the item off in the same
+  commit that fixes it.
+- The REM register in `docs/remediation/README.md` is the register of record
+  for REM-numbered remediation items; `TODO.md` mirrors only what is
+  actionable now.
+
 ## Project skills
 
 - At the start of a task, check `.opencode/skills/` and load the relevant

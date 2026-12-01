@@ -56,6 +56,33 @@ def _audit_actions(incident_id: str) -> set[str]:
     return {str(r.action) for r in rows}
 
 
+def test_malpractice_audit_rows_use_the_event_scope_convention(client: TestClient):
+    """Every incident audit row must be chained under ``event:{event_id}``.
+
+    A bare-UUID scope (the pre-fix behaviour) forks a second per-event hash
+    chain, so ``audit_verify`` reports the event scope as broken and every
+    release/finalize gate fails closed with RELEASE_BLOCKED.
+    """
+    participant = participant_client(client, "p1.team1@example.com")
+    assert participant.post("/v1/malpractice/events", json={"type": "ctrl_c"}).status_code == 200
+    staff = _staff(client)
+    event_id = _seeded_event_id(staff)
+    participant_name = participant.get("/v1/me").json()["name"]
+    incident_id = _our_incident(staff, event_id, type="ctrl_c", participant_name=participant_name)["id"]
+    assert staff.patch(f"/v1/admin/incidents/{incident_id}/status", json={"status": "under_review"}).status_code == 200
+
+    with app_session() as s:
+        scopes = [
+            str(r.event_scope)
+            for r in s.execute(
+                text("SELECT event_scope FROM audit.entries WHERE entity_type = 'incident' AND entity_id = :id"),
+                {"id": incident_id},
+            ).all()
+        ]
+    assert scopes, "the incident workflow must write audit rows"
+    assert set(scopes) == {f"event:{event_id}"}
+
+
 def test_telemetry_is_silent_and_staff_can_investigate(client: TestClient):
     participant = participant_client(client, "p1.team1@example.com")
     participant_name = participant.get("/v1/me").json()["name"]

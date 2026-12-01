@@ -243,7 +243,7 @@ def ingest(body: TelemetryIn, request: Request, p: Principal = Depends(get_princ
             entity_id=str(incident_id),
             request_id=request.state.request_id,
             details={"type": body.type},
-            event_scope=str(membership["event_id"]),
+            event_scope=f"event:{membership['event_id']}",
         )
     return {"ok": True}
 
@@ -413,7 +413,7 @@ def set_status(incident_id: str, body: StatusIn, request: Request, p: Principal 
             entity_id=incident_id,
             request_id=request.state.request_id,
             details={"status": body.status, "severity": body.severity},
-            event_scope=str(row["event_id"]),
+            event_scope=f"event:{row['event_id']}",
         )
     return {"ok": True, "status": body.status}
 
@@ -446,7 +446,7 @@ def add_note(incident_id: str, body: NoteIn, request: Request, p: Principal = De
             entity_type="incident",
             entity_id=incident_id,
             request_id=request.state.request_id,
-            event_scope=str(row["event_id"]),
+            event_scope=f"event:{row['event_id']}",
         )
     return {"ok": True}
 
@@ -488,7 +488,7 @@ def issue_warning(incident_id: str, body: NoteIn, request: Request, p: Principal
             entity_type="incident",
             entity_id=incident_id,
             request_id=request.state.request_id,
-            event_scope=str(row["event_id"]),
+            event_scope=f"event:{row['event_id']}",
         )
     return {"ok": True}
 
@@ -567,6 +567,6 @@ def apply_penalty(incident_id: str, body: PenaltyIn, request: Request, p: Princi
             entity_id=incident_id,
             request_id=request.state.request_id,
             details={"points": float(points), "reason": reason},
-            event_scope=str(row["event_id"]),
+            event_scope=f"event:{row['event_id']}",
         )
     return {"ok": True, "penalty_points": float(points), "status": "action_taken"}
