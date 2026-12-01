@@ -206,7 +206,13 @@ def create_app() -> FastAPI:
             "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
             "font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'",
         )
-        if request.url.path.startswith("/v1/public") or request.url.path.startswith("/health"):
+        # Public, cacheable surfaces: the static public event/rules reads and the
+        # lightweight liveness probe. The staff-only ?detail=full health response
+        # carries job counts and lease owners, so it must stay private and
+        # uncached (audit Bug 8); the setdefault above already pins it to
+        # "private, no-store".
+        is_public_path = request.url.path.startswith("/v1/public") or request.url.path.startswith("/health")
+        if is_public_path and request.query_params.get("detail") != "full":
             response.headers["Cache-Control"] = "public, max-age=10"
         return response
 
