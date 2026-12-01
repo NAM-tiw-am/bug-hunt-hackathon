@@ -131,12 +131,12 @@ Re-run the role tests against PRODUCTION after any database grant change; this i
 
 ## 6. CI wiring
 
-See `CI_CD_PIPELINE.md`. The committed workflow has seven logical jobs: secret scan, backend quality, six backend test shards, the backend coverage gate, backend e2e, frontend quality and source hygiene. Contract:
+See `CI_CD_PIPELINE.md`. The committed workflow has seven logical jobs: secret scan, backend quality, eight backend test shards, the backend coverage gate, backend e2e, frontend quality and source hygiene. Contract:
 
 - `secret-scan`: gitleaks over the full pull-request commit range.
 - `backend-quality`: Ruff lint/format, Bandit and pip-audit.
 - `backend-test-shards`: six pytest runners, each with its own PostgreSQL 17 service container and migrations (conftest is service-compatible: it calls `dev_db.sh`/`migrate.sh`, which need `psql` on PATH and `PGPORT=5433`).
-- `backend-tests`: combines the six shard coverage artifacts and enforces the 80% combined branch and statement gate (4 points below the 84% combined total measured locally with `--cov=app --cov-branch`); this keeps the original backend tests check name.
+- `backend-tests`: combines the eight shard coverage artifacts and enforces the 80% combined branch and statement gate (4 points below the 84% combined total measured locally with `--cov=app --cov-branch`); this keeps the original backend tests check name.
 - `backend-e2e`: seeded PostgreSQL 17, API and worker, then the journey.
 - `frontend-quality`: npm audit, lint, rendering tests and production build on Node 22.
 - `source-hygiene`: frontend em-dash and platform placeholder gates.
@@ -168,4 +168,4 @@ Per-suite gates for every code change:
 
 The result-publication changes add PostgreSQL-backed tests for the release API and worker barrier, queued and dead scoring work (the barrier SQL also counts running jobs), unresolved submissions, required open review items, step-up enforcement, participant results and leaderboard visibility, legacy per-submission feedback flags without the stage publication marker (submission surfaces plus the leaderboard, results and team-score endpoints), signed penalty arithmetic, late-mutation refusals after publication, dead-job recovery through the requeue endpoint, and independent second review. The E2E journey exercises organizer Evaluate, blocker-free explicit Release, post-publication participant reads, disputes, and the public leaderboard refresh.
 
-Use the CI result for the exact candidate commit for authoritative counts and outcomes. The current workflow uses six PostgreSQL-backed backend test shards followed by a combined coverage gate; do not infer success from test collection or from only one shard.
+Use the CI result for the exact candidate commit for authoritative counts and outcomes. The current workflow uses eight PostgreSQL-backed backend test shards followed by a combined coverage gate; do not infer success from test collection or from only one shard.

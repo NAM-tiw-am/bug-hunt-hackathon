@@ -6,7 +6,7 @@ Ownership note: the CI workflow is owned by the orchestrator track. This documen
 
 Deployment reality (verified 2026-11-28 from the repository only):
 
-- The workflow file exists and defines seven logical jobs. Six of them are the separate runner jobs expanded from the `backend-test-shards` matrix, so twelve runners appear on a GitHub Actions run.
+- The workflow file exists and defines seven logical jobs. Eight of them are the separate runner jobs expanded from the `backend-test-shards` matrix, so fourteen runners appear on a GitHub Actions run.
 - Upstream `main` run [#95](https://github.com/architgore050/bug-hunt-hackathon/actions/runs/46141529709) completed successfully on commit `05796da64df844e8156dea4ad2b740397dd4e4b8` across the previous six-job workflow. That is not evidence that the sharded workflow or this branch is green; the exact commit's run must be checked.
 - The job list below matches the committed file. A remote run is not implied by the job definitions.
 
@@ -27,7 +27,7 @@ Runs `gitleaks/gitleaks-action` with `fetch-depth: 0` so PR commits are availabl
 
 Runs `ruff check .`, `ruff format --check .`, `bandit -q -r backend/app -ll` and `pip-audit` on Python 3.12 with both runtime and dev requirements installed. Dependencies come from a backend virtualenv cached under `backend/.venv` and keyed on `backend/requirements*.txt`; the same cache is restored by the test shards and the e2e job, so the install runs once per requirements change instead of once per job.
 
-### Job 3: backend-test-shards (six matrix runners)
+### Job 3: backend-test-shards (eight matrix runners)
 
 Purpose: run the pytest suite against a real PostgreSQL 17, because the suite's isolation and idempotency guarantees are database-enforced (unique constraints, role grants, SKIP LOCKED claims). The suite reseeds the database before every test, so it cannot share one database across parallel processes. The matrix gives each file group its own PostgreSQL service and its own `bughunt_test` database. `fail-fast` is off, so one failing shard does not hide the others.
 
@@ -39,7 +39,7 @@ Each runner:
 4. Applies `backend/migrations/` in order with `scripts/migrate.sh` once. The session fixture in `tests/conftest.py` skips its own `dev_db.sh` + `migrate.sh` bootstrap when `CI_PREPARED_DB=1` (set by this job), so migrations are no longer applied twice per runner.
 5. Runs `python -m pytest <shard paths> -q --cov=app --cov-branch --timeout=120` from `backend/`. `COVERAGE_FILE` is `coverage.<group>` so each runner writes its own data file, uploaded as a `coverage.<group>` artifact.
    - `tests/conftest.py` sets a test-only `JWT_SECRET` and dev role passwords for the throwaway database, so no repository secrets are needed for these runners.
-   - The shard paths are literals in the workflow `include` list and cover every `backend/tests/test_*.py` file exactly once. Adding a test file requires adding it to a shard.
+   - The shard paths are literals in the workflow `include` list and cover every `backend/tests/test_*.py` file at least once. Coverage is not exclusive: `tests/test_malpractice.py` and `tests/test_virtual_paths.py` each run in two shards (a pre-existing duplicate from the Bug 6 shard split), so those two files execute twice per run. Adding a test file requires adding it to a shard.
 
 ### Job 4: backend-tests (coverage gate, required check)
 
@@ -85,11 +85,11 @@ Actions are pinned to full commit SHAs with version comments, matching `ci.yml`:
 The first real CI run MUST be verified on GitHub, not assumed from the committed workflow:
 
 1. `.github/workflows/ci.yml` is committed; on any change to it, observe the next Actions run on the exact commit.
-2. Open the Actions tab; all seven logical jobs must be green on the actual runner (Ubuntu-latest). Confirm that twelve runner jobs appear: six shard runners plus secret scan, backend quality, coverage gate, e2e, frontend quality and source hygiene.
+2. Open the Actions tab; all seven logical jobs must be green on the actual runner (Ubuntu-latest). Confirm that fourteen runner jobs appear: eight shard runners plus secret scan, backend quality, coverage gate, e2e, frontend quality and source hygiene.
    - Common first-run failures to expect and fix: service-container health timing, Node/Python version mismatches, linter strictness differences, missing `psql` in the backend jobs, coverage artifacts not uploaded or not combining.
 3. Record the green run URL and date in the readiness evidence alongside `runbooks`.
    - The master docs' rule applies: the live event must never be the first full run of any pipeline.
-4. Branch protection: once green, require all seven logical jobs (secret scan, backend quality, the six backend test shards, the backend coverage gate, backend e2e, frontend quality and source hygiene) before merging to main, so the event branch cannot regress silently. The sharded runners are separate check names; the coverage gate keeps the original backend tests check name. Do not add the three advisory `CodeQL (advisory) / Analyze (...)` checks to the required list.
+4. Branch protection: once green, require all seven logical jobs (secret scan, backend quality, the eight backend test shards, the backend coverage gate, backend e2e, frontend quality and source hygiene) before merging to main, so the event branch cannot regress silently. The sharded runners are separate check names; the coverage gate keeps the original backend tests check name. Do not add the three advisory `CodeQL (advisory) / Analyze (...)` checks to the required list.
 
 ## 5. Release flow (manual, documented)
 
