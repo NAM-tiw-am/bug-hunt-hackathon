@@ -392,7 +392,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (actions/checkout)
       - name: No em dashes in frontend source
         run: |
-          ! grep -rn --binary-files=without-match " - " frontend/src/ 2>/dev/null
+          ! grep -rn --binary-files=without-match "—" frontend/src/ 2>/dev/null
       - name: No TODO/Lorem/XXX in platform code
         run: |
           ! grep -rnE "TODO|Lorem|XXX" frontend/src/ backend/app/ backend/tests/ backend/seed.py backend/worker.py backend/migrations/ scripts/
