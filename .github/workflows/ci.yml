@@ -128,6 +128,7 @@ jobs:
               tests/test_idempotency.py tests/test_gt_isolation.py
               tests/test_worker_jobs.py tests/test_worker_flow.py
               tests/test_worker_auto_submit.py
+              tests/test_artifact_quota_cleanup.py
           - group: v3.6-execution
             tests: >-
               tests/test_execution_judging.py tests/test_execution_practice.py
