@@ -33,7 +33,10 @@ services:
       context: .
       dockerfile: Dockerfile
     image: bughunt-backend:dev
-    command: ["bash", "-lc", "bash /app/scripts/ci_bootstrap_db.sh && DB=bughunt bash /app/scripts/migrate.sh"]
+    # A compose `command` only replaces the image CMD and is APPENDED to the
+    # image ENTRYPOINT (uvicorn), so each non-API service overrides the
+    # entrypoint itself to run its own process.
+    entrypoint: ["bash", "-lc", "bash /app/scripts/ci_bootstrap_db.sh && DB=bughunt bash /app/scripts/migrate.sh"]
     environment:
       PGHOST: postgres
       PGPORT: "5432"
@@ -88,7 +91,9 @@ services:
       context: .
       dockerfile: Dockerfile
     image: bughunt-backend:dev
-    command: ["python", "worker.py"]
+    # Entrypoint override (see db-init): `command` would be appended to the
+    # image ENTRYPOINT and uvicorn would reject the extra args.
+    entrypoint: ["python", "worker.py"]
     environment:
       # Role passwords match the roles the db-init bootstrap creates; with the
       # dev defaults left in place any production boot is refused by
