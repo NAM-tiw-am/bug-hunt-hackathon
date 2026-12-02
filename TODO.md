@@ -74,7 +74,7 @@ The REM register in `docs/remediation/README.md` (with `scripts/findings/REM-*.j
 
 - [ ] Event flag plaintexts (the dev seed flag in `backend/seed.py` and the sidequest plaintexts in `scripts/build_marina_challenge.py`) are still committed; regenerate all flags at packaging time for the real event and keep the event flags out of the repo. The shipped challenge trees are clean at HEAD. (being worked on by Archit)
 
-## 4. Subpar observations and deferred remainders
+## 6. Subpar observations and deferred remainders
 
 Noted while working the items above; not yet implemented.
 
@@ -83,7 +83,7 @@ Noted while working the items above; not yet implemented.
 - [x] **Local venv missing declared `brotli`.** `test_architecture_harnesses.py` needs `brotli` (declared in `backend/requirements.txt`); it was absent from the local venv and had to be installed. CI installs requirements so it is unaffected, but local setup should install it.
 - [ ] **Deferred remainders (tracked above, repeated here for visibility):** TODO §1 item 7 (middleware streaming counter), F-D-06/07 grants/ledger, F-A-02 full per-family re-key, and the migration-0003 `event_id` uniqueness refactor each shipped only a safe slice (or nothing) and remain open with a documented plan.
 
-## 5. DB robustness work (single task, whole scope)
+## 7. DB robustness work (single task, whole scope)
 
 One consolidated task covering every database-robustness item raised across the
 DB audit (`docs/audit/database/database-audit.md` §6), the load-readiness review
@@ -135,6 +135,6 @@ tests for DB-4, timeout behavior for DB-1, lease-wedge for DB-3), `cd backend &&
 pytest` green, and the DB-audit §2 weaknesses marked resolved or documented as
 accepted. Tick each sub-item here in the same commit that fixes it.
 
-## 6. Explicitly closed by later work (do not redo)
+## 8. Explicitly closed by later work (do not redo)
 
 Verified fixed, superseded by documented decisions, or moot at HEAD: the stale audit's F-A-01, F-A-03, F-A-06 (keyed HMAC chain live, `audit.py:70`), F-A-07, F-A-16, F-A-17, F-A-25, F-B-01, F-B-02, F-B-04, F-B-05 partial (substring aliases kept as a documented choice), F-B-06, F-B-09, F-C-01, F-C-02, F-C-03, F-C-05, F-C-06, F-C-07, F-C-08, F-C-10, F-C-14, F-D-01 (container + systemd artifacts, `43125f`), F-D-02, F-D-03, F-D-06 reset guard (`9988ba3`), F-D-08, F-E-01, F-E-02, F-I-01, F-I-02 (false positive), F-F-01..F-F-08, F-G-01..F-G-17, the whole F-H challenge-app cluster, round-1 audit Bugs 2, 3, 5, 6, 7, 8, 9, 10 and both review findings, marina-wave1 M1..M35 (adjudicated 2026-11-29, fixes live in `challenge-app/`), and registry items AUD-001, AUD-002, AUD-005, AUD-010, AUD-011, AUD-012, AUD-014, AUD-015, AUD-016, AUD-018, AUD-019, AUD-020, AUD-023, AUD-024, AUD-025, AUD-027, AUD-028, AUD-029, AUD-030, AUD-036 (closure evidence in `docs/audit/issue-registry.md`). Do not reopen without new evidence.
