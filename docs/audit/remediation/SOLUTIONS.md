@@ -1,3 +1,5 @@
+> **Status update (2026-12-02, main @ 238450f).** Landed since this was written: AUD-001, AUD-002, AUD-005, AUD-010, AUD-011, AUD-012, AUD-014, AUD-015, AUD-016, AUD-018, AUD-019, AUD-020, AUD-023, AUD-024, AUD-025, AUD-027, AUD-028, AUD-029, AUD-030, AUD-036 (closure evidence in `../issue-registry.md`). Still current below: AUD-003, AUD-004, AUD-007 (approved, DEC-3), AUD-008, AUD-009, AUD-013, AUD-017, AUD-021, AUD-022, AUD-026, AUD-031..035, AUD-037. AUD-006's remedy changed per DEC-2: build real Option B GT instead of only blocking B. Remedies for the adopted AUD-038..042 live in root `TODO.md` and the REM register.
+
 # SOLUTIONS — Exact Fixes for AUD-001..AUD-037
 
 Round 2026-12-01, `origin/main` @ `2d0da04` + audit branch `audit/round-2026-12-01-e2e`. Every fix below was designed against the verified code at the cited lines. Implementation groups follow master prompt §11: **Group A** = safe autonomous (unambiguous, small, reversible), **Group B** = needs a product decision first (DEC-1..8 in `human-decisions-required.md`), **Group C** = needs explicit authorization (destructive/large).

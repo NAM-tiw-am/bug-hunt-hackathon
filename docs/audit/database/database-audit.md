@@ -67,48 +67,58 @@ series and tests), not as scattered one-line fixes. Each sub-item names its
 source so the evidence is traceable; revalidate line numbers against the current
 tree before starting.
 
-- [ ] **DB-1. Connection/session timeouts (F-D-03).** Add `statement_timeout`,
+> **Adjudication at the merged HEAD (2026-12-02).** This section records
+upstream's plan at `32cc1bc`, not open work at HEAD. DB-1 (AUD-016), DB-2
+(AUD-015), DB-3 (AUD-020), DB-6 (AUD-027) and DB-7 (AUD-024) are verified
+fixed; DB-5 maps to AUD-039 and DB-8 to AUD-013. DB-4's email-uniqueness and
+`event_id` parts map to AUD-026 and AUD-040; only its FK/unique/index
+remainder is open in root `TODO.md` §4. Checked items below are the upstream
+record, not tasks to reland.
+
+- [x] **DB-1. Connection/session timeouts (F-D-03).** Add `statement_timeout`,
   `lock_timeout`, and `idle_in_transaction_session_timeout` per engine in
-  `backend/app/db.py` (only `connect_timeout` is set today). Decide which routes
+  `backend/app/db.py` (the upstream baseline set only `connect_timeout`). Decide which routes
   legitimately run long (worker execution attempts run outside transactions, so a
   global timeout is safe). Source: performance-and-optimization.md §3.
-- [ ] **DB-2. Shrink the auto-submit lock scope (F-D-02).** In
+- [x] **DB-2. Shrink the auto-submit lock scope (F-D-02).** In
   `backend/app/auto_submit.py::_auto_submit_one`, compute the draft read, whole-repo
   diff, and artifact staging *before* taking the stage row `FOR UPDATE`, reducing
   the critical section to read-check-insert. Source: performance-and-optimization.md §2.
-- [ ] **DB-3. Queue terminal-state correctness.** Make `requeue_expired_leases`
+- [x] **DB-3. Queue terminal-state correctness.** Make `requeue_expired_leases`
   (`backend/app/jobs.py`) honor `attempts`/`max_attempts` so a lease-expiry loop
   reaches `dead`; fix the participant "evaluating" vs organizer "blocked" mismatch
-  for dead jobs. Source: performance-and-optimization.md §5; TODO §3.
-- [ ] **DB-4. Constraint and index hardening.** Tenant-scope `app.users.email`
+  for dead jobs. Source: performance-and-optimization.md §5; closure AUD-020.
+- [ ] **DB-4. Constraint and index hardening (open remainder only).**
+  Tenant-scope `app.users.email`
   uniqueness; add FK + `(challenge_version_id, revision_no)` unique to
   `gt.gt_revisions`; add missing FKs on the 0019 execution plane
   (`execution_jobs.team_id`/`worker_id`, `execution_leases.worker_id`,
   `execution_results.lease_id`); add a status index on `review_items`; add
   `event_id` to the migration-0003 uniqueness keys (level_drafts,
   participant_progress, participant_pointers) via a forward migration.
-  Source: database-audit.md §2; TODO §3.
-- [ ] **DB-5. Seed/reset and grant safety (F-D-06/07).** Add a production guard
+  Source: database-audit.md §2; open remainder in TODO.md §4, plus AUD-026 and AUD-040.
+- [x] **DB-5. Seed/reset and grant safety (F-D-06/07).** Add a production guard
   that refuses to run `seed.py` against a non-dev `DATABASE_URL`; guard
   `seed.py --reset` TRUNCATE behind an explicit flag; tighten the `app_api`
   `GRANT ALL` (including TRUNCATE) so it does not persist across migrations; move
   ledger protection beyond trigger-only; provide a privileged reset path for
   append-only `audit.entries` (or a fresh test DB per session).
-  Source: database-audit.md §5; TODO §3/§4.
-- [ ] **DB-6. Migration robustness (F-D-08).** Run each migration file in a single
+  Source: database-audit.md §5; AUD-039 and AUD-011.
+- [x] **DB-6. Migration robustness (F-D-08).** Run each migration file in a single
   transaction under an advisory lock and make 0001 re-runnable (verify current
-  state first — TODO §3 marks this partially landed).
-- [ ] **DB-7. Upload read-before-size-check.** Replace the unbounded
-  `await file.read()` before the cap in the admin upload route with a bounded
-  stream read (also a memory-spike fix). Source: performance-and-optimization.md §6.
-- [ ] **DB-8. Per-family key re-key path (F-A-02).** Add a re-key path so the five
+  state first; closure AUD-027 records the landed advisory-lock transaction).
+- [x] **DB-7. Upload read-before-size-check.** Upstream flagged the unbounded
+  `await file.read()` before the cap in the admin upload route; the body now
+  streams under the cap before buffering (AUD-024).
+  Source: performance-and-optimization.md §6.
+- [x] **DB-8. Per-family key re-key path (F-A-02).** Add a re-key path so the five
   token/hash families are not all bound to a single `jwt_secret`.
-  Source: TODO §3.
+  Source: AUD-013 in TODO.md §4.
 
-Exit criteria for the whole task: all sub-items landed with regression tests
-(constraint/concurrency tests for DB-4, timeout behavior for DB-1, lease-wedge
-for DB-3), `cd backend && pytest` green, and the weaknesses in §2 above marked
-resolved or documented as accepted.
+Exit criteria for the remaining work: the DB-4 FK/unique/index remainder lands
+with constraint/concurrency regression tests and `cd backend && pytest` green.
+The checked sub-items above are already resolved or mapped and must not be
+reopened without new evidence.
 
 ## 7. Assessment summary
 

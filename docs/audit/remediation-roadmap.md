@@ -1,3 +1,5 @@
+> **Status update (2026-12-02, main @ 238450f).** Steps 1-3 (AUD-001/002/003-routing), 5, 6, 9, 10, 11, 12 and the P2 docs batch landed — see the closure table in `issue-registry.md`. DEC-2 was DENIED (both repository options must be prepared), DEC-3/6/7 approved (`discovery/confirmed-decisions.md`). Remaining order: AUD-003/004 (P0) → Option-B GT build (DEC-2) → handbook rewrite (DEC-3) → role-matrix + reviewer separation (DEC-6) → AUD-008/009 → AUD-038 process split → the P2/P3 lists in the registry.
+
 # Remediation Roadmap / Human Decisions / Verification Status — Round 2026-12-01
 
 ## Remediation roadmap (order)
