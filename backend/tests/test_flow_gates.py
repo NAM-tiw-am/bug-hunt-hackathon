@@ -272,3 +272,23 @@ def test_hidden_test_route_enforces_the_level_gate(client, monkeypatch, tmp_path
     assert response.status_code != 200, response.text
     assert response.json()["error"]["code"] in {"LEVEL_NOT_OPEN", "TEAM_GATE_BLOCKED", "REPO_NOT_LOCKED"}
     assert not marker.exists(), "the runner must not execute for a level the team has not reached"
+
+
+def test_submit_rejected_before_the_level_opens(client):
+    """F-C-03: an armed stage before its start time rejects submissions."""
+    from flow_helpers import db_exec
+
+    go_live(client)
+    pc = flow_client(client, TEAM1[0])
+    lock_repo(pc).raise_for_status()
+    enter_workspace(pc, 1).raise_for_status()
+    db_exec(
+        "UPDATE app.stages SET status = 'armed', starts_at = now() + interval '10 minutes' "
+        "WHERE kind = 'level' AND ordinal = 1",
+        {},
+    )
+
+    response = submit_empty(pc, 1)
+
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "LEVEL_NOT_OPEN"

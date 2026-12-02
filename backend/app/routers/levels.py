@@ -1349,6 +1349,10 @@ def submit_level(
             raise ApiError(
                 "ROUND_ENDED" if stage["status"] in ("ended", "evaluating", "released", "final") else "LEVEL_NOT_OPEN"
             )
+        # F-C-03: an armed stage before its start time is not open yet. The
+        # server clock decides, never the client.
+        if stage["status"] == "armed" and stage["starts_at"] is not None and now < stage["starts_at"]:
+            raise ApiError("LEVEL_NOT_OPEN", message="This level has not opened yet.")
         eff_end = flow._effective_end(s, stage, p.id)
         grace = int(stage["grace_seconds"] or 0)
         if eff_end is not None and now > eff_end + timedelta(seconds=grace):

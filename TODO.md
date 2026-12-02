@@ -57,7 +57,7 @@ Re-verified against `d81d725` on 2026-12-01. Of the 75 claim groups verified fro
 
 - [ ] F-B-02: a `missed` stage still has no recovery endpoint (mark done, move pointer, reopen gate).
 - [ ] F-B-09: level drafts are still writable after the deadline and over-12 flag lists are still truncated silently.
-- [ ] F-C-03: submissions are still accepted while a stage is `armed` before its start time (mitigated only by the content gate).
+- [x] F-C-03: submissions are still accepted while a stage is `armed` before its start time (mitigated only by the content gate).
 - [x] F-C-10: malformed UUIDs still return a clean 500 envelope instead of 404/400.
 - [ ] F-B-03 (partial): auto-submit now re-checks status in-lock and honors early ends, but the scan still serves `paused` stages; confirm intended policy or fix.
 - [ ] F-B-05 (partial): matching now caps span, requires aliases for auto-full and sorts candidates, but substring aliases remain.
