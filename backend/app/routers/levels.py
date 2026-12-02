@@ -611,8 +611,7 @@ def recover_missed_level(level_no: int, request: Request, p: Principal = Depends
         flow.set_level_status(s, p.id, level_no, "available")
         s.execute(
             text(
-                "UPDATE app.participant_pointers SET level_no = :l, node = 'explain' "
-                "WHERE user_id = CAST(:u AS uuid)"
+                "UPDATE app.participant_pointers SET level_no = :l, node = 'explain' WHERE user_id = CAST(:u AS uuid)"
             ),
             {"l": level_no, "u": p.id},
         )
