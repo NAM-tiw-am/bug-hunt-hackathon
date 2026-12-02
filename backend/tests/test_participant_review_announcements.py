@@ -688,3 +688,86 @@ def test_announcements_are_newest_first_with_default_explicit_and_capped_limits(
         response = participant.get(f"/v1/announcements{bad}")
         assert response.status_code == 422, (bad, response.text)
         assert response.json()["error"]["code"] == "VALIDATION_ERROR"
+
+
+def test_admin_announcement_audience_is_persisted_and_gates_read_visibility(client):
+    # AUD-008: the write path persists `audience`; the read side (REM-034)
+    # filters it in SQL, so a staff-only notice is invisible to participants
+    # while an 'all' notice stays visible to every role.
+    organizer = _authenticated_client(client, "organizer@example.com")
+    reviewer = _authenticated_client(client, "reviewer1@example.com")
+    participant = _authenticated_client(client, "p1.team1@example.com")
+    with app_session() as s:
+        event_id = str(s.execute(text("SELECT id FROM app.events ORDER BY created_at DESC LIMIT 1")).scalar_one())
+        s.execute(text("DELETE FROM app.announcements"))
+        audit_count = int(
+            s.execute(text("SELECT count(*) FROM audit.entries WHERE action = 'announcement.created'")).scalar_one()
+        )
+
+    # Authorization is unchanged: a participant may not author announcements.
+    denied = participant.post(
+        f"/v1/admin/events/{event_id}/announcements", json={"audience": "staff", "body": "Participant-penned notice"}
+    )
+    assert denied.status_code == 403, denied.text
+    assert denied.json()["error"]["code"] == "AUTH_FORBIDDEN"
+
+    # An unknown audience is a 422 VALIDATION_ERROR before any write.
+    rejected = organizer.post(
+        f"/v1/admin/events/{event_id}/announcements", json={"audience": "everyone", "body": "Audience vocabulary test"}
+    )
+    assert rejected.status_code == 422, rejected.text
+    assert rejected.json()["error"]["code"] == "VALIDATION_ERROR"
+    with app_session() as s:
+        assert int(s.execute(text("SELECT count(*) FROM app.announcements")).scalar_one()) == 0
+        assert (
+            int(
+                s.execute(text("SELECT count(*) FROM audit.entries WHERE action = 'announcement.created'")).scalar_one()
+            )
+            == audit_count
+        )
+
+    staff_body = "Staff-only briefing: freeze stage two at 11:00 sharp."
+    public_body = "Venue briefing for every attendee starts at 10:00."
+    response = organizer.post(
+        f"/v1/admin/events/{event_id}/announcements", json={"audience": "staff", "body": staff_body}
+    )
+    assert response.status_code == 201, response.text
+    response = organizer.post(f"/v1/admin/events/{event_id}/announcements", json={"body": public_body})
+    assert response.status_code == 201, response.text  # omitted audience defaults to 'all'
+
+    # The persisted rows carry the requested audience, not just the column default.
+    with app_session() as s:
+        persisted = {
+            row["body"]: row["audience"]
+            for row in s.execute(
+                text("SELECT body, audience FROM app.announcements WHERE event_id = CAST(:e AS uuid)"),
+                {"e": event_id},
+            ).mappings()
+        }
+    assert persisted == {staff_body: "staff", public_body: "all"}
+
+    # The audit entries record the audience next to the severity.
+    with app_session() as s:
+        details = list(
+            s.execute(
+                text(
+                    "SELECT details FROM audit.entries WHERE action = 'announcement.created' "
+                    "AND entity_id = :e ORDER BY seq DESC LIMIT 2"
+                ),
+                {"e": event_id},
+            ).scalars()
+        )
+    assert {"severity": "info", "audience": "staff"} in details
+    assert {"severity": "info", "audience": "all"} in details
+
+    # REM-034 read filter: staff principals see both notices...
+    staff_feed = reviewer.get("/v1/announcements", params={"event_id": event_id})
+    assert staff_feed.status_code == 200, staff_feed.text
+    staff_items = {item["body"]: item["audience"] for item in staff_feed.json()["announcements"]}
+    assert staff_items == {staff_body: "staff", public_body: "all"}
+
+    # ...participants only the 'all' one, with the audience echoed in the payload.
+    participant_feed = participant.get("/v1/announcements", params={"event_id": event_id})
+    assert participant_feed.status_code == 200, participant_feed.text
+    participant_items = {item["body"]: item["audience"] for item in participant_feed.json()["announcements"]}
+    assert participant_items == {public_body: "all"}

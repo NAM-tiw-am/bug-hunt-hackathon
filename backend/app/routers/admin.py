@@ -20,6 +20,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
 from pydantic import BaseModel, EmailStr, Field, field_validator
@@ -2543,6 +2544,13 @@ def rescore_submission(submission_id: str, body: RescoreIn, request: Request, p:
 
 class AnnouncementIn(BaseModel):
     severity: str = Field(default="info", pattern="^(info|warning|critical)$")
+    # AUD-008: the vocabulary must match the read-side SQL filter in
+    # routers/announcements.py exactly ('all' | 'participants' | 'staff');
+    # the app.announcements.audience column (migrations/0001_init.sql) is
+    # NOT NULL DEFAULT 'all', so callers that omit the field keep today's
+    # visible-to-every-role behavior. An unknown value fails FastAPI
+    # validation as 422 VALIDATION_ERROR before any row is written.
+    audience: Literal["all", "participants", "staff"] = "all"
     body: str = Field(min_length=3, max_length=1000)
 
 
@@ -2554,9 +2562,17 @@ def create_announcement(
         require_event_in_tenant(s, event_id, p.tenant_id)  # REM-001 tenant scope
         s.execute(
             text(
-                "INSERT INTO app.announcements (id, event_id, severity, body, created_by) VALUES (CAST(:id AS uuid), CAST(:e AS uuid), :sev, :b, CAST(:u AS uuid))"
+                "INSERT INTO app.announcements (id, event_id, severity, audience, body, created_by) "
+                "VALUES (CAST(:id AS uuid), CAST(:e AS uuid), :sev, :aud, :b, CAST(:u AS uuid))"
             ),
-            {"id": str(uuid7()), "e": event_id, "sev": body.severity, "b": body.body, "u": p.id},
+            {
+                "id": str(uuid7()),
+                "e": event_id,
+                "sev": body.severity,
+                "aud": body.audience,
+                "b": body.body,
+                "u": p.id,
+            },
         )
         audit_write(
             s,
@@ -2567,7 +2583,7 @@ def create_announcement(
             entity_id=event_id,
             request_id=request.state.request_id,
             event_scope=f"event:{event_id}",
-            details={"severity": body.severity},
+            details={"severity": body.severity, "audience": body.audience},
         )
     return {"ok": True}
 
