@@ -97,7 +97,7 @@ export function EventProgressBar({ levels, progress, nowMs }: Props) {
   }, [])
 
   const current = levels && pointer ? levels.levels.find((l) => l.level_no === pointer.level_no) ?? null : null
-  const deadline = current?.ends_at ? new Date(current.ends_at).getTime() : null
+  const deadline = current?.ends_at_effective ? new Date(current.ends_at_effective).getTime() : null
   const msLeft = deadline !== null && nowMs !== null ? deadline - nowMs : null
   const showCountdownChip = msLeft !== null && msLeft > 0 && msLeft <= 5 * 60_000
 

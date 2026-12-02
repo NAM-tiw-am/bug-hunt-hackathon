@@ -53,6 +53,7 @@ export interface LevelSummary {
   status: string
   starts_at: string | null
   ends_at: string | null
+  ends_at_effective: string | null
   grace_seconds: number
   max_points: number | null
   gate_allowed: boolean

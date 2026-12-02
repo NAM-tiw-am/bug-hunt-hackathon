@@ -313,6 +313,7 @@ def list_levels(p: Principal = Depends(get_principal)):
         levels = []
         for r in rows:
             gate = flow.compute_gate(s, str(member["event_id"]), p.id, str(member["team_id"]), int(r["ordinal"]), now)
+            eff_end = flow._effective_end(s, dict(r), p.id)
             levels.append(
                 {
                     "level_no": int(r["ordinal"]),
@@ -321,6 +322,7 @@ def list_levels(p: Principal = Depends(get_principal)):
                     "status": r["status"],
                     "starts_at": r["starts_at"].isoformat() if r["starts_at"] else None,
                     "ends_at": r["ends_at"].isoformat() if r["ends_at"] else None,
+                    "ends_at_effective": eff_end.isoformat() if eff_end else None,
                     "grace_seconds": r["grace_seconds"],
                     "max_points": _configured_max_points(r["config"]),
                     "gate_allowed": gate["allowed"],

@@ -64,8 +64,8 @@ export function EventWarnings({ levels, progress, nowMs, onDeadline, onFinalMinu
 
     // Deadline warnings for the pointer's level.
     if (current && pointer && pointer.node !== 'done') {
-      if (!current.ends_at) return out
-      const msLeft = new Date(current.ends_at).getTime() - nowMs
+      if (!current.ends_at_effective) return out
+      const msLeft = new Date(current.ends_at_effective).getTime() - nowMs
       if (msLeft <= 0) {
         out.push({ key: `${current.level_no}:deadline_passed`, moment: 'deadline_passed', levelNo: current.level_no, persistent: true })
       } else if (msLeft <= 60_000) {
