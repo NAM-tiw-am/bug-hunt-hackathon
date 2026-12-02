@@ -25,7 +25,7 @@ CREATE INDEX IF NOT EXISTS ix_audit_entries_actor ON audit.entries (actor_id);
 
 -- ===== schema: app (participant/admin domain) =====
 -- ===== schema: app =====
-CREATE TABLE app.jobs (
+CREATE TABLE IF NOT EXISTS app.jobs (
 	id UUID NOT NULL, 
 	kind VARCHAR(40) NOT NULL, 
 	payload JSONB DEFAULT '{}'::jsonb NOT NULL, 
@@ -40,7 +40,7 @@ CREATE TABLE app.jobs (
 	PRIMARY KEY (id)
 );
 
-CREATE TABLE app.outbox_events (
+CREATE TABLE IF NOT EXISTS app.outbox_events (
 	id UUID NOT NULL, 
 	event_type VARCHAR(60) NOT NULL, 
 	payload JSONB DEFAULT '{}'::jsonb NOT NULL, 
@@ -50,7 +50,7 @@ CREATE TABLE app.outbox_events (
 	PRIMARY KEY (id)
 );
 
-CREATE TABLE app.tenants (
+CREATE TABLE IF NOT EXISTS app.tenants (
 	id UUID NOT NULL, 
 	name VARCHAR(120) NOT NULL, 
 	slug VARCHAR(80) NOT NULL, 
@@ -59,7 +59,7 @@ CREATE TABLE app.tenants (
 	UNIQUE (slug)
 );
 
-CREATE TABLE app.events (
+CREATE TABLE IF NOT EXISTS app.events (
 	id UUID NOT NULL, 
 	tenant_id UUID NOT NULL, 
 	slug VARCHAR(80) NOT NULL, 
@@ -80,7 +80,7 @@ CREATE TABLE app.events (
 	UNIQUE (slug)
 );
 
-CREATE TABLE app.users (
+CREATE TABLE IF NOT EXISTS app.users (
 	id UUID NOT NULL, 
 	tenant_id UUID NOT NULL, 
 	email VARCHAR(320) NOT NULL, 
@@ -96,7 +96,7 @@ CREATE TABLE app.users (
 	FOREIGN KEY(tenant_id) REFERENCES app.tenants (id)
 );
 
-CREATE TABLE app.acceptances (
+CREATE TABLE IF NOT EXISTS app.acceptances (
 	id UUID NOT NULL, 
 	user_id UUID NOT NULL, 
 	rules_version INTEGER NOT NULL, 
@@ -107,7 +107,7 @@ CREATE TABLE app.acceptances (
 	FOREIGN KEY(user_id) REFERENCES app.users (id)
 );
 
-CREATE TABLE app.announcements (
+CREATE TABLE IF NOT EXISTS app.announcements (
 	id UUID NOT NULL, 
 	event_id UUID NOT NULL, 
 	severity VARCHAR(20) DEFAULT 'info' NOT NULL, 
@@ -120,7 +120,7 @@ CREATE TABLE app.announcements (
 	FOREIGN KEY(created_by) REFERENCES app.users (id)
 );
 
-CREATE TABLE app.challenge_versions (
+CREATE TABLE IF NOT EXISTS app.challenge_versions (
 	id UUID NOT NULL, 
 	event_id UUID NOT NULL, 
 	slug VARCHAR(80) NOT NULL, 
@@ -138,7 +138,7 @@ CREATE TABLE app.challenge_versions (
 	FOREIGN KEY(event_id) REFERENCES app.events (id)
 );
 
-CREATE TABLE app.event_config_revisions (
+CREATE TABLE IF NOT EXISTS app.event_config_revisions (
 	id UUID NOT NULL, 
 	event_id UUID NOT NULL, 
 	version INTEGER NOT NULL, 
@@ -153,7 +153,7 @@ CREATE TABLE app.event_config_revisions (
 	FOREIGN KEY(created_by) REFERENCES app.users (id)
 );
 
-CREATE TABLE app.exports (
+CREATE TABLE IF NOT EXISTS app.exports (
 	id UUID NOT NULL, 
 	event_id UUID NOT NULL, 
 	kind VARCHAR(40) NOT NULL, 
@@ -166,7 +166,7 @@ CREATE TABLE app.exports (
 	FOREIGN KEY(created_by) REFERENCES app.users (id)
 );
 
-CREATE TABLE app.password_resets (
+CREATE TABLE IF NOT EXISTS app.password_resets (
 	id UUID NOT NULL, 
 	user_id UUID NOT NULL, 
 	token_hash VARCHAR(64) NOT NULL, 
@@ -178,7 +178,7 @@ CREATE TABLE app.password_resets (
 	UNIQUE (token_hash)
 );
 
-CREATE TABLE app.readiness_items (
+CREATE TABLE IF NOT EXISTS app.readiness_items (
 	id UUID NOT NULL, 
 	event_id UUID NOT NULL, 
 	key VARCHAR(80) NOT NULL, 
@@ -192,7 +192,7 @@ CREATE TABLE app.readiness_items (
 	FOREIGN KEY(event_id) REFERENCES app.events (id)
 );
 
-CREATE TABLE app.rules_documents (
+CREATE TABLE IF NOT EXISTS app.rules_documents (
 	id UUID NOT NULL, 
 	event_id UUID NOT NULL, 
 	version INTEGER NOT NULL, 
@@ -205,7 +205,7 @@ CREATE TABLE app.rules_documents (
 	FOREIGN KEY(event_id) REFERENCES app.events (id)
 );
 
-CREATE TABLE app.sessions (
+CREATE TABLE IF NOT EXISTS app.sessions (
 	id UUID NOT NULL, 
 	user_id UUID NOT NULL, 
 	created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, 
@@ -218,7 +218,7 @@ CREATE TABLE app.sessions (
 	FOREIGN KEY(user_id) REFERENCES app.users (id)
 );
 
-CREATE TABLE app.stages (
+CREATE TABLE IF NOT EXISTS app.stages (
 	id UUID NOT NULL, 
 	event_id UUID NOT NULL, 
 	name VARCHAR(120) NOT NULL, 
@@ -237,7 +237,7 @@ CREATE TABLE app.stages (
 	FOREIGN KEY(event_id) REFERENCES app.events (id)
 );
 
-CREATE TABLE app.teams (
+CREATE TABLE IF NOT EXISTS app.teams (
 	id UUID NOT NULL, 
 	event_id UUID NOT NULL, 
 	name VARCHAR(120) NOT NULL, 
@@ -250,7 +250,7 @@ CREATE TABLE app.teams (
 	UNIQUE (join_code)
 );
 
-CREATE TABLE app.assignments (
+CREATE TABLE IF NOT EXISTS app.assignments (
 	id UUID NOT NULL, 
 	event_id UUID NOT NULL, 
 	stage_id UUID NOT NULL, 
@@ -266,7 +266,7 @@ CREATE TABLE app.assignments (
 	FOREIGN KEY(team_id) REFERENCES app.teams (id)
 );
 
-CREATE TABLE app.challenge_file_lines (
+CREATE TABLE IF NOT EXISTS app.challenge_file_lines (
 	id UUID NOT NULL, 
 	challenge_version_id UUID NOT NULL, 
 	path VARCHAR(500) NOT NULL, 
@@ -276,7 +276,7 @@ CREATE TABLE app.challenge_file_lines (
 	FOREIGN KEY(challenge_version_id) REFERENCES app.challenge_versions (id)
 );
 
-CREATE TABLE app.challenge_files (
+CREATE TABLE IF NOT EXISTS app.challenge_files (
 	id UUID NOT NULL, 
 	challenge_version_id UUID NOT NULL, 
 	path VARCHAR(500) NOT NULL, 
@@ -290,7 +290,7 @@ CREATE TABLE app.challenge_files (
 	FOREIGN KEY(challenge_version_id) REFERENCES app.challenge_versions (id)
 );
 
-CREATE TABLE app.drafts (
+CREATE TABLE IF NOT EXISTS app.drafts (
 	id UUID NOT NULL, 
 	author_id UUID NOT NULL, 
 	challenge_version_id UUID NOT NULL, 
@@ -303,7 +303,7 @@ CREATE TABLE app.drafts (
 	FOREIGN KEY(challenge_version_id) REFERENCES app.challenge_versions (id)
 );
 
-CREATE TABLE app.invites (
+CREATE TABLE IF NOT EXISTS app.invites (
 	id UUID NOT NULL, 
 	event_id UUID NOT NULL, 
 	email VARCHAR(320) NOT NULL, 
@@ -319,7 +319,7 @@ CREATE TABLE app.invites (
 	FOREIGN KEY(team_id) REFERENCES app.teams (id)
 );
 
-CREATE TABLE app.leaderboard_snapshots (
+CREATE TABLE IF NOT EXISTS app.leaderboard_snapshots (
 	id UUID NOT NULL, 
 	event_id UUID NOT NULL, 
 	stage_id UUID NOT NULL, 
@@ -332,7 +332,7 @@ CREATE TABLE app.leaderboard_snapshots (
 	FOREIGN KEY(stage_id) REFERENCES app.stages (id)
 );
 
-CREATE TABLE app.refresh_tokens (
+CREATE TABLE IF NOT EXISTS app.refresh_tokens (
 	id UUID NOT NULL, 
 	session_id UUID NOT NULL, 
 	user_id UUID NOT NULL, 
@@ -349,7 +349,7 @@ CREATE TABLE app.refresh_tokens (
 	UNIQUE (token_hash)
 );
 
-CREATE TABLE app.stage_transitions (
+CREATE TABLE IF NOT EXISTS app.stage_transitions (
 	id UUID NOT NULL, 
 	stage_id UUID NOT NULL, 
 	from_status VARCHAR(20), 
@@ -362,7 +362,7 @@ CREATE TABLE app.stage_transitions (
 	FOREIGN KEY(actor_id) REFERENCES app.users (id)
 );
 
-CREATE TABLE app.submissions (
+CREATE TABLE IF NOT EXISTS app.submissions (
 	id UUID NOT NULL, 
 	tenant_id UUID NOT NULL, 
 	event_id UUID NOT NULL, 
@@ -398,7 +398,7 @@ CREATE TABLE app.submissions (
 	UNIQUE (receipt_code)
 );
 
-CREATE TABLE app.team_members (
+CREATE TABLE IF NOT EXISTS app.team_members (
 	id UUID NOT NULL, 
 	team_id UUID NOT NULL, 
 	user_id UUID NOT NULL, 
@@ -410,7 +410,7 @@ CREATE TABLE app.team_members (
 	FOREIGN KEY(user_id) REFERENCES app.users (id)
 );
 
-CREATE TABLE app.time_adjustments (
+CREATE TABLE IF NOT EXISTS app.time_adjustments (
 	id UUID NOT NULL, 
 	stage_id UUID NOT NULL, 
 	user_id UUID, 
@@ -424,7 +424,7 @@ CREATE TABLE app.time_adjustments (
 	FOREIGN KEY(created_by) REFERENCES app.users (id)
 );
 
-CREATE TABLE app.award_claims (
+CREATE TABLE IF NOT EXISTS app.award_claims (
 	id UUID NOT NULL, 
 	event_id UUID NOT NULL, 
 	stage_id UUID NOT NULL, 
@@ -440,7 +440,7 @@ CREATE TABLE app.award_claims (
 	FOREIGN KEY(submission_id) REFERENCES app.submissions (id)
 );
 
-CREATE TABLE app.disputes (
+CREATE TABLE IF NOT EXISTS app.disputes (
 	id UUID NOT NULL, 
 	submission_id UUID NOT NULL, 
 	team_id UUID NOT NULL, 
@@ -456,7 +456,7 @@ CREATE TABLE app.disputes (
 	FOREIGN KEY(resolved_by) REFERENCES app.users (id)
 );
 
-CREATE TABLE app.review_items (
+CREATE TABLE IF NOT EXISTS app.review_items (
 	id UUID NOT NULL, 
 	submission_id UUID NOT NULL, 
 	status VARCHAR(20) DEFAULT 'open' NOT NULL, 
@@ -470,7 +470,7 @@ CREATE TABLE app.review_items (
 	FOREIGN KEY(claimed_by) REFERENCES app.users (id)
 );
 
-CREATE TABLE app.reviews (
+CREATE TABLE IF NOT EXISTS app.reviews (
 	id UUID NOT NULL, 
 	submission_id UUID NOT NULL, 
 	reviewer_id UUID NOT NULL, 
@@ -485,7 +485,7 @@ CREATE TABLE app.reviews (
 	FOREIGN KEY(reviewer_id) REFERENCES app.users (id)
 );
 
-CREATE TABLE app.score_ledger_entries (
+CREATE TABLE IF NOT EXISTS app.score_ledger_entries (
 	id UUID NOT NULL, 
 	tenant_id UUID NOT NULL, 
 	event_id UUID NOT NULL, 
@@ -511,68 +511,68 @@ CREATE TABLE app.score_ledger_entries (
 	FOREIGN KEY(reverses_entry_id) REFERENCES app.score_ledger_entries (id)
 );
 
-CREATE INDEX ix_app_jobs_status ON app.jobs (status);
-CREATE INDEX ix_jobs_claim ON app.jobs (status, run_after);
-CREATE INDEX ix_app_jobs_kind ON app.jobs (kind);
-CREATE INDEX ix_app_outbox_events_event_type ON app.outbox_events (event_type);
-CREATE INDEX ix_app_events_tenant_id ON app.events (tenant_id);
-CREATE UNIQUE INDEX ix_app_users_email ON app.users (email);
-CREATE INDEX ix_app_users_role ON app.users (role);
-CREATE INDEX ix_app_users_tenant_id ON app.users (tenant_id);
-CREATE INDEX ix_app_acceptances_user_id ON app.acceptances (user_id);
-CREATE INDEX ix_app_announcements_event_id ON app.announcements (event_id);
-CREATE INDEX ix_app_challenge_versions_event_id ON app.challenge_versions (event_id);
-CREATE INDEX ix_app_event_config_revisions_event_id ON app.event_config_revisions (event_id);
-CREATE INDEX ix_app_exports_event_id ON app.exports (event_id);
-CREATE INDEX ix_app_password_resets_user_id ON app.password_resets (user_id);
-CREATE INDEX ix_app_readiness_items_event_id ON app.readiness_items (event_id);
-CREATE INDEX ix_app_rules_documents_event_id ON app.rules_documents (event_id);
-CREATE INDEX ix_app_sessions_user_id ON app.sessions (user_id);
-CREATE INDEX ix_app_stages_event_id ON app.stages (event_id);
-CREATE INDEX ix_app_teams_event_id ON app.teams (event_id);
-CREATE INDEX ix_app_assignments_event_id ON app.assignments (event_id);
-CREATE INDEX ix_app_assignments_challenge_version_id ON app.assignments (challenge_version_id);
-CREATE INDEX ix_app_assignments_team_id ON app.assignments (team_id);
-CREATE INDEX ix_app_assignments_stage_id ON app.assignments (stage_id);
-CREATE INDEX ix_app_challenge_file_lines_challenge_version_id ON app.challenge_file_lines (challenge_version_id);
-CREATE INDEX ix_cfl_version_line ON app.challenge_file_lines (challenge_version_id, line_number);
-CREATE INDEX ix_app_challenge_files_challenge_version_id ON app.challenge_files (challenge_version_id);
-CREATE INDEX ix_app_drafts_author_id ON app.drafts (author_id);
-CREATE INDEX ix_app_invites_event_id ON app.invites (event_id);
-CREATE INDEX ix_app_invites_email ON app.invites (email);
-CREATE INDEX ix_app_leaderboard_snapshots_stage_id ON app.leaderboard_snapshots (stage_id);
-CREATE INDEX ix_app_leaderboard_snapshots_event_id ON app.leaderboard_snapshots (event_id);
-CREATE INDEX ix_app_refresh_tokens_user_id ON app.refresh_tokens (user_id);
-CREATE INDEX ix_app_refresh_tokens_session_id ON app.refresh_tokens (session_id);
-CREATE INDEX ix_app_stage_transitions_stage_id ON app.stage_transitions (stage_id);
-CREATE INDEX ix_app_submissions_stage_id ON app.submissions (stage_id);
-CREATE INDEX ix_app_submissions_tenant_id ON app.submissions (tenant_id);
-CREATE INDEX ix_app_submissions_team_id ON app.submissions (team_id);
-CREATE INDEX ix_app_submissions_event_id ON app.submissions (event_id);
-CREATE INDEX ix_sub_stage_received ON app.submissions (stage_id, received_at);
-CREATE INDEX ix_sub_team_status ON app.submissions (team_id, status);
-CREATE INDEX ix_app_submissions_author_id ON app.submissions (author_id);
-CREATE INDEX ix_app_team_members_user_id ON app.team_members (user_id);
-CREATE INDEX ix_app_team_members_team_id ON app.team_members (team_id);
-CREATE INDEX ix_app_time_adjustments_user_id ON app.time_adjustments (user_id);
-CREATE INDEX ix_app_time_adjustments_stage_id ON app.time_adjustments (stage_id);
-CREATE INDEX ix_app_award_claims_stage_id ON app.award_claims (stage_id);
-CREATE INDEX ix_app_award_claims_team_id ON app.award_claims (team_id);
-CREATE INDEX ix_app_award_claims_event_id ON app.award_claims (event_id);
-CREATE INDEX ix_app_disputes_submission_id ON app.disputes (submission_id);
-CREATE INDEX ix_app_review_items_submission_id ON app.review_items (submission_id);
-CREATE INDEX ix_app_reviews_submission_id ON app.reviews (submission_id);
-CREATE INDEX ix_app_score_ledger_entries_stage_id ON app.score_ledger_entries (stage_id);
-CREATE INDEX ix_app_score_ledger_entries_reverses_entry_id ON app.score_ledger_entries (reverses_entry_id);
-CREATE INDEX ix_app_score_ledger_entries_tenant_id ON app.score_ledger_entries (tenant_id);
-CREATE INDEX ix_app_score_ledger_entries_award_unit_id ON app.score_ledger_entries (award_unit_id);
-CREATE INDEX ix_app_score_ledger_entries_event_id ON app.score_ledger_entries (event_id);
-CREATE INDEX ix_app_score_ledger_entries_team_id ON app.score_ledger_entries (team_id);
-CREATE INDEX ix_app_score_ledger_entries_submission_id ON app.score_ledger_entries (submission_id);
+CREATE INDEX IF NOT EXISTS ix_app_jobs_status ON app.jobs (status);
+CREATE INDEX IF NOT EXISTS ix_jobs_claim ON app.jobs (status, run_after);
+CREATE INDEX IF NOT EXISTS ix_app_jobs_kind ON app.jobs (kind);
+CREATE INDEX IF NOT EXISTS ix_app_outbox_events_event_type ON app.outbox_events (event_type);
+CREATE INDEX IF NOT EXISTS ix_app_events_tenant_id ON app.events (tenant_id);
+CREATE UNIQUE INDEX IF NOT EXISTS ix_app_users_email ON app.users (email);
+CREATE INDEX IF NOT EXISTS ix_app_users_role ON app.users (role);
+CREATE INDEX IF NOT EXISTS ix_app_users_tenant_id ON app.users (tenant_id);
+CREATE INDEX IF NOT EXISTS ix_app_acceptances_user_id ON app.acceptances (user_id);
+CREATE INDEX IF NOT EXISTS ix_app_announcements_event_id ON app.announcements (event_id);
+CREATE INDEX IF NOT EXISTS ix_app_challenge_versions_event_id ON app.challenge_versions (event_id);
+CREATE INDEX IF NOT EXISTS ix_app_event_config_revisions_event_id ON app.event_config_revisions (event_id);
+CREATE INDEX IF NOT EXISTS ix_app_exports_event_id ON app.exports (event_id);
+CREATE INDEX IF NOT EXISTS ix_app_password_resets_user_id ON app.password_resets (user_id);
+CREATE INDEX IF NOT EXISTS ix_app_readiness_items_event_id ON app.readiness_items (event_id);
+CREATE INDEX IF NOT EXISTS ix_app_rules_documents_event_id ON app.rules_documents (event_id);
+CREATE INDEX IF NOT EXISTS ix_app_sessions_user_id ON app.sessions (user_id);
+CREATE INDEX IF NOT EXISTS ix_app_stages_event_id ON app.stages (event_id);
+CREATE INDEX IF NOT EXISTS ix_app_teams_event_id ON app.teams (event_id);
+CREATE INDEX IF NOT EXISTS ix_app_assignments_event_id ON app.assignments (event_id);
+CREATE INDEX IF NOT EXISTS ix_app_assignments_challenge_version_id ON app.assignments (challenge_version_id);
+CREATE INDEX IF NOT EXISTS ix_app_assignments_team_id ON app.assignments (team_id);
+CREATE INDEX IF NOT EXISTS ix_app_assignments_stage_id ON app.assignments (stage_id);
+CREATE INDEX IF NOT EXISTS ix_app_challenge_file_lines_challenge_version_id ON app.challenge_file_lines (challenge_version_id);
+CREATE INDEX IF NOT EXISTS ix_cfl_version_line ON app.challenge_file_lines (challenge_version_id, line_number);
+CREATE INDEX IF NOT EXISTS ix_app_challenge_files_challenge_version_id ON app.challenge_files (challenge_version_id);
+CREATE INDEX IF NOT EXISTS ix_app_drafts_author_id ON app.drafts (author_id);
+CREATE INDEX IF NOT EXISTS ix_app_invites_event_id ON app.invites (event_id);
+CREATE INDEX IF NOT EXISTS ix_app_invites_email ON app.invites (email);
+CREATE INDEX IF NOT EXISTS ix_app_leaderboard_snapshots_stage_id ON app.leaderboard_snapshots (stage_id);
+CREATE INDEX IF NOT EXISTS ix_app_leaderboard_snapshots_event_id ON app.leaderboard_snapshots (event_id);
+CREATE INDEX IF NOT EXISTS ix_app_refresh_tokens_user_id ON app.refresh_tokens (user_id);
+CREATE INDEX IF NOT EXISTS ix_app_refresh_tokens_session_id ON app.refresh_tokens (session_id);
+CREATE INDEX IF NOT EXISTS ix_app_stage_transitions_stage_id ON app.stage_transitions (stage_id);
+CREATE INDEX IF NOT EXISTS ix_app_submissions_stage_id ON app.submissions (stage_id);
+CREATE INDEX IF NOT EXISTS ix_app_submissions_tenant_id ON app.submissions (tenant_id);
+CREATE INDEX IF NOT EXISTS ix_app_submissions_team_id ON app.submissions (team_id);
+CREATE INDEX IF NOT EXISTS ix_app_submissions_event_id ON app.submissions (event_id);
+CREATE INDEX IF NOT EXISTS ix_sub_stage_received ON app.submissions (stage_id, received_at);
+CREATE INDEX IF NOT EXISTS ix_sub_team_status ON app.submissions (team_id, status);
+CREATE INDEX IF NOT EXISTS ix_app_submissions_author_id ON app.submissions (author_id);
+CREATE INDEX IF NOT EXISTS ix_app_team_members_user_id ON app.team_members (user_id);
+CREATE INDEX IF NOT EXISTS ix_app_team_members_team_id ON app.team_members (team_id);
+CREATE INDEX IF NOT EXISTS ix_app_time_adjustments_user_id ON app.time_adjustments (user_id);
+CREATE INDEX IF NOT EXISTS ix_app_time_adjustments_stage_id ON app.time_adjustments (stage_id);
+CREATE INDEX IF NOT EXISTS ix_app_award_claims_stage_id ON app.award_claims (stage_id);
+CREATE INDEX IF NOT EXISTS ix_app_award_claims_team_id ON app.award_claims (team_id);
+CREATE INDEX IF NOT EXISTS ix_app_award_claims_event_id ON app.award_claims (event_id);
+CREATE INDEX IF NOT EXISTS ix_app_disputes_submission_id ON app.disputes (submission_id);
+CREATE INDEX IF NOT EXISTS ix_app_review_items_submission_id ON app.review_items (submission_id);
+CREATE INDEX IF NOT EXISTS ix_app_reviews_submission_id ON app.reviews (submission_id);
+CREATE INDEX IF NOT EXISTS ix_app_score_ledger_entries_stage_id ON app.score_ledger_entries (stage_id);
+CREATE INDEX IF NOT EXISTS ix_app_score_ledger_entries_reverses_entry_id ON app.score_ledger_entries (reverses_entry_id);
+CREATE INDEX IF NOT EXISTS ix_app_score_ledger_entries_tenant_id ON app.score_ledger_entries (tenant_id);
+CREATE INDEX IF NOT EXISTS ix_app_score_ledger_entries_award_unit_id ON app.score_ledger_entries (award_unit_id);
+CREATE INDEX IF NOT EXISTS ix_app_score_ledger_entries_event_id ON app.score_ledger_entries (event_id);
+CREATE INDEX IF NOT EXISTS ix_app_score_ledger_entries_team_id ON app.score_ledger_entries (team_id);
+CREATE INDEX IF NOT EXISTS ix_app_score_ledger_entries_submission_id ON app.score_ledger_entries (submission_id);
 
 -- ===== schema: gt (ground truth; restricted to gt_admin) =====
 -- ===== schema: gt =====
-CREATE TABLE gt.gt_bugs (
+CREATE TABLE IF NOT EXISTS gt.gt_bugs (
 	id UUID NOT NULL, 
 	challenge_version_id UUID NOT NULL, 
 	code VARCHAR(40) NOT NULL, 
@@ -588,7 +588,7 @@ CREATE TABLE gt.gt_bugs (
 	UNIQUE (challenge_version_id, code)
 );
 
-CREATE TABLE gt.gt_flags (
+CREATE TABLE IF NOT EXISTS gt.gt_flags (
 	id UUID NOT NULL, 
 	challenge_version_id UUID NOT NULL, 
 	flag_key VARCHAR(40) NOT NULL, 
@@ -601,7 +601,7 @@ CREATE TABLE gt.gt_flags (
 	UNIQUE (challenge_version_id, code_hash)
 );
 
-CREATE TABLE gt.gt_revisions (
+CREATE TABLE IF NOT EXISTS gt.gt_revisions (
 	id UUID NOT NULL, 
 	challenge_version_id UUID NOT NULL, 
 	revision_no INTEGER NOT NULL, 
@@ -611,7 +611,7 @@ CREATE TABLE gt.gt_revisions (
 	PRIMARY KEY (id)
 );
 
-CREATE TABLE gt.gt_aliases (
+CREATE TABLE IF NOT EXISTS gt.gt_aliases (
 	id UUID NOT NULL, 
 	bug_id UUID NOT NULL, 
 	keyword VARCHAR(120) NOT NULL, 
@@ -620,7 +620,7 @@ CREATE TABLE gt.gt_aliases (
 	FOREIGN KEY(bug_id) REFERENCES gt.gt_bugs (id)
 );
 
-CREATE TABLE gt.gt_locations (
+CREATE TABLE IF NOT EXISTS gt.gt_locations (
 	id UUID NOT NULL, 
 	bug_id UUID NOT NULL, 
 	file_path VARCHAR(500) NOT NULL, 
@@ -632,7 +632,7 @@ CREATE TABLE gt.gt_locations (
 	FOREIGN KEY(bug_id) REFERENCES gt.gt_bugs (id)
 );
 
-CREATE TABLE gt.gt_test_cases (
+CREATE TABLE IF NOT EXISTS gt.gt_test_cases (
 	id UUID NOT NULL, 
 	bug_id UUID NOT NULL, 
 	name VARCHAR(120) NOT NULL, 
@@ -644,9 +644,9 @@ CREATE TABLE gt.gt_test_cases (
 	FOREIGN KEY(bug_id) REFERENCES gt.gt_bugs (id)
 );
 
-CREATE INDEX ix_gt_gt_bugs_challenge_version_id ON gt.gt_bugs (challenge_version_id);
-CREATE INDEX ix_gt_gt_flags_challenge_version_id ON gt.gt_flags (challenge_version_id);
-CREATE INDEX ix_gt_gt_revisions_challenge_version_id ON gt.gt_revisions (challenge_version_id);
-CREATE INDEX ix_gt_gt_aliases_bug_id ON gt.gt_aliases (bug_id);
-CREATE INDEX ix_gt_gt_locations_bug_id ON gt.gt_locations (bug_id);
-CREATE INDEX ix_gt_gt_test_cases_bug_id ON gt.gt_test_cases (bug_id);
+CREATE INDEX IF NOT EXISTS ix_gt_gt_bugs_challenge_version_id ON gt.gt_bugs (challenge_version_id);
+CREATE INDEX IF NOT EXISTS ix_gt_gt_flags_challenge_version_id ON gt.gt_flags (challenge_version_id);
+CREATE INDEX IF NOT EXISTS ix_gt_gt_revisions_challenge_version_id ON gt.gt_revisions (challenge_version_id);
+CREATE INDEX IF NOT EXISTS ix_gt_gt_aliases_bug_id ON gt.gt_aliases (bug_id);
+CREATE INDEX IF NOT EXISTS ix_gt_gt_locations_bug_id ON gt.gt_locations (bug_id);
+CREATE INDEX IF NOT EXISTS ix_gt_gt_test_cases_bug_id ON gt.gt_test_cases (bug_id);

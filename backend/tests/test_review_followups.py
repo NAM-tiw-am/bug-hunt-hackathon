@@ -793,3 +793,59 @@ def test_requeue_owned_leases_only_requeues_own_jobs():
                 text("DELETE FROM app.jobs WHERE id IN (CAST(:a AS uuid), CAST(:b AS uuid))"),
                 {"a": mine_job, "b": theirs_job},
             )
+
+
+def test_audit_chain_new_rows_use_keyed_hmac():
+    """F-A-06: new audit rows are HMAC-keyed and the chain verifies."""
+    import uuid as _uuid
+
+    from app.audit import audit_verify, audit_write
+    from app.db import app_session
+    from sqlalchemy import text
+
+    scope = f"test:hmac:{_uuid.uuid4()}"
+    with app_session() as s:
+        audit_write(
+            s,
+            actor_id=None,
+            actor_role="system",
+            action="test.hmac",
+            entity_type="t",
+            entity_id="1",
+            request_id=f"r-hmac-{scope}",
+            event_scope=scope,
+        )
+        algo = s.execute(
+            text("SELECT hash_algo FROM audit.entries WHERE request_id = :r"),
+            {"r": f"r-hmac-{scope}"},
+        ).scalar_one()
+        assert algo == "hmac"
+        assert audit_verify(s, event_scope=scope)["intact"] is True
+
+
+def test_audit_chain_verifies_legacy_sha256_rows():
+    """F-A-06 back-compat: historical SHA-256 rows still verify after the upgrade."""
+    import json
+    import uuid as _uuid
+
+    from app.audit import audit_verify
+    from app.db import app_session
+    from app.security import sha256_hex
+    from sqlalchemy import text
+
+    scope = f"test:legacy:{_uuid.uuid4()}"
+    with app_session() as s:
+        material = (
+            f"GENESIS|None|system|test.legacy|t|1|r-legacy|{json.dumps({}, sort_keys=True, separators=(',', ':'))}"
+        )
+        legacy_hash = sha256_hex(material)
+        s.execute(
+            text(
+                "INSERT INTO audit.entries (id, event_scope, seq, actor_id, actor_role, action, entity_type, "
+                "entity_id, request_id, details, prev_hash, hash, hash_algo) "
+                "VALUES (gen_random_uuid(), :scope, nextval('audit.entries_seq'), NULL, 'system', 'test.legacy', "
+                "'t', '1', 'r-legacy', '{}'::jsonb, 'GENESIS', :h, 'sha256')"
+            ),
+            {"scope": scope, "h": legacy_hash},
+        )
+        assert audit_verify(s, event_scope=scope)["intact"] is True

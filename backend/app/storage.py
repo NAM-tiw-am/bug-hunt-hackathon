@@ -56,6 +56,24 @@ def save(owner_id: str, level_no: int, kind: str, filename: str, data: bytes) ->
     }
 
 
+def delete(storage_key: str) -> bool:
+    """Remove one stored object (idempotent). Returns True if a file was removed.
+
+    REM-045: used by the staged-artifact delete route and the cleanup job. A
+    missing object is not an error, so at-least-once cleanup is safe.
+    """
+    if not storage_key:
+        return False
+    path = _base_dir() / storage_key
+    try:
+        path.unlink()
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError as e:
+        raise ApiError("SERVICE_DEGRADED", message="Artifact storage is unavailable; the record was kept.") from e
+
+
 def inspect_zip(data: bytes) -> dict:
     """Read-only ZIP central-directory inspection (SEC-03 / spec 9.3).
 

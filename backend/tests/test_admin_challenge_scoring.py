@@ -715,3 +715,41 @@ def test_non_organizers_cannot_record_test_results(client, email):
     with app_session() as session:
         assert int(session.execute(text("SELECT count(*) FROM app.jobs")).scalar_one()) == jobs_before
         assert int(session.execute(text("SELECT count(*) FROM audit.entries")).scalar_one()) == audit_before
+
+
+class _FakeUpload:
+    """Minimal UploadFile stand-in that records how far the route reads."""
+
+    def __init__(self, data: bytes, filename: str = "big.py"):
+        self._data = data
+        self._pos = 0
+        self.filename = filename
+
+    async def read(self, size: int = -1) -> bytes:
+        if self._pos >= len(self._data):
+            return b""
+        remaining = len(self._data) - self._pos
+        take = remaining if size is None or size < 0 else min(size, remaining)
+        chunk = self._data[self._pos : self._pos + take]
+        self._pos += take
+        return chunk
+
+
+def test_admin_upload_aborts_reading_past_the_size_cap():
+    """An oversized upload must be rejected without buffering the whole body."""
+    import asyncio
+
+    from app.errors import ApiError
+    from app.routers.admin import upload_files
+
+    limit = 512 * 1024
+    payload = b"a" * (5 * 1024 * 1024)
+    upload = _FakeUpload(payload)
+
+    with pytest.raises(ApiError) as exc:
+        asyncio.run(upload_files("challenge-id", None, file=upload, p=None))
+
+    assert exc.value.code == "VALIDATION_ERROR"
+    # It stopped shortly after crossing the cap instead of reading all 5 MiB.
+    assert upload._pos < len(payload)
+    assert upload._pos <= limit + 64 * 1024
