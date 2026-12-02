@@ -4,20 +4,6 @@ This is the consolidated decision queue (master prompt §10 format). It merges t
 
 ---
 
-## DEC-1. Which admin console is real — what happens to the 7 mock pages? (from Q2)
-
-**Problem:** Seven admin pages (Scoreboard, Evaluations, Malpractice, NotificationCentre, EventConfig, AdminAccounts, and the placeholder ParticipantsTeams) render fake event data from a localStorage store; the real operations live in Dashboard/Setup/Participants/Challenges/GT pages. Both coexist under `/admin` with nothing distinguishing them.
-**Why a decision is necessary:** An operator acting on a fake scoreboard on event day is the single worst operational risk the audit found. Fix (AUD-001 fake-reset deletion) I can do autonomously; the fate of these 7 pages changes the admin console's shape, so it is yours.
-**Options:** (a) delete mock pages now; (b) hide behind `import.meta.env.DEV` gate (done as interim hardening anyway); (c) label "preview"; (d) wire each to the real API before 6 Dec.
-**Recommended option:** **(b) now → (d) after the event** — keep the DEV gate as shipped state; wire them properly for the next edition.
-**Reasoning:** (d) in 5 days is new feature work on the critical path (some views lack list endpoints); (a) loses reusable design; the playbook's control-room loop only uses the real pages.
-**Trade-offs:** Mock pages stay in the codebase (dev-only) — grep noise; operators must be trained to one console.
-**Cost:** 0 (interim gate is a one-liner in SOLUTIONS AUD-003); full wiring is ~1.5 days later.
-**Risk:** Low. (d)-rushed would be the riskier path.
-**Reversibility:** High.
-**Human approval:** Required (this is it).
-**Next steps if approved:** SOLUTIONS AUD-003 step 3 stands; after the event, wire pages to `/v1/admin/*` per the contract matrix.
-
 ## DEC-2. Ship one or two repository options on 6 Dec, given Option B is unscoreable? (from Q1)
 
 **Problem:** Option B (clean Marina tree) has an empty GT bug set — a team locking B can score 0 no matter what they do; B also carries documented unplanned XSS and an unauthenticated `/admin/overview` (REM-047).
@@ -30,8 +16,8 @@ This is the consolidated decision queue (master prompt §10 format). It merges t
 **Cost:** ~30 min of doc/copy edits + the AUD-006 guard stays.
 **Risk:** (c) risks a score-zero team and a live dispute; (a) risks the schedule.
 **Reversibility:** High.
-**Human approval:** Required.
-**Next steps:** If (b): keep AUD-006 guard; edit the three doc sites; LevelGuide UI shows one option. If (a): file the B-GT build as a post-event project.
+**Human approval:** Denied, You must prepare both the options as it's going to be a core part of the event.
+**Next steps:** (a): file the B-GT build as a post-event project.
 
 ## DEC-3. Rewrite scope for participant docs (handbook + rules) to the four-level flow? (from Q8)
 
@@ -44,7 +30,7 @@ This is the consolidated decision queue (master prompt §10 format). It merges t
 **Cost:** 0.5 day (AUD-007 in SOLUTIONS).
 **Risk:** Not doing it.
 **Reversibility:** High.
-**Human approval:** Required (content is user-facing contract).
+**Human approval:** Approved.
 **Next steps:** I execute AUD-007 once you confirm scope + the replacement grace-window copy for Q5's answer.
 
 ## DEC-4. Coverage gate: enforce 85% or document the real 65%? (from Q19 of cleanup sweep)
@@ -53,7 +39,8 @@ This is the consolidated decision queue (master prompt §10 format). It merges t
 **Options:** (a) raise the gate to 85 (needs ~20 pts of new coverage — weeks); (b) correct the docs to 65 and schedule the raise post-event.
 **Recommended option:** **(b)**.
 **Reasoning:** Honest now; fabricating 85 by chasing coverage numbers before the event is exactly the anti-pattern the master prompt bans.
-**Trade-offs:** none material. **Cost:** 10 min. **Risk:** none. **Reversibility:** high. **Human approval:** this is it.
+**Trade-offs:** none material. **Cost:** 10 min. **Risk:** none. **Reversibility:** high.
+**Human approval:** approved B.
 **Next steps:** docs fix (AUD-018/025 batch).
 
 ## DEC-5. Access-token storage: minimal removal vs full cookie transport? (AUD-012)
@@ -62,7 +49,7 @@ This is the consolidated decision queue (master prompt §10 format). It merges t
 **Options:** (a) minimal: drop localStorage write, keep BroadcastChannel for tabs, accept re-login on reload, clean legacy key; (b) full: refresh cookie (httpOnly) + CSRF header, tokenless signal to tabs.
 **Recommended option:** **(a) before the event; (b) as the post-event hardening.**
 **Reasoning:** (a) is an hour and closes the persistence finding; (b) touches every authenticated call days before a single-shot event.
-**Trade-offs:** (a): reload = login again (single-shot event, acceptable; participants login once anyway). **Cost:** (a) 1h; (b) ~1 day. **Risk:** (b) rushed = auth breakage on event day. **Reversibility:** high. **Human approval:** this is it.
+**Trade-offs:** (a): reload = login again (single-shot event, acceptable; participants login once anyway). **Cost:** (a) 1h; (b) ~1 day. **Risk:** (b) rushed = auth breakage on event day. **Reversibility:** high. **Human approval:** Approved option A.
 **Next steps:** SOLUTIONS AUD-012 executes (a) on your confirm.
 
 ## DEC-6. Reviewer separation of duties: who may decide review items? (from Q6)
@@ -71,18 +58,18 @@ This is the consolidated decision queue (master prompt §10 format). It merges t
 **Options:** (a) leave overlap documented as surge capacity; (b) restrict decide/claim to reviewer role in API; (c) organizers monitor-only.
 **Recommended option:** **(c) monitor-only for organizers/admins.**
 **Reasoning:** Same account deciding reports and releasing results weakens the audit story disputes rely on; frontend already implements the split — the API is the loose edge. Two seeded reviewer accounts then become a staffing constraint (illness = blocked release) — test in dry run.
-**Cost:** ~1 h (deps.py scoping). **Risk:** reviewer-pool single point; document an emergency step-up override. **Reversibility:** high. **Human approval:** required.
+**Cost:** ~1 h (deps.py scoping). **Risk:** reviewer-pool single point; document an emergency step-up override. **Reversibility:** high. **Human approval:** Approved, but be sure that it's easy to change in code the abilities and limits each role will get (via YMAL or json file).
 **Next steps:** If approved: scope `require_staff` split in `deps.py:129-135`; add a test that organizer POST /review/items/{id}/claim → 403.
 
 ## DEC-7. Missed level recovery: terminal, organizer override, or gate rescope? (from Q7)
 
-**Problem:** `missed` level has no recovery endpoint; one absentee freezes their whole team at the next gate.
+**Problem:** `missed` level has no recovery endpoint; one absentee freezes their whole team at the next gate. 
 **Options:** (a) missed is terminal; (b) audited, step-up organizer endpoint marks a participant's level done (pointer advance via flow.py:133-141); (c) gate counts auto-submitted teammates as satisfied.
-**Recommended option:** **(b)**, keeping (a) as the default story.
+**Recommended option:** **(b)**, keeping (c) as the default story.
 **Reasoning:** The desk will face this; today's only answer is database surgery, which the playbook forbids. The domain module already owns legal transitions — a guarded wrapper, not new machinery.
-**Cost:** ~2 h + tests. **Risk:** low (audited + step-up + reason). **Reversibility:** high. **Human approval:** required (changes participant-visible fairness rules → rules text note).
+**Cost:** ~2 h + tests. **Risk:** low (audited + step-up + reason). **Reversibility:** high. **Human approval:** Approved (changes participant-visible fairness rules → rules text note).
 **Next steps:** If approved: new route in admin_levels.py + rules-text sentence (folds into DEC-3 rewrite) + test.
 
 ## DEC-8. The 50-100-question discovery bank — see `discovery/question-bank.md`
 
-Q1-Q8 above ARE the current top of that bank; the audit found the remainder of the codebase's open questions resolve from repository evidence (documented across the area reports), so the bank does not need padding to an arbitrary count. Remaining lower-priority decision items: event schedule shape (Q3: equal windows vs phase-split — recommend equal, decide at dry run), hidden-test runner endpoint (Q4: fix gate + keep flag off), lead-never-locks policy (Q5: auto_after_grace_s with disclosed grace — pairs with DEC-2's single-option outcome).
+Q2-Q8 above ARE the current top of that bank; the audit found the remainder of the codebase's open questions resolve from repository evidence (documented across the area reports), so the bank does not need padding to an arbitrary count. Remaining lower-priority decision items: event schedule shape (Q3: equal windows vs phase-split — recommend equal, decide at dry run), hidden-test runner endpoint (Q4: fix gate + keep flag off), lead-never-locks policy (Q5: auto_after_grace_s with disclosed grace — pairs with DEC-2's single-option outcome).
