@@ -1,10 +1,12 @@
-Status: v1 draft for organizer review, updated 2026-11-29
+Status: v1 draft for organizer review, updated 2026-11-29 (section 3.1 added
+2026-12-02 for AUD-002; per-ticket L3/L4 mappings are provisional pending the
+owner decision packet Q1/Q2/Q4 ratification)
 
 Open fields: production per-level `max_points` values require organizer approval.
 Every number in this document is implemented in
 `backend/app/scoring.py`, `backend/app/matching.py`, `backend/app/evaluator.py`,
-`backend/app/evaluator_level.py`, `backend/app/routers/levels.py`, and
-`backend/seed.py`.
+`backend/app/evaluator_level.py`, `backend/app/award_units.py`,
+`backend/app/routers/levels.py`, and `backend/seed.py`.
 
 # Scoring Model (Fall Back, v1)
 
@@ -137,6 +139,69 @@ The evaluator's decision paths (deterministic matcher, then evaluator jobs):
   or decide that item; a different reviewer must record a terminal decision
   before the release barrier can pass.
 
+### 3.1 Level 3/4 artifact submissions (AUD-002)
+
+Level 3 (repair) and Level 4 (regression tests + documentation) submissions
+are `level_artifact` kinds: functional correctness is decided by organizer-run
+hidden tests plus human review (ADR-019), not by the deterministic matcher.
+Their award units, base points and component sources are (provisional per the
+owner decision packet Q1/Q2/Q4, pending ratification):
+
+- Award units. One unit per repair ticket of the stage's frozen set
+  (10 tickets for Fall Back; the `repair_tickets` mapping in the level
+  stage config, seeded from the same `organizer/gt-manifest.json`
+  ticket-to-points derivation as `max_points`, so per-ticket base points sum
+  to the stage ceiling by construction). Level 3 unit ids are the ticket ids
+  (e.g. `P2-04`); Level 4 unit ids are `L4-<ticket>` (one regression-test
+  unit per repaired ticket). The resolver `backend/app/award_units.py` is the
+  single mapping shared by the evaluator worker and the admin router; it
+  reads only the app schema (the gt schema carries no ticket column), so
+  participant-facing code never gains a gt dependency.
+- A ticket is claimable at all only when a reviewer records an accepted
+  decision (`accept_full` or `accept_partial`) on the artifact. A reject
+  claims and pays nothing. On accept, `apply_review_outcome` claims every
+  ticket unit (idempotent `claim_award_unit`) and pays per claimed unit:
+  - code_review: base x 0.3 x review_quality, with the SAME formula and
+    floors as bug-report accepts (review_quality = code_quality x 0.4 +
+    root_cause x 0.6; accept_full floors at 0.5, accept_partial halves).
+  - evidence_report: base x 0.2 x max(evidence axis, 0.6). Artifacts have no
+    alias evidence, so the rubric's evidence axis floors at the same 0.6
+    default the unplanned-valid branch uses (decision Q2); a missing axis
+    falls back to 0.6. The `testing` and `functionality` axes stay
+    recorded-but-not-scored in v1, pending owner approval.
+  - functional_test: paid only when per-ticket results exist, and the
+    fraction applies to that ticket ONLY (decision Q1: per-unit
+    independence). A ticket with 0 passed tests or no recorded outcome pays
+    no functional row.
+- Per-ticket test results. The organizer records outcomes through the
+  extended test-results endpoint with a per-ticket payload
+  (`{tickets: [{ticket_id, tests_passed, tests_total}]}`; the aggregate
+  `{tests_passed, tests_total}` contract for bug reports is unchanged).
+  Every ticket id is validated against the frozen stage mapping - unknown or
+  duplicate ids fail closed with 422 and the expected vocabulary, never a
+  silent zero. Rows land in `app.level_ticket_results` (migration 0023)
+  with FIRST-OUTCOME-FINAL semantics: an already-recorded
+  (stage, team, ticket, level) outcome is rejected and corrections are
+  directed to the audited manual adjustment path, because an upsert would
+  silently re-open already-paid components.
+- Both orderings converge. If results are recorded before the review
+  accept, the accept pays the functional component for every ticket with
+  recorded passes; if the review accepts first, the
+  `apply_level_test_results` job (enqueued by the recording endpoint) pays
+  the functional component for claimed tickets with passes. Both paths write
+  through `add_ledger_entry(dedupe_award=True)`, so the (submission, unit,
+  component) uniqueness makes the outcome exactly-once under job redelivery
+  and identical under either ordering.
+- Publication and reconciliation are unchanged (ADR-021): artifact scores
+  are computed server-side but participant-visible only after
+  `results_published_at`; ledger sum, `submission_scores` and the published
+  leaderboard snapshot all reconcile (regression-tested in
+  `backend/tests/test_level_artifact_scoring.py`).
+- Readiness. An event whose Level 3/4 stages exist but lack the frozen
+  content package (workspace brief, repair-ticket mapping, side-quest
+  material) fails the `configured -> live` transition with operator
+  diagnostics listing exactly what is missing.
+
 ## 4. CTF bonus and caps
 
 - Each flag is worth its ground-truth points (FLAG-1 and FLAG-2, 30 each).
@@ -147,6 +212,14 @@ The evaluator's decision paths (deterministic matcher, then evaluator jobs):
 - Per-team per-stage cap: ctf_bonus_cap_points, 100 for Fall Back. The verify
   job pays min(flag points, cap minus the team's ctf_bonus total so far) and
   notes "(capped)" on the entry when truncated. Reason FLAG_VERIFIED.
+- Side quests SQ-1..SQ-8 award 30..40 points each (270 nominal) through the
+  same flag-code path and the same 100-point cap. Their award mapping
+  (unit -> points, cap) and a content fingerprint of the organizer-only
+  rubric/answer pack are frozen into the event config
+  (`sidequest.award_units`, `sidequest.cap_points_per_team_per_stage`,
+  `sidequest.material_fingerprint`) so an event records which revision of
+  the material it ran with; the pack itself never leaves organizer-restricted
+  storage.
 - Bonus entries are component ctf_bonus, kind bonus. They never interact with
   the main-score components or the penalty cap.
 - Concurrent verification is serialized twice before the max_awards count and
