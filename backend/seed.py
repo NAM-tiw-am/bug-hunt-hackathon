@@ -390,6 +390,72 @@ def _is_dev_reset_target() -> bool:
     return name in ("bughunt", "bughunt_test") or name.endswith(("_test", "_dev")) or "scratch" in name
 
 
+def _clear_audit_entries() -> bool:
+    """Clear the append-only audit log during a dev/test reset (the live work-list, section 4).
+
+    Stale audit rows accumulate in a long-lived dev/test database (every
+    re-seed rewrites the app schema, but ``audit.entries`` is insert-only for
+    the app roles). Rows left behind by previous seeds/tests reference dead
+    event ids, inflate ``audit_verify`` counts, and can break the hash chain
+    after a key/secret change. The app roles (``app_api``/``gt_admin``) are
+    granted only INSERT+SELECT on ``audit.entries`` by design, so the clear
+    must run on a privileged connection: the database owner (``pgadmin`` in
+    the dev cluster and the CI bootstrap). We build that URL from the
+    configured app URL, keeping the same host/port/database and replacing
+    only the role, so no extra credentials are introduced by this file.
+
+    The clear is deadlock-safe by construction: a ``lock_timeout`` bounds the
+    wait, so a pooled connection holding audit rows cannot wedge the reset;
+    on timeout the reset degrades to keeping stale rows instead of failing.
+
+    Returns True when the clear ran, False when the privileged role is not
+    available or the audit table could not be locked in time (the reset
+    then continues with stale rows, as before).
+    """
+    # postgresql+psycopg://app_api:pass@host:port/db?opts -> owner role swap.
+    # The regex keeps the password off the URL the app roles use (the dev
+    # cluster and the CI bootstrap both run trust auth for pgadmin, and the
+    # e2e job's DATABASE_URL_APP carries credentials that are simply dropped).
+    import re
+
+    from app.config import Settings
+    from sqlalchemy import create_engine
+
+    # A fresh Settings snapshot (not the module-level import): tests patch
+    # DATABASE_URL_APP after app.config was first read, and the change must
+    # be picked up here.
+    owner_url = re.sub(
+        r"^(postgresql\+psycopg://)[^@]+@",
+        r"\1pgadmin@",
+        Settings().database_url_app,
+    )
+    engine = None
+    try:
+        engine = create_engine(
+            owner_url,
+            # One connection, and the TRUNCATE must not wait behind a
+            # long-lived lock: 2 s then degrade (the reset itself is a dev
+            # tool; stale rows beat a wedged reset).
+            connect_args={
+                "connect_timeout": 5,
+                "options": "-c lock_timeout=2000 -c statement_timeout=10000",
+            },
+            pool_size=1,
+            max_overflow=0,
+        )
+        with engine.connect() as conn:
+            conn.execute(text("TRUNCATE audit.entries"))
+            conn.commit()
+        return True
+    except Exception as exc:  # noqa: BLE001 - a missing owner role must not abort the dev reset
+        print(f"note: could not clear audit.entries ({exc.__class__.__name__}); stale rows kept")
+        return False
+    finally:
+        # Dispose even on failure so a bad host/role cannot leak the pool.
+        if engine is not None:
+            engine.dispose()
+
+
 def main(reset: bool) -> None:
     if reset:
         if not _is_dev_reset_target():
@@ -466,6 +532,10 @@ def main(reset: bool) -> None:
                 "DELETE FROM app.tenants",
             ):
                 s.execute(text(stmt))
+        # Clear the audit log on the privileged connection (the live work-list, section 4). Runs
+        # AFTER the app-schema clear above (the truncates fire no audit
+        # triggers, so nothing re-populates audit.entries afterwards).
+        _clear_audit_entries()
         with gt_session() as g:
             for stmt in (
                 "DELETE FROM gt.gt_aliases",
