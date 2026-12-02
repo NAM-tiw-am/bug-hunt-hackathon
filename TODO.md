@@ -89,7 +89,7 @@ The REM register in `docs/remediation/README.md` (with `scripts/findings/REM-*.j
 
 - [ ] **AUD-041 / secret hygiene:** event flag plaintexts (dev seed flag in `backend/seed.py` and side-quest plaintexts in `organizer/sidequest-plaintext.json` / the challenge build inputs) remain committed. Keep synthetic dev-only values clearly separated, but generate fresh production/event flags outside the public repository at packaging time, store only HMAC hashes in the platform, and put plaintexts under organizer-only custody. Verify neither the participant tree, CI artifacts nor logs contain production values. The shipped challenge trees being clean does not close the source-secret issue.
 
-## 4. Subpar observations and deferred remainders
+## 6. Subpar observations and deferred remainders
 
 Noted while working the items above; not yet implemented.
 
@@ -101,7 +101,7 @@ Noted while working the items above; not yet implemented.
 - [x] **Local venv missing declared `brotli`.** `test_architecture_harnesses.py` needs `brotli` (declared in `backend/requirements.txt`); it was absent from the local venv and had to be installed. CI installs requirements so it is unaffected, but local setup should install it.
 - [ ] **Deferred remainders (tracked above, repeated here for visibility):** TODO §1 item 7 (middleware streaming counter), F-D-06/07 grants/ledger, F-A-02 full per-family re-key, and the migration-0003 `event_id` uniqueness refactor each shipped only a safe slice (or nothing) and remain open with a documented plan.
 
-## 5. DB robustness work (single task, whole scope)
+## 7. DB robustness work (single task, whole scope)
 
 One consolidated task covering every database-robustness item raised across the
 DB audit (`docs/audit/database/database-audit.md` §6), the load-readiness review
@@ -153,7 +153,7 @@ tests for DB-4, timeout behavior for DB-1, lease-wedge for DB-3), `cd backend &&
 pytest` green, and the DB-audit §2 weaknesses marked resolved or documented as
 accepted. Tick each sub-item here in the same commit that fixes it.
 
-## 6. Explicitly closed by later work (do not redo)
+## 8. Explicitly closed by later work (do not redo)
 
 The closure list below is historical evidence, not permission to ignore a regression or a later source contradiction. AUD-001, AUD-002 and AUD-025 were recorded as closed in an earlier registry update but are **re-opened at current main**: the reset page calls an absent route, artifact scoring still lacks award claims/test-results support, and Landing still says “Ten planted defects”. Their current remediation is in §§3 and 5. F-G-17's old route redirect is intentional compatibility; its stale CTA residual is open in §5.
 
