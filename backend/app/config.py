@@ -7,7 +7,9 @@ marked as dev-only and never used by a live deployment without override.
 
 from __future__ import annotations
 
+import ipaddress
 from functools import lru_cache
+from urllib.parse import unquote, urlsplit
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -304,6 +306,41 @@ _DEV_ONLY_SENTINELS = {
     "database_url_admin": "postgresql+psycopg://pgadmin@127.0.0.1:5434/bughunt",
 }
 
+# The exact-URL sentinels above only catch the local-dev defaults. A container
+# deployment points the same dev credentials at a different host and port
+# (postgres:5432 in docker-compose.yml), so the credential itself is checked:
+# parsed and percent-decoded out of the URL, on any host and port, in either
+# URL (both dev passwords are public, so either one in either URL is a
+# violation). An unparseable URL falls back to a raw substring match.
+_DEV_DB_ROLE_PASSWORDS = {"app_api_dev", "gt_admin_dev"}
+_DEV_DB_URL_FIELDS = ("database_url_app", "database_url_gt")
+
+
+def _url_credential(url: str) -> str:
+    """Return the percent-decoded password of a database URL, or the raw URL
+    when it cannot be parsed."""
+    try:
+        password = urlsplit(url).password
+    except ValueError:
+        return url
+    return unquote(password) if password is not None else url
+
+
+def _origin_targets_local_host(origin: str) -> bool:
+    """True when an origin points at this machine (a localhost name or a
+    loopback/unspecified IP literal) instead of the deployed frontend host."""
+    host = urlsplit(origin).hostname
+    if not host:
+        return False
+    host = host.rstrip(".").lower()
+    if host == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return address.is_loopback or address.is_unspecified
+
 
 def validate_production_config() -> list[str]:
     """Return a list of fail-closed violations for a production environment.
@@ -318,10 +355,19 @@ def validate_production_config() -> list[str]:
     for key, sentinel in _DEV_ONLY_SENTINELS.items():
         if getattr(settings, key) == sentinel:
             violations.append(f"{key} is still the dev-only default; override it for production.")
+    for key in _DEV_DB_URL_FIELDS:
+        raw = getattr(settings, key)
+        credential = _url_credential(raw)
+        if credential in _DEV_DB_ROLE_PASSWORDS or any(f":{p}@" in raw for p in _DEV_DB_ROLE_PASSWORDS):
+            violations.append(f"{key} still uses the dev-only database role password; override it for production.")
     if settings.profile == "d0-local":
         violations.append("profile is d0-local; production requires d1-free-vm or higher.")
     if not cors_origins():
         violations.append("frontend_origin CORS allow-list is empty; production needs an explicit origin.")
+    if any(_origin_targets_local_host(o) for o in cors_origins()):
+        violations.append(
+            "frontend_origin CORS allow-list contains a localhost origin; production needs the deployed origin."
+        )
     if settings.cookie_domain and not settings.cookie_domain.startswith("."):
         violations.append("cookie_domain should be a host-only ('') or a dot-prefixed domain.")
     if settings.access_token_ttl_s > 3600:

@@ -32,9 +32,16 @@ SCHEDULER_PASSWORD="${SCHEDULER_PASSWORD:-scheduler_dev}"
 
 PSQL="psql -w -h $PGHOST -p $PGPORT -U $PGUSER"
 
-if [ "$($PSQL -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname = '$DB'")" != "1" ]; then
-  $PSQL -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE $DB"
-fi
+# The database name is interpolated as a psql variable and rendered with
+# %I (quoted identifier), never spliced into the SQL string, matching how
+# the role passwords below are handled.
+$PSQL -d postgres -v ON_ERROR_STOP=1 -v db="$DB" -f - <<'SQL'
+SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = :'db') AS db_exists \gset
+\if :db_exists
+\else
+SELECT format('CREATE DATABASE %I', :'db') AS create_db \gexec
+\endif
+SQL
 
 $PSQL -d "$DB" -v ON_ERROR_STOP=1 \
   -v app_api_password="$APP_API_PASSWORD" \
