@@ -1,4 +1,4 @@
-"""TODO §4: `seed.py --reset` must clear the append-only audit log.
+"""`seed.py --reset` must clear the append-only audit log (the live work-list, section 4).
 
 Stale audit rows accumulate in a long-lived dev/test database (every re-seed
 rewrites the app schema, but ``audit.entries`` is insert-only for the app
@@ -57,9 +57,7 @@ def test_reset_clears_stale_audit_rows(client: TestClient):
 
     with app_session() as s:
         after = _audit_rows(s)
-        actions = {
-            str(r.action) for r in s.execute(text("SELECT action FROM audit.entries")).all()
-        }
+        actions = {str(r.action) for r in s.execute(text("SELECT action FROM audit.entries")).all()}
         verify = audit_verify(s)
     assert after == 1, f"reset must clear audit.entries, found {after} rows"
     assert actions == {"seed.completed"}, f"only the fresh seed row may remain, found {actions}"

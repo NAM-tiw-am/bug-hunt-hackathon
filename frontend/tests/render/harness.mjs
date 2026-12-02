@@ -1,5 +1,5 @@
-// React render harness for participant-workspace components (TODO section 4:
-// "No React-render test harness").
+// React render harness for participant-workspace components (work-list
+// section 4: "No React-render test harness").
 //
 // What this adds over the existing node --test suites (which unit-test the
 // lib modules through Vite's ssrLoadModule): actual component rendering.
@@ -14,9 +14,12 @@
 // Why renderToString and not a DOM: the repo runs `node --test` with no
 // browser or jsdom dependency, and the participant pages render their full
 // markup server-side (no effects needed for the states under test). A
-// string render is enough to assert the states the TODO names (loading,
-// error, empty, populated, banners, buttons); interaction semantics stay
-// covered by the lib-level state-machine tests.
+// string render is enough to assert the states the work-list names
+// (loading, error, empty, populated, banners, buttons); interaction
+// semantics stay covered by the lib-level state-machine tests.
+//
+// NOTE: this suite must be run as `npm test` or `node --test` from
+// frontend/ (directory args with a trailing slash confuse Node's runner).
 
 import assert from 'node:assert/strict'
 import { createServer } from 'vite'
@@ -25,9 +28,14 @@ import { createElement } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, Routes, Route } from 'react-router-dom'
 
+/** The fetch that was installed before mockFetch, restored by unmockFetch. */
+let savedFetch = null
+
 /**
- * One Vite SSR server shared per test file (start/stop once), matching the
- * withModule pattern of the existing suites.
+ * One Vite SSR server. Each call starts a fresh server; tests that only
+ * render share nothing mutable (query caches, fetch mocks), so per-test
+ * servers keep isolation simple at ~40ms each. Keep the server alive
+ * across a file's tests only if its modules hold no per-test state.
  */
 export async function startHarness() {
   const server = await createServer({
@@ -47,6 +55,7 @@ export async function startHarness() {
  * component actually requested.
  */
 export function mockFetch(routes, { calls = [] } = {}) {
+  if (savedFetch === null) savedFetch = globalThis.fetch
   globalThis.fetch = async (path, init) => {
     calls.push({ path, method: init?.method ?? 'GET' })
     const handler = routes.find((r) => (typeof r.match === 'string' ? r.match === path : r.match.test(path)))
@@ -61,9 +70,11 @@ export function mockFetch(routes, { calls = [] } = {}) {
   return calls
 }
 
-/** Restore a no-op fetch after mockFetch (node --test has no real fetch target). */
+/** Restore the fetch that was installed before mockFetch. */
 export function unmockFetch() {
-  delete globalThis.fetch
+  if (savedFetch !== null) globalThis.fetch = savedFetch
+  else delete globalThis.fetch
+  savedFetch = null
 }
 
 /** Prefetch the given queries through the app's api module, then render. */

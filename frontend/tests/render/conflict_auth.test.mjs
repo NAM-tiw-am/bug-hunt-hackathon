@@ -94,9 +94,10 @@ test('AuthProvider renders the Account page shell inside providers', async () =>
     )
     // The page mounts inside the full provider stack without throwing; the
     // initial auth status is 'loading', so the page renders its restoring
-    // shell rather than the signed-in panel.
-    assert.ok(typeof html === 'string' && html.length >= 0)
+    // shell rather than the signed-in panel or an error boundary.
+    assert.ok(html.length > 0, 'the Account page must mount and produce markup')
     assert.ok(!html.includes('Sign in failed'))
+    assert.ok(!html.includes('error'), 'no error surface may render while restoring')
   } finally {
     unmockFetch()
     await stop()
