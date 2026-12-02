@@ -2,16 +2,22 @@ import { useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, ApiRequestError } from '../../lib/api'
+import { useAuth } from '../../lib/auth'
 import type {
   AdminEvent,
+  AdminProgressResponse,
+  AdminProgressTeam,
   AuditEntry,
   AuditVerifyResult,
+  ChallengeVersionRow,
   Dispute,
   ExportFile,
   FeatureFlag,
   LiveOps,
   LiveStage,
+  LiveStageRow,
   ReadinessItem,
+  Role,
   SystemHealth,
 } from '../../lib/types'
 import { fmtDateTime } from '../../lib/format'
@@ -27,7 +33,14 @@ import {
   StatusChip,
   KVRow,
 } from '../../ui/components'
-import { adminErrorText, downloadCsv, needsStepUp, StepUpPanel, useStepUpWindow } from '../../components/StepUp'
+import {
+  adminErrorText,
+  downloadCsv,
+  needsStepUp,
+  StepUpGateHint,
+  StepUpPanel,
+  useStepUpWindow,
+} from '../../components/StepUp'
 
 /* event lifecycle transitions as implemented by the backend */
 const EVENT_TRANSITIONS: Record<string, string[]> = {
@@ -947,9 +960,482 @@ function OperatorKillSwitchesSection() {
   )
 }
 
+/* ---------------- four-level operations (AUD-004) ---------------- */
+
+/*
+ * Backend contract: backend/app/routers/admin_levels.py. Every route in this
+ * family is require_organizer, so organizer and admin may act while every
+ * other principal is 403; the section renders nothing for those roles and
+ * keeps its queries disabled instead of firing requests the server rejects.
+ * Bootstrap, progress and the auto-submit trigger need no step-up; repository
+ * option writes and per-team lock overrides do (ADMIN_STEP_UP_REQUIRED) and
+ * both carry an audited reason.
+ */
+
+/** POST /v1/admin/events/{id}/levels/bootstrap: create the missing level stages. */
+export function postLevelBootstrap(eventId: string): Promise<{ ok: boolean; created: number }> {
+  return api(`/v1/admin/events/${eventId}/levels/bootstrap`, { method: 'POST', body: {} })
+}
+
+/** POST /v1/admin/events/{id}/repo-options: upsert one repository option (step-up). */
+export function postRepoOption(
+  eventId: string,
+  body: { option_key: string; label: string; description: string; challenge_version_id: string },
+): Promise<{ ok: boolean }> {
+  return api(`/v1/admin/events/${eventId}/repo-options`, { method: 'POST', body })
+}
+
+/** POST /v1/admin/teams/{team_id}/repo-lock: organizer lock override (step-up). */
+export function postRepoLockOverride(
+  teamId: string,
+  body: { option_key: string; reason: string },
+): Promise<{ ok: boolean; team_id: string; option: string }> {
+  return api(`/v1/admin/teams/${teamId}/repo-lock`, { method: 'POST', body })
+}
+
+/** POST /v1/admin/jobs/auto-submit: enqueue the auto-submit scan now. */
+export function postAutoSubmitScan(): Promise<{ ok: boolean; job_id: string }> {
+  return api('/v1/admin/jobs/auto-submit', { method: 'POST', body: {} })
+}
+
+interface RepoOptionForm {
+  optionKey: string
+  label: string
+  description: string
+  versionId: string
+}
+
+interface OverrideForm {
+  optionKey: string
+  reason: string
+}
+
+const EMPTY_OPTION_FORM: RepoOptionForm = { optionKey: '', label: '', description: '', versionId: '' }
+
+export function LevelOperationsSection({ eventId, role }: { eventId: string; role: Role | null }) {
+  const queryClient = useQueryClient()
+  const canOperate = role === 'organizer' || role === 'admin'
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [busy, setBusy] = useState<string | null>(null)
+  const [stepUpUntil, setStepUpUntil] = useState<number | null>(null)
+  const { nowMs, elevated } = useStepUpWindow(stepUpUntil)
+  const [optionForm, setOptionForm] = useState<RepoOptionForm>(EMPTY_OPTION_FORM)
+  const [overrideForms, setOverrideForms] = useState<Record<string, OverrideForm>>({})
+
+  // Same query key as LiveOpsSection (one shared fetch); the stage rows
+  // here additionally read kind and ordinal from the same payload.
+  const liveQ = useQuery({
+    queryKey: ['admin-live', eventId],
+    queryFn: () => api<{ stages: LiveStageRow[] }>(`/v1/admin/events/${eventId}/live`),
+    refetchInterval: 15_000,
+    enabled: canOperate,
+  })
+  const progressQ = useQuery({
+    queryKey: ['admin-level-progress', eventId],
+    queryFn: () => api<AdminProgressResponse>(`/v1/admin/events/${eventId}/progress`),
+    refetchInterval: 15_000,
+    enabled: canOperate,
+  })
+  const versionsQ = useQuery({
+    queryKey: ['admin-challenge-versions', eventId],
+    queryFn: () => api<{ challenges: ChallengeVersionRow[] }>(`/v1/admin/events/${eventId}/challenges`),
+    enabled: canOperate,
+  })
+
+  if (!canOperate) return null
+
+  const levelStages = (liveQ.data?.stages ?? [])
+    .filter((st) => st.kind === 'level')
+    .slice()
+    .sort((a, b) => a.ordinal - b.ordinal)
+  const levelCount = progressQ.data?.level_count ?? 4
+  const levelNos = Array.from({ length: levelCount }, (_, i) => i + 1)
+  const teams = progressQ.data?.teams ?? []
+  const versions = versionsQ.data?.challenges ?? []
+  const optionUsage = new Map<string, { locked: number; overrides: number }>()
+  for (const t of teams) {
+    if (!t.repo_option) continue
+    const usage = optionUsage.get(t.repo_option) ?? { locked: 0, overrides: 0 }
+    usage.locked += 1
+    if (t.lock_source === 'admin_override') usage.overrides += 1
+    optionUsage.set(t.repo_option, usage)
+  }
+
+  async function runBootstrap() {
+    setBusy('bootstrap')
+    setError(null)
+    setNotice(null)
+    try {
+      const res = await postLevelBootstrap(eventId)
+      setNotice(
+        res.created > 0
+          ? `Created ${res.created} level stages for this event.`
+          : 'Every level stage for this event already exists; nothing was created.',
+      )
+      await queryClient.invalidateQueries({ queryKey: ['admin-live', eventId] })
+    } catch (err) {
+      if (needsStepUp(err)) setStepUpUntil(null)
+      setError(adminErrorText(err))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function saveOption(e: React.FormEvent) {
+    e.preventDefault()
+    if (!elevated) {
+      setError('Confirm your password in the step-up panel before saving repository options.')
+      return
+    }
+    if (!optionForm.versionId) {
+      setError('Select the challenge version this repository option binds to.')
+      return
+    }
+    setBusy('repo-option')
+    setError(null)
+    setNotice(null)
+    try {
+      await postRepoOption(eventId, {
+        option_key: optionForm.optionKey.trim(),
+        label: optionForm.label.trim(),
+        description: optionForm.description.trim(),
+        challenge_version_id: optionForm.versionId,
+      })
+      setNotice(`Repository option ${optionForm.optionKey.trim()} saved and bound to the selected challenge version.`)
+      setOptionForm(EMPTY_OPTION_FORM)
+      await queryClient.invalidateQueries({ queryKey: ['admin-level-progress', eventId] })
+    } catch (err) {
+      if (needsStepUp(err)) setStepUpUntil(null)
+      setError(adminErrorText(err))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function overrideLock(team: AdminProgressTeam, optionKey: string, reason: string) {
+    if (!elevated) {
+      setError('Confirm your password in the step-up panel before overriding a repository lock.')
+      return
+    }
+    setBusy(team.team_id)
+    setError(null)
+    setNotice(null)
+    try {
+      const res = await postRepoLockOverride(team.team_id, { option_key: optionKey.trim(), reason: reason.trim() })
+      setNotice(`Repository lock for ${team.team_name} overridden to option ${res.option}.`)
+      setOverrideForms((m) => {
+        const next = { ...m }
+        delete next[team.team_id]
+        return next
+      })
+      await queryClient.invalidateQueries({ queryKey: ['admin-level-progress', eventId] })
+      await queryClient.invalidateQueries({ queryKey: ['admin-live', eventId] })
+    } catch (err) {
+      if (needsStepUp(err)) setStepUpUntil(null)
+      setError(adminErrorText(err))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function runAutoSubmit() {
+    setBusy('auto-submit')
+    setError(null)
+    setNotice(null)
+    try {
+      const res = await postAutoSubmitScan()
+      setNotice(`Auto-submit scan queued as job ${res.job_id.slice(0, 8)}. The worker runs it on its next pass.`)
+      await queryClient.invalidateQueries({ queryKey: ['admin-level-progress', eventId] })
+    } catch (err) {
+      if (needsStepUp(err)) setStepUpUntil(null)
+      setError(adminErrorText(err))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  return (
+    <div className="stack" aria-label="Four-level operations">
+      {error && <ErrorBanner error={new ApiRequestError({ code: 'OPERATION', serverMessage: error })} />}
+      {notice && (
+        <div className="banner banner-tone-ok" role="status">
+          <span className="banner-title">Operation recorded</span>
+          <div className="small">{notice}</div>
+        </div>
+      )}
+      <StepUpPanel
+        stepUpUntil={stepUpUntil}
+        onStepUp={setStepUpUntil}
+        nowMs={nowMs}
+        note="Repository option changes and repository lock overrides require a fresh password confirmation, valid for 5 minutes."
+      />
+
+      <Panel
+        exhibit="EX-12"
+        title="Four-level bootstrap"
+        actions={
+          <Chip tone={levelStages.length >= levelCount ? 'ok' : 'warn'} size="lg">
+            {levelStages.length} of {levelCount} level stages
+          </Chip>
+        }
+      >
+        <p className="muted small">
+          Creates the four level stages for this event when they are missing. Existing stages are left untouched, so
+          the action is safe to repeat. New stages start in draft status with the standard level names.
+        </p>
+        {liveQ.isLoading && <LoadingShell label="Loading level stages" />}
+        {liveQ.isError && <ErrorBanner error={liveQ.error} onRetry={() => void liveQ.refetch()} />}
+        {liveQ.data && levelStages.length === 0 && (
+          <EmptyState
+            title="No level stages yet"
+            note="Bootstrap the four levels before teams can progress past level 1. The stage control panel above drives each stage afterwards."
+          />
+        )}
+        {levelStages.length > 0 && (
+          <div className="ruled">
+            {levelStages.map((st) => (
+              <KVRow
+                key={st.id}
+                k={`level ${st.ordinal}`}
+                mono={false}
+                v={
+                  <span style={{ display: 'inline-flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <StatusChip value={st.status} />
+                    <span className="small">{st.name}</span>
+                  </span>
+                }
+              />
+            ))}
+          </div>
+        )}
+        <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginTop: 10 }}>
+          <Button size="sm" disabled={busy !== null} onClick={() => void runBootstrap()}>
+            {busy === 'bootstrap' ? 'Bootstrapping' : 'Bootstrap level stages'}
+          </Button>
+          <span className="muted small">Creates level stages with ordinals 1 to {levelCount} when missing; no step-up required.</span>
+        </div>
+      </Panel>
+
+      <Panel exhibit="EX-13" title="Repository options" actions={<StepUpGateHint />}>
+        <p className="muted small">
+          Each repository option binds one challenge version for this event. Saving an existing option key updates its
+          label, description and bound version. Teams choose from these options when they lock their repository.
+        </p>
+        {versionsQ.isError && <ErrorBanner error={versionsQ.error} onRetry={() => void versionsQ.refetch()} />}
+        {versionsQ.data && versions.length === 0 && (
+          <p className="muted small">
+            No challenge versions exist for this event yet. Create one under <Link to="/admin/challenges">challenge tools</Link> before
+            binding repository options.
+          </p>
+        )}
+        {optionUsage.size > 0 ? (
+          <div className="ruled">
+            {[...optionUsage.entries()].map(([key, usage]) => (
+              <KVRow
+                key={key}
+                k={`option ${key} in use`}
+                v={`${usage.locked} team${usage.locked === 1 ? '' : 's'}, ${usage.overrides} organizer override${usage.overrides === 1 ? '' : 's'}`}
+              />
+            ))}
+          </div>
+        ) : progressQ.data ? (
+          <p className="muted small">No team has locked a repository option for this event yet.</p>
+        ) : null}
+        <form onSubmit={saveOption} className="stack panel-2" style={{ gap: 12, padding: 14, marginTop: 14 }} aria-label="Save repository option">
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 12 }}>
+            <Field label="Option key" htmlFor="rop-key" required hint="Short key teams see, up to 10 characters.">
+              <input
+                id="rop-key"
+                className="input mono-input"
+                value={optionForm.optionKey}
+                onChange={(e) => setOptionForm({ ...optionForm, optionKey: e.target.value })}
+                required
+                minLength={1}
+                maxLength={10}
+                placeholder="e.g. marina"
+              />
+            </Field>
+            <Field label="Label" htmlFor="rop-label" required>
+              <input
+                id="rop-label"
+                className="input"
+                value={optionForm.label}
+                onChange={(e) => setOptionForm({ ...optionForm, label: e.target.value })}
+                required
+                minLength={1}
+                maxLength={160}
+                placeholder="e.g. Marina clean tree"
+              />
+            </Field>
+            <Field label="Description" htmlFor="rop-desc" hint="Shown to teams, up to 2000 characters.">
+              <textarea
+                id="rop-desc"
+                className="textarea"
+                maxLength={2000}
+                value={optionForm.description}
+                onChange={(e) => setOptionForm({ ...optionForm, description: e.target.value })}
+              />
+            </Field>
+            <Field label="Challenge version" htmlFor="rop-version" required hint="The challenge version this option serves to teams.">
+              <div className="select-wrap">
+                <select
+                  id="rop-version"
+                  className="select"
+                  value={optionForm.versionId}
+                  onChange={(e) => setOptionForm({ ...optionForm, versionId: e.target.value })}
+                  required
+                  disabled={versions.length === 0}
+                >
+                  <option value="">Select version</option>
+                  {versions.map((cv) => (
+                    <option key={cv.id} value={cv.id}>
+                      {cv.slug} v{cv.version} ({cv.status})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </Field>
+          </div>
+          <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+            <Button
+              type="submit"
+              variant="primary"
+              disabled={busy !== null || !elevated || !optionForm.optionKey.trim() || !optionForm.label.trim() || !optionForm.versionId}
+            >
+              Save option
+            </Button>
+            {!elevated && <span className="muted small">Requires identity confirmation above.</span>}
+          </div>
+        </form>
+      </Panel>
+
+      <Panel exhibit="EX-14" title="Team progress matrix" actions={<Chip tone="signal" size="lg">auto-refresh 15s</Chip>}>
+        <p className="muted small">
+          Team and member progress across the {levelCount} levels, with each team's repository option and lock source.
+          Statuses come from the server; nothing in this panel is stored in the browser.
+        </p>
+        {progressQ.isLoading && <LoadingShell label="Loading team progress" />}
+        {progressQ.isError && <ErrorBanner error={progressQ.error} onRetry={() => void progressQ.refetch()} />}
+        {progressQ.data && teams.length === 0 && (
+          <EmptyState title="No teams yet" note="Teams appear here once they join the event; their level statuses follow as they progress." />
+        )}
+        {teams.length > 0 && (
+          <div className="stack" style={{ gap: 14 }}>
+            {teams.map((t) => {
+              const o = overrideForms[t.team_id] ?? { optionKey: t.repo_option ?? '', reason: '' }
+              const reasonOk = o.reason.trim().length >= 4
+              const keyOk = o.optionKey.trim().length >= 1
+              return (
+                <div key={t.team_id} className="panel-2" style={{ padding: 14, display: 'grid', gap: 10 }}>
+                  <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <span style={{ fontWeight: 600 }}>{t.team_name}</span>
+                    {t.repo_option ? (
+                      <Chip tone="info">repo {t.repo_option}</Chip>
+                    ) : (
+                      <Chip tone="muted">no repository locked</Chip>
+                    )}
+                    {t.lock_source && (
+                      <Chip tone={t.lock_source === 'admin_override' ? 'warn' : 'muted'} title={`Lock source: ${t.lock_source}`}>
+                        {t.lock_source.replaceAll('_', ' ')}
+                      </Chip>
+                    )}
+                    <span className="muted small mono" style={{ marginLeft: 'auto' }}>{t.team_id.slice(0, 8)}</span>
+                  </div>
+                  {t.members.length > 0 && (
+                    <div className="table-scroll">
+                      <table className="table">
+                        <caption className="sr-only">Member progress for {t.team_name}</caption>
+                        <thead>
+                          <tr>
+                            <th scope="col">Member</th>
+                            <th scope="col">Pointer</th>
+                            {levelNos.map((n) => (
+                              <th key={n} scope="col">Level {n}</th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {t.members.map((m) => (
+                            <tr key={m.name}>
+                              <td>{m.name}</td>
+                              <td className="mono small">{m.pointer ? `L${m.pointer.level_no} ${m.pointer.node}` : 'not started'}</td>
+                              {levelNos.map((n) => (
+                                <td key={n}>
+                                  <StatusChip value={m.levels[String(n)] ?? 'locked'} />
+                                </td>
+                              ))}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                  {t.members.length === 0 && <p className="muted small">No members in this team.</p>}
+                  <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+                    <div className="field" style={{ flex: '1 1 150px' }}>
+                      <label className="field-label" htmlFor={`ovr-key-${t.team_id}`}>Option key</label>
+                      <input
+                        id={`ovr-key-${t.team_id}`}
+                        className="input mono-input"
+                        maxLength={10}
+                        value={o.optionKey}
+                        onChange={(e) => setOverrideForms({ ...overrideForms, [t.team_id]: { ...o, optionKey: e.target.value } })}
+                      />
+                    </div>
+                    <div className="field" style={{ flex: '1 1 260px' }}>
+                      <label className="field-label" htmlFor={`ovr-reason-${t.team_id}`}>Reason (required, audited)</label>
+                      <input
+                        id={`ovr-reason-${t.team_id}`}
+                        className="input"
+                        maxLength={400}
+                        value={o.reason}
+                        onChange={(e) => setOverrideForms({ ...overrideForms, [t.team_id]: { ...o, reason: e.target.value } })}
+                        placeholder="e.g. TEC-104 reassignment after a dropout"
+                      />
+                    </div>
+                    <ConfirmButton
+                      label={busy === t.team_id ? 'Working' : 'Override lock'}
+                      confirmLabel="Confirm override"
+                      disabled={busy !== null || !elevated || !keyOk || !reasonOk}
+                      onConfirm={() => void overrideLock(t, o.optionKey, o.reason)}
+                      title={
+                        !elevated
+                          ? 'Requires identity confirmation above'
+                          : !reasonOk
+                            ? 'A reason of at least 4 characters is required'
+                            : 'Replaces the team repository choice; the reason is audited'
+                      }
+                    />
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </Panel>
+
+      <Panel exhibit="EX-15" title="Auto-submit scan">
+        <p className="muted small">
+          The worker scans each loop for level work that must be submitted automatically. This control enqueues the
+          same scan immediately, which captures late progress without waiting for the next worker cycle. The trigger is
+          written to the audit trail; the backend requires no step-up for it.
+        </p>
+        <ConfirmButton
+          label={busy === 'auto-submit' ? 'Working' : 'Trigger auto-submit'}
+          confirmLabel="Run scan now"
+          disabled={busy !== null}
+          onConfirm={() => void runAutoSubmit()}
+        />
+      </Panel>
+    </div>
+  )
+}
+
 /* ---------------- page ---------------- */
 
 export default function AdminDashboard() {
+  const { user } = useAuth()
   const eventsQ = useQuery({
     queryKey: ['admin-events'],
     queryFn: () => api<{ events: AdminEvent[] }>('/v1/admin/events'),
@@ -1001,6 +1487,7 @@ export default function AdminDashboard() {
       {eventId ? (
         <>
           <LiveOpsSection eventId={eventId} />
+          <LevelOperationsSection eventId={eventId} role={user?.role ?? null} />
           <ReadinessSection eventId={eventId} />
           <ExportsSection eventId={eventId} />
         </>

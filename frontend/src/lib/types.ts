@@ -401,6 +401,54 @@ export const CATEGORIES = [
 
 export const SEVERITIES: Severity[] = ['low', 'medium', 'high', 'critical']
 
+export interface LiveStageRow extends LiveStage {
+  kind: string
+  ordinal: number
+}
+
+/** One row of GET /v1/admin/events/{id}/challenges: safe metadata, no ground-truth secrets. */
+export interface ChallengeVersionRow {
+  id: string
+  slug: string
+  title: string
+  version: number
+  status: string
+  content_hash: string
+  frozen_at: string | null
+  published_at: string | null
+  created_at: string
+}
+
+/** GET /v1/admin/events/{id}/progress: server pointer for one member. */
+export interface AdminProgressPointer {
+  level_no: number
+  node: string
+}
+
+/** GET /v1/admin/events/{id}/progress: one member with per-level statuses. */
+export interface AdminProgressMember {
+  name: string
+  pointer: AdminProgressPointer | null
+  /** Level number as a string key ("1".."4") to a participant_progress status. */
+  levels: Record<string, string>
+}
+
+/** GET /v1/admin/events/{id}/progress: one team with its repository lock. */
+export interface AdminProgressTeam {
+  team_id: string
+  team_name: string
+  repo_option: string | null
+  lock_source: string | null
+  members: AdminProgressMember[]
+}
+
+/** GET /v1/admin/events/{id}/progress response (team/member level matrix). */
+export interface AdminProgressResponse {
+  event_id: string
+  teams: AdminProgressTeam[]
+  level_count: number
+}
+
 export const DECISIONS = [
   'accept_full',
   'accept_partial',
