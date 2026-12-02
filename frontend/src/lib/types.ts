@@ -384,23 +384,9 @@ export interface ExportFile {
   content: string
 }
 
-export const CATEGORIES = [
-  'logic',
-  'input_validation',
-  'authentication_authorization',
-  'injection',
-  'cryptography',
-  'resource_handling',
-  'concurrency',
-  'error_handling',
-  'configuration',
-  'integration_api_contract',
-  'data_handling',
-  'other',
-] as const
+/* ---------------- AUD-004: four-level admin operations ---------------- */
 
-export const SEVERITIES: Severity[] = ['low', 'medium', 'high', 'critical']
-
+/** Stage rows from GET /v1/admin/events/{id}/live carry kind and ordinal. */
 export interface LiveStageRow extends LiveStage {
   kind: string
   ordinal: number
@@ -449,6 +435,23 @@ export interface AdminProgressResponse {
   level_count: number
 }
 
+export const CATEGORIES = [
+  'logic',
+  'input_validation',
+  'authentication_authorization',
+  'injection',
+  'cryptography',
+  'resource_handling',
+  'concurrency',
+  'error_handling',
+  'configuration',
+  'integration_api_contract',
+  'data_handling',
+  'other',
+] as const
+
+export const SEVERITIES: Severity[] = ['low', 'medium', 'high', 'critical']
+
 export const DECISIONS = [
   'accept_full',
   'accept_partial',
@@ -459,3 +462,106 @@ export const DECISIONS = [
 ] as const
 
 export const RUBRIC_KEYS = ['functionality', 'root_cause', 'code_quality', 'testing', 'evidence'] as const
+
+/* ---------------- event-day operations: incidents, adjustments, rescore ---------------- */
+
+/** GET /v1/admin/events/{id}/teams row (organizer read; admin_malpractice filter target). */
+export interface AdminTeam {
+  id: string
+  name: string
+  member_count: number
+}
+
+/** GET /v1/admin/malpractice/event-types row. */
+export interface MalpracticeEventType {
+  value: string
+  label: string
+}
+
+export interface MalpracticeEventTypesResponse {
+  types: MalpracticeEventType[]
+}
+
+export type IncidentStatus = 'new' | 'under_review' | 'confirmed' | 'dismissed' | 'action_taken'
+export type IncidentSeverity = 'low' | 'medium' | 'high' | 'critical'
+
+/** Summary row of GET /v1/admin/events/{id}/incidents (admin_malpractice.py _summary). */
+export interface IncidentSummary {
+  id: string
+  eventId: string
+  teamId: string
+  teamName: string
+  participantId: string | null
+  participantName: string | null
+  type: string
+  timestamp: string
+  roundId: string | null
+  roundName: string | null
+  severity: IncidentSeverity
+  status: IncidentStatus
+  warningIssued: boolean
+  penaltyApplied: boolean
+  details: Record<string, unknown> | null
+}
+
+export interface IncidentsResponse {
+  incidents: IncidentSummary[]
+  total: number
+  limit: number
+  offset: number
+}
+
+/** Event trail row of GET /v1/admin/incidents/{id}. */
+export interface IncidentEvent {
+  id: string
+  timestamp: string
+  kind: string
+  detail: string
+  actorId: string | null
+}
+
+/** Investigation note row of GET /v1/admin/incidents/{id}. */
+export interface IncidentNote {
+  id: string
+  timestamp: string
+  admin: string
+  body: string
+}
+
+export interface IncidentDetail extends IncidentSummary {
+  events: IncidentEvent[]
+  notes: IncidentNote[]
+}
+
+/** PATCH /v1/admin/incidents/{id}/status response (organizer write, no reason field in contract). */
+export interface IncidentStatusResponse {
+  ok: boolean
+  status: IncidentStatus
+}
+
+/** POST /v1/admin/incidents/{id}/penalty response (admin + step-up + confirm). */
+export interface PenaltyResponse {
+  ok: boolean
+  penalty_points: number
+  status: IncidentStatus
+  snapshot_refresh_queued?: boolean
+}
+
+/** POST /v1/admin/adjustments response (admin + step-up). */
+export interface AdjustmentResponse {
+  ok: boolean
+  snapshot_refresh_queued?: boolean
+}
+
+/** POST /v1/admin/submissions/{id}/rescore response (organizer/admin + step-up, 202). */
+export interface RescoreResponse {
+  ok: boolean
+  submission_id: string
+}
+
+/** GET /v1/review/queue response (review.view: reviewer/organizer/admin monitor view). */
+export interface ReviewQueueResponse {
+  items: ReviewQueueItem[]
+  next_cursor: string | null
+  total: number
+}
