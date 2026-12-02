@@ -312,7 +312,7 @@ export default function LevelWorkspace() {
           setDraining(false)
           await refreshOutbox()
           void queryClient.invalidateQueries({ queryKey: ['progress'] })
-          void queryClient.invalidateQueries({ queryKey: ['team-score'] })
+          void queryClient.invalidateQueries({ queryKey: ['team-points'] })
         }
       })()
     }
@@ -420,7 +420,7 @@ export default function LevelWorkspace() {
       await refreshOutbox()
       void queryClient.invalidateQueries({ queryKey: ['progress'] })
       void queryClient.invalidateQueries({ queryKey: ['levels'] })
-      void queryClient.invalidateQueries({ queryKey: ['team-score'] })
+      void queryClient.invalidateQueries({ queryKey: ['team-points'] })
       const progress = await fetchProgress().catch(() => null)
       const next = progress?.pointer ? nodePath(progress.pointer.level_no, progress.pointer.node) : '/dashboard'
       navigate(next, { replace: true })
