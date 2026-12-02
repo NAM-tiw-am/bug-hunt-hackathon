@@ -31,7 +31,7 @@ from sqlalchemy.orm import Session
 from ..config import settings
 from ..db import db_now, uuid7
 from ..errors import ApiError
-from ..security import sha256_hex
+from ..security import key_candidates, key_material, sha256_hex
 from .control import _job_event, check_practice_bounds, enqueue_execution_job
 
 SESSION_LEASE_ISSUER = "bughunt-execution"
@@ -290,21 +290,30 @@ def issue_session_lease(session: Session, session_id: str, *, user_id: str, team
         "we": int(row["write_epoch"]),
         "exp": int(now.timestamp()) + SESSION_LEASE_TTL_S,
     }
-    return pyjwt.encode(claims, settings.jwt_secret, algorithm="HS256")
+    # F-A-02: the lease family is signed with its own derived key, not the raw
+    # root secret; decode probes the retired keys so a re-key does not strand
+    # the short-lived leases already in flight.
+    return pyjwt.encode(claims, key_material("session_lease"), algorithm="HS256")
 
 
 def decode_session_lease(token: str) -> dict:
-    try:
-        claims = pyjwt.decode(
-            token,
-            settings.jwt_secret,
-            algorithms=["HS256"],
-            audience=SESSION_LEASE_AUDIENCE,
-            issuer=SESSION_LEASE_ISSUER,
-        )
-    except pyjwt.PyJWTError:
-        raise ApiError("AUTH_FORBIDDEN", message="Invalid or expired session lease.") from None
-    return claims
+    signature_error: pyjwt.PyJWTError | None = None
+    for key in key_candidates("session_lease"):
+        try:
+            return pyjwt.decode(
+                token,
+                key,
+                algorithms=["HS256"],
+                audience=SESSION_LEASE_AUDIENCE,
+                issuer=SESSION_LEASE_ISSUER,
+            )
+        except pyjwt.InvalidSignatureError as exc:
+            signature_error = exc  # not this rotation candidate; try the next key
+        except pyjwt.PyJWTError:
+            pass  # claim-level rejection under this key; no key can fix it
+    if signature_error is None:
+        signature_error = pyjwt.InvalidTokenError()
+    raise ApiError("AUTH_FORBIDDEN", message="Invalid or expired session lease.") from signature_error
 
 
 # --- participant command dispatch (§10.0) ----------------------------------------
