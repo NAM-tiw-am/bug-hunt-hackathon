@@ -58,13 +58,28 @@ class Settings(BaseSettings):
     db_statement_timeout_ms: int = 30000
     db_lock_timeout_ms: int = 10000
     db_idle_in_transaction_timeout_ms: int = 60000
-    # F-A-02: versioned key derivation for the keyed token/hash families.
-    # Version 0 is the legacy behaviour (key = jwt_secret) so existing tokens,
-    # flags and receipts keep verifying. To rotate, set security_key_version to
-    # the new version and list the retired secrets (oldest first) in
-    # jwt_secret_rotated; verification accepts the current and rotated keys.
+    # F-A-02 / DB-8: versioned key derivation for the keyed token/hash families
+    # (jwt signing, session-lease JWTs, successor encryption, receipts, flag
+    # hashes, IP hashes, audit chain, execution receipts). Version 0 keeps the
+    # legacy behaviour (key = jwt_secret; the audit chain and execution receipts
+    # keep their labeled digests) so existing tokens, flags, receipts, IP hashes
+    # and chain links verify byte-for-byte with the defaults. Each family can
+    # also carry its own version: a per-family version re-keys ONLY that family,
+    # while None (the default) inherits security_key_version so the single
+    # global knob keeps working. A bumped version N expects the N retired
+    # secrets listed oldest first in jwt_secret_rotated; verification paths
+    # accept the current and every retired key. Rotation recipes live in
+    # docs/SECURITY_ARCHITECTURE.md section 1.
     security_key_version: int = 0
     jwt_secret_rotated: str = ""
+    security_jwt_key_version: int | None = None
+    security_session_lease_key_version: int | None = None
+    security_successor_key_version: int | None = None
+    security_receipt_key_version: int | None = None
+    security_flag_key_version: int | None = None
+    security_ip_key_version: int | None = None
+    security_audit_chain_key_version: int | None = None
+    security_execution_receipt_key_version: int | None = None
     # REM-002 (CRITICAL): this process currently holds BOTH DB roles -- app_api
     # for the participant surface and gt_admin for the admin/GT routers -- so
     # the answer-key trust boundary is process-level, not only SQL-role-level.

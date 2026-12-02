@@ -63,7 +63,7 @@ The REM register in `docs/remediation/README.md` (with `scripts/findings/REM-*.j
 
 **Auth residuals (Block A):**
 
-- [ ] F-A-02 / AUD-013: **purpose-separated keys remain open.** A versioned global `key_material()` rotation path now exists, but multiple token/hash families still originate from the same `jwt_secret`, and the Fernet key is derived directly from it. Derive separate JWT, refresh-successor/Fernet, receipt, flag, IP and audit-chain keys using explicit domain labels/HKDF, preserve legacy verification during rotation, and add rotation/retired-key tests. Source: `backend/app/security.py::key_material`, `_fernet`, `_audit_chain_key`; `docs/audit/issue-registry.md` AUD-013.
+- [x] F-A-02 / AUD-013: **closed** — purpose-separated keys landed. Every keyed family (JWT signing, session-lease JWTs, successor/Fernet encryption, receipts, flag hashes, IP hashes, audit chain, execution receipts) derives HKDF-SHA256 material with the family label and version in the HKDF info through `security.key_material(family, version)`; per-family version settings (`security_<family>_key_version`, default inheriting `security_key_version`) re-key one family without touching the others. Version 0 stays byte-compatible and every verification path (flag candidates, audit-link candidates, JWT decode, successor decrypt, receipt verify) probes the current and retired keys. Covered by `backend/tests/test_per_family_rekey.py`; rotation recipes in `docs/SECURITY_ARCHITECTURE.md` section 1.
 - [x] F-A-11: **closed/retired** — the old user-status check is no longer a valid contract after the status column was removed; session revocation is rechecked by the principal-resolution path. Do not reintroduce the removed status field.
 - [x] F-A-12: **closed** — refresh now uses a row lock/rate limit and records reuse-revocation in the audit trail.
 - [x] F-A-14: **closed** — `accept_rules` derives the active version from the event row and rejects a mismatched client version (`backend/app/routers/auth.py`); callers cannot accept an obsolete version.
@@ -100,7 +100,7 @@ Noted while working the items above; not yet implemented.
 - [x] **No React-render test harness.** Frontend wiring (provider/component behavior behind F-F-01, F-F-08, F-F-07, F-G-01, F-G-04, F-G-17, and the deadline status/retry) is covered only by `npm test` + `npm run build`, not by dedicated render tests. Add a render-test setup (e.g., Testing Library) for the participant workspace.
 - [x] **`seed.py --reset` does not clear append-only `audit.entries`.** Fixed with DB-5: the reset clears `audit.entries` (and restarts `entries_seq`) on the privileged `DATABASE_URL_ADMIN` connection; `audit_verify` no longer sees stale pre-reset chains. Regression-tested in `tests/test_seed_reset_safety.py`.
 - [x] **Local venv missing declared `brotli`.** `test_architecture_harnesses.py` needs `brotli` (declared in `backend/requirements.txt`); it was absent from the local venv and had to be installed. CI installs requirements so it is unaffected, but local setup should install it.
-- [ ] **Deferred remainders (tracked above, repeated here for visibility):** TODO §1 item 7 (middleware streaming counter), F-A-02 full per-family re-key, and the migration-0003 `event_id` uniqueness refactor each shipped only a safe slice (or nothing) and remain open with a documented plan.
+- [ ] **Deferred remainders (tracked above, repeated here for visibility):** TODO §1 item 7 (middleware streaming counter), F-D-06/07 grants/ledger, and the migration-0003 `event_id` uniqueness refactor each shipped only a safe slice (or nothing) and remain open with a documented plan. (F-A-02 per-family re-key completed 2026-12-02 and removed from this list.)
 
 ## 7. DB robustness work (single task, whole scope)
 
@@ -152,8 +152,14 @@ current tree before starting.
 - [ ] **DB-7. Upload read-before-size-check.** Replace the unbounded
   `await file.read()` before the cap in the admin upload route with a bounded
   stream read (also a memory-spike fix).
-- [ ] **DB-8. Per-family key re-key path (F-A-02).** Add a re-key path so the five
-  token/hash families are not all bound to a single `jwt_secret`. Supersedes the
+- [x] **DB-8. Per-family key re-key path (F-A-02).** Landed: each keyed family
+  (jwt signing, session-lease JWTs, successor encryption, receipts, flag hashes,
+  IP hashes, audit chain, execution receipts) derives HKDF-SHA256 key material
+  with the family label and version in the HKDF info through
+  `security.key_material(family, version)`; per-family version settings in
+  `config.py` (default `None` inherits `security_key_version`), v0 stays
+  byte-compatible, and every verification path accepts the current and retired
+  keys. Covered by `backend/tests/test_per_family_rekey.py`. Supersedes the
   §3 F-A-02 item.
 
 Exit criteria: all sub-items landed with regression tests (constraint/concurrency
