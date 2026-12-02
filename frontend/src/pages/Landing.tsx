@@ -1,7 +1,6 @@
 import { useEffect, useLayoutEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import { DEMO_MODE } from '../arena/config'
 import { api } from '../lib/api'
 import type { PublicEvent, TimeResponse } from '../lib/types'
 import { clockOffset, fmtDateTime, proposedDateLabel } from '../lib/format'
@@ -541,17 +540,7 @@ export default function Landing() {
             <Link to="/rules" className="landing-text-link">
               Competition rules →
             </Link>
-            {DEMO_MODE && (
-              <Link to="/arena/overview" className="btn btn-ghost">
-                Open demo workspace
-              </Link>
-            )}
           </div>
-          {DEMO_MODE && (
-            <p className="muted small mono" style={{ marginTop: 10 }}>
-              Demo workspace uses sample data. No account is required.
-            </p>
-          )}
         </div>
         <div className="landing-hero-illustration landing-reveal landing-d4">
           <FlagIllustration />
