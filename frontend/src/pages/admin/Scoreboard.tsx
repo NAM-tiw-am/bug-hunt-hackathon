@@ -13,7 +13,8 @@
 // staff-readable) written by the publication path. The append-only ledger itself is
 // exportable under live operations; nothing in this page writes local storage.
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, ApiRequestError } from '../../lib/api'
 import { useAuth } from '../../lib/auth'
@@ -232,6 +233,14 @@ export function SnapshotSection({ eventId }: { eventId: string }) {
 /* ---------- manual ledger adjustment (admin + step-up) ---------- */
 
 export function AdjustmentSection({ eventId, role }: { eventId: string; role: Role | null }) {
+  // Review fix (wave 4, cycle 2): the Overview quick action links here with
+  // ?adjust=1; focus the form so the link lands somewhere real.
+  const [searchParams] = useSearchParams()
+  const adjustRef = useRef<HTMLDivElement | null>(null)
+  const focusFromLink = searchParams.get('adjust') === '1'
+  useEffect(() => {
+    if (focusFromLink) adjustRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  }, [focusFromLink])
   const queryClient = useQueryClient()
   const isAdmin = role === 'admin'
   const [error, setError] = useState<string | null>(null)
@@ -297,6 +306,7 @@ export function AdjustmentSection({ eventId, role }: { eventId: string; role: Ro
   }
 
   return (
+    <div ref={adjustRef}>
     <Panel title="Manual score adjustment" actions={!elevated ? <StepUpGateHint /> : undefined}>
       <p className="muted small" style={{ marginTop: 0 }}>
         Appends an immutable ledger entry (reason code MANUAL) for one team on one stage. Nonzero, at most 10000 points
@@ -398,6 +408,7 @@ export function AdjustmentSection({ eventId, role }: { eventId: string; role: Ro
         </>
       )}
     </Panel>
+    </div>
   )
 }
 

@@ -92,14 +92,32 @@ function EventsSection({
   const [busyId, setBusyId] = useState<string | null>(null)
   const [showCreate, setShowCreate] = useState(false)
   const [form, setForm] = useState({ name: '', slug: '', duration: '180', maxP: '50', maxT: '12' })
+  // Review fix (wave 4, cycle 2): the backend requires a documented reason
+  // (REM-005, 3..500) plus step-up for every lifecycle transition; the console
+  // previously sent neither, so every transition 422/403ed.
+  const [reason, setReason] = useState('')
+  const [stepUpUntil, setStepUpUntil] = useState<number | null>(null)
+  const { nowMs, elevated } = useStepUpWindow(stepUpUntil)
 
   async function transition(ev: AdminEvent, target: string) {
+    if (!elevated) {
+      setError('Confirm your password in the step-up panel before changing the event lifecycle.')
+      return
+    }
+    if (reason.trim().length < 3) {
+      setError('A transition reason of at least 3 characters is required.')
+      return
+    }
     setBusyId(ev.id)
     setError(null)
     try {
-      await api<{ ok: boolean }>(`/v1/admin/events/${ev.id}/status`, { method: 'POST', body: { status: target } })
+      await api<{ ok: boolean }>(`/v1/admin/events/${ev.id}/status`, {
+        method: 'POST',
+        body: { status: target, reason: reason.trim() },
+      })
       await queryClient.invalidateQueries({ queryKey: ['admin-events'] })
     } catch (err) {
+      if (needsStepUp(err)) setStepUpUntil(null)
       setError(adminErrorText(err))
     } finally {
       setBusyId(null)
@@ -140,6 +158,27 @@ function EventsSection({
       }
     >
       {error && <ErrorBanner error={new ApiRequestError({ code: 'OPERATION', serverMessage: error })} />}
+      {q.data && q.data.events.length > 0 && (
+        <div className="stack" style={{ gap: 10, marginBottom: 10 }}>
+          <StepUpPanel
+            stepUpUntil={stepUpUntil}
+            onStepUp={setStepUpUntil}
+            nowMs={nowMs}
+            note="Lifecycle transitions require identity confirmation and a documented reason."
+          />
+          <div className="stack" style={{ gap: 6 }}>
+            <label className="overline" htmlFor="event-transition-reason">Transition reason (required, 3..500)</label>
+            <input
+              id="event-transition-reason"
+              className="input"
+              value={reason}
+              maxLength={500}
+              placeholder="Why is this transition happening? Recorded in the audit log."
+              onChange={(e) => setReason(e.target.value)}
+            />
+          </div>
+        </div>
+      )}
       {q.isLoading && <LoadingShell label="Loading events" />}
       {q.isError && <ErrorBanner error={q.error} onRetry={() => void q.refetch()} />}
       {q.data && q.data.events.length === 0 && (
@@ -177,7 +216,7 @@ function EventsSection({
                           key={t}
                           label={`To ${t}`}
                           confirmLabel={`Set ${t}`}
-                          disabled={busyId === ev.id}
+                          disabled={busyId === ev.id || reason.trim().length < 3 || !elevated}
                           onConfirm={() => void transition(ev, t)}
                         />
                       ))}
@@ -519,13 +558,30 @@ function ReadinessSection({ eventId }: { eventId: string }) {
     queryFn: () => api<{ items: ReadinessItem[] }>(`/v1/admin/events/${eventId}/readiness`),
   })
   const [error, setError] = useState<string | null>(null)
+  // Review fix (wave 4, cycle 2): readiness mutations are step-up gated with a
+  // mandatory documented reason (ReadinessIn), like every lifecycle mutation.
+  const [reason, setReason] = useState('')
+  const [stepUpUntil, setStepUpUntil] = useState<number | null>(null)
+  const { nowMs, elevated } = useStepUpWindow(stepUpUntil)
 
   async function setState(key: string, state: string) {
+    if (!elevated) {
+      setError('Confirm your password in the step-up panel before changing a readiness item.')
+      return
+    }
+    if (reason.trim().length < 3) {
+      setError('A reason of at least 3 characters is required for readiness changes.')
+      return
+    }
     setError(null)
     try {
-      await api<{ ok: boolean }>(`/v1/admin/events/${eventId}/readiness/${key}`, { method: 'POST', body: { state } })
+      await api<{ ok: boolean }>(`/v1/admin/events/${eventId}/readiness/${key}`, {
+        method: 'POST',
+        body: { state, reason: reason.trim() },
+      })
       await queryClient.invalidateQueries({ queryKey: ['admin-readiness', eventId] })
     } catch (err) {
+      if (needsStepUp(err)) setStepUpUntil(null)
       setError(adminErrorText(err))
     }
   }
@@ -543,6 +599,27 @@ function ReadinessSection({ eventId }: { eventId: string }) {
       actions={unchecked > 0 ? <Chip tone="warn" size="lg">{unchecked} unchecked: going live is blocked</Chip> : <Chip tone="ok" size="lg">all checked</Chip>}
     >
       {error && <ErrorBanner error={new ApiRequestError({ code: 'OPERATION', serverMessage: error })} />}
+      {items.length > 0 && (
+        <div className="stack" style={{ gap: 10, marginBottom: 10 }}>
+          <StepUpPanel
+            stepUpUntil={stepUpUntil}
+            onStepUp={setStepUpUntil}
+            nowMs={nowMs}
+            note="Readiness changes require identity confirmation and a documented reason."
+          />
+          <div className="stack" style={{ gap: 6 }}>
+            <label className="overline" htmlFor="readiness-reason">Reason for readiness changes (required, 3..500)</label>
+            <input
+              id="readiness-reason"
+              className="input"
+              value={reason}
+              maxLength={500}
+              placeholder="Why is this item changing? Recorded in the audit log."
+              onChange={(e) => setReason(e.target.value)}
+            />
+          </div>
+        </div>
+      )}
       {items.length === 0 && (
         <EmptyState title="No readiness items" note="The seed script creates the checklist for the event. Every item must be checked before the event can go live." />
       )}
@@ -559,9 +636,9 @@ function ReadinessSection({ eventId }: { eventId: string }) {
             </span>
           </span>
           <span style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-            <Button size="sm" disabled={item.state === 'checked'} onClick={() => void setState(item.key, 'checked')}>Check</Button>
-            <Button size="sm" disabled={item.state === 'unchecked'} onClick={() => void setState(item.key, 'unchecked')}>Uncheck</Button>
-            <Button size="sm" disabled={item.state === 'na'} onClick={() => void setState(item.key, 'na')}>N/A</Button>
+            <Button size="sm" disabled={item.state === 'checked' || reason.trim().length < 3 || !elevated} onClick={() => void setState(item.key, 'checked')}>Check</Button>
+            <Button size="sm" disabled={item.state === 'unchecked' || reason.trim().length < 3 || !elevated} onClick={() => void setState(item.key, 'unchecked')}>Uncheck</Button>
+            <Button size="sm" disabled={item.state === 'na' || reason.trim().length < 3 || !elevated} onClick={() => void setState(item.key, 'na')}>N/A</Button>
           </span>
         </div>
       ))}
@@ -716,10 +793,22 @@ function DisputesSection() {
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [forms, setForms] = useState<Record<string, { outcome: string; resolution: string; adjust: string }>>({})
+  // Review fix (wave 4, cycle 2): dispute resolution is step-up gated and the
+  // backend requires resolution 3..2000 (DisputeResolveIn).
+  const [stepUpUntil, setStepUpUntil] = useState<number | null>(null)
+  const { nowMs, elevated } = useStepUpWindow(stepUpUntil)
 
   async function resolve(id: string) {
     const f = forms[id]
     if (!f?.outcome) return
+    if (f.resolution.trim().length < 3) {
+      setError('A resolution note of at least 3 characters is required.')
+      return
+    }
+    if (!elevated) {
+      setError('Confirm your password in the step-up panel before resolving a dispute.')
+      return
+    }
     setBusy(id)
     setError(null)
     try {
@@ -733,6 +822,7 @@ function DisputesSection() {
       })
       await queryClient.invalidateQueries({ queryKey: ['admin-disputes'] })
     } catch (err) {
+      if (needsStepUp(err)) setStepUpUntil(null)
       setError(adminErrorText(err))
     } finally {
       setBusy(null)
@@ -748,6 +838,14 @@ function DisputesSection() {
   return (
     <Panel exhibit="EX-08" title="Disputes">
       {error && <ErrorBanner error={new ApiRequestError({ code: 'OPERATION', serverMessage: error })} />}
+      {disputes.length > 0 && (
+        <StepUpPanel
+          stepUpUntil={stepUpUntil}
+          onStepUp={setStepUpUntil}
+          nowMs={nowMs}
+          note="Dispute resolution requires identity confirmation."
+        />
+      )}
       {disputes.length === 0 && <EmptyState title="No disputes filed" note="Teams can dispute released results within the announced window; filings appear here." />}
       {disputes.map((d) => {
         const open = !['upheld', 'rejected'].includes(d.status)
@@ -781,7 +879,7 @@ function DisputesSection() {
                   <label className="field-label" htmlFor={`adj-${d.id}`}>Adjust points</label>
                   <input id={`adj-${d.id}`} className="input mono-input" type="number" step="0.5" placeholder="0" value={f.adjust} onChange={(e) => setForms((m) => ({ ...m, [d.id]: { ...f, adjust: e.target.value } }))} />
                 </div>
-                <ConfirmButton label="Resolve" confirmLabel="Confirm resolve" variant="primary" disabled={busy === d.id || !f.outcome} onConfirm={() => void resolve(d.id)} />
+                <ConfirmButton label="Resolve" confirmLabel="Confirm resolve" variant="primary" disabled={busy === d.id || !f.outcome || f.resolution.trim().length < 3 || !elevated} onConfirm={() => void resolve(d.id)} />
               </div>
             ) : (
               <Chip tone="muted">resolved</Chip>

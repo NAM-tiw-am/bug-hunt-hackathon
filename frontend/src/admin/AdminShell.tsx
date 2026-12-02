@@ -86,9 +86,9 @@ function ShellInner({ children }: { children: ReactNode }) {
         <div style={{ padding: '4px 8px 8px' }}>
           <span className="overline" style={{ display: 'block', marginBottom: 6 }}>Event</span>
           <span className={`chip chip-tone-${eventTone}`} title="Overall event status (live API)">
-            {currentEvent?.status ?? (eventsQ.isError ? 'status unavailable' : '...')}
+            {currentEvent?.status ?? (eventsQ.isError ? 'status unavailable' : eventsQ.isSuccess ? 'no event' : '...')}
           </span>
-          <div className="muted small" style={{ marginTop: 6 }}>{currentEvent?.name ?? (eventsQ.isError ? 'event unavailable' : 'loading event')} {'·'} SDC</div>
+          <div className="muted small" style={{ marginTop: 6 }}>{currentEvent?.name ?? (eventsQ.isError ? 'event unavailable' : eventsQ.isSuccess ? 'no event' : 'loading event')} {'·'} SDC</div>
         </div>
         <nav className="admin-nav" aria-label="Sections">
           <span className="admin-nav-section">Control</span>
@@ -130,7 +130,7 @@ function ShellInner({ children }: { children: ReactNode }) {
             <span className="overline-strong">Bug Hunt CTF {'·'} Admin</span>
           </span>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <Chip tone={eventTone} size="lg">{currentEvent?.status ?? (eventsQ.isError ? 'status unavailable' : '...')}</Chip>
+            <Chip tone={eventTone} size="lg">{currentEvent?.status ?? (eventsQ.isError ? 'status unavailable' : eventsQ.isSuccess ? 'no event' : '...')}</Chip>
             <Link to="/admin/event-config" className="btn btn-sm"><GearIcon size={14} /> Config</Link>
           </span>
         </header>
