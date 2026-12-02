@@ -38,7 +38,7 @@ Re-verified against `d81d725` on 2026-12-01. Of the 75 claim groups verified fro
 - [ ] F-F-01: refresh failure still collapses the session to logged-out with no retry state (`frontend/src/lib/auth.tsx`, `api.ts`).
 - [ ] F-F-06: draft reconciliation still compares client clocks (`frontend/src/lib/persistence.ts`).
 - [ ] F-F-07/F-G-02: conflict dialog still wires both buttons to one state object (`LevelWorkspace.tsx`).
-- [ ] F-F-08: `queryClient.clear` is still never called on logout; `clearAllForUser` has zero callers.
+- [x] F-F-08: `queryClient.clear` is still never called on logout; `clearAllForUser` has zero callers.
 - [ ] F-G-01: editor still accepts keystrokes while the file fetch is pending or failed.
 - [ ] F-G-04: submit still does not check the flush/save outcome before proceeding.
 - [ ] F-G-06/07: deadline modal still has no status/retry state on poll failure, and its copy still asserts auto-submission no code path confirms (modal itself is intended).

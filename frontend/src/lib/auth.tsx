@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { api, onSessionRevoked, refreshSession, refreshSessionFromBroadcast, setAccessToken } from './api'
 import type { Me, LoginResponse, Role } from './types'
 
@@ -43,6 +44,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<Me | null>(null)
   const [status, setStatus] = useState<'loading' | 'authed' | 'anon'>('loading')
   const [sessionRevoked, setSessionRevoked] = useState(false)
+  const queryClient = useQueryClient()
   const mounted = useRef(true)
   // Highest broadcast timestamp adopted so far; older/replayed messages are
   // ignored so a stale tab cannot regress a fresher token set.
@@ -172,7 +174,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setAccessToken(null)
     setUser(null)
     setStatus('anon')
-  }, [])
+    // F-F-08: drop every cached query so the next account cannot see the
+    // previous account's data (clearAllForUser had no callers).
+    queryClient.clear()
+  }, [queryClient])
 
   const refreshMe = useCallback(async (): Promise<void> => {
     const me = await loadMe()
