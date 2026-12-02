@@ -322,10 +322,11 @@ def test_review_detail_returns_plain_payload_file_context_and_team_history(clien
     response = reviewer.get(f"/v1/review/items/{fixture['item_id']}")
     assert response.status_code == 200, response.text
     body = response.json()
-    assert set(body) == {"review_item_id", "status", "submission", "file", "team_total_reports"}
+    assert set(body) == {"review_item_id", "status", "claimed_by_me", "submission", "file", "team_total_reports"}
     assert body == {
         "review_item_id": fixture["item_id"],
         "status": "claimed",
+        "claimed_by_me": True,
         "submission": {
             "id": fixture["submission_id"],
             "kind": "bug_report",
@@ -615,6 +616,7 @@ def test_participant_cannot_access_review_routes(client):
         ("GET", "/v1/review/queue", None),
         ("GET", f"/v1/review/items/{fixture['item_id']}", None),
         ("POST", f"/v1/review/items/{fixture['item_id']}/claim", None),
+        ("POST", f"/v1/review/items/{fixture['item_id']}/release", {"reason": "participant release attempt"}),
         ("POST", f"/v1/review/items/{fixture['item_id']}/decision", {"decision": "accept_full", "rubric": {}}),
     ]
     for method, path, body in requests:

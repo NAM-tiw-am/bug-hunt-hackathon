@@ -210,6 +210,82 @@ def claim_item(item_id: str, p: Principal = Depends(require_staff())):
     return {"ok": True}
 
 
+class ReleaseIn(BaseModel):
+    # REM-005: lifecycle mutations take a mandatory 3..500 reason.
+    reason: str = Field(min_length=3, max_length=500)
+
+
+@router.post("/review/items/{item_id}/release")
+def release_claim(item_id: str, body: ReleaseIn, request: Request, p: Principal = Depends(require_staff())):
+    """Release the caller's own active claim; the item returns to the open pool (spec 6.7)."""
+    reason = body.reason.strip()
+    if not reason or len(reason) < 3:
+        # REM-005: blank/short reasons are rejected for lifecycle mutations.
+        raise ApiError("REASON_REQUIRED", details={"reason": "Reason must be 3..500 characters."})
+    with app_session() as s:
+        tid = require_tenant(s, p.tenant_id)
+        row = (
+            s.execute(
+                text(
+                    "SELECT ri.id, ri.status, ri.claimed_by, ri.claimed_at, ri.submission_id, "
+                    "st.status AS stage_status, st.results_published_at "
+                    "FROM app.review_items ri JOIN app.submissions sub ON sub.id = ri.submission_id "
+                    "JOIN app.stages st ON st.id = sub.stage_id "
+                    "WHERE ri.id = CAST(:i AS uuid) AND sub.tenant_id = CAST(:tid AS uuid) FOR UPDATE OF ri, st"
+                ),
+                {"i": item_id, "tid": tid},
+            )
+            .mappings()
+            .first()
+        )
+        if row is None:
+            raise ApiError("NOT_FOUND")
+        # Publication marker gate, mirroring claim_item/record_decision: the
+        # barrier must hold for every new write path (AGENTS invariant 6).
+        if row["results_published_at"] is not None:
+            raise ApiError(
+                "VALIDATION_ERROR",
+                details={"release": "Results have already been published for this stage."},
+            )
+        if row["status"] == "decided":
+            raise ApiError("VALIDATION_ERROR", details={"release": "Item already decided."})
+        if row["status"] == "claimed" and row["claimed_by"] is not None and str(row["claimed_by"]) != p.id:
+            # Spec 6.7: only the current claimer. No supervisor bypass: no
+            # existing policy grants one, and the documented remedy for a
+            # stuck foreign claim is the 10-minute stale takeover in claim_item.
+            raise ApiError("AUTH_FORBIDDEN", message="Only the current claimer can release this claim.")
+        if row["status"] != "claimed" or row["claimed_by"] is None:
+            # Idempotent convergence (REM-012 claim-replay precedent): an open
+            # item is already in the target state; retry-safe, no audit row.
+            return {"ok": True}
+        updated = s.execute(
+            text(
+                "UPDATE app.review_items SET status='open', claimed_by=NULL, claimed_at=NULL "
+                "WHERE id = CAST(:i AS uuid) AND claimed_by = CAST(:u AS uuid) AND status='claimed'"
+            ),
+            {"i": item_id, "u": p.id},
+        )
+        if updated.rowcount != 1:
+            # Serialized by FOR UPDATE, but keep the guard as defense in depth.
+            return {"ok": True}
+        s.execute(
+            text("UPDATE app.submissions SET status='needs_review' WHERE id = CAST(:sid AS uuid)"),
+            {"sid": str(row["submission_id"])},
+        )
+        audit_write(
+            s,
+            actor_id=p.id,
+            actor_role=p.role,
+            action="review.claim_released",
+            entity_type="review_item",
+            entity_id=item_id,
+            request_id=request.state.request_id,
+            details={"submission_id": str(row["submission_id"]), "reason": reason},
+            event_scope="review",
+        )
+    return {"ok": True}
+
+
 @router.get("/review/items/{item_id}")
 def review_detail(item_id: str, p: Principal = Depends(require_staff())):
     """Full review context: report text (plain), code candidates, evidence, history."""
@@ -218,7 +294,7 @@ def review_detail(item_id: str, p: Principal = Depends(require_staff())):
         row = (
             s.execute(
                 text(
-                    "SELECT ri.id, ri.status, sub.id AS submission_id, sub.kind, sub.title, sub.payload, "
+                    "SELECT ri.id, ri.status, ri.claimed_by, sub.id AS submission_id, sub.kind, sub.title, sub.payload, "
                     "sub.file_path, sub.line_start, sub.line_end, sub.category, sub.received_at, "
                     "sub.receipt_code, sub.flag_code, sub.challenge_version_id, sub.team_id, "
                     "sub.status AS submission_status "
@@ -254,6 +330,9 @@ def review_detail(item_id: str, p: Principal = Depends(require_staff())):
     return {
         "review_item_id": str(row["id"]),
         "status": row["status"],
+        # Claim visibility for the release control (spec 6.7): the queue row
+        # already carries claimed_by_me; the detail view needs the same signal.
+        "claimed_by_me": row["claimed_by"] is not None and str(row["claimed_by"]) == p.id,
         "submission": {
             "id": str(row["submission_id"]),
             "kind": row["kind"],
