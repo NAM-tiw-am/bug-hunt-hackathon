@@ -124,7 +124,7 @@ current tree before starting.
   §3 F-D-06/07 and §4 audit-entries items.
 - [ ] **DB-6. Migration robustness (F-D-08).** Run each migration file in a single
   transaction under an advisory lock and make 0001 re-runnable (verify current
-  state first — §3 marks F-D-08 partially landed).
+  state first (§3 marks F-D-08 partially landed).
 - [ ] **DB-7. Upload read-before-size-check.** Replace the unbounded
   `await file.read()` before the cap in the admin upload route with a bounded
   stream read (also a memory-spike fix).
