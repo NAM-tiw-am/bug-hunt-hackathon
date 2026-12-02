@@ -23,21 +23,115 @@ The REM register in `docs/remediation/README.md` (with `scripts/findings/REM-*.j
 
 ## 4. P2 — hardening and correctness
 
-- [ ] AUD-013: per-family key derivation / re-key path for `jwt_secret` (F-A-02).
-- [ ] AUD-017: move the level-submission helpers out of `routers/levels.py` (REM-050) so the worker stops importing router internals.
-- [ ] AUD-021: refresh the published leaderboard snapshot after a malpractice penalty.
-- [ ] AUD-022: derive `level_no` from the team pointer, not the client payload.
-- [ ] AUD-026: decide tenant-scoped vs global email uniqueness (needs a migration).
-- [ ] AUD-039: F-D-06/07 remainder — least-privilege grants for `app_api` (drop TRUNCATE), a non-trigger ledger protection (or an explicit policy), and `--reset` clearing `audit.entries` (or a privileged reset path).
-- [ ] AUD-040: new migration adding `event_id` to the 0003 uniqueness keys.
-- [ ] AUD-042: React render-test harness for the participant workspace fixes.
-- [ ] **DB-4 remainder (upstream's consolidated DB-robustness plan, `docs/audit/database/database-audit.md` §6):** add the `gt.gt_revisions` FK + `(challenge_version_id, revision_no)` unique, the missing FKs on the 0019 execution plane (`execution_jobs.team_id`/`worker_id`, `execution_leases.worker_id`, `execution_results.lease_id`), and a status index on `review_items`. The plan's other sub-items are already covered (AUD-026, AUD-039, AUD-040) or verified fixed at HEAD (DB-1 timeouts, DB-2 lock scope, DB-3 terminal-state, DB-6 migrations, DB-7 upload read).
+- [ ] F-D-01: process supervision is still nohup via `scripts/run_dev.sh`; no compose/systemd/Dockerfile. (being worked on by Archit)
+- [x] F-D-02: auto-submit still holds the stage row lock across diff and artifact I/O (`backend/app/auto_submit.py`).
+- [x] F-D-03: no PostgreSQL statement/lock/idle timeouts; only `connect_timeout` is set (`backend/app/db.py`).
+- [ ] F-D-06/07: `seed.py --reset` still TRUNCATEs without a guard, and `app_api` GRANT ALL (including TRUNCATE) persists across migrations; ledger protection is still trigger-only. (being worked on by Archit)
+- [x] F-D-08: `scripts/migrate.sh` still runs migrations per-statement without a single transaction or advisory lock; 0001 is not re-runnable.
 
 ## 5. P3 — polish
 
-- [ ] AUD-031 dead-exports sweep; AUD-032 stale "0016" comments; AUD-033 `load_test.py` docstring; AUD-034 `run_dev.sh` health-check exit status; AUD-035 README `npm ci`; AUD-037 Lobby copy references.
-- [ ] AUD-041: regenerate event flags at packaging; keep real event flags out of the repo.
-- [ ] Confirm the auto-submit paused-stage scan policy (F-B-03 remainder) and finish the full streaming-counter slice deferred with the body-size fix.
+- [x] F-F-01: refresh failure still collapses the session to logged-out with no retry state (`frontend/src/lib/auth.tsx`, `api.ts`).
+- [x] F-F-06: draft reconciliation still compares client clocks (`frontend/src/lib/persistence.ts`).
+- [x] F-F-07/F-G-02: conflict dialog still wires both buttons to one state object (`LevelWorkspace.tsx`).
+- [x] F-F-08: `queryClient.clear` is still never called on logout; `clearAllForUser` has zero callers.
+- [x] F-G-01: editor still accepts keystrokes while the file fetch is pending or failed.
+- [x] F-G-04: submit still does not check the flush/save outcome before proceeding.
+- [x] F-G-06/07: deadline modal still has no status/retry state on poll failure, and its copy still asserts auto-submission no code path confirms (modal itself is intended).
+- [x] F-G-17: `/app/workspace` route still dead-ends at a dashboard redirect.
+- [x] F-F-03/F-G-03 (partial): workspace views use `ends_at_effective` now, but the levels list, warnings and progress bar still compare raw `ends_at`, so adjusted schedules warn early.
+
+**Auth residuals (Block A):**
+
+- [ ] F-A-02: all five token/hash families still derive from `jwt_secret` with no re-key path (`backend/app/security.py`). (being worked on by Archit)
+- [x] F-A-11: refresh grace path re-select still omits the user status gate.
+- [x] F-A-12: refresh still has no row lock or rate limit, and reuse-revocation still writes no audit row.
+- [x] F-A-14: the rules version accepted from the client at rules-accept is still unclamped.
+- [x] F-A-06 (partial): audit chain now takes an advisory lock, but the chain hash is still plain unkeyed SHA-256.
+
+**Scoring and lifecycle residues (Blocks B and C):**
+
+- [x] F-B-02: a `missed` stage still has no recovery endpoint (mark done, move pointer, reopen gate).
+- [x] F-B-09: level drafts are still writable after the deadline and over-12 flag lists are still truncated silently.
+- [x] F-C-03: submissions are still accepted while a stage is `armed` before its start time (mitigated only by the content gate).
+- [x] F-C-10: malformed UUIDs still return a clean 500 envelope instead of 404/400.
+- [x] F-B-03 (partial): auto-submit now re-checks status in-lock and honors early ends, but the scan still serves `paused` stages; confirm intended policy or fix.
+- [x] F-B-05 (partial): matching now caps span, requires aliases for auto-full and sorts candidates, but substring aliases remain.
+
+**Review-added issues from the stale audit's review, still open:**
+
+- [x] `['team-score']` invalidation key mismatch in `frontend/src/pages/participant/LevelWorkspace.tsx` (the query key is `['team-points']`); post-submit points refresh stays dead until the 5-second poll.
+- [x] Stage start still derives `ends_at` from the event-level `duration_minutes` instead of a per-stage duration (`backend/app/routers/admin.py` start-stage handler).
+- [ ] Migration 0003 uniqueness keys still omit `event_id` (level_drafts, participant_progress, participant_pointers): collides when a second event is created in the same database. Fix forward with a new migration. (being worked on by Archit)
+- [x] Admin extend action still has no status gate and silently no-ops (returns ok) when `ends_at` IS NULL.
+- [x] Lease requeue still ignores attempts/max_attempts (`backend/app/jobs.py`): a job that kills the worker or outlives the lease is re-claimed forever.
+- [x] Dead jobs now have an operator requeue endpoint (step-up protected), but `evaluation_status` still counts dead jobs as "evaluating" on the participant card.
+- [x] F-I-01: the README headline still overclaims load readiness while `docs/LOAD_TEST_REPORT.md` is marked unrun; reword the headline.
+
+**Secret hygiene (from F-H-04/F-H-06/F-J-12, partially resolved):**
+
+- [ ] Event flag plaintexts (the dev seed flag in `backend/seed.py` and the sidequest plaintexts in `scripts/build_marina_challenge.py`) are still committed; regenerate all flags at packaging time for the real event and keep the event flags out of the repo. The shipped challenge trees are clean at HEAD. (being worked on by Archit)
+
+## 4. Subpar observations and deferred remainders
+
+Noted while working the items above; not yet implemented.
+
+- [ ] **No React-render test harness.** Frontend wiring (provider/component behavior behind F-F-01, F-F-08, F-F-07, F-G-01, F-G-04, F-G-17, and the deadline status/retry) is covered only by `npm test` + `npm run build`, not by dedicated render tests. Add a render-test setup (e.g., Testing Library) for the participant workspace.
+- [ ] **`seed.py --reset` does not clear append-only `audit.entries`.** Stale audit rows accumulate in a long-lived dev/test database and can make `audit_verify` report a broken chain. The proper fix (a privileged reset path or a fresh test DB per session) is tracked with F-D-06/07.
+- [ ] **Local venv missing declared `brotli`.** `test_architecture_harnesses.py` needs `brotli` (declared in `backend/requirements.txt`); it was absent from the local venv and had to be installed. CI installs requirements so it is unaffected, but local setup should install it.
+- [ ] **Deferred remainders (tracked above, repeated here for visibility):** TODO §1 item 7 (middleware streaming counter), F-D-06/07 grants/ledger, F-A-02 full per-family re-key, and the migration-0003 `event_id` uniqueness refactor each shipped only a safe slice (or nothing) and remain open with a documented plan.
+
+## 5. DB robustness work (single task, whole scope)
+
+One consolidated task covering every database-robustness item raised across the
+DB audit (`docs/audit/database/database-audit.md` §6), the load-readiness review
+(`docs/audit/architecture/performance-and-optimization.md` §6), and the open
+items above. Track and land it as a single unit of work (its own commit series
+and tests), not as scattered one-line fixes. Revalidate line numbers against the
+current tree before starting.
+
+- [ ] **DB-1. Connection/session timeouts (F-D-03).** Add `statement_timeout`,
+  `lock_timeout`, and `idle_in_transaction_session_timeout` per engine in
+  `backend/app/db.py` (only `connect_timeout` is set today). Decide which routes
+  legitimately run long (worker execution attempts run outside transactions, so a
+  global timeout is safe).
+- [ ] **DB-2. Shrink the auto-submit lock scope (F-D-02).** In
+  `backend/app/auto_submit.py::_auto_submit_one`, compute the draft read, whole-repo
+  diff, and artifact staging *before* taking the stage row `FOR UPDATE`, reducing
+  the critical section to read-check-insert.
+- [ ] **DB-3. Queue terminal-state correctness.** Make `requeue_expired_leases`
+  (`backend/app/jobs.py`) honor `attempts`/`max_attempts` so a lease-expiry loop
+  reaches `dead`; fix the participant "evaluating" vs organizer "blocked" mismatch
+  for dead jobs.
+- [ ] **DB-4. Constraint and index hardening.** Tenant-scope `app.users.email`
+  uniqueness; add FK + `(challenge_version_id, revision_no)` unique to
+  `gt.gt_revisions`; add missing FKs on the 0019 execution plane
+  (`execution_jobs.team_id`/`worker_id`, `execution_leases.worker_id`,
+  `execution_results.lease_id`); add a status index on `review_items`; add
+  `event_id` to the migration-0003 uniqueness keys (level_drafts,
+  participant_progress, participant_pointers) via a forward migration (this
+  supersedes the standalone migration-0003 item in §3).
+- [ ] **DB-5. Seed/reset and grant safety (F-D-06/07).** Add a production guard
+  that refuses to run `seed.py` against a non-dev `DATABASE_URL`; guard
+  `seed.py --reset` TRUNCATE behind an explicit flag; tighten the `app_api`
+  `GRANT ALL` (including TRUNCATE) so it does not persist across migrations; move
+  ledger protection beyond trigger-only; provide a privileged reset path for
+  append-only `audit.entries` (or a fresh test DB per session). Supersedes the
+  §3 F-D-06/07 and §4 audit-entries items.
+- [ ] **DB-6. Migration robustness (F-D-08).** Run each migration file in a single
+  transaction under an advisory lock and make 0001 re-runnable (verify current
+  state first — §3 marks F-D-08 partially landed).
+- [ ] **DB-7. Upload read-before-size-check.** Replace the unbounded
+  `await file.read()` before the cap in the admin upload route with a bounded
+  stream read (also a memory-spike fix).
+- [ ] **DB-8. Per-family key re-key path (F-A-02).** Add a re-key path so the five
+  token/hash families are not all bound to a single `jwt_secret`. Supersedes the
+  §3 F-A-02 item.
+
+Exit criteria: all sub-items landed with regression tests (constraint/concurrency
+tests for DB-4, timeout behavior for DB-1, lease-wedge for DB-3), `cd backend &&
+pytest` green, and the DB-audit §2 weaknesses marked resolved or documented as
+accepted. Tick each sub-item here in the same commit that fixes it.
 
 ## 6. Explicitly closed by later work (do not redo)
 
