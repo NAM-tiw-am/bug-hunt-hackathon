@@ -225,3 +225,113 @@ def test_needs_second_review_creates_independent_review_task(client):
     assert entries[0]["reason_code"] == "ACCEPT_FULL"
     expected = round(float(bug["points"]) * float(weights["code_review"]), 2)
     assert abs(float(entries[0]["points"]) - expected) < 0.005, (entries[0]["points"], expected)
+
+
+def test_first_reviewer_cannot_reclaim_the_reopened_original_item(client):
+    """Final-review fix: after a needs_second_review decision reopens the
+    ORIGINAL item and opens the second task, the first reviewer must not be
+    able to re-claim the reopened original item and terminalize the submission
+    alone - the two-person control must hold across the whole submission."""
+    from app.db import app_session
+    from fastapi.testclient import TestClient
+
+    participant = participant_client(client, "p1.team1@example.com")
+    stage_id = participant._stage_id
+    submission_id = str(uuid.uuid4())
+    first_item_id = str(uuid.uuid4())
+
+    with app_session() as s:
+        context = (
+            s.execute(
+                text(
+                    "SELECT u.id AS author_id, tm.team_id, t.event_id, e.tenant_id, cv.id AS challenge_version_id "
+                    "FROM app.users u "
+                    "JOIN app.team_members tm ON tm.user_id = u.id "
+                    "JOIN app.teams t ON t.id = tm.team_id "
+                    "JOIN app.events e ON e.id = t.event_id "
+                    "JOIN app.challenge_versions cv ON cv.event_id = e.id "
+                    "WHERE u.email = 'p1.team1@example.com' AND cv.slug = 'papyrus' LIMIT 1"
+                )
+            )
+            .mappings()
+            .one()
+        )
+        s.execute(
+            text(
+                "INSERT INTO app.submissions "
+                "(id, tenant_id, event_id, stage_id, challenge_version_id, team_id, author_id, "
+                "kind, idempotency_key, payload, payload_hash, status, receipt_code, title, received_at) "
+                "VALUES (CAST(:id AS uuid), CAST(:tenant AS uuid), CAST(:event AS uuid), "
+                "CAST(:stage AS uuid), CAST(:challenge AS uuid), CAST(:team AS uuid), CAST(:author AS uuid), "
+                "'bug_report', :key, '{}'::jsonb, :hash, 'needs_review', :receipt, 'Reclaim guard fixture', now())"
+            ),
+            {
+                "id": submission_id,
+                "tenant": str(context["tenant_id"]),
+                "event": str(context["event_id"]),
+                "stage": stage_id,
+                "challenge": str(context["challenge_version_id"]),
+                "team": str(context["team_id"]),
+                "author": str(context["author_id"]),
+                "key": f"reclaim-guard-{uuid.uuid4().hex[:12]}",
+                "hash": "b" * 64,
+                "receipt": uuid.uuid4().hex[:16].upper(),
+            },
+        )
+        s.execute(
+            text(
+                "INSERT INTO app.review_items (id, submission_id, status, priority, reason) "
+                "VALUES (CAST(:id AS uuid), CAST(:submission AS uuid), 'open', 5, 'manual_review')"
+            ),
+            {"id": first_item_id, "submission": submission_id},
+        )
+
+    first_token = login(client, "reviewer1@example.com", STAFF_PW)["access_token"]
+    first_reviewer = TestClient(client.app)
+    first_reviewer.headers.update({"Authorization": f"Bearer {first_token}"})
+
+    # The first reviewer claims and requests a second review.
+    claimed = first_reviewer.post(f"/v1/review/items/{first_item_id}/claim")
+    assert claimed.status_code == 200, claimed.text
+    decision = first_reviewer.post(
+        f"/v1/review/items/{first_item_id}/decision",
+        json={"decision": "needs_second_review", "rubric": {}, "notes": "Second opinion required."},
+    )
+    assert decision.status_code == 200, decision.text
+
+    # The hole this test pins: the first reviewer re-claiming the REOPENED
+    # ORIGINAL item (its reason is NOT 'needs_second_review') must be refused.
+    reclaim = first_reviewer.post(f"/v1/review/items/{first_item_id}/claim")
+    assert reclaim.status_code == 403, reclaim.text
+    assert reclaim.json()["error"]["code"] == "AUTH_FORBIDDEN"
+
+    # A different reviewer with no prior review on the submission may claim the
+    # reopened original item (REM-012 work surface) and terminalize.
+    second_token = login(client, "reviewer2@example.com", STAFF_PW)["access_token"]
+    second_reviewer = TestClient(client.app)
+    second_reviewer.headers.update({"Authorization": f"Bearer {second_token}"})
+    second_claim = second_reviewer.post(f"/v1/review/items/{first_item_id}/claim")
+    assert second_claim.status_code == 200, second_claim.text
+    final = second_reviewer.post(
+        f"/v1/review/items/{first_item_id}/decision",
+        json={
+            "decision": "reject_invalid",
+            "rubric": {"functionality": 0.2, "root_cause": 0.2, "code_quality": 0.2, "testing": 0.2, "evidence": 0.2},
+            "notes": "Independent terminal decision.",
+        },
+    )
+    assert final.status_code == 200, final.text
+
+    with app_session() as s:
+        status = s.execute(
+            text("SELECT status FROM app.submissions WHERE id = CAST(:id AS uuid)"),
+            {"id": submission_id},
+        ).scalar_one()
+        open_items = s.execute(
+            text(
+                "SELECT count(*) FROM app.review_items WHERE submission_id = CAST(:id AS uuid) AND status <> 'decided'"
+            ),
+            {"id": submission_id},
+        ).scalar_one()
+    assert open_items == 0
+    assert status == "rejected_auto", status  # reject_invalid maps per review_decisions

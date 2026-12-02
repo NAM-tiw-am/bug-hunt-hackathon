@@ -272,7 +272,7 @@ jobs:
 
   # ------------------------------------------------------------- backend e2e ---
   backend-e2e:
-    name: Backend e2e journey (46 checks against the live stack)
+    name: Backend e2e journeys (check counts come from the script summaries)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
@@ -352,6 +352,10 @@ jobs:
       - name: Run e2e journey (exits nonzero on any failure, see docstring in scripts/e2e_journey.py)
         run: python scripts/e2e_journey.py
         # the journey script itself exits nonzero on failure
+      - name: Run four-level journey with per-ticket L3/L4 scoring assertions
+        run: python scripts/four_level_journey.py
+      - name: Drain-logic regression test (stubbed HTTP, no stack needed)
+        run: python scripts/tests/test_drain_logic.py
 
   # ---------------------------------------------------------- frontend ----
   frontend-quality:

@@ -94,10 +94,10 @@ Auth roles: **P** = any authenticated principal (`get_principal`); **PART** = pa
 | Method | Path | Auth | Purpose | Implemented | Notes |
 | --- | --- | --- | --- | --- | --- |
 | GET | `/v1/review/queue` | STAFF | Reviewer queue (tenant-scoped) | yes | `review.py:49-135` |
-| POST | `/v1/review/items/{item_id}/claim` | STAFF | Claim/takeover item | yes | `review.py:138-204`; 10-min takeover; second-review identity rule |
-| POST | `/v1/review/items/{item_id}/release` | STAFF | Claimer-only claim release (spec 6.7) | yes | `review.py:213-294`; audited `review.claim_released`; decided 422, published 422, repeat idempotent |
+| POST | `/v1/review/items/{item_id}/claim` | REVIEWER (DEC-6 role matrix) | Claim/takeover item | yes | `review.py:138-204`; 10-min takeover; second-review identity rule |
+| POST | `/v1/review/items/{item_id}/release` | REVIEWER (DEC-6 role matrix) | Claimer-only claim release (spec 6.7) | yes | `review.py:213-294`; audited `review.claim_released`; decided 422, published 422, repeat idempotent |
 | GET | `/v1/review/items/{item_id}` | STAFF | Full review context | yes | `review.py:297-360` |
-| POST | `/v1/review/items/{item_id}/decision` | STAFF | Record decision (+apply job) | partial | `review.py:380-506`; `duplicate` decision enqueues an evaluator branch that does nothing; decision map duplicated with evaluator (REM-050) |
+| POST | `/v1/review/items/{item_id}/decision` | REVIEWER (DEC-6 role matrix) | Record decision (+apply job) | partial | `review.py:380-506`; `duplicate` decision enqueues an evaluator branch that does nothing (decision map itself is single-sourced in app/review_decisions.py since REM-050/wave 0) |
 
 ## admin.py (organizer/admin)
 

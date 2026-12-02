@@ -155,6 +155,23 @@ def review_queue(
     return {"items": items, "next_cursor": next_cursor, "total": int(total)}
 
 
+def _submission_has_open_second_review(s, submission_id: str) -> bool:
+    """Final-review fix: once a needs_second_review decision opened the second
+    task, a reviewer who already recorded a review on this submission must not
+    touch ANY of its open items - including the reopened original item - or the
+    two-person control would be self-confirmable."""
+    return (
+        s.execute(
+            text(
+                "SELECT 1 FROM app.review_items WHERE submission_id = CAST(:sid AS uuid) "
+                "AND status <> :decided AND reason = 'needs_second_review' LIMIT 1"
+            ),
+            {"sid": submission_id, "decided": REVIEW_ITEM_DECIDED_STATUS},
+        ).first()
+        is not None
+    )
+
+
 @router.post("/review/items/{item_id}/claim")
 def claim_item(item_id: str, p: Principal = _claim_guard):
     """Claim a queue item for review (REM-001 tenant scope, REM-012 idempotency).
@@ -189,7 +206,7 @@ def claim_item(item_id: str, p: Principal = _claim_guard):
             )
         if row["status"] == "decided":
             raise ApiError("VALIDATION_ERROR", details={"claim": "Item already decided."})
-        if row["reason"] == "needs_second_review":
+        if row["reason"] == "needs_second_review" or _submission_has_open_second_review(s, str(row["submission_id"])):
             prior_review = s.execute(
                 text(
                     "SELECT 1 FROM app.reviews WHERE submission_id = "
@@ -438,7 +455,7 @@ def record_decision(item_id: str, body: DecisionIn, request: Request, p: Princip
         # review queue, so no role can decide without holding the claim.
         if not owns_claim:
             raise ApiError("AUTH_FORBIDDEN", message="Claim this item before deciding.")
-        if row["reason"] == "needs_second_review":
+        if row["reason"] == "needs_second_review" or _submission_has_open_second_review(s, str(row["submission_id"])):
             prior_review = s.execute(
                 text(
                     "SELECT 1 FROM app.reviews WHERE submission_id = CAST(:sid AS uuid) "

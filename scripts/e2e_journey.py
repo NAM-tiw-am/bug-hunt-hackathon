@@ -316,7 +316,7 @@ def four_level_journey(oc: httpx.Client, event_id: str) -> None:
                 continue
             rev.post(
                 f"{BASE}/v1/review/items/{item['review_item_id']}/decision",
-                json={"decision": "accept_full", "rubric": {"accuracy": 1, "specificity": 1}},
+                json={"decision": "accept_full", "rubric": {"functionality": 1.0, "root_cause": 1.0, "code_quality": 1.0, "testing": 1.0, "evidence": 1.0}},
             )
         drain_jobs(oc, event_id, label="review queue clear")
 
@@ -602,7 +602,7 @@ def main() -> int:
             rc.post(f"{BASE}/v1/review/items/{item['review_item_id']}/claim").raise_for_status()
             rc.post(
                 f"{BASE}/v1/review/items/{item['review_item_id']}/decision",
-                json={"decision": "accept_full", "rubric": {"accuracy": 1, "specificity": 1}},
+                json={"decision": "accept_full", "rubric": {"functionality": 1.0, "root_cause": 1.0, "code_quality": 1.0, "testing": 1.0, "evidence": 1.0}},
             ).raise_for_status()
         drain_jobs(oc, event_id, label="review queue clear")
     r = oc.post(f"{BASE}/v1/admin/stages/{stage_id}/control", json={"action": "end", "reason": "e2e rehearsal end"})

@@ -530,7 +530,7 @@ def main():
                 "POST",
                 f"/v1/review/items/{iid}/decision",
                 rtok,
-                {"decision": "accept_full", "rubric": {"accuracy": 1, "specificity": 1}, "notes": "journey accept"},
+                {"decision": "accept_full", "rubric": {"functionality": 1.0, "root_cause": 1.0, "code_quality": 1.0, "testing": 1.0, "evidence": 1.0}, "notes": "journey accept"},
                 200,
                 f"decide {str(iid)[:8]}",
             )
@@ -572,7 +572,7 @@ def main():
                     "POST",
                     f"/v1/review/items/{iid}/decision",
                     rtok,
-                    {"decision": "accept_full", "rubric": {"accuracy": 1, "specificity": 1}, "notes": "journey accept"},
+                    {"decision": "accept_full", "rubric": {"functionality": 1.0, "root_cause": 1.0, "code_quality": 1.0, "testing": 1.0, "evidence": 1.0}, "notes": "journey accept"},
                     200,
                     f"decide {str(iid)[:8]}",
                 )
@@ -589,7 +589,7 @@ def main():
                     "POST",
                     f"/v1/review/items/{iid}/decision",
                     rtok,
-                    {"decision": "accept_full", "rubric": {"accuracy": 1, "specificity": 1}, "notes": "journey accept"},
+                    {"decision": "accept_full", "rubric": {"functionality": 1.0, "root_cause": 1.0, "code_quality": 1.0, "testing": 1.0, "evidence": 1.0}, "notes": "journey accept"},
                     200,
                     f"decide {str(iid)[:8]}",
                 )

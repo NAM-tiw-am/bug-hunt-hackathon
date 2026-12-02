@@ -2423,7 +2423,7 @@ def _record_level_ticket_results(s, sub, ticket_payload: list[dict], request: Re
                 "ON CONFLICT (stage_id, team_id, ticket_id, level_no) DO NOTHING"
             ),
             {
-                "id": str(uuid.uuid4()),
+                "id": str(uuid7()),
                 "tenant": str(sub["tenant_id"]),
                 "event": str(sub["event_id"]),
                 "stage": str(sub["stage_id"]),
