@@ -39,17 +39,42 @@ run_sql -c "CREATE SCHEMA IF NOT EXISTS app; CREATE SCHEMA IF NOT EXISTS gt; CRE
 
 run_sql -c "CREATE TABLE IF NOT EXISTS app.schema_migrations (filename TEXT PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())" >/dev/null
 
-shopt -s nullglob
-applied=0
-for f in "$MIGDIR"/*.sql; do
-  name="$(basename "$f")"
-  already=$(psql -w -d "$DB" -tAc "SELECT 1 FROM app.schema_migrations WHERE filename='$name'")
-  if [ "$already" = "1" ]; then
-    continue
-  fi
-  echo "applying $name"
-  psql -w -d "$DB" -v ON_ERROR_STOP=1 -q -f "$f"
-  psql -w -d "$DB" -v ON_ERROR_STOP=1 -q -c "INSERT INTO app.schema_migrations (filename) VALUES ('$name')"
-  applied=$((applied+1))
-done
+# F-D-08: apply every pending migration in ONE psql session so that
+#   * a session-level advisory lock serializes concurrent migrate.sh runs, and
+#   * each migration and its schema_migrations row commit in one transaction.
+# A failure aborts the session (ON_ERROR_STOP), rolls the open transaction back
+# and releases the lock on disconnect. Files that already manage their own
+# transaction (BEGIN/COMMIT) still apply atomically; the outer COMMIT is then a
+# harmless no-op for them.
+LOCK_KEY="${MIGRATE_LOCK_KEY:-8675309}"
+SCRIPT="$(mktemp)"
+{
+  echo "SELECT pg_advisory_lock($LOCK_KEY);"
+  for f in "$MIGDIR"/*.sql; do
+    name="$(basename "$f")"
+    printf '%s\n' "SELECT EXISTS(SELECT 1 FROM app.schema_migrations WHERE filename='$name') AS applied \\gset"
+    printf '%s\n' '\if :applied'
+    printf '%s\n' "\\echo skipping $name"
+    printf '%s\n' '\else'
+    printf '%s\n' "\\echo applying $name"
+    printf '%s\n' 'BEGIN;'
+    cat "$f"
+    printf '%s\n' "INSERT INTO app.schema_migrations (filename) VALUES ('$name');"
+    printf '%s\n' 'COMMIT;'
+    printf '%s\n' '\endif'
+  done
+  echo "SELECT pg_advisory_unlock($LOCK_KEY);"
+} >"$SCRIPT"
+
+OUT="$(mktemp)"
+if ! psql -w -d "$DB" -v ON_ERROR_STOP=1 -q -f "$SCRIPT" >"$OUT" 2>&1; then
+  # A failed migration must fail the run (and the open transaction/lock are
+  # released by the disconnect); surface the psql output for diagnosis.
+  cat "$OUT" >&2
+  rm -f "$OUT" "$SCRIPT"
+  exit 1
+fi
+cat "$OUT"
+applied=$(grep -c '^applying' "$OUT" || true)
+rm -f "$OUT" "$SCRIPT"
 echo "migrations applied: $applied"

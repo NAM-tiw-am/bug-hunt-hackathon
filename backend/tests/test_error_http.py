@@ -11,6 +11,7 @@ from app.config import settings
 from app.db import app_session
 from app.errors import ApiError, api_error_handler
 from app.main import create_app
+from conftest import organizer_client
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 from starlette.requests import Request
@@ -88,7 +89,7 @@ def test_health_reports_real_readiness_and_public_security_headers(client):
     body = response.json()
     assert body["status"] == "ok"
     assert body["database_app"] == "up"
-    assert body["database_gt"] == "up"
+    assert body["database_gt"] == "owned-by-evaluator"
     assert datetime.fromisoformat(body["clock"]).tzinfo is not None
     assert response.headers["X-Request-Id"] == "health-request"
     assert response.headers["X-Content-Type-Options"] == "nosniff"
@@ -96,17 +97,32 @@ def test_health_reports_real_readiness_and_public_security_headers(client):
     assert response.headers["Cache-Control"] == "public, max-age=10"
 
 
+def test_health_detail_full_is_private_and_uncached(client):
+    """The staff-only detailed probe must never be cached (audit Bug 8)."""
+    organizer = organizer_client(client)
+
+    response = organizer.get("/health", params={"detail": "full"})
+
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "private, no-store"
+
+
 def test_health_returns_503_when_application_database_is_down(client, monkeypatch):
     monkeypatch.setattr(
         db,
         "health_probe",
-        lambda: {"database_app": "down", "database_gt": "up", "clock": None},
+        lambda: {"database_app": "down", "database_gt": "owned-by-evaluator", "clock": None},
     )
 
     response = client.get("/health")
 
     assert response.status_code == 503
-    assert response.json() == {"status": "degraded", "database_app": "down", "database_gt": "up", "clock": None}
+    assert response.json() == {
+        "status": "degraded",
+        "database_app": "down",
+        "database_gt": "owned-by-evaluator",
+        "clock": None,
+    }
     assert response.headers["X-Request-Id"]
     assert response.headers["Cache-Control"] == "public, max-age=10"
     assert response.headers["X-Content-Type-Options"] == "nosniff"

@@ -247,3 +247,28 @@ def test_level1_flag_with_two_locations_rejected(client):
 def _last_key(pc: TestClient) -> str:
     """The idempotency key recorded by the last submit_flags call."""
     return pc.headers.get("X-Last-Idem", "")
+
+
+def test_hidden_test_route_enforces_the_level_gate(client, monkeypatch, tmp_path):
+    """Review finding 2: the runner takes a client-supplied level number, so the
+    route must apply the same per-level gate as the content and workspace routes.
+    A forged level_no must not reach the runner."""
+    from app.config import settings
+    from flow_helpers import advance_team, open_level_window
+
+    marker = tmp_path / "runner-invoked"
+    runner = tmp_path / "runner.sh"
+    runner.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+    runner.chmod(0o755)
+    monkeypatch.setattr(settings, "hidden_test_runner_path", str(runner))
+
+    go_live(client)
+    advance_team(client, TEAM1, upto_level=1)
+    open_level_window(2)
+    pc = flow_client(client, TEAM1[0])
+
+    response = pc.post("/v1/levels/3/tests/run")
+
+    assert response.status_code != 200, response.text
+    assert response.json()["error"]["code"] in {"LEVEL_NOT_OPEN", "TEAM_GATE_BLOCKED", "REPO_NOT_LOCKED"}
+    assert not marker.exists(), "the runner must not execute for a level the team has not reached"
