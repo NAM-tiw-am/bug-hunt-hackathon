@@ -731,6 +731,15 @@ def control_stage(
             seconds = int(body.seconds or 0)
             if seconds <= 0 or seconds > 3600:
                 raise ApiError("VALIDATION_ERROR", details={"seconds": "1..3600"})
+            # F-C-10 follow-up: extend must be gated on the stage status and
+            # must not silently no-op when there is no deadline to move.
+            if st["status"] not in ("active", "paused"):
+                raise ApiError(
+                    "VALIDATION_ERROR",
+                    details={"transition": "Only an active or paused stage can be extended."},
+                )
+            if st["ends_at"] is None:
+                raise ApiError("VALIDATION_ERROR", details={"ends_at": "This stage has no deadline to extend."})
             s.execute(
                 text(
                     "UPDATE app.stages SET ends_at = ends_at + make_interval(secs => :sec) WHERE id = CAST(:s AS uuid)"

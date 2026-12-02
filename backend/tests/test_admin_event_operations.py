@@ -1146,3 +1146,31 @@ def test_stage_start_uses_a_per_stage_duration(client):
             {"s": stage_id},
         ).scalar_one()
     assert span == timedelta(minutes=5)
+
+
+def test_extend_requires_an_active_stage_and_a_deadline(client):
+    from app.db import app_session
+
+    organizer = _staff(client, step_up=True)
+    event_id = _create_event(organizer)
+    stage_id = _create_stage(organizer, event_id)
+
+    # draft stage: no status gate passes
+    draft = organizer.post(
+        f"/v1/admin/stages/{stage_id}/control",
+        json={"action": "extend", "seconds": 60, "reason": "ADM-COVERAGE"},
+    )
+    assert draft.status_code == 422, draft.text
+
+    # active stage with no deadline: a clear error, not a silent no-op
+    _control(organizer, stage_id, "seal")
+    _control(organizer, stage_id, "arm")
+    _control(organizer, stage_id, "start")
+    with app_session() as session:
+        session.execute(text("UPDATE app.stages SET ends_at = NULL WHERE id = CAST(:s AS uuid)"), {"s": stage_id})
+    no_deadline = organizer.post(
+        f"/v1/admin/stages/{stage_id}/control",
+        json={"action": "extend", "seconds": 60, "reason": "ADM-COVERAGE"},
+    )
+    assert no_deadline.status_code == 422, no_deadline.text
+    assert no_deadline.json()["error"]["details"]["ends_at"] == "This stage has no deadline to extend."
