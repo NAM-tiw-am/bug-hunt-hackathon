@@ -1,5 +1,7 @@
 # Bug Hunt CTF backend image (API + worker share this image; the compose
-# command selects the process). Pinned multi-arch digest, never "latest".
+# services override this ENTRYPOINT to select their process, because a compose
+# `command` would only be appended to it). Pinned multi-arch digest, never
+# "latest".
 # Runtime verification: the image has NOT been built in this environment; the
 # Dockerfile is validated by `docker compose config` and a lint self-check only.
 FROM python:3.12.12-slim-bookworm@sha256:593bd06efe90efa80dc4eee3948be7c0fde4134606dd40d8dd8dbcade98e669c

@@ -47,6 +47,7 @@ The REM register in `docs/remediation/README.md` (with `scripts/findings/REM-*.j
 - [x] F-D-03: no PostgreSQL statement/lock/idle timeouts; only `connect_timeout` is set (`backend/app/db.py`).
 - [x] F-D-06/07: `seed.py --reset` TRUNCATE guard + explicit flags, `app_api` GRANT ALL narrowed (no TRUNCATE), ledger protection moved beyond trigger-only (landed with DB-5, see §5). (was: being worked on by Archit)
 - [x] F-D-08: `scripts/migrate.sh` still runs migrations per-statement without a single transaction or advisory lock; 0001 is not re-runnable.
+- [ ] **PR #84 review follow-up:** CI has no container smoke job (`docker build`, then `docker compose up --wait` with secrets set, then a `/health` check plus a database-backed endpoint read, because the health probe only runs `SELECT clock_timestamp()` and would stay green through a bootstrap/grant failure); the container path is validated statically and structurally only. One ubuntu-latest CI job closes the runtime-unverified gap permanently.
 
 ## 5. P3 — polish
 

@@ -26,6 +26,13 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+    # Fast shutdown normally completes well inside this; explicit window to
+    # match the explicit stop windows on the api and worker services.
+    stop_grace_period: 30s
+    # The official entrypoint chowns the data dir as root and then drops to
+    # the postgres user via gosu; no-new-privileges permits that drop and
+    # only blocks further privilege gains.
+    security_opt: ["no-new-privileges:true"]
 
   # Bootstrap roles/schemas/grants (least privilege) then apply migrations.
   db-init:
@@ -33,8 +40,15 @@ services:
       context: .
       dockerfile: Dockerfile
     image: bughunt-backend:dev
-    command: ["bash", "-lc", "bash /app/scripts/ci_bootstrap_db.sh && DB=bughunt bash /app/scripts/migrate.sh"]
+    # A compose `command` only replaces the image CMD and is APPENDED to the
+    # image ENTRYPOINT (uvicorn), so each non-API service overrides the
+    # entrypoint itself to run its own process.
+    entrypoint: ["bash", "-lc", "bash /app/scripts/ci_bootstrap_db.sh && DB=bughunt bash /app/scripts/migrate.sh"]
     environment:
+      # Bootstrap the SAME database the app and migrations use: the script's
+      # default is bughunt_test (the CI database), and bootstrapping it here
+      # would leave bughunt without its role grants.
+      CI_DB: bughunt
       PGHOST: postgres
       PGPORT: "5432"
       PGUSER: pgadmin
@@ -48,6 +62,10 @@ services:
       postgres:
         condition: service_healthy
     restart: "no"
+    # Non-root one-shot with no capability needs; matches the systemd
+    # hardening (NoNewPrivileges, systemd's default capability set drop).
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
 
   api:
     build:
@@ -57,7 +75,8 @@ services:
     environment:
       # Role passwords match the roles the db-init bootstrap creates; with the
       # dev defaults left in place any production boot is refused by
-      # validate_production_config (the dev URLs are exact sentinels).
+      # validate_production_config (the dev role password is a refusal
+      # trigger), so a forgotten override fails closed.
       DATABASE_URL_APP: postgresql+psycopg://app_api:${APP_API_PASSWORD:-app_api_dev}@postgres:5432/bughunt
       DATABASE_URL_GT: postgresql+psycopg://gt_admin:${GT_ADMIN_PASSWORD:-gt_admin_dev}@postgres:5432/bughunt
       ENVIRONMENT: ${ENVIRONMENT:-development}
@@ -72,6 +91,10 @@ services:
     # defaults to no restart); the 60 s stop window mirrors the api unit.
     restart: unless-stopped
     stop_grace_period: 60s
+    # Non-root uvicorn on a high port needs no capabilities; matches the
+    # systemd unit hardening (NoNewPrivileges, ProtectSystem=strict).
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     ports:
       - "127.0.0.1:8100:8100"
     healthcheck:
@@ -82,17 +105,26 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
+    volumes:
+      # Shared with the worker: the API writes artifact bytes into the
+      # storage adapter path (<repo>/data/artifacts) and the worker reads and
+      # cleans them (artifact_lifecycle); separate container filesystems
+      # cannot see each other's bytes.
+      - artifacts:/app/data
 
   worker:
     build:
       context: .
       dockerfile: Dockerfile
     image: bughunt-backend:dev
-    command: ["python", "worker.py"]
+    # Entrypoint override (see db-init): `command` would be appended to the
+    # image ENTRYPOINT and uvicorn would reject the extra args.
+    entrypoint: ["python", "worker.py"]
     environment:
       # Role passwords match the roles the db-init bootstrap creates; with the
       # dev defaults left in place any production boot is refused by
-      # validate_production_config (the dev URLs are exact sentinels).
+      # validate_production_config (the dev role password is a refusal
+      # trigger), so a forgotten override fails closed.
       DATABASE_URL_APP: postgresql+psycopg://app_api:${APP_API_PASSWORD:-app_api_dev}@postgres:5432/bughunt
       DATABASE_URL_GT: postgresql+psycopg://gt_admin:${GT_ADMIN_PASSWORD:-gt_admin_dev}@postgres:5432/bughunt
       ENVIRONMENT: ${ENVIRONMENT:-development}
@@ -107,6 +139,15 @@ services:
     # 300 s stop window so the SIGTERM drain (REM-070) finishes; mirrors
     # TimeoutStopSec in deploy/systemd/bughunt-worker.service.
     stop_grace_period: 300s
+    # Non-root worker with no capability needs; matches the systemd unit
+    # hardening (NoNewPrivileges, ProtectSystem=strict).
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    volumes:
+      # Shared with the api: artifact cleanup and materialization scans touch
+      # the same storage adapter path the API writes to.
+      - artifacts:/app/data
 
 volumes:
   pgdata:
+  artifacts:
