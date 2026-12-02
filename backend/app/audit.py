@@ -143,8 +143,15 @@ def audit_verify(session: Session, event_scope: str | None = None, limit: int = 
                     f"{prev}|{r.actor_id}|{r.actor_role}|{r.action}|{r.entity_type}|{r.entity_id}|"
                     f"{r.request_id}|{json.dumps(r.details, sort_keys=True, separators=(',', ':'), default=str)}"
                 )
-                expected = security.audit_chain_hash(material, r.hash_algo)
-                if expected != r.hash:
+                if r.hash_algo == "hmac":
+                    # F-A-02: a link written before an audit-chain re-key
+                    # verifies under any still-accepted family key, so a
+                    # mid-chain rotation does not report the chain broken.
+                    # The link's stored hash stays the chain input either way.
+                    intact_link = r.hash in security.audit_chain_hash_candidates(material)
+                else:
+                    intact_link = security.audit_chain_hash(material, r.hash_algo) == r.hash
+                if not intact_link:
                     broken_at = str(r.id)
                     broken_scope = scope
                     break
