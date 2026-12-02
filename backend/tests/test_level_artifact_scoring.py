@@ -10,6 +10,7 @@ staying intact for artifact stages.
 
 from __future__ import annotations
 
+import json
 import uuid
 
 from app.db import app_session
@@ -21,7 +22,9 @@ from flow_helpers import (
     flow_client,
     go_live,
     gt_level_points,
+    lock_repo,
     open_level_window,
+    submit_empty,
 )
 from sqlalchemy import text
 
@@ -590,3 +593,240 @@ def test_live_transition_fails_closed_when_level_content_package_is_missing(clie
     assert r.status_code == 200, r.text
     r = oc.post(f"/v1/admin/events/{ev2}/status", json={"status": "live", "reason": "content gate test"})
     assert r.status_code == 200, r.text
+
+
+# --- wave 1 review cycle-1 regressions ------------------------------------------
+
+
+def test_tickets_payload_rejected_for_aggregate_kind_submissions(client):
+    """Review cycle 1: a per-ticket payload sent for an aggregate-kind
+    submission (bug_report/level_report) must fail closed with 422 instead of
+    falling through to the aggregate enqueue, where the None counts would
+    record a bogus 0/1 aggregate while the operator believes their per-ticket
+    data was stored."""
+    go_live(client)
+    pc = flow_client(client, TEAM1[0])
+    lock_repo(pc)
+    open_level_window(1)
+    r = enter_workspace(pc, 1)
+    assert r.status_code == 200, r.text
+    r = submit_empty(pc, 1)
+    assert r.status_code == 202, r.text
+    submission_id = r.json()["submission_id"]
+    worker_drain()
+    oc = _stepped_up_organizer(client)
+    r = _record_tickets(oc, submission_id, [{"ticket_id": "P1-01", "tests_passed": 3, "tests_total": 4}])
+    assert r.status_code == 422, r.text
+    details = r.json()["error"]["details"]["tickets"]
+    assert "level_artifact" in details, details
+    with app_session() as s:
+        rows = s.execute(
+            text("SELECT count(*) FROM app.level_ticket_results WHERE submission_id = CAST(:s As uuid)"),
+            {"s": submission_id},
+        ).scalar_one()
+        aggregate_jobs = s.execute(
+            text(
+                "SELECT count(*) FROM app.jobs WHERE kind = 'apply_test_results' AND payload ->> 'submission_id' = :s"
+            ),
+            {"s": submission_id},
+        ).scalar_one()
+    assert rows == 0, "no per-ticket rows may be written for an aggregate kind"
+    assert aggregate_jobs == 0, "no aggregate job may be enqueued from a tickets payload"
+
+
+def test_aggregate_payload_rejected_for_level_artifact_submissions(client):
+    """Review cycle 1: an aggregate-only payload on a level_artifact
+    submission must 422 with the per-ticket guidance (fail closed; nothing
+    recorded, nothing enqueued)."""
+    pc = _team_at_level(client, 3)
+    submission_id = _submit_artifact(client, pc, 3)
+    oc = _stepped_up_organizer(client)
+    r = oc.post(
+        f"/v1/admin/challenges/{_challenge_id()}/ground-truth/test-results",
+        json={"submission_id": submission_id, "tests_passed": 3, "tests_total": 4},
+    )
+    assert r.status_code == 422, r.text
+    details = r.json()["error"]["details"]["tickets"]
+    assert "per-ticket" in details.lower(), details
+    with app_session() as s:
+        rows = s.execute(
+            text("SELECT count(*) FROM app.level_ticket_results WHERE submission_id = CAST(:s As uuid)"),
+            {"s": submission_id},
+        ).scalar_one()
+        jobs = s.execute(
+            text(
+                "SELECT count(*) FROM app.jobs WHERE kind = 'apply_level_test_results' "
+                "AND payload ->> 'submission_id' = :s"
+            ),
+            {"s": submission_id},
+        ).scalar_one()
+    assert rows == 0
+    assert jobs == 0
+
+
+def test_convergence_job_fails_closed_on_unresolvable_ticket(client):
+    """Review cycle 1: when a recorded ticket no longer resolves against the
+    stage's frozen unit set (the config changed after recording), the
+    convergence job must raise so it retries/dead-letters and the release
+    barrier surfaces it - never silently succeed with the component unpaid."""
+    pc = _team_at_level(client, 3)
+    submission_id = _submit_artifact(client, pc, 3)
+    _decide_open_item(client, submission_id, "accept_full", RUBRIC_ACCEPT)
+    oc = _stepped_up_organizer(client)
+    r = _record_tickets(oc, submission_id, [{"ticket_id": "P1-01", "tests_passed": 3, "tests_total": 4}])
+    assert r.status_code == 200, r.text
+
+    stage_id = _level_stage_id(3)
+    with app_session() as s:
+        cfg = s.execute(text("SELECT config FROM app.stages WHERE id = CAST(:s As uuid)"), {"s": stage_id}).scalar_one()
+        stripped = {k: v for k, v in (cfg.get("repair_tickets") or {}).items() if k != "P1-01"}
+        s.execute(
+            text(
+                "UPDATE app.stages SET config = jsonb_set(config, '{repair_tickets}', CAST(:rt AS jsonb)) "
+                "WHERE id = CAST(:s As uuid)"
+            ),
+            {"s": stage_id, "rt": json.dumps(stripped)},
+        )
+        s.commit()
+    try:
+        worker_drain()
+        with app_session() as s:
+            job = (
+                s.execute(
+                    text(
+                        "SELECT status, attempts, last_error FROM app.jobs WHERE kind = 'apply_level_test_results' "
+                        "AND payload ->> 'submission_id' = :s ORDER BY created_at DESC"
+                    ),
+                    {"s": submission_id},
+                )
+                .mappings()
+                .first()
+            )
+        assert job is not None, "the convergence job must exist"
+        assert job["status"] != "done", "the job must not silently succeed on an unresolvable ticket"
+        assert int(job["attempts"]) >= 1 and job["last_error"], "the failure must be recorded on the job row"
+        with app_session() as s:
+            paid = s.execute(
+                text(
+                    "SELECT count(*) FROM app.score_ledger_entries WHERE submission_id = CAST(:s As uuid) "
+                    "AND component = 'functional_test'"
+                ),
+                {"s": submission_id},
+            ).scalar_one()
+        assert paid == 0, "no functional_test row may land from a failed convergence run"
+    finally:
+        with app_session() as s:
+            s.execute(
+                text(
+                    "UPDATE app.stages SET config = jsonb_set(config, '{repair_tickets}', CAST(:rt AS jsonb)) "
+                    "WHERE id = CAST(:s As uuid)"
+                ),
+                {"s": stage_id, "rt": json.dumps(cfg["repair_tickets"])},
+            )
+            s.commit()
+
+
+def test_results_recorded_against_non_holder_submission_pay_the_claim_holder(client):
+    """Review cycle 2: per-ticket results are team-keyed; when an organizer
+    records them against a NON-holder submission (a second member's artifact,
+    not the one the accepted review claimed units for), the convergence job
+    must pay the claim holder - previously the payment was silently dropped
+    and first-outcome-final made the loss permanent."""
+    pc = _team_at_level(client, 3)
+    holder_submission = _submit_artifact(client, pc, 3)
+    # a second member submits their own L3 artifact (the non-holder)
+    pc2 = flow_client(client, TEAM1[1])
+    r = enter_workspace(pc2, 3)
+    assert r.status_code == 200, r.text
+    non_holder_submission = _submit_artifact(client, pc2, 3)
+    assert non_holder_submission != holder_submission
+    # only the FIRST member's artifact is accepted (it holds all claims)
+    _decide_open_item(client, holder_submission, "accept_full", RUBRIC_ACCEPT)
+    # record results against the NON-holder submission
+    oc = _stepped_up_organizer(client)
+    r = _record_tickets(oc, non_holder_submission, [{"ticket_id": "P1-01", "tests_passed": 4, "tests_total": 4}])
+    assert r.status_code == 200, r.text
+    worker_drain()
+    stage_id = _level_stage_id(3)
+    team_id = _team_id_for(TEAM1[0])
+    rows = [e for e in _ledger_rows(stage_id, team_id) if e["component"] == "functional_test"]
+    assert rows, "the functional_test component must be paid despite the non-holder recording"
+    with app_session() as s:
+        holder_paid = s.execute(
+            text(
+                "SELECT count(*) FROM app.score_ledger_entries "
+                "WHERE submission_id = CAST(:h As uuid) AND component = 'functional_test'"
+            ),
+            {"h": holder_submission},
+        ).scalar_one()
+        non_holder_paid = s.execute(
+            text(
+                "SELECT count(*) FROM app.score_ledger_entries "
+                "WHERE submission_id = CAST(:n As uuid) AND component = 'functional_test'"
+            ),
+            {"n": non_holder_submission},
+        ).scalar_one()
+    assert holder_paid >= 1, "the payment must attach to the claim-holder submission"
+    assert non_holder_paid == 0, "the best-member loser must not carry payments"
+
+
+def test_accept_self_enqueues_the_convergence_job(client):
+    """Review cycle 2 (concurrency guarantee): an accepted artifact must
+    self-enqueue apply_level_test_results inside the accept transaction, so
+    the job runs strictly AFTER the claims commit. Without it, a convergence
+    job that ran while the accept transaction was in flight (results recorded
+    before the decision) saw no claims and paid nothing - and neither job
+    would ever pay the functional_test component."""
+    pc = _team_at_level(client, 3)
+    submission_id = _submit_artifact(client, pc, 3)
+    # no results recorded at all: the only apply_level_test_results job for
+    # this submission can be the accept path's self-enqueue
+    _decide_open_item(client, submission_id, "accept_full", RUBRIC_ACCEPT)
+    with app_session() as s:
+        jobs = (
+            s.execute(
+                text(
+                    "SELECT status FROM app.jobs WHERE kind = 'apply_level_test_results' "
+                    "AND payload ->> 'submission_id' = :s"
+                ),
+                {"s": submission_id},
+            )
+            .scalars()
+            .all()
+        )
+    assert jobs, "the accept path must self-enqueue the convergence job"
+    assert all(j == "done" for j in jobs), jobs
+
+
+def test_mixed_tickets_and_aggregates_rejected(client):
+    """Review cycle 2: one contract per request - a payload carrying BOTH the
+    per-ticket list and aggregate counts is ambiguous (one would be silently
+    ignored) and must 422 before anything is written."""
+    pc = _team_at_level(client, 3)
+    submission_id = _submit_artifact(client, pc, 3)
+    oc = _stepped_up_organizer(client)
+    r = oc.post(
+        f"/v1/admin/challenges/{_challenge_id()}/ground-truth/test-results",
+        json={
+            "submission_id": submission_id,
+            "tests_passed": 3,
+            "tests_total": 4,
+            "tickets": [{"ticket_id": "P1-01", "tests_passed": 3, "tests_total": 4}],
+        },
+    )
+    assert r.status_code == 422, r.text
+    assert "not both" in r.json()["error"]["details"]["tests"]
+    with app_session() as s:
+        rows = s.execute(
+            text("SELECT count(*) FROM app.level_ticket_results WHERE submission_id = CAST(:s As uuid)"),
+            {"s": submission_id},
+        ).scalar_one()
+        jobs = s.execute(
+            text(
+                "SELECT count(*) FROM app.jobs WHERE kind IN ('apply_test_results', 'apply_level_test_results') "
+                "AND payload ->> 'submission_id' = :s"
+            ),
+            {"s": submission_id},
+        ).scalar_one()
+    assert rows == 0
+    assert jobs == 0

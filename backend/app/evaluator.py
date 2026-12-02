@@ -20,6 +20,7 @@ from sqlalchemy import text
 
 from . import jobs
 from .db import app_session, gt_session
+from .errors import ApiError
 from .matching import GtBugView, GtLocation, decide
 from .review_decisions import REVIEW_ITEM_DECIDED_STATUS, requeues_second_review, submission_status_for
 from .scoring import add_ledger_entry, build_leaderboard, claim_award_unit, compute_award_points, save_snapshot
@@ -523,6 +524,14 @@ def _apply_level_artifact_accept(session, sub, decision: str, rubric: dict) -> N
                 note=f"ticket={unit.ticket_id} passed {passed}/{total}",
                 dedupe_award=True,
             )
+    # Review fix (wave 1, cycle 2): self-enqueue the convergence job from the
+    # accept transaction. If apply_level_test_results already ran while this
+    # transaction was in flight (results recorded before the review decision),
+    # it saw no claims and paid nothing; this job runs strictly after THIS
+    # commit, sees the claims, and pays any missing functional_test component.
+    # Re-runs are exactly-once (dedupe_award + _has_component), so double
+    # enqueue with the router's job cannot double-pay.
+    jobs.enqueue(session, "apply_level_test_results", {"submission_id": submission_id})
     finalize_submission_score(
         session,
         submission_id=submission_id,
@@ -918,15 +927,30 @@ def apply_level_test_results(payload: dict) -> None:
             .get("scoring", {})
             .get("weights", {"functional_test": 0.5, "code_review": 0.3, "evidence_report": 0.2})
         )
+        unresolvable: list[str] = []
+        paid_submissions: set[str] = set()
         for row in results:
             unit = unit_by_ticket.get(row["ticket_id"])
             if unit is None:
                 # The router validated tickets against the same resolver; a
-                # mismatch here means the stage config changed between writes.
-                # Fail closed rather than paying an unresolvable unit.
+                # mismatch here means the stage config changed between the
+                # recorded rows and this run. Fail closed with a retryable
+                # raise (NOT a silent skip): the batch rolls back, the job
+                # retries and dead-letters, and the release barrier (which
+                # counts apply_level_test_results) surfaces the anomaly to
+                # the operator. A silent continue would look like success
+                # while the team silently loses the component.
+                unresolvable.append(row["ticket_id"])
                 continue
-            # Only the submission that HOLDS the claim may carry the payment,
-            # so a second member's artifact (best-member loser) never pays.
+            # Review fix (wave 1, cycle 2): award payments attach to the
+            # submission that HOLDS the claim, regardless of which team
+            # submission the results were recorded against (result rows are
+            # team-keyed). The previous holder==payload check silently
+            # dropped the payment when an organizer recorded results against
+            # a non-holder submission (e.g. the best-member loser), and
+            # first-outcome-final made the loss permanent. No holder yet
+            # means no accepted artifact exists: nothing is payable here and
+            # the accept path pays functional when it runs.
             holder = session.execute(
                 text(
                     "SELECT submission_id FROM app.award_claims "
@@ -934,9 +958,10 @@ def apply_level_test_results(payload: dict) -> None:
                 ),
                 {"s": str(sub["stage_id"]), "t": str(sub["team_id"]), "u": unit.award_unit_id},
             ).first()
-            if holder is None or str(holder[0]) != submission_id:
+            if holder is None:
                 continue
-            if _has_component(session, submission_id, "functional_test", unit.award_unit_id):
+            holder_id = str(holder[0])
+            if _has_component(session, holder_id, "functional_test", unit.award_unit_id):
                 continue
             passed, total = int(row["tests_passed"]), int(row["tests_total"])
             pts = compute_award_points(
@@ -948,7 +973,7 @@ def apply_level_test_results(payload: dict) -> None:
                 event_id=str(sub["event_id"]),
                 stage_id=str(sub["stage_id"]),
                 team_id=str(sub["team_id"]),
-                submission_id=submission_id,
+                submission_id=holder_id,
                 award_unit_id=unit.award_unit_id,
                 component="functional_test",
                 kind="award",
@@ -957,17 +982,43 @@ def apply_level_test_results(payload: dict) -> None:
                 note=f"ticket={unit.ticket_id} passed {passed}/{total}",
                 dedupe_award=True,
             )
-        finalize_submission_score(
-            session,
-            submission_id=submission_id,
-            stage_id=str(sub["stage_id"]),
-            team_id=str(sub["team_id"]),
-            event_id=str(sub["event_id"]),
-            author_id=str(sub["author_id"]),
-            tenant_id=str(sub["tenant_id"]),
-            received_at=sub["received_at"],
-            kind=sub["kind"],
-        )
+            paid_submissions.add(holder_id)
+        if unresolvable:
+            # Review fix (wave 1, cycle 1): make the fail-closed intent real.
+            # The message carries the offending ids so a dead job's
+            # last_error is operator-readable (cycle 2, nit 6).
+            raise ApiError(
+                "VALIDATION_ERROR",
+                message=f"Unresolvable ticket ids: {', '.join(sorted(set(unresolvable)))}",
+                details={
+                    "tickets": {
+                        "unresolvable": sorted(set(unresolvable)),
+                        "message": (
+                            "Recorded ticket ids are no longer in the stage's frozen "
+                            "repair-ticket set; the stage config changed after recording."
+                        ),
+                    }
+                },
+            )
+        # Review fix (wave 1, cycle 2): finalize every submission that gained
+        # a payment (the holder may differ from the payload submission), plus
+        # the payload submission itself so its total stays fresh even when
+        # it gained nothing.
+        for sid in sorted(paid_submissions | {submission_id}):
+            fsub = _submission(session, sid)
+            if fsub is None:
+                continue
+            finalize_submission_score(
+                session,
+                submission_id=sid,
+                stage_id=str(fsub["stage_id"]),
+                team_id=str(fsub["team_id"]),
+                event_id=str(fsub["event_id"]),
+                author_id=str(fsub["author_id"]),
+                tenant_id=str(fsub["tenant_id"]),
+                received_at=fsub["received_at"],
+                kind=fsub["kind"],
+            )
 
 
 @jobs.handler("release_feedback")

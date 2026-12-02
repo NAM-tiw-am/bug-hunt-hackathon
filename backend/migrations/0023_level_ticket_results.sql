@@ -26,7 +26,8 @@ CREATE TABLE IF NOT EXISTS app.level_ticket_results (
     CHECK (tests_passed <= tests_total),
     recorded_by UUID NOT NULL REFERENCES app.users (id),
     recorded_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (stage_id, team_id, ticket_id, level_no)
+    UNIQUE (stage_id, team_id, ticket_id, level_no),
+    FOREIGN KEY (tenant_id) REFERENCES app.tenants (id)
 );
 
 CREATE INDEX IF NOT EXISTS ix_app_level_ticket_results_submission_id ON app.level_ticket_results (submission_id);

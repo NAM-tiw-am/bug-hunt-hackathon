@@ -2169,18 +2169,22 @@ def record_test_results(
 
     Level 3/4 artifact submissions (kind='level_artifact') take a per-ticket
     payload instead: {submission_id, tickets: [{ticket_id, tests_passed,
-    tests_total}]}. Every ticket is validated against the stage's frozen
+    tests_total}]}. One contract per request: the per-ticket payload and the
+    aggregate counts cannot be combined (422), and the per-ticket shape
+    applies ONLY to level_artifact submissions (a tickets payload for an
+    aggregate kind is a 422; aggregate counts on an artifact request are a
+    422). Every ticket is validated against the stage's frozen
     repair-ticket mapping (unknown/duplicate ticket -> 422 with the expected
-    vocabulary, never a silent zero) and upserted into
+    vocabulary, never a silent zero) and inserted into
     app.level_ticket_results with FIRST-OUTCOME-FINAL semantics: if a
     (stage, team, ticket, level) row already exists the request is REJECTED
     and the operator is directed to the manual ledger adjustment path for
     corrections (an upsert would re-open already-paid components; v1 keeps
-    the first recorded outcome final per ticket). After the upsert the
+    the first recorded outcome final per ticket). After the insert the
     apply_level_test_results job pays the functional_test component for
-    tickets whose units were already claimed by an accepted review, so both
-    orderings (results before or after the review decision) converge to the
-    same totals.
+    tickets whose units were already claimed by an accepted review (to the
+    claim-holder submission), so both orderings (results before or after the
+    review decision) converge to the same totals.
 
     F-C-12: the submission reference is validated BEFORE anything is recorded
     or enqueued: submissions belonging to a different challenge or event,
@@ -2194,8 +2198,16 @@ def record_test_results(
             raise ApiError("VALIDATION_ERROR", details={"tests": "tests_passed and tests_total are required."})
         if body.tests_passed > body.tests_total:
             raise ApiError("VALIDATION_ERROR", details={"tests": "tests_passed cannot exceed tests_total."})
-    elif body.tests_passed is not None and body.tests_total is not None and body.tests_passed > body.tests_total:
-        raise ApiError("VALIDATION_ERROR", details={"tests": "tests_passed cannot exceed tests_total."})
+    elif body.tests_passed is not None or body.tests_total is not None:
+        # Review fix (wave 1, cycle 2): one contract per request. Carrying BOTH
+        # the per-ticket list and aggregate counts is ambiguous - one of the
+        # two would be silently ignored (aggregate counts on a level_artifact
+        # request were exactly that). Reject instead; each shape is validated
+        # fully on its own path below.
+        raise ApiError(
+            "VALIDATION_ERROR",
+            details={"tests": "Send either the per-ticket payload or the aggregate counts, not both."},
+        )
     if not _is_uuid(body.submission_id):
         # F-C-12: malformed ids must fail as validation, not as a DB cast error
         raise ApiError("VALIDATION_ERROR", details={"submission_id": "A valid submission id is required."})
@@ -2231,6 +2243,22 @@ def record_test_results(
                 )
         if sub["kind"] == "level_artifact":
             return _record_level_ticket_results(s, sub, ticket_payload, request, p)
+        if ticket_payload:
+            # Review fix (wave 1, cycle 1): the per-ticket contract applies
+            # ONLY to level_artifact submissions. A tickets payload for an
+            # aggregate-kind submission must fail closed here; falling through
+            # to the aggregate enqueue would record a bogus 0/1 aggregate
+            # (tests_passed/tests_total are None in that shape) while the
+            # operator believes their per-ticket data was stored.
+            raise ApiError(
+                "VALIDATION_ERROR",
+                details={
+                    "tickets": (
+                        "Per-ticket functional-test results apply only to level_artifact "
+                        "submissions; send tests_passed/tests_total for this submission kind."
+                    )
+                },
+            )
         if sub["kind"] not in ("bug_report", "level_report"):
             raise ApiError(
                 "VALIDATION_ERROR",
