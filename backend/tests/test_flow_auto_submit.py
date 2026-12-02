@@ -241,3 +241,43 @@ def test_auto_submit_releases_the_stage_lock_before_payload_io(client, monkeypat
 
     assert observed, "the payload builder was never called"
     assert observed["stage_locked_during_io"] is False
+
+
+def test_over_cap_draft_flags_are_dropped_explicitly(client):
+    """F-B-09: an over-12 draft is truncated with an explicit note, not silently."""
+    go_live(client)
+    pcs = {e: flow_client(client, e) for e in TEAM1}
+    lock_repo(pcs[TEAM1[0]]).raise_for_status()
+    draft = {
+        "flags": [
+            {
+                "title": f"Flag {i}",
+                "category": "input_validation",
+                "description": "A plausible finding used to exercise the cap.",
+                "locations": [{"file_path": "config/env.js", "line_start": 1, "line_end": 2}],
+            }
+            for i in range(14)
+        ]
+    }
+    pcs[TEAM1[0]].put("/v1/levels/1/draft", json={"payload": draft}).raise_for_status()
+    for pc in pcs.values():
+        enter_workspace(pc, 1)
+    _expire_level(1)
+
+    from app import auto_submit
+
+    auto_submit.scan_and_submit()
+
+    from app.db import app_session
+    from sqlalchemy import text
+
+    with app_session() as s:
+        payload = s.execute(
+            text(
+                "SELECT payload FROM app.submissions WHERE author_id = CAST(:u AS uuid) "
+                "AND kind = 'level_report' ORDER BY received_at DESC LIMIT 1"
+            ),
+            {"u": pcs[TEAM1[0]].get("/v1/me").json()["id"]},
+        ).scalar_one()
+    assert "over the 12-flag cap were dropped" in payload["auto_note"]
+    assert len(payload["flags"]) == 12

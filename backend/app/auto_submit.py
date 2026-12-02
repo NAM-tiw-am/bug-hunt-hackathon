@@ -109,7 +109,14 @@ def _auto_payload_for(
     if level_no <= 2:
         flags_out = []
         dropped = 0
-        for raw in (draft.get("flags") or [])[: int(cfg.get("max_flags_per_level", 12))]:
+        raw_flags = draft.get("flags") or []
+        max_flags = int(cfg.get("max_flags_per_level", 12))
+        # F-B-09: an over-cap draft is truncated explicitly (recorded in the
+        # note), never silently.
+        over_cap = max(0, len(raw_flags) - max_flags)
+        if over_cap:
+            note += f"; {over_cap} draft flag(s) over the {max_flags}-flag cap were dropped"
+        for raw in raw_flags[:max_flags]:
             try:
                 flag = FlagIn(
                     title=str(raw.get("title") or ""),

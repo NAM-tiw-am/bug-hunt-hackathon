@@ -292,3 +292,22 @@ def test_submit_rejected_before_the_level_opens(client):
 
     assert response.status_code == 409, response.text
     assert response.json()["error"]["code"] == "LEVEL_NOT_OPEN"
+
+
+def test_draft_is_read_only_after_the_level_window(client):
+    """F-B-09: drafts cannot be written after the deadline."""
+    from flow_helpers import db_exec
+
+    go_live(client)
+    pc = flow_client(client, TEAM1[0])
+    lock_repo(pc).raise_for_status()
+    enter_workspace(pc, 1).raise_for_status()
+    db_exec(
+        "UPDATE app.stages SET ends_at = now() - interval '1 minute' WHERE kind = 'level' AND ordinal = 1",
+        {},
+    )
+
+    response = pc.put("/v1/levels/1/draft", json={"payload": {"flags": []}})
+
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "ROUND_ENDED"

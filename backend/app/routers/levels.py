@@ -534,6 +534,16 @@ def put_level_draft(level_no: int, body: DraftIn, p: Principal = Depends(get_pri
                 message="Drafts are only accepted for your current level.",
             )
         payload = jsonlib.dumps(body.payload, default=str)
+        # F-B-09: drafts are server-owned state and must not be writable after
+        # the level window closes. The server clock decides.
+        stage = _level_stage_for_event(s, str(member["event_id"]), level_no)
+        now = db_now(s)
+        eff_end = flow._effective_end(s, stage, p.id)
+        grace = int(stage["grace_seconds"] or 0)
+        if stage["status"] in ("ended", "evaluating", "released", "final") or (
+            eff_end is not None and now > eff_end + timedelta(seconds=grace)
+        ):
+            raise ApiError("ROUND_ENDED", message="The level window is closed; drafts are read-only.")
         # REM-053 follow-up: the first save can race itself (two tabs, or the
         # auto-save racing a manual save). INSERT ... ON CONFLICT DO NOTHING
         # makes the loser fall through to the locked update path instead of
