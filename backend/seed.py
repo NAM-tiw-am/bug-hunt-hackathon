@@ -520,8 +520,12 @@ def main(reset: bool) -> None:
         for key, label, owner in [
             ("load_test_50", "Load test at the approved cap passes thresholds", "infrastructure lead"),
             ("gt_isolation", "app_api cannot read gt (tested with the real role)", "application lead"),
-            ("gt_process_split", "Evaluator split complete: the participant API deployment holds no GT credential "
-             "and boots without the EVALUATOR_SPLIT acknowledgment (REM-002)", "application lead"),
+            (
+                "gt_process_split",
+                "Evaluator split complete: the participant API deployment holds no GT credential "
+                "and boots without the EVALUATOR_SPLIT acknowledgment (REM-002)",
+                "application lead",
+            ),
             ("backup_restore", "Backup/restore rehearsal completed and measured", "infrastructure lead"),
             ("pen_test", "Security review completed; high/critical closed", "application lead"),
             ("challenge_audit", "Two independent reviewers certified the challenge (unplanned defects)", "review lead"),
