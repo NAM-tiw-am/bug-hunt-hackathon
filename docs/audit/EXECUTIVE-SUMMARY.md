@@ -1,3 +1,5 @@
+> **Post-round update (2026-12-02, main @ 238450f).** The snapshot below was accurate at the round baseline (`2d0da04`). Since then: 20 of 37 registry findings were fixed and closed — including P0 AUD-001 (fake reset twin) and AUD-002 (L3/L4 zero-scoring) — the owner answered the decision queue (DEC-2 denied: prepare both repository options; DEC-3/4/5/6/7 approved; see `discovery/confirmed-decisions.md`), and the three prior audit trees were claim-verified and removed, their unique open claims adopted as AUD-038..042. Live state: `issue-registry.md` (2 P0 + 15 P1-P3 open + 5 adopted + closure table) and root `TODO.md`.
+
 # Executive Summary + Roadmap + Scorecard — Round 2026-12-01
 
 ## A. Executive summary
