@@ -273,7 +273,9 @@ Symptoms: received submissions never move to matched_auto, needs_review, or
 rejected_auto; oldest queued job age climbs; System health shows a growing
 queued count.
 Response: jobs are rows in the app database; nothing is lost. Restart the
-worker (`python worker.py`; it recovers expired leases and resumes). At-least-once
+worker (bare or `run_dev.sh` setup: `python worker.py`; Compose:
+`docker compose restart worker`; systemd: `systemctl restart bughunt-worker`;
+the process recovers expired leases and resumes). At-least-once
 delivery plus idempotent handlers (award claim uniqueness, component checks)
 means a restart cannot double-score. If the worker cannot start, keep the
 round running: submissions still land with receipts; evaluation catches up.

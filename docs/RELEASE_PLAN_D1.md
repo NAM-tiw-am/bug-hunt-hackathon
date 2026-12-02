@@ -37,7 +37,7 @@ Note: `config.py` shows `refresh_reuse_grace_s`, `access_token_ttl_s` (600), `re
 
 1. Backend: Python 3.12 virtualenv from `backend/requirements.txt`; app started via uvicorn; worker started as a second process consuming `app.jobs` (same package, worker entry in `backend/app/main.py`).
 2. Frontend: `npm run build` produces `frontend/dist/`; serve it from a static server (nginx/Caddy) or Cloudflare CDN origin. SPA fallback to `index.html`.
-3. systemd units (sketch): `bughunt-api.service` (uvicorn, port 127.0.0.1:8000), `bughunt-worker.service` (same venv, worker command), `bughunt-db` covered by the distro PostgreSQL 17 unit. Both app units get `Restart=on-failure`, `EnvironmentFile=/etc/bughunt/env`, and hardening lines (`NoNewPrivileges`, `ProtectSystem=strict`, `PrivateTmp`).
+3. systemd units (committed under `deploy/systemd/`; this sketch is superseded by those files): `bughunt-api.service` (uvicorn, port 127.0.0.1:8100), `bughunt-worker.service` (same venv, worker command), `bughunt-db` covered by the distro PostgreSQL 17 unit. Both app units get `Restart=on-failure`, `EnvironmentFile=/etc/bughunt/bughunt.env`, and hardening lines (`NoNewPrivileges`, `ProtectSystem=strict`, `PrivateTmp`).
 4. Migrations applied once at deploy: `DB=bughunt PGUSER=<admin> bash scripts/migrate.sh` from the release directory.
 
 ## 4. Cloudflare DNS/TLS/Tunnel setup

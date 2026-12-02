@@ -1,0 +1,61 @@
+# Build-context hygiene for `docker build` (context is the repo root).
+# The image needs backend/ plus exactly two scripts: ci_bootstrap_db.sh and
+# migrate.sh. Everything excluded here either holds local state, is unrelated
+# to the container commands, or is restricted material that must never end up
+# inside the participant API image layers.
+
+# Git and CI metadata
+.git
+.github
+.opencode
+.gitleaks.toml
+
+# Local Python state. A host venv copied into the image would be dead weight
+# next to the pinned install (and can carry another architecture's wheels);
+# a host .env would be read by pydantic-settings at container runtime and
+# would supply values for every config field the compose environment does
+# not set.
+**/.env
+**/venv
+**/.venv
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/.coverage
+**/.mypy_cache
+**/.ruff_cache
+backend/htmlcov
+
+# Secrets and local databases, at any depth
+**/*.pem
+**/*.key
+**/*.sqlite
+**/*.db
+
+# Node and frontend output
+node_modules
+frontend
+
+# Local state and dev tooling (root and nested)
+logs
+backend/logs
+data
+backend/data
+pgdata
+tools
+
+# Unrelated source trees (the container never runs them)
+challenge-app
+challenge-app-option-b
+challenge-app-injected
+docs
+organizer
+
+# RESTRICTED material and dev-only tooling: ship exactly the two scripts the
+# container commands run (ci_bootstrap_db.sh, migrate.sh). The rest of
+# scripts/ holds dev tooling and restricted authoring source such as
+# scripts/challenge_content.py; keeping it out of the build context
+# guarantees it cannot leak into image layers.
+scripts/*
+!scripts/ci_bootstrap_db.sh
+!scripts/migrate.sh
