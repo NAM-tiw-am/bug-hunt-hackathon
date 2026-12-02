@@ -25,9 +25,14 @@ TEST_DB = os.environ.get("TEST_DB", "bughunt_test")
 PGPORT = os.environ.get("PGPORT", "5434")
 APP_URL = f"postgresql+psycopg://app_api:app_api_dev@127.0.0.1:{PGPORT}/{TEST_DB}?options=-c%20timezone%3DUTC"
 GT_URL = f"postgresql+psycopg://gt_admin:gt_admin_dev@127.0.0.1:{PGPORT}/{TEST_DB}?options=-c%20timezone%3DUTC"
+# F-D-06/07 (DB-5): the seed reset's TRUNCATE statements and the audit.entries
+# cleanup run on the privileged owner role (pgadmin, trust auth locally and in
+# the CI service container), never on the app_api runtime role.
+ADMIN_URL = f"postgresql+psycopg://pgadmin@127.0.0.1:{PGPORT}/{TEST_DB}?options=-c%20timezone%3DUTC"
 
 os.environ["DATABASE_URL_APP"] = APP_URL
 os.environ["DATABASE_URL_GT"] = GT_URL
+os.environ["DATABASE_URL_ADMIN"] = ADMIN_URL
 os.environ["ENVIRONMENT"] = "development"
 os.environ["JWT_SECRET"] = "test-secret-not-for-production-0123456789abcdef32bytes"
 

@@ -103,7 +103,10 @@ record, not tasks to reland.
   `GRANT ALL` (including TRUNCATE) so it does not persist across migrations; move
   ledger protection beyond trigger-only; provide a privileged reset path for
   append-only `audit.entries` (or a fresh test DB per session).
-  Source: database-audit.md §5; AUD-039 and AUD-011.
+  Source: database-audit.md §5; AUD-039 and AUD-011. Landed 2026-12-02: grants narrowed in
+  `scripts/dev_db.sh` + `scripts/ci_bootstrap_db.sh` and normalized post-migration by 0024,
+  0023 statement-level TRUNCATE guard, `DATABASE_URL_ADMIN` privileged reset path, guards
+  strengthened and tested in `tests/test_seed_reset_safety.py`.
 - [x] **DB-6. Migration robustness (F-D-08).** Run each migration file in a single
   transaction under an advisory lock and make 0001 re-runnable (verify current
   state first; closure AUD-027 records the landed advisory-lock transaction).

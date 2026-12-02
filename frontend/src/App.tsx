@@ -25,25 +25,13 @@ import ReviewQueue from './pages/review/Queue'
 import ReviewItem from './pages/review/ItemDetail'
 import AdminDashboard from './pages/admin/Dashboard'
 import AdminChallenges from './pages/admin/Challenges'
+import AdminParticipants from './pages/admin/Participants'
+import AdminSetup from './pages/admin/Setup'
 import { AdminShell } from './admin/AdminShell'
 import AdminOverview from './pages/admin/Overview'
-import AdminParticipantsTeams from './pages/admin/ParticipantsTeams'
-import AdminEvaluations from './pages/admin/Evaluations'
-import AdminScoreboard from './pages/admin/Scoreboard'
-import AdminMalpractice from './pages/admin/Malpractice'
 import AdminInfrastructure from './pages/admin/Infrastructure'
-import AdminEventConfig from './pages/admin/EventConfig'
-import AdminAccounts from './pages/admin/AdminAccounts'
-import AdminNotificationCentre from './pages/admin/NotificationCentre'
 import AdminLogin from './pages/admin/AdminLogin'
-import AdminPasswordReset from './pages/admin/AdminPasswordReset'
 import Dashboard from './pages/participant/Dashboard'
-import ArenaApp from './arena/ArenaApp'
-import { DEMO_MODE } from './arena/config'
-
-function AdminResetWrapper() {
-  return <AdminPasswordReset />
-}
 
 export default function App() {
   // REM-030: drain the offline submission outbox when the connection returns
@@ -73,25 +61,14 @@ export default function App() {
 
       <Route path="/login" element={<Login />} />
 
-      {/* Participant arena prototype: demo builds only (VITE_ARENA_DEMO
-          explicitly true, e.g. via .env.development). The flag FAILS CLOSED -
-          unset means off - so no build path that misses the dotenv files can
-          ever ship sample data to real participants. It is a self-contained
-          UI on a swappable mock provider. */}
-      {DEMO_MODE && <Route path="/arena/*" element={<ArenaApp />} />}
-
       {/* Participant four-level experience */}
       <Route
         path="/dashboard"
         element={
           <RequireRole roles={['participant']}>
-            {DEMO_MODE ? (
-              <Navigate to="/arena/overview" replace />
-            ) : (
-              <ConsoleShell area="/app">
-                <Dashboard />
-              </ConsoleShell>
-            )}
+            <ConsoleShell area="/app">
+              <Dashboard />
+            </ConsoleShell>
           </RequireRole>
         }
       />
@@ -127,14 +104,14 @@ export default function App() {
 
       {/* Participant console: v1 compatibility routes. The Lobby and the v1
           single-round workspace are superseded by the four-level flow; their
-          URLs redirect to the dashboard (or the arena in demo builds). */}
+          URLs redirect to the dashboard. */}
       <Route
         path="/app"
         element={
           <RequireRole roles={['participant']}>
             <ConsoleShell area="/app">
               <Routes>
-                <Route index element={<Navigate to={DEMO_MODE ? '/arena/overview' : '/dashboard'} replace />} />
+                <Route index element={<Navigate to="/dashboard" replace />} />
                 <Route path="workspace" element={<WorkspaceRedirect />} />
                 <Route path="submissions" element={<Submissions />} />
                 <Route path="submissions/:submissionId" element={<SubmissionDetail />} />
@@ -165,9 +142,6 @@ export default function App() {
       {/* Admin authentication: single shared admin login entry point */}
       <Route path="/admin/login" element={<AdminLogin />} />
 
-      {/* Password reset works without email and without an existing session */}
-      <Route path="/admin/admins/reset" element={<AdminResetWrapper />} />
-
       {/* Organizer / admin console with persistent sidebar */}
       <Route
         path="/admin"
@@ -180,14 +154,9 @@ export default function App() {
         }
       >
         <Route index element={<AdminOverview />} />
-        <Route path="participants" element={<AdminParticipantsTeams />} />
-        <Route path="evaluations" element={<AdminEvaluations />} />
-        <Route path="scoreboard" element={<AdminScoreboard />} />
-        <Route path="malpractice" element={<AdminMalpractice />} />
+        <Route path="participants" element={<AdminParticipants />} />
+        <Route path="setup" element={<AdminSetup />} />
         <Route path="infrastructure" element={<AdminInfrastructure />} />
-        <Route path="event-config" element={<AdminEventConfig />} />
-        <Route path="admins" element={<AdminAccounts />} />
-        <Route path="notifications" element={<AdminNotificationCentre />} />
         <Route path="operations" element={<AdminDashboard />} />
         <Route path="challenges" element={<AdminChallenges />} />
       </Route>

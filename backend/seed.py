@@ -18,8 +18,18 @@ Creates deterministic demo data that exercises every role and state:
   has no planted defects yet (GT_BUGS_B = []) and shares the 8 side quest flags
 - rules document, announcements, admin-managed participants (no invitation tokens)
 
-Never run against a live deployment: known credentials are dev-only.
+Never run against a live deployment: known credentials are dev-only, and the
+script refuses non-dev targets (a production ENVIRONMENT is a hard stop; a
+non-dev-looking database name can be allowed with ALLOW_DEV_SEED=1 for seeding
+or ALLOW_DEV_RESET=1 for --reset).
+
 Usage: python seed.py [--reset]
+
+--reset wholesale re-provisions the database: the TRUNCATE statements (score
+ledger, workspace tables, execution plane) and the append-only audit.entries
+cleanup run on the privileged owner connection from DATABASE_URL_ADMIN
+(dev default: the pgadmin role of the local scripts/dev_db.sh cluster), never
+on the app_api runtime role, which holds no TRUNCATE (F-D-06/07, DB-5).
 """
 
 from __future__ import annotations
@@ -31,6 +41,7 @@ import os
 import re
 import secrets
 import sys
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -58,7 +69,8 @@ from app.audit import audit_write  # noqa: E402
 from app.config import settings  # noqa: E402
 from app.db import app_session, gt_session, uuid7  # noqa: E402
 from app.flow import init_participant_flow  # noqa: E402
-from sqlalchemy import text  # noqa: E402
+from sqlalchemy import Engine, create_engine, text  # noqa: E402
+from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 # Every seeded account shares one development password. Hashing it per user
 # costs about 150 ms of Argon2 work each, which dominated the per-test reset
@@ -381,92 +393,107 @@ def anchor_hash(path: Path, lineno: int) -> str:
     return hashlib.sha256(window.encode()).hexdigest()
 
 
-def _is_dev_reset_target() -> bool:
-    """F-D-06/07: refuse a destructive reset on a production-looking database."""
-    if os.environ.get("ALLOW_DEV_RESET") == "1":
-        return True
+def _target_db_name() -> str:
+    """Database name from the app connection URL, without query parameters."""
     name = (settings.database_url_app.rsplit("/", 1)[-1] or "").lower()
-    name = name.split("?")[0]
+    return name.split("?")[0]
+
+
+def _is_dev_db_name(name: str) -> bool:
+    """Heuristic: does the database name look like a dev/test database?"""
     return name in ("bughunt", "bughunt_test") or name.endswith(("_test", "_dev")) or "scratch" in name
 
 
-def _clear_audit_entries() -> bool:
-    """Clear the append-only audit log during a dev/test reset (the live work-list, section 4).
+def _is_dev_environment() -> bool:
+    """F-D-06/07: a production ENVIRONMENT is a hard stop for seed/reset.
 
-    Stale audit rows accumulate in a long-lived dev/test database (every
-    re-seed rewrites the app schema, but ``audit.entries`` is insert-only for
-    the app roles). Rows left behind by previous seeds/tests reference dead
-    event ids, inflate ``audit_verify`` counts, and can break the hash chain
-    after a key/secret change. The app roles (``app_api``/``gt_admin``) are
-    granted only INSERT+SELECT on ``audit.entries`` by design, so the clear
-    must run on a privileged connection: the database owner (``pgadmin`` in
-    the dev cluster and the CI bootstrap). We build that URL from the
-    configured app URL, keeping the same host/port/database and replacing
-    only the role, so no extra credentials are introduced by this file.
-
-    The clear is deadlock-safe by construction: a ``lock_timeout`` bounds the
-    wait, so a pooled connection holding audit rows cannot wedge the reset;
-    on timeout the reset degrades to keeping stale rows instead of failing.
-
-    Returns True when the clear ran, False when the privileged role is not
-    available or the audit table could not be locked in time (the reset
-    then continues with stale rows, as before).
+    Demo credentials must never reach a real deployment, so this cannot be
+    overridden with the ALLOW_DEV_* flags.
     """
-    # postgresql+psycopg://app_api:pass@host:port/db?opts -> owner role swap.
-    # The regex keeps the password off the URL the app roles use (the dev
-    # cluster and the CI bootstrap both run trust auth for pgadmin, and the
-    # e2e job's DATABASE_URL_APP carries credentials that are simply dropped).
-    import re
+    return settings.environment.strip().lower() != "production"
 
-    from app.config import Settings
-    from sqlalchemy import create_engine
 
-    # A fresh Settings snapshot (not the module-level import): tests patch
-    # DATABASE_URL_APP after app.config was first read, and the change must
-    # be picked up here.
-    owner_url = re.sub(
-        r"^(postgresql\+psycopg://)[^@]+@",
-        r"\1pgadmin@",
-        Settings().database_url_app,
-    )
-    engine = None
-    try:
-        engine = create_engine(
-            owner_url,
-            # One connection, and the TRUNCATE must not wait behind a
-            # long-lived lock: 2 s then degrade (the reset itself is a dev
-            # tool; stale rows beat a wedged reset).
-            connect_args={
-                "connect_timeout": 5,
-                "options": "-c lock_timeout=2000 -c statement_timeout=10000",
-            },
-            pool_size=1,
-            max_overflow=0,
-        )
-        with engine.connect() as conn:
-            conn.execute(text("TRUNCATE audit.entries"))
-            conn.commit()
-        return True
-    except Exception as exc:  # noqa: BLE001 - a missing owner role must not abort the dev reset
-        print(f"note: could not clear audit.entries ({exc.__class__.__name__}); stale rows kept")
+def _is_dev_reset_target() -> bool:
+    """F-D-06/07: refuse a destructive reset on a production-looking database."""
+    if not _is_dev_environment():
         return False
+    if os.environ.get("ALLOW_DEV_RESET") == "1":
+        return True
+    return _is_dev_db_name(_target_db_name())
+
+
+def _is_dev_seed_target() -> bool:
+    """DB-5: plain seeding also refuses production targets.
+
+    The seed writes known dev-only credentials, so it needs the same guard as
+    the reset. ALLOW_DEV_RESET implies seed permission because --reset seeds
+    after clearing, so one flag is enough to run it end to end.
+    """
+    if not _is_dev_environment():
+        return False
+    if os.environ.get("ALLOW_DEV_SEED") == "1" or os.environ.get("ALLOW_DEV_RESET") == "1":
+        return True
+    return _is_dev_db_name(_target_db_name())
+
+
+# F-D-06/07 (DB-5): privileged (database-owner) engine, materialized lazily and
+# used ONLY by the --reset path. The runtime API/worker processes never import
+# it; keeping the engine here (not in app/db.py) keeps the owner credential out
+# of every runtime module.
+_admin_engine: Engine | None = None
+_admin_session_factory = None
+
+
+@contextmanager
+def _admin_session():
+    """Yield a session on the privileged owner connection (DATABASE_URL_ADMIN).
+
+    --reset uses this for the TRUNCATE statements and the append-only audit
+    cleanup: the app_api role must not hold TRUNCATE (F-D-06/07), and no
+    runtime role may DELETE from audit.entries.
+    """
+    global _admin_engine, _admin_session_factory
+    if _admin_engine is None:
+        _admin_engine = create_engine(settings.database_url_admin, pool_pre_ping=True)
+        _admin_session_factory = sessionmaker(bind=_admin_engine, expire_on_commit=False, autoflush=False)
+    s = _admin_session_factory()
+    try:
+        yield s
+        s.commit()
+    except Exception:
+        s.rollback()
+        raise
     finally:
-        # Dispose even on failure so a bad host/role cannot leak the pool.
-        if engine is not None:
-            engine.dispose()
+        s.close()
 
 
 def main(reset: bool) -> None:
+    # DB-5: seed.py writes known dev-only demo credentials, so both entry
+    # points refuse production-looking targets. The reset guard runs first so
+    # a --reset refusal names the reset flag.
+    if reset and not _is_dev_reset_target():
+        raise SystemExit("refusing to reset: target is not a dev/test database (set ALLOW_DEV_RESET=1 to override)")
+    if not _is_dev_seed_target():
+        raise SystemExit("refusing to seed: target is not a dev/test database (set ALLOW_DEV_SEED=1 to override)")
     if reset:
-        if not _is_dev_reset_target():
-            raise SystemExit("refusing to reset: target is not a dev/test database (set ALLOW_DEV_RESET=1 to override)")
-        with app_session() as s:
+        with _admin_session() as s:
+            # Migration 0023 rejects TRUNCATE on the score ledger for every
+            # session, including the owner, so the reset bypasses it
+            # explicitly. session_replication_role is a superuser-only
+            # parameter (non-superuser roles cannot set it) and SET LOCAL
+            # reverts at the end of this transaction, so the bypass is scoped
+            # to exactly these re-provisioning statements. It must cover the
+            # whole transaction: the workspace TRUNCATE's CASCADE transitively
+            # includes the ledger (workspace_state <- submissions, and the
+            # ledger references submissions), which would otherwise fire the
+            # guard from the CASCADE itself.
+            s.execute(text("SET LOCAL session_replication_role = replica"))
             for stmt in (
                 # v3.6 execution plane (migration 0019): clear volatile
                 # execution/artifact/advisory state so suites are isolated
                 # (artifact_objects is content-addressed; a leaked tampered row
                 # would otherwise poison every later run of the same digest),
-                # then re-provision the seeded reference rows.
+                # then re-provision the seeded reference rows below.
                 "TRUNCATE app.challenge_commands, app.execution_sessions, app.execution_jobs, "
                 "app.execution_leases, app.execution_results, app.execution_job_events, "
                 "app.execution_provenance, app.execution_output_index, app.artifact_objects, "
@@ -474,6 +501,38 @@ def main(reset: bool) -> None:
                 "app.judging_verdicts, app.execution_capacity_state, app.advisory_jobs, "
                 "app.advisory_budget, app.advisory_provider_registry, "
                 "app.execution_worker_capabilities, app.toolchain_profiles CASCADE",
+                # v3.6 workspace tables reference teams/events/submissions and
+                # must clear before them (migration 0015/0016). TRUNCATE, not
+                # DELETE: workspace_receipts/workspace_revisions are append-only
+                # (row-level triggers reject DELETE), and a seed reset is a
+                # wholesale re-provision, not an event-time mutation. The
+                # CASCADE reaches submissions and, through them, the score
+                # ledger (see the bypass note above).
+                "TRUNCATE app.workspace_state, app.workspace_revisions, app.workspace_receipts, "
+                "app.workspace_snapshots CASCADE",
+                # F-D-06/07 (DB-5): audit.entries is append-only for every
+                # runtime role (INSERT/SELECT grants only) and was never cleared
+                # before, so stale rows accumulated and could break audit_verify
+                # (the HMAC chain is keyed by the current JWT_SECRET). The
+                # privileged connection clears it and restarts the seq counter
+                # so re-seeded chains start from seq 1.
+                "TRUNCATE audit.entries RESTART IDENTITY",
+                # entries_seq is a standalone sequence (not OWNED BY the
+                # column), so TRUNCATE ... RESTART IDENTITY alone does not
+                # restart it; reset it explicitly.
+                "ALTER SEQUENCE audit.entries_seq RESTART WITH 1",
+                # The explicit ledger truncation keeps the intent visible even
+                # though the CASCADE above usually already includes it.
+                "TRUNCATE app.score_ledger_entries RESTART IDENTITY CASCADE",
+            ):
+                s.execute(text(stmt))
+        # The reset now spans three transactions (privileged TRUNCATEs above,
+        # app DELETEs here, gt DELETEs below) instead of one: the privileged
+        # statements must not run on the runtime roles, and the roles cannot
+        # share a transaction. A crash mid-reset leaves a partially cleared
+        # dev database; recovery is simply running --reset again.
+        with app_session() as s:
+            for stmt in (
                 "DELETE FROM app.execution_workers",
                 "INSERT INTO app.execution_workers (worker_id, vm_role, compute_state, execution_slots, no_inference_attested) "
                 "VALUES ('fallback-vm', 'fallback', 'enrolled', 1, true) "
@@ -482,20 +541,12 @@ def main(reset: bool) -> None:
                 "VALUES ('node20', 'node20', 'x86_64', 'fallback-vm', 'draft', ''), "
                 "('python312', 'python312', 'x86_64', 'fallback-vm', 'draft', '') "
                 "ON CONFLICT (toolchain_profile_id) DO NOTHING",
-                # v3.6 workspace tables reference teams/events/submissions and
-                # must clear before them (migration 0015/0016). TRUNCATE, not
-                # DELETE: workspace_receipts/workspace_revisions are append-only
-                # (row-level triggers reject DELETE), and a seed reset is a
-                # wholesale re-provision, not an event-time mutation.
-                "TRUNCATE app.workspace_state, app.workspace_revisions, app.workspace_receipts, "
-                "app.workspace_snapshots CASCADE",
                 "DELETE FROM app.submission_artifacts",
                 "DELETE FROM app.level_drafts",
                 "DELETE FROM app.participant_progress",
                 "DELETE FROM app.participant_pointers",
                 "DELETE FROM app.team_repo_choices",
                 "DELETE FROM app.repo_options",
-                "TRUNCATE app.score_ledger_entries RESTART IDENTITY CASCADE",
                 "DELETE FROM app.award_claims",
                 "DELETE FROM app.reviews",
                 "DELETE FROM app.review_items",
@@ -532,10 +583,6 @@ def main(reset: bool) -> None:
                 "DELETE FROM app.tenants",
             ):
                 s.execute(text(stmt))
-        # Clear the audit log on the privileged connection (the live work-list, section 4). Runs
-        # AFTER the app-schema clear above (the truncates fire no audit
-        # triggers, so nothing re-populates audit.entries afterwards).
-        _clear_audit_entries()
         with gt_session() as g:
             for stmt in (
                 "DELETE FROM gt.gt_aliases",
