@@ -3,6 +3,11 @@
 Decisions are auditable and route into the scoring ledger (ADM-RV-01..03,
 ADM-RV-08). Participant content is served as plain text only (EVA-05); the UI
 must never render it as HTML/Markdown.
+
+DEC-6: every role check on this router is data-driven through
+app/role_matrix.json (see deps.require_matrix_action). Reviewers may claim,
+decide and release; organizers and admins are monitor-only (they keep the
+queue and detail views) and there is no admin override on decisions.
 """
 
 from __future__ import annotations
@@ -18,14 +23,29 @@ from sqlalchemy import text
 
 from ..audit import audit_write
 from ..db import app_session, uuid7
-from ..deps import Principal, require_staff
+from ..deps import Principal, require_matrix_action
 from ..errors import ApiError
 from ..jobs import enqueue
+from ..review_decisions import (
+    REVIEW_DECISIONS,
+    REVIEW_ITEM_DECIDED_STATUS,
+    requeues_second_review,
+    submission_status_for,
+)
 from ..tenancy import require_tenant, tenant_filter_clause
 
 router = APIRouter(tags=["review"])
 
 CLAIM_TIMEOUT_MIN = 10
+
+# DEC-6 role-matrix guards. Each factory call runs ONCE here, at module import
+# (process boot): if role_matrix.json lacks one of these actions the router
+# fails to import and the process refuses to boot (fail closed). Module-level
+# Depends singletons also keep the default-argument expressions B008-clean.
+_claim_guard = Depends(require_matrix_action("review.claim"))
+_release_guard = Depends(require_matrix_action("review.release"))
+_decide_guard = Depends(require_matrix_action("review.decide"))
+_view_guard = Depends(require_matrix_action("review.view"))
 
 
 def _encode_cursor(priority: int, created_at: datetime, item_id: str) -> str:
@@ -48,7 +68,7 @@ def _decode_cursor(cursor: str) -> tuple[str, str, str]:
 
 @router.get("/review/queue")
 def review_queue(
-    p: Principal = Depends(require_staff()),
+    p: Principal = _view_guard,
     limit: int = Query(50, ge=1, le=200),
     cursor: str | None = None,
     status: str | None = None,
@@ -135,9 +155,29 @@ def review_queue(
     return {"items": items, "next_cursor": next_cursor, "total": int(total)}
 
 
+def _submission_has_open_second_review(s, submission_id: str) -> bool:
+    """Final-review fix: once a needs_second_review decision opened the second
+    task, a reviewer who already recorded a review on this submission must not
+    touch ANY of its open items - including the reopened original item - or the
+    two-person control would be self-confirmable."""
+    return (
+        s.execute(
+            text(
+                "SELECT 1 FROM app.review_items WHERE submission_id = CAST(:sid AS uuid) "
+                "AND status <> :decided AND reason = 'needs_second_review' LIMIT 1"
+            ),
+            {"sid": submission_id, "decided": REVIEW_ITEM_DECIDED_STATUS},
+        ).first()
+        is not None
+    )
+
+
 @router.post("/review/items/{item_id}/claim")
-def claim_item(item_id: str, p: Principal = Depends(require_staff())):
-    """Claim a queue item for review (REM-001 tenant scope, REM-012 idempotency)."""
+def claim_item(item_id: str, p: Principal = _claim_guard):
+    """Claim a queue item for review (REM-001 tenant scope, REM-012 idempotency).
+
+    DEC-6: reviewer-only; organizers/admins are monitor-only on the queue.
+    """
     with app_session() as s:
         tid = require_tenant(s, p.tenant_id)
         row = (
@@ -166,7 +206,7 @@ def claim_item(item_id: str, p: Principal = Depends(require_staff())):
             )
         if row["status"] == "decided":
             raise ApiError("VALIDATION_ERROR", details={"claim": "Item already decided."})
-        if row["reason"] == "needs_second_review":
+        if row["reason"] == "needs_second_review" or _submission_has_open_second_review(s, str(row["submission_id"])):
             prior_review = s.execute(
                 text(
                     "SELECT 1 FROM app.reviews WHERE submission_id = "
@@ -204,15 +244,102 @@ def claim_item(item_id: str, p: Principal = Depends(require_staff())):
     return {"ok": True}
 
 
+class ReleaseIn(BaseModel):
+    # REM-005: lifecycle mutations take a mandatory 3..500 reason.
+    reason: str = Field(min_length=3, max_length=500)
+
+
+@router.post("/review/items/{item_id}/release")
+def release_claim(item_id: str, body: ReleaseIn, request: Request, p: Principal = _release_guard):
+    """Release the caller's own active claim; the item returns to the open pool (spec 6.7).
+
+    DEC-6: reviewer-only; organizers/admins are monitor-only on the queue.
+    """
+    reason = body.reason.strip()
+    if not reason or len(reason) < 3:
+        # REM-005: blank/short reasons are rejected for lifecycle mutations.
+        raise ApiError("REASON_REQUIRED", details={"reason": "Reason must be 3..500 characters."})
+    with app_session() as s:
+        tid = require_tenant(s, p.tenant_id)
+        row = (
+            s.execute(
+                text(
+                    "SELECT ri.id, ri.status, ri.claimed_by, ri.claimed_at, ri.submission_id, "
+                    "st.status AS stage_status, st.results_published_at "
+                    "FROM app.review_items ri JOIN app.submissions sub ON sub.id = ri.submission_id "
+                    "JOIN app.stages st ON st.id = sub.stage_id "
+                    "WHERE ri.id = CAST(:i AS uuid) AND sub.tenant_id = CAST(:tid AS uuid) FOR UPDATE OF ri, st"
+                ),
+                {"i": item_id, "tid": tid},
+            )
+            .mappings()
+            .first()
+        )
+        if row is None:
+            raise ApiError("NOT_FOUND")
+        # Publication marker gate, mirroring claim_item/record_decision: the
+        # barrier must hold for every new write path (AGENTS invariant 6).
+        if row["results_published_at"] is not None:
+            raise ApiError(
+                "VALIDATION_ERROR",
+                details={"release": "Results have already been published for this stage."},
+            )
+        if row["status"] == "decided":
+            raise ApiError("VALIDATION_ERROR", details={"release": "Item already decided."})
+        if row["status"] == "claimed" and row["claimed_by"] is not None and str(row["claimed_by"]) != p.id:
+            # Spec 6.7: only the current claimer. No supervisor bypass: no
+            # existing policy grants one, and the documented remedy for a
+            # stuck foreign claim is the 10-minute stale takeover in claim_item.
+            raise ApiError("AUTH_FORBIDDEN", message="Only the current claimer can release this claim.")
+        if row["status"] != "claimed" or row["claimed_by"] is None:
+            # Idempotent convergence (REM-012 claim-replay precedent): an open
+            # item is already in the target state; retry-safe, no audit row.
+            return {"ok": True}
+        updated = s.execute(
+            text(
+                "UPDATE app.review_items SET status='open', claimed_by=NULL, claimed_at=NULL "
+                "WHERE id = CAST(:i AS uuid) AND claimed_by = CAST(:u AS uuid) AND status='claimed'"
+            ),
+            {"i": item_id, "u": p.id},
+        )
+        if updated.rowcount != 1:
+            # Serialized by FOR UPDATE, but keep the guard as defense in depth.
+            return {"ok": True}
+        # Review fix (wave 2, cycle 1): revert ONLY the in_review state the
+        # claim created. An unconditional SET needs_review would relabel a
+        # submission whose claim sat on a different current state (e.g. an
+        # auto_accept_confirm item on a matched_auto submission, or an
+        # artifact still in received) instead of restoring it.
+        s.execute(
+            text(
+                "UPDATE app.submissions SET status='needs_review' "
+                "WHERE id = CAST(:sid AS uuid) AND status = 'in_review'"
+            ),
+            {"sid": str(row["submission_id"])},
+        )
+        audit_write(
+            s,
+            actor_id=p.id,
+            actor_role=p.role,
+            action="review.claim_released",
+            entity_type="review_item",
+            entity_id=item_id,
+            request_id=request.state.request_id,
+            details={"submission_id": str(row["submission_id"]), "reason": reason},
+            event_scope="review",
+        )
+    return {"ok": True}
+
+
 @router.get("/review/items/{item_id}")
-def review_detail(item_id: str, p: Principal = Depends(require_staff())):
+def review_detail(item_id: str, p: Principal = _view_guard):
     """Full review context: report text (plain), code candidates, evidence, history."""
     with app_session() as s:
         tid = require_tenant(s, p.tenant_id)
         row = (
             s.execute(
                 text(
-                    "SELECT ri.id, ri.status, sub.id AS submission_id, sub.kind, sub.title, sub.payload, "
+                    "SELECT ri.id, ri.status, ri.claimed_by, sub.id AS submission_id, sub.kind, sub.title, sub.payload, "
                     "sub.file_path, sub.line_start, sub.line_end, sub.category, sub.received_at, "
                     "sub.receipt_code, sub.flag_code, sub.challenge_version_id, sub.team_id, "
                     "sub.status AS submission_status "
@@ -248,6 +375,9 @@ def review_detail(item_id: str, p: Principal = Depends(require_staff())):
     return {
         "review_item_id": str(row["id"]),
         "status": row["status"],
+        # Claim visibility for the release control (spec 6.7): the queue row
+        # already carries claimed_by_me; the detail view needs the same signal.
+        "claimed_by_me": row["claimed_by"] is not None and str(row["claimed_by"]) == p.id,
         "submission": {
             "id": str(row["submission_id"]),
             "kind": row["kind"],
@@ -277,17 +407,20 @@ class RubricScores(BaseModel):
 
 # MANUAL-REVALIDATION (REM-061): decision payload contract needs boundary tests against docs/API_REFERENCE.md.
 class DecisionIn(BaseModel):
-    decision: str = Field(
-        pattern="^(accept_full|accept_partial|duplicate|reject_invalid|unplanned_valid|needs_second_review)$"
-    )
+    # The vocabulary is single-sourced in app.review_decisions (AUD-017/REM-050).
+    decision: str = Field(pattern="^(" + "|".join(REVIEW_DECISIONS) + ")$")
     rubric: RubricScores
     notes: str | None = Field(default=None, max_length=2000)
 
 
 # REFACTOR (REM-050): decision handling duplicated with evaluator.apply_review_outcome; extract a shared review-outcome service in v2.
 @router.post("/review/items/{item_id}/decision")
-def record_decision(item_id: str, body: DecisionIn, request: Request, p: Principal = Depends(require_staff())):
-    """Record a reviewer decision and queue ledger application atomically."""
+def record_decision(item_id: str, body: DecisionIn, request: Request, p: Principal = _decide_guard):
+    """Record a reviewer decision and queue ledger application atomically.
+
+    DEC-6: reviewer-only; the former admin override was removed so
+    organizers/admins are monitor-only on the review queue.
+    """
     with app_session() as s:
         tid = require_tenant(s, p.tenant_id)
         row = (
@@ -317,10 +450,12 @@ def record_decision(item_id: str, body: DecisionIn, request: Request, p: Princip
         if row["status"] == "decided":
             raise ApiError("VALIDATION_ERROR", details={"decision": "Already decided."})
         owns_claim = row["status"] == "claimed" and row["claimed_by"] is not None and str(row["claimed_by"]) == p.id
-        # REM-012: deciding requires the reviewer's own live claim; admins keep a documented override.
-        if not owns_claim and p.role != "admin":
+        # REM-012: deciding requires the reviewer's own live claim. DEC-6 removed
+        # the former admin override: organizers/admins are monitor-only on the
+        # review queue, so no role can decide without holding the claim.
+        if not owns_claim:
             raise ApiError("AUTH_FORBIDDEN", message="Claim this item before deciding.")
-        if row["reason"] == "needs_second_review":
+        if row["reason"] == "needs_second_review" or _submission_has_open_second_review(s, str(row["submission_id"])):
             prior_review = s.execute(
                 text(
                     "SELECT 1 FROM app.reviews WHERE submission_id = CAST(:sid AS uuid) "
@@ -336,17 +471,11 @@ def record_decision(item_id: str, body: DecisionIn, request: Request, p: Princip
                     details={"decision": "A second review cannot request another second review."},
                 )
 
-        # REM-012: terminal-state mapping kept in lockstep with evaluator.apply_review_outcome.
+        # REM-012: terminal-state mapping single-sourced in app.review_decisions and
+        # shared with evaluator.apply_review_outcome (AUD-017/REM-050, formerly duplicated).
         # unplanned_valid is terminal here (the evaluator scores it); needs_second_review requeues
         # the item as 'open' so a second reviewer can claim it.
-        sub_status = {
-            "accept_full": "decided",
-            "accept_partial": "decided",
-            "duplicate": "duplicate",
-            "reject_invalid": "rejected_auto",
-            "unplanned_valid": "decided",
-            "needs_second_review": "in_review",
-        }[body.decision]
+        sub_status = submission_status_for(body.decision)
         review_id = str(uuid7())
         s.execute(
             text(
@@ -363,7 +492,7 @@ def record_decision(item_id: str, body: DecisionIn, request: Request, p: Princip
                 "n": body.notes,
             },
         )
-        if body.decision == "needs_second_review":
+        if requeues_second_review(body.decision):
             # REM-012: reopen for the second reviewer (evaluator.apply_review_outcome expects
             # review_item 'open' with claimed_by NULL for this decision).
             s.execute(
@@ -381,16 +510,16 @@ def record_decision(item_id: str, body: DecisionIn, request: Request, p: Princip
             # without waiting for the async apply_review_outcome worker.
             s.execute(
                 text(
-                    "UPDATE app.review_items SET status='decided' "
-                    "WHERE submission_id = CAST(:sid AS uuid) AND status <> 'decided'"
+                    "UPDATE app.review_items SET status=:decided "
+                    "WHERE submission_id = CAST(:sid AS uuid) AND status <> :decided"
                 ),
-                {"sid": str(row["submission_id"])},
+                {"sid": str(row["submission_id"]), "decided": REVIEW_ITEM_DECIDED_STATUS},
             )
         s.execute(
             text("UPDATE app.submissions SET status=:st WHERE id = CAST(:sid AS uuid)"),
             {"st": sub_status, "sid": str(row["submission_id"])},
         )
-        if body.decision == "needs_second_review":
+        if requeues_second_review(body.decision):
             # Keep the submission in review and create the second task in the
             # same transaction. The first reviewer cannot complete that task.
             s.execute(

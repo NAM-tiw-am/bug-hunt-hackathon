@@ -104,6 +104,7 @@ jobs:
               tests/test_security_dependencies.py tests/test_evaluator_handlers.py
               tests/test_results_release.py tests/test_evaluator_matching.py tests/test_matching.py
               tests/test_rate_limit_eviction.py tests/test_release_barrier_and_late_mutations.py
+              tests/test_review_decision_mapping.py
           - group: participant
             tests: >-
               tests/test_participant_challenges.py
@@ -111,6 +112,8 @@ jobs:
               tests/test_participant_public_state.py
               tests/test_participant_review_announcements.py
               tests/test_participant_submission_responses.py
+              tests/test_review_claim_release.py
+              tests/test_role_matrix.py
               tests/test_review_second_review.py tests/test_error_http.py
               tests/test_authorization.py tests/test_malpractice.py
               tests/test_hidden_test_route.py
@@ -133,6 +136,7 @@ jobs:
               tests/test_worker_jobs.py tests/test_worker_flow.py
               tests/test_worker_auto_submit.py
               tests/test_artifact_quota_cleanup.py
+              tests/test_level_artifact_scoring.py
           - group: v3.6-execution
             tests: >-
               tests/test_execution_judging.py tests/test_execution_practice.py
@@ -268,7 +272,7 @@ jobs:
 
   # ------------------------------------------------------------- backend e2e ---
   backend-e2e:
-    name: Backend e2e journey (46 checks against the live stack)
+    name: Backend e2e journeys (check counts come from the script summaries)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
@@ -348,6 +352,10 @@ jobs:
       - name: Run e2e journey (exits nonzero on any failure, see docstring in scripts/e2e_journey.py)
         run: python scripts/e2e_journey.py
         # the journey script itself exits nonzero on failure
+      - name: Run four-level journey with per-ticket L3/L4 scoring assertions
+        run: python scripts/four_level_journey.py
+      - name: Drain-logic regression test (stubbed HTTP, no stack needed)
+        run: python scripts/tests/test_drain_logic.py
 
   # ---------------------------------------------------------- frontend ----
   frontend-quality:

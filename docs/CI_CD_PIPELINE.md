@@ -59,7 +59,7 @@ Greps for em dashes in frontend source and for TODO/Lorem/XXX in platform code. 
 
 ### E2E journey gate
 
-The e2e journey needs the API, worker and a seeded database; Job 5 provides them. Treat its 46 checks as a required gate before event readiness. It currently exercises the v1 journey; the four-level flow is not yet in the journey script.
+The e2e journey needs the API, worker and a seeded database; Job 5 provides them. Treat its checks as a required gate before event readiness (the script prints the checks-passed summary; the count grows with each wave's coverage, so trust the summary, not a fixed number here). It exercises the legacy v1 journey plus the four-level flow (repo lock, level gates, L1-L4 submissions, artifacts, publication). `scripts/four_level_journey.py` walks the same four-level flow standalone with per-ticket L3/L4 scoring assertions and has no automated live CI gate; it runs in lead verification.
 
 ### Advisory CodeQL workflow: `.github/workflows/codeql.yml`
 

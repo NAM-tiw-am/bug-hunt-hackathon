@@ -27,7 +27,7 @@ from .audit import audit_write
 from .db import app_session, uuid7
 from .errors import ApiError
 from .jobs import handler
-from .routers.levels import MAX_LOCATIONS, FlagIn, _compute_diff_from_draft, _stage_computed_diff, _validate_flag
+from .level_submissions import MAX_LOCATIONS, FlagIn, _compute_diff_from_draft, _stage_computed_diff, _validate_flag
 
 # REM-021: fixed key for the singleton-scheduler pg advisory lock. Every
 # worker uses the same constant so exactly one of them holds the scheduler

@@ -1,0 +1,832 @@
+"""Level 3/4 artifact scoring regressions (AUD-002, decision packet Q1-Q4).
+
+Proves the L3/L4 claim+pay flow end to end through the real API surface:
+artifact submission -> review accept -> per-ticket test results -> ledger,
+with exactly-once behaviour under both orderings, per-ticket independence,
+fail-closed ticket validation, reconciliation across ledger / submission
+scores / leaderboard after publication, and the ADR-021 publication barrier
+staying intact for artifact stages.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+
+from app.db import app_session
+from conftest import STAFF_PW, login, worker_drain
+from flow_helpers import (
+    TEAM1,
+    advance_team,
+    enter_workspace,
+    flow_client,
+    go_live,
+    gt_level_points,
+    lock_repo,
+    open_level_window,
+    submit_empty,
+)
+from sqlalchemy import text
+
+RUBRIC_ACCEPT = {
+    "functionality": 1.0,
+    "root_cause": 0.9,
+    "code_quality": 0.8,
+    "testing": 0.7,
+    "evidence": 0.75,
+}
+
+
+def _diff_bytes() -> bytes:
+    return (
+        b"--- a/http/routes/notes.js\n"
+        b"+++ b/http/routes/notes.js\n"
+        b"@@ -40,7 +40,7 @@\n"
+        b"-    db.q.deleteNote.run(note.author_id)\n"
+        b"+    db.q.deleteNote.run(note.id)\n"
+    )
+
+
+def _team_at_level(client, level: int, emails=TEAM1):
+    """Advance the team to `level`, open the level window and return a
+    signed-in participant client for the first member.
+
+    Levels 1-2 advance with the standard empty-flag journey. To reach Level
+    4, every member must pass Level 3, which requires an artifact: each
+    member uploads and submits a diff artifact (the same fixture the L3
+    scoring tests use), then the team gate lets the first member enter L4.
+    """
+    go_live(client)
+    if level <= 2:
+        advance_team(client, emails, upto_level=level - 1)
+    else:
+        advance_team(client, emails, upto_level=2)
+        open_level_window(3)
+        if level == 4:
+            # every member must clear Level 3 before the team gate opens L4;
+            # each submits a filler artifact (the caller scores the primary
+            # member's real L3 journey separately; here L3 is a waypoint).
+            for email in emails:
+                member = flow_client(client, email)
+                r = enter_workspace(member, 3)
+                assert r.status_code == 200, f"{email} enter L3: {r.text}"
+                _submit_artifact(client, member, 3)
+    open_level_window(level)
+    pc = flow_client(client, emails[0])
+    r = enter_workspace(pc, level)
+    assert r.status_code == 200, r.text
+    return pc
+
+
+def _submit_artifact(client, pc, level: int) -> str:
+    up = pc.post(
+        "/v1/uploads",
+        params={"level": level},
+        files={"file": (f"level{level}.diff", _diff_bytes())},
+    )
+    assert up.status_code == 200, up.text
+    r = pc.post(
+        f"/v1/levels/{level}/submit",
+        json={"artifact_id": up.json()["artifact_id"]},
+        headers={"Idempotency-Key": f"l{level}-{uuid.uuid4()}"},
+    )
+    assert r.status_code == 202, r.text
+    worker_drain()
+    return r.json()["submission_id"]
+
+
+def _reviewer_client(client, email="reviewer1@example.com") -> object:
+    rc = _bare_client(client, email)
+    return rc
+
+
+def _bare_client(client, email: str):
+    from fastapi.testclient import TestClient
+
+    token = login(client, email)["access_token"]
+    c = TestClient(client.app)
+    c.headers.update({"Authorization": f"Bearer {token}"})
+    return c
+
+
+def _decide_open_item(client, submission_id: str, decision: str, rubric: dict) -> None:
+    """A reviewer claims and decides the open review item of a submission."""
+    rc = _reviewer_client(client)
+    q = rc.get("/v1/review/queue").json()
+    item = next(
+        (i for i in q["items"] if i["submission_id"] == submission_id and i["status"] == "open"),
+        None,
+    )
+    assert item is not None, f"no open review item for {submission_id}: {q['items']}"
+    r = rc.post(f"/v1/review/items/{item['review_item_id']}/claim")
+    assert r.status_code == 200, r.text
+    r = rc.post(
+        f"/v1/review/items/{item['review_item_id']}/decision",
+        json={"decision": decision, "rubric": rubric, "notes": "artifact review"},
+    )
+    assert r.status_code == 200, r.text
+    worker_drain()
+
+
+def _stepped_up_organizer(client):
+    oc = _bare_client(client, "organizer@example.com")
+    r = oc.post("/v1/auth/step-up", json={"password": STAFF_PW})
+    assert r.status_code == 200, r.text
+    return oc
+
+
+def _level_stage_id(level: int) -> str:
+    with app_session() as s:
+        return str(
+            s.execute(
+                text("SELECT id FROM app.stages WHERE kind = 'level' AND ordinal = :n"),
+                {"n": level},
+            ).scalar_one()
+        )
+
+
+def _challenge_id() -> str:
+    with app_session() as s:
+        return str(s.execute(text("SELECT id FROM app.challenge_versions WHERE slug = 'papyrus'")).scalar_one())
+
+
+def _team_id_for(email: str) -> str:
+    with app_session() as s:
+        return str(
+            s.execute(
+                text(
+                    "SELECT tm.team_id FROM app.team_members tm JOIN app.users u ON u.id = tm.user_id "
+                    "WHERE u.email = :e"
+                ),
+                {"e": email},
+            ).scalar_one()
+        )
+
+
+def _ledger_rows(stage_id: str, team_id: str) -> list[dict]:
+    with app_session() as s:
+        rows = (
+            s.execute(
+                text(
+                    "SELECT component, points, award_unit_id, reason_code, note "
+                    "FROM app.score_ledger_entries WHERE stage_id = CAST(:s AS uuid) "
+                    "AND team_id = CAST(:t As uuid) AND kind = 'award' ORDER BY award_unit_id, component"
+                ),
+                {"s": stage_id, "t": team_id},
+            )
+            .mappings()
+            .all()
+        )
+    return [{**dict(r), "points": float(r["points"])} for r in rows]
+
+
+def _record_tickets(oc, submission_id: str, tickets: list[dict]):
+    return oc.post(
+        f"/v1/admin/challenges/{_challenge_id()}/ground-truth/test-results",
+        json={"submission_id": submission_id, "tickets": tickets},
+    )
+
+
+def test_base_points_sum_equals_stage_max_points(seeded_db):
+    """Task 2 assertion: the frozen per-ticket mapping sums to the seeded
+    stage max_points for L3 and L4 (no invented numbers)."""
+    from app.award_units import resolve_stage_tickets
+
+    for level in (3, 4):
+        stage_id = _level_stage_id(level)
+        with app_session() as s:
+            max_points = float(
+                s.execute(
+                    text("SELECT (config->>'max_points')::numeric FROM app.stages WHERE id = CAST(:i AS uuid)"),
+                    {"i": stage_id},
+                ).scalar_one()
+            )
+            units = resolve_stage_tickets(s, stage_id)
+        assert len(units) == 10
+        assert {u.award_unit_id for u in units} == (
+            {f"L4-{t}" for t in _manifest_ticket_ids()} if level == 4 else set(_manifest_ticket_ids())
+        )
+        assert sum(u.base_points for u in units) == max_points == gt_level_points(level) == 315
+
+
+def _manifest_ticket_ids() -> list[str]:
+    from flow_helpers import REPAIR_SET_TICKETS
+
+    return list(REPAIR_SET_TICKETS)
+
+
+def test_accepted_l3_artifact_with_ticket_results_scores_nonzero_and_per_ticket_independent(client):
+    pc = _team_at_level(client, 3)
+    submission_id = _submit_artifact(client, pc, 3)
+    oc = _stepped_up_organizer(client)
+    # partial per-ticket outcomes: only P1-01 fully passes, P2-04 half,
+    # P2-01 records zero passes (must pay NO functional row for that ticket)
+    r = _record_tickets(
+        oc,
+        submission_id,
+        [
+            {"ticket_id": "P1-01", "tests_passed": 4, "tests_total": 4},
+            {"ticket_id": "P2-04", "tests_passed": 2, "tests_total": 4},
+            {"ticket_id": "P2-01", "tests_passed": 0, "tests_total": 5},
+        ],
+    )
+    assert r.status_code == 200, r.text
+    worker_drain()
+    _decide_open_item(client, submission_id, "accept_full", RUBRIC_ACCEPT)
+
+    stage_id = _level_stage_id(3)
+    team_id = _team_id_for(TEAM1[0])
+    rows = _ledger_rows(stage_id, team_id)
+    assert rows, "accepted L3 artifact must produce ledger entries"
+    by_unit: dict[str, dict[str, dict]] = {}
+    for row in rows:
+        by_unit.setdefault(row["award_unit_id"], {})[row["component"]] = row
+    # all ten tickets are claimed by the accept
+    assert set(by_unit) == set(_manifest_ticket_ids())
+    ticket_points = _ticket_base_points()
+    for comps in by_unit.values():
+        assert "code_review" in comps and comps["code_review"]["points"] > 0
+        assert "evidence_report" in comps and comps["evidence_report"]["points"] > 0
+    # per-ticket independence: functional_test exists only for tickets with
+    # recorded passes, and the fraction applies to that ticket ONLY
+    assert "functional_test" in by_unit["P1-01"]
+    assert abs(by_unit["P1-01"]["functional_test"]["points"] - ticket_points["P1-01"] * 0.5 * 1.0) < 0.01
+    assert abs(by_unit["P2-04"]["functional_test"]["points"] - ticket_points["P2-04"] * 0.5 * 0.5) < 0.01
+    assert "functional_test" not in by_unit["P2-01"], "0 passed tests must pay no functional component"
+    assert "functional_test" not in by_unit["P2-09"], "unrecorded ticket must pay no functional component"
+    # evidence quality floors at max(axis, 0.6) -> axis 0.75 wins here
+    assert abs(by_unit["P1-01"]["evidence_report"]["points"] - ticket_points["P1-01"] * 0.2 * 0.75) < 0.01
+
+
+def _ticket_base_points() -> dict[str, float]:
+    from flow_helpers import REPAIR_SET_TICKETS, gt_manifest
+
+    ticket_points = {b["ticket"]: int(b["points"]) for b in gt_manifest()["bugs"]}
+    return {t: float(ticket_points[t]) for t in REPAIR_SET_TICKETS}
+
+
+def test_accepted_l4_artifact_scores_nonzero_with_l4_unit_keys(client):
+    pc = _team_at_level(client, 4)
+    submission_id = _submit_artifact(client, pc, 4)
+    oc = _stepped_up_organizer(client)
+    r = _record_tickets(oc, submission_id, [{"ticket_id": "P2-07", "tests_passed": 3, "tests_total": 3}])
+    assert r.status_code == 200, r.text
+    worker_drain()
+    _decide_open_item(client, submission_id, "accept_partial", RUBRIC_ACCEPT)
+
+    stage_id = _level_stage_id(4)
+    team_id = _team_id_for(TEAM1[0])
+    rows = _ledger_rows(stage_id, team_id)
+    assert rows, "accepted L4 artifact must produce ledger entries"
+    units = {row["award_unit_id"] for row in rows}
+    assert units == {f"L4-{t}" for t in _manifest_ticket_ids()}, "L4 uses L4-<ticket> unit keys"
+    ticket_points = _ticket_base_points()
+    review_quality = (0.8 * 0.4 + 0.9 * 0.6) * 0.5  # accept_partial halves quality
+    cr = next(r for r in rows if r["award_unit_id"] == "L4-P2-07" and r["component"] == "code_review")
+    assert abs(cr["points"] - ticket_points["P2-07"] * 0.3 * review_quality) < 0.01
+    fn = next(r for r in rows if r["award_unit_id"] == "L4-P2-07" and r["component"] == "functional_test")
+    assert abs(fn["points"] - ticket_points["P2-07"] * 0.5 * 1.0) < 0.01
+
+
+def test_duplicate_delivery_and_job_rerun_cannot_double_award(client):
+    pc = _team_at_level(client, 3)
+    submission_id = _submit_artifact(client, pc, 3)
+    oc = _stepped_up_organizer(client)
+    r = _record_tickets(oc, submission_id, [{"ticket_id": "P1-04", "tests_passed": 2, "tests_total": 2}])
+    assert r.status_code == 200, r.text
+    worker_drain()
+    _decide_open_item(client, submission_id, "accept_full", RUBRIC_ACCEPT)
+
+    stage_id = _level_stage_id(3)
+    team_id = _team_id_for(TEAM1[0])
+    before = _ledger_rows(stage_id, team_id)
+    total_before = sum(r["points"] for r in before)
+
+    # re-run BOTH job kinds (at-least-once redelivery) - exactly-once must hold
+    from app.evaluator import apply_level_test_results, apply_review_outcome
+
+    with app_session() as s:
+        review_id = str(
+            s.execute(
+                text("SELECT id FROM app.reviews WHERE submission_id = CAST(:s As uuid) ORDER BY created_at DESC"),
+                {"s": submission_id},
+            ).scalar_one()
+        )
+    apply_review_outcome({"submission_id": submission_id, "review_id": review_id, "decision": "accept_full"})
+    apply_level_test_results({"submission_id": submission_id})
+
+    after = _ledger_rows(stage_id, team_id)
+    assert sum(r["points"] for r in after) == total_before, "redelivered jobs must not double-pay"
+    # claims stay unique per (stage, team, unit)
+    with app_session() as s:
+        claims = int(
+            s.execute(
+                text(
+                    "SELECT count(*) FROM app.award_claims WHERE stage_id = CAST(:s As uuid) "
+                    "AND team_id = CAST(:t As uuid)"
+                ),
+                {"s": stage_id, "t": team_id},
+            ).scalar_one()
+        )
+    assert claims == 10, "one claim per ticket unit, re-runs add none"
+
+
+def test_unknown_ticket_fails_closed_with_422_and_no_silent_zero(client):
+    pc = _team_at_level(client, 3)
+    submission_id = _submit_artifact(client, pc, 3)
+    oc = _stepped_up_organizer(client)
+    r = _record_tickets(
+        oc,
+        submission_id,
+        [
+            {"ticket_id": "P1-01", "tests_passed": 1, "tests_total": 1},
+            {"ticket_id": "NOT-A-TICKET", "tests_passed": 1, "tests_total": 1},
+        ],
+    )
+    assert r.status_code == 422, r.text
+    details = r.json()["error"]["details"]
+    assert details["tickets"]["unknown"] == ["NOT-A-TICKET"]
+    assert "P1-01" in details["tickets"]["expected"]
+    # nothing was written: no result rows, no jobs
+    with app_session() as s:
+        n = int(s.execute(text("SELECT count(*) FROM app.level_ticket_results")).scalar_one())
+        assert n == 0
+        j = int(s.execute(text("SELECT count(*) FROM app.jobs WHERE kind = 'apply_level_test_results'")).scalar_one())
+        assert j == 0
+
+
+def test_first_outcome_final_rejects_re_recording_with_operator_guidance(client):
+    pc = _team_at_level(client, 3)
+    submission_id = _submit_artifact(client, pc, 3)
+    oc = _stepped_up_organizer(client)
+    r = _record_tickets(oc, submission_id, [{"ticket_id": "P1-06", "tests_passed": 1, "tests_total": 2}])
+    assert r.status_code == 200, r.text
+    r2 = _record_tickets(oc, submission_id, [{"ticket_id": "P1-06", "tests_passed": 2, "tests_total": 2}])
+    assert r2.status_code == 422, r2.text
+    details = r2.json()["error"]["details"]
+    assert details["tickets"]["already_recorded"] == ["P1-06"]
+    assert "adjustment" in details["tickets"]["message"]
+
+
+def test_both_orderings_converge_to_identical_totals(client):
+    """results-before-review and review-before-results reach the same ledger
+    total for the same tickets (team 2 runs the mirrored ordering)."""
+    from flow_helpers import TEAM2
+
+    # ordering A (team 1): results first, then review accept
+    pc1 = _team_at_level(client, 3, TEAM1)
+    sub1 = _submit_artifact(client, pc1, 3)
+    oc = _stepped_up_organizer(client)
+    tickets = [{"ticket_id": "P1-12", "tests_passed": 3, "tests_total": 4}]
+    assert _record_tickets(oc, sub1, tickets).status_code == 200
+    worker_drain()
+    _decide_open_item(client, sub1, "accept_full", RUBRIC_ACCEPT)
+
+    # ordering B (team 2): review accept first, then results
+    pc2 = _team_at_level(client, 3, TEAM2)
+    sub2 = _submit_artifact(client, pc2, 3)
+    _decide_open_item(client, sub2, "accept_full", RUBRIC_ACCEPT)
+    assert _record_tickets(oc, sub2, tickets).status_code == 200
+    worker_drain()
+
+    stage_id = _level_stage_id(3)
+    rows1 = _ledger_rows(stage_id, _team_id_for(TEAM1[0]))
+    rows2 = _ledger_rows(stage_id, _team_id_for(TEAM2[0]))
+    total1 = round(sum(r["points"] for r in rows1), 2)
+    total2 = round(sum(r["points"] for r in rows2), 2)
+    assert total1 > 0
+    assert total1 == total2, f"orderings must converge: {total1} != {total2}"
+    fn1 = next(r for r in rows1 if r["component"] == "functional_test")
+    fn2 = next(r for r in rows2 if r["component"] == "functional_test")
+    assert fn1["points"] == fn2["points"] == round(_ticket_base_points()["P1-12"] * 0.5 * 0.75, 2)
+
+
+def test_rejected_artifact_never_claims_or_pays(client):
+    pc = _team_at_level(client, 3)
+    submission_id = _submit_artifact(client, pc, 3)
+    _decide_open_item(client, submission_id, "reject_invalid", RUBRIC_ACCEPT)
+    stage_id = _level_stage_id(3)
+    team_id = _team_id_for(TEAM1[0])
+    assert _ledger_rows(stage_id, team_id) == []
+    with app_session() as s:
+        claims = int(
+            s.execute(
+                text(
+                    "SELECT count(*) FROM app.award_claims WHERE stage_id = CAST(:s As uuid) "
+                    "AND team_id = CAST(:t As uuid)"
+                ),
+                {"s": stage_id, "t": team_id},
+            ).scalar_one()
+        )
+    assert claims == 0
+
+
+def test_publication_reconciles_and_unpublished_stage_stays_hidden(client):
+    """Ledger sum == submission_scores == leaderboard total after publish;
+    before publish, participants cannot see artifact scores (ADR-021)."""
+    pc = _team_at_level(client, 3)
+    submission_id = _submit_artifact(client, pc, 3)
+    oc = _stepped_up_organizer(client)
+    assert (
+        _record_tickets(oc, submission_id, [{"ticket_id": "P2-09", "tests_passed": 2, "tests_total": 2}]).status_code
+        == 200
+    )
+    worker_drain()
+    _decide_open_item(client, submission_id, "accept_full", RUBRIC_ACCEPT)
+
+    stage_id = _level_stage_id(3)
+    team_id = _team_id_for(TEAM1[0])
+
+    # --- barrier intact: nothing participant-visible before publication ---
+    r = pc.get(f"/v1/results/{stage_id}")
+    assert r.status_code in (403, 404, 409), r.text
+    score = pc.get("/v1/team/score").json()
+    level3 = next(lvl for lvl in score["levels"] if lvl["level_no"] == 3)
+    assert level3["released"] is False
+    assert level3["points"] is None and level3["total"] is None, "unpublished artifact scores must stay hidden"
+
+    # --- publish the stage, then reconcile every total ---
+    _publish_stage(client, stage_id)
+    with app_session() as s:
+        ledger_total = float(
+            s.execute(
+                text(
+                    "SELECT COALESCE(SUM(points), 0) FROM app.score_ledger_entries "
+                    "WHERE stage_id = CAST(:s As uuid) AND team_id = CAST(:t As uuid)"
+                ),
+                {"s": stage_id, "t": team_id},
+            ).scalar_one()
+        )
+        ss_total = float(
+            s.execute(
+                text("SELECT total_points FROM app.submission_scores WHERE submission_id = CAST(:sub As uuid)"),
+                {"sub": submission_id},
+            ).scalar_one()
+        )
+        snap = s.execute(
+            text(
+                "SELECT payload FROM app.leaderboard_snapshots WHERE stage_id = CAST(:s As uuid) "
+                "ORDER BY version DESC LIMIT 1"
+            ),
+            {"s": stage_id},
+        ).scalar_one()
+    lb_row = next(r for r in snap["rows"] if r["team_id"] == team_id)
+    assert ledger_total > 0
+    assert abs(ledger_total - ss_total) < 0.01, "submission_scores must equal the ledger sum"
+    assert abs(lb_row["score"] - ledger_total) < 0.01, "leaderboard must equal the ledger sum"
+    # and the published view now shows the components
+    pub = pc.get(f"/v1/results/{stage_id}").json()
+    assert pub["released"] is True
+    assert abs(pub["total"] - ledger_total) < 0.01
+
+
+def _publish_stage(client, stage_id: str) -> None:
+    """Drive one level stage to publication: end -> evaluate -> release.
+
+    The end transition goes through the real control endpoint (the seeded
+    window is active, so 'end' is legal); evaluate and release are retried
+    while the REM-006 barrier holds (open review items from other seeded
+    level submissions are decided by a reviewer between attempts, exactly
+    like the four-level journey script does).
+    """
+    from fastapi.testclient import TestClient
+
+    token = login(client, "admin@example.com")["access_token"]
+    ac = TestClient(client.app)
+    ac.headers.update({"Authorization": f"Bearer {token}"})
+    r = ac.post("/v1/auth/step-up", json={"password": STAFF_PW})
+    assert r.status_code == 200, r.text
+    r = ac.post(f"/v1/admin/stages/{stage_id}/control", json={"action": "end", "reason": "AUD-002 test"})
+    assert r.status_code == 200, r.text
+    for action in ("evaluate", "release"):
+        last = None
+        for _ in range(6):
+            r = ac.post(f"/v1/admin/stages/{stage_id}/release", json={"action": action, "reason": "AUD-002 test"})
+            last = r
+            if r.status_code == 200:
+                break
+            # the barrier holds: run the deadline scanner (it owes the
+            # teammates who entered but never submitted their auto
+            # submissions), decide leftover review items, and retry. The
+            # scanner fires once the ended stage's grace window (3 s) passes.
+            import time
+
+            from app import auto_submit
+
+            time.sleep(3.5)
+            auto_submit.scan_and_submit()
+            _drain_review_queue(client)
+            worker_drain()
+        assert last is not None and last.status_code == 200, (action, last.text if last else None)
+    worker_drain()
+
+
+def _drain_review_queue(client) -> None:
+    rc = _reviewer_client(client)
+    for _ in range(6):
+        q = rc.get("/v1/review/queue").json()
+        items = [i for i in q["items"] if i["status"] in ("open", "claimed")]
+        if not items:
+            break
+        for item in items:
+            if item["status"] == "open":
+                rc.post(f"/v1/review/items/{item['review_item_id']}/claim")
+            rc.post(
+                f"/v1/review/items/{item['review_item_id']}/decision",
+                json={"decision": "accept_full", "rubric": RUBRIC_ACCEPT, "notes": "drain"},
+            )
+        worker_drain()
+
+
+def test_organizer_without_step_up_gets_403_and_audit_row_written(client):
+    pc = _team_at_level(client, 3)
+    submission_id = _submit_artifact(client, pc, 3)
+    # organizer session WITHOUT /v1/auth/step-up
+    oc = _bare_client(client, "organizer@example.com")
+    r = _record_tickets(oc, submission_id, [{"ticket_id": "P1-01", "tests_passed": 1, "tests_total": 1}])
+    assert r.status_code == 403, r.text
+    assert r.json()["error"]["code"] == "ADMIN_STEP_UP_REQUIRED"
+    with app_session() as s:
+        wrote = s.execute(
+            text("SELECT count(*) FROM app.level_ticket_results WHERE submission_id = CAST(:s As uuid)"),
+            {"s": submission_id},
+        ).scalar_one()
+        assert int(wrote) == 0
+
+
+def test_live_transition_fails_closed_when_level_content_package_is_missing(client):
+    """TODO.md §3 side-quest item: an event whose Level 3/4 stages exist but
+    carry no frozen content package (brief / ticket mapping / side-quest
+    material) must not go live; the operator sees exactly which material is
+    missing. An event WITHOUT level stages is not gated."""
+    oc = _stepped_up_organizer(client)
+    ev = oc.post(
+        "/v1/admin/events",
+        json={"name": "Empty Levels Event", "slug": f"empty-levels-{uuid.uuid4().hex[:8]}"},
+    ).json()["event_id"]
+    # bootstrap creates the four level stages with EMPTY config (the gap)
+    r = oc.post(f"/v1/admin/events/{ev}/levels/bootstrap")
+    assert r.status_code == 200, r.text
+    r = oc.post(f"/v1/admin/events/{ev}/status", json={"status": "configured", "reason": "content gate test"})
+    assert r.status_code == 200, r.text
+    r = oc.post(f"/v1/admin/events/{ev}/status", json={"status": "ready", "reason": "content gate test"})
+    assert r.status_code == 200, r.text
+    r = oc.post(f"/v1/admin/events/{ev}/status", json={"status": "live", "reason": "content gate test"})
+    assert r.status_code == 422, r.text
+    details = r.json()["error"]["details"]
+    blockers = details["level_content"]
+    assert any("workspace brief" in b and "Level 3" in b for b in blockers)
+    assert any("repair-ticket mapping" in b for b in blockers)
+    assert any("side-quest award mapping" in b for b in blockers)
+    with app_session() as s:
+        status = s.execute(text("SELECT status FROM app.events WHERE id = CAST(:e As uuid)"), {"e": ev}).scalar_one()
+    assert status == "ready", "the event must stay non-live while content is missing"
+
+    # an event without level stages is NOT gated (classic single-stage events)
+    ev2 = oc.post(
+        "/v1/admin/events",
+        json={"name": "Classic Event", "slug": f"classic-{uuid.uuid4().hex[:8]}"},
+    ).json()["event_id"]
+    r = oc.post(f"/v1/admin/events/{ev2}/status", json={"status": "configured", "reason": "content gate test"})
+    assert r.status_code == 200, r.text
+    r = oc.post(f"/v1/admin/events/{ev2}/status", json={"status": "ready", "reason": "content gate test"})
+    assert r.status_code == 200, r.text
+    r = oc.post(f"/v1/admin/events/{ev2}/status", json={"status": "live", "reason": "content gate test"})
+    assert r.status_code == 200, r.text
+
+
+# --- wave 1 review cycle-1 regressions ------------------------------------------
+
+
+def test_tickets_payload_rejected_for_aggregate_kind_submissions(client):
+    """Review cycle 1: a per-ticket payload sent for an aggregate-kind
+    submission (bug_report/level_report) must fail closed with 422 instead of
+    falling through to the aggregate enqueue, where the None counts would
+    record a bogus 0/1 aggregate while the operator believes their per-ticket
+    data was stored."""
+    go_live(client)
+    pc = flow_client(client, TEAM1[0])
+    lock_repo(pc)
+    open_level_window(1)
+    r = enter_workspace(pc, 1)
+    assert r.status_code == 200, r.text
+    r = submit_empty(pc, 1)
+    assert r.status_code == 202, r.text
+    submission_id = r.json()["submission_id"]
+    worker_drain()
+    oc = _stepped_up_organizer(client)
+    r = _record_tickets(oc, submission_id, [{"ticket_id": "P1-01", "tests_passed": 3, "tests_total": 4}])
+    assert r.status_code == 422, r.text
+    details = r.json()["error"]["details"]["tickets"]
+    assert "level_artifact" in details, details
+    with app_session() as s:
+        rows = s.execute(
+            text("SELECT count(*) FROM app.level_ticket_results WHERE submission_id = CAST(:s As uuid)"),
+            {"s": submission_id},
+        ).scalar_one()
+        aggregate_jobs = s.execute(
+            text(
+                "SELECT count(*) FROM app.jobs WHERE kind = 'apply_test_results' AND payload ->> 'submission_id' = :s"
+            ),
+            {"s": submission_id},
+        ).scalar_one()
+    assert rows == 0, "no per-ticket rows may be written for an aggregate kind"
+    assert aggregate_jobs == 0, "no aggregate job may be enqueued from a tickets payload"
+
+
+def test_aggregate_payload_rejected_for_level_artifact_submissions(client):
+    """Review cycle 1: an aggregate-only payload on a level_artifact
+    submission must 422 with the per-ticket guidance (fail closed; nothing
+    recorded, nothing enqueued)."""
+    pc = _team_at_level(client, 3)
+    submission_id = _submit_artifact(client, pc, 3)
+    oc = _stepped_up_organizer(client)
+    r = oc.post(
+        f"/v1/admin/challenges/{_challenge_id()}/ground-truth/test-results",
+        json={"submission_id": submission_id, "tests_passed": 3, "tests_total": 4},
+    )
+    assert r.status_code == 422, r.text
+    details = r.json()["error"]["details"]["tickets"]
+    assert "per-ticket" in details.lower(), details
+    with app_session() as s:
+        rows = s.execute(
+            text("SELECT count(*) FROM app.level_ticket_results WHERE submission_id = CAST(:s As uuid)"),
+            {"s": submission_id},
+        ).scalar_one()
+        jobs = s.execute(
+            text(
+                "SELECT count(*) FROM app.jobs WHERE kind = 'apply_level_test_results' "
+                "AND payload ->> 'submission_id' = :s"
+            ),
+            {"s": submission_id},
+        ).scalar_one()
+    assert rows == 0
+    assert jobs == 0
+
+
+def test_convergence_job_fails_closed_on_unresolvable_ticket(client):
+    """Review cycle 1: when a recorded ticket no longer resolves against the
+    stage's frozen unit set (the config changed after recording), the
+    convergence job must raise so it retries/dead-letters and the release
+    barrier surfaces it - never silently succeed with the component unpaid."""
+    pc = _team_at_level(client, 3)
+    submission_id = _submit_artifact(client, pc, 3)
+    _decide_open_item(client, submission_id, "accept_full", RUBRIC_ACCEPT)
+    oc = _stepped_up_organizer(client)
+    r = _record_tickets(oc, submission_id, [{"ticket_id": "P1-01", "tests_passed": 3, "tests_total": 4}])
+    assert r.status_code == 200, r.text
+
+    stage_id = _level_stage_id(3)
+    with app_session() as s:
+        cfg = s.execute(text("SELECT config FROM app.stages WHERE id = CAST(:s As uuid)"), {"s": stage_id}).scalar_one()
+        stripped = {k: v for k, v in (cfg.get("repair_tickets") or {}).items() if k != "P1-01"}
+        s.execute(
+            text(
+                "UPDATE app.stages SET config = jsonb_set(config, '{repair_tickets}', CAST(:rt AS jsonb)) "
+                "WHERE id = CAST(:s As uuid)"
+            ),
+            {"s": stage_id, "rt": json.dumps(stripped)},
+        )
+        s.commit()
+    try:
+        worker_drain()
+        with app_session() as s:
+            job = (
+                s.execute(
+                    text(
+                        "SELECT status, attempts, last_error FROM app.jobs WHERE kind = 'apply_level_test_results' "
+                        "AND payload ->> 'submission_id' = :s ORDER BY created_at DESC"
+                    ),
+                    {"s": submission_id},
+                )
+                .mappings()
+                .first()
+            )
+        assert job is not None, "the convergence job must exist"
+        assert job["status"] != "done", "the job must not silently succeed on an unresolvable ticket"
+        assert int(job["attempts"]) >= 1 and job["last_error"], "the failure must be recorded on the job row"
+        with app_session() as s:
+            paid = s.execute(
+                text(
+                    "SELECT count(*) FROM app.score_ledger_entries WHERE submission_id = CAST(:s As uuid) "
+                    "AND component = 'functional_test'"
+                ),
+                {"s": submission_id},
+            ).scalar_one()
+        assert paid == 0, "no functional_test row may land from a failed convergence run"
+    finally:
+        with app_session() as s:
+            s.execute(
+                text(
+                    "UPDATE app.stages SET config = jsonb_set(config, '{repair_tickets}', CAST(:rt AS jsonb)) "
+                    "WHERE id = CAST(:s As uuid)"
+                ),
+                {"s": stage_id, "rt": json.dumps(cfg["repair_tickets"])},
+            )
+            s.commit()
+
+
+def test_results_recorded_against_non_holder_submission_pay_the_claim_holder(client):
+    """Review cycle 2: per-ticket results are team-keyed; when an organizer
+    records them against a NON-holder submission (a second member's artifact,
+    not the one the accepted review claimed units for), the convergence job
+    must pay the claim holder - previously the payment was silently dropped
+    and first-outcome-final made the loss permanent."""
+    pc = _team_at_level(client, 3)
+    holder_submission = _submit_artifact(client, pc, 3)
+    # a second member submits their own L3 artifact (the non-holder)
+    pc2 = flow_client(client, TEAM1[1])
+    r = enter_workspace(pc2, 3)
+    assert r.status_code == 200, r.text
+    non_holder_submission = _submit_artifact(client, pc2, 3)
+    assert non_holder_submission != holder_submission
+    # only the FIRST member's artifact is accepted (it holds all claims)
+    _decide_open_item(client, holder_submission, "accept_full", RUBRIC_ACCEPT)
+    # record results against the NON-holder submission
+    oc = _stepped_up_organizer(client)
+    r = _record_tickets(oc, non_holder_submission, [{"ticket_id": "P1-01", "tests_passed": 4, "tests_total": 4}])
+    assert r.status_code == 200, r.text
+    worker_drain()
+    stage_id = _level_stage_id(3)
+    team_id = _team_id_for(TEAM1[0])
+    rows = [e for e in _ledger_rows(stage_id, team_id) if e["component"] == "functional_test"]
+    assert rows, "the functional_test component must be paid despite the non-holder recording"
+    with app_session() as s:
+        holder_paid = s.execute(
+            text(
+                "SELECT count(*) FROM app.score_ledger_entries "
+                "WHERE submission_id = CAST(:h As uuid) AND component = 'functional_test'"
+            ),
+            {"h": holder_submission},
+        ).scalar_one()
+        non_holder_paid = s.execute(
+            text(
+                "SELECT count(*) FROM app.score_ledger_entries "
+                "WHERE submission_id = CAST(:n As uuid) AND component = 'functional_test'"
+            ),
+            {"n": non_holder_submission},
+        ).scalar_one()
+    assert holder_paid >= 1, "the payment must attach to the claim-holder submission"
+    assert non_holder_paid == 0, "the best-member loser must not carry payments"
+
+
+def test_accept_self_enqueues_the_convergence_job(client):
+    """Review cycle 2 (concurrency guarantee): an accepted artifact must
+    self-enqueue apply_level_test_results inside the accept transaction, so
+    the job runs strictly AFTER the claims commit. Without it, a convergence
+    job that ran while the accept transaction was in flight (results recorded
+    before the decision) saw no claims and paid nothing - and neither job
+    would ever pay the functional_test component."""
+    pc = _team_at_level(client, 3)
+    submission_id = _submit_artifact(client, pc, 3)
+    # no results recorded at all: the only apply_level_test_results job for
+    # this submission can be the accept path's self-enqueue
+    _decide_open_item(client, submission_id, "accept_full", RUBRIC_ACCEPT)
+    with app_session() as s:
+        jobs = (
+            s.execute(
+                text(
+                    "SELECT status FROM app.jobs WHERE kind = 'apply_level_test_results' "
+                    "AND payload ->> 'submission_id' = :s"
+                ),
+                {"s": submission_id},
+            )
+            .scalars()
+            .all()
+        )
+    assert jobs, "the accept path must self-enqueue the convergence job"
+    assert all(j == "done" for j in jobs), jobs
+
+
+def test_mixed_tickets_and_aggregates_rejected(client):
+    """Review cycle 2: one contract per request - a payload carrying BOTH the
+    per-ticket list and aggregate counts is ambiguous (one would be silently
+    ignored) and must 422 before anything is written."""
+    pc = _team_at_level(client, 3)
+    submission_id = _submit_artifact(client, pc, 3)
+    oc = _stepped_up_organizer(client)
+    r = oc.post(
+        f"/v1/admin/challenges/{_challenge_id()}/ground-truth/test-results",
+        json={
+            "submission_id": submission_id,
+            "tests_passed": 3,
+            "tests_total": 4,
+            "tickets": [{"ticket_id": "P1-01", "tests_passed": 3, "tests_total": 4}],
+        },
+    )
+    assert r.status_code == 422, r.text
+    assert "not both" in r.json()["error"]["details"]["tests"]
+    with app_session() as s:
+        rows = s.execute(
+            text("SELECT count(*) FROM app.level_ticket_results WHERE submission_id = CAST(:s As uuid)"),
+            {"s": submission_id},
+        ).scalar_one()
+        jobs = s.execute(
+            text(
+                "SELECT count(*) FROM app.jobs WHERE kind IN ('apply_test_results', 'apply_level_test_results') "
+                "AND payload ->> 'submission_id' = :s"
+            ),
+            {"s": submission_id},
+        ).scalar_one()
+    assert rows == 0
+    assert jobs == 0

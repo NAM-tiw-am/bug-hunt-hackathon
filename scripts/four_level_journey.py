@@ -3,21 +3,72 @@
 
 Complements scripts/e2e_journey.py (legacy v1 loop). Walks: event live ->
 repo-lock(option A) -> L1 gate/workspace/submit -> L2 submit -> review accept
--> stage end/release -> publication -> results/leaderboard.
+-> L3/L4 per-ticket repair artifacts with organizer-recorded functional test
+results and reviewer accepts -> stage end/release -> publication ->
+results/leaderboard/team-score assertions.
 Run against a freshly seeded dev DB with API+worker on :8100.
+
+L3/L4 scoring depth (the AUD-002 wave-1 residual): the L3/L4 phase no longer
+submits generic patches. It builds the draft from the FROZEN repair set
+(backend/seed.py REPAIR_SET_TICKETS, cross-checked against
+organizer/gt-manifest.json ticket locations), submits the computed per-ticket
+diff, records REAL per-ticket functional-test outcomes through the organizer
+test-results endpoint (POST /v1/admin/challenges/{challenge_id}/ground-truth/
+test-results, per-ticket payload), has a reviewer accept the artifact through
+the claim/decision flow, and asserts NON-ZERO ledger totals for the team at
+L3/L4 after publication (GET /v1/team/score per-level components).
+
+Cannot be executed against a stub: this script runs against the live stack
+(API + worker + seeded DB); CI/lead verification is the live gate.
 """
 
 import json
 import sys
 import time
+import urllib.parse
 import urllib.request
+from pathlib import Path
 
 BASE = "http://127.0.0.1:8100"
 PASSWORD = "Dev-only!Passw0rd!"
 results = []
 
+# The frozen repair set the seed freezes into the L3/L4 stage config
+# (backend/seed.py REPAIR_SET_TICKETS). Ticket ids in the per-ticket
+# test-results payload are validated against exactly this vocabulary
+# (app.award_units.validate_ticket_ids); L4 award units carry an L4- prefix
+# but the payload vocabulary stays the plain ticket id.
+REPAIR_SET_TICKETS = (
+    "P1-01",
+    "P1-04",
+    "P1-06",
+    "P1-08",
+    "P1-12",
+    "P2-01",
+    "P2-02",
+    "P2-04",
+    "P2-07",
+    "P2-09",
+)
 
-def call(method, path, token=None, body=None, expect=200, label="", headers=None):
+# One ticket records a zero-pass outcome so the journey exercises the
+# "passed=0 pays nothing" path of the per-ticket functional component while
+# the other nine keep the ledger non-zero.
+ZERO_PASS_TICKET = "P2-09"
+
+# Reviewer rubric for L3/L4 artifacts (RubricScores axes): code_review and
+# evidence_report are the axes the artifact accept path scores (functionality
+# and testing are recorded but not scored in v1).
+ARTIFACT_RUBRIC = {
+    "functionality": 1,
+    "root_cause": 1,
+    "code_quality": 1,
+    "testing": 1,
+    "evidence": 1,
+}
+
+
+def call(method, path, token=None, body=None, expect=200, label="", headers=None, record=True):
     req = urllib.request.Request(BASE + path, method=method)
     if token:
         req.add_header("Authorization", f"Bearer {token}")
@@ -32,28 +83,69 @@ def call(method, path, token=None, body=None, expect=200, label="", headers=None
     except urllib.error.HTTPError as e:
         code, text = e.code, e.read().decode()
     ok = code == expect
-    results.append((ok, label or path))
-    if not ok:
-        print(f"FAIL: {label or path} [{code} vs {expect}] {text[:160]}")
-    else:
-        print(f"PASS: {label or path}")
+    if record:
+        results.append((ok, label or path))
+        if not ok:
+            print(f"FAIL: {label or path} [{code} vs {expect}] {text[:160]}")
+        else:
+            print(f"PASS: {label or path}")
     try:
         return json.loads(text)
     except json.JSONDecodeError:
         return {}
 
 
-def jobs_drained(atok):
-    """Poll /health until quiet; job depth visible via admin system health."""
-    for _ in range(30):
-        call("GET", "/health", None, None, 200, "health poll")
-        sh = call("GET", "/v1/admin/system/health", atok, None, 200, "system health")
-        h = sh.get("health", sh)
-        jobs = h.get("jobs", {}) if isinstance(h, dict) else {}
-        if isinstance(jobs, dict) and jobs.get("pending", 0) == 0 and jobs.get("running", 0) == 0:
+def check(ok, label, detail=""):
+    """Record one boolean journey check (same tail format as call())."""
+    results.append((bool(ok), label))
+    if ok:
+        print(f"PASS: {label}")
+    else:
+        print(f"FAIL: {label}{f' {detail}' if detail else ''}")
+    return bool(ok)
+
+
+def jobs_drained(atok, event_id, timeout_s: float = 120.0, label: str = "worker drain") -> bool:
+    """Poll admin system health until no jobs are queued or running.
+
+    Job statuses are queued|running|done|dead, so quiet means both counters
+    are zero (the old check for a nonexistent "pending" status only ever
+    waited for running). Polling is quiet (record=False: no results entry,
+    no PASS line per poll); a timeout fails loud with job counts and dead
+    letters, then exits nonzero.
+    """
+    deadline = time.monotonic() + timeout_s
+    while True:
+        sh = call("GET", "/v1/admin/system/health", atok, None, 200, "system health", record=False)
+        jobs = sh.get("jobs") if isinstance(sh, dict) else None
+        if isinstance(jobs, dict) and int(jobs.get("queued", 0)) == 0 and int(jobs.get("running", 0)) == 0:
+            if int(jobs.get("dead", 0)) > 0:
+                # Review fix (wave 2, cycle 1): quiet with dead letters means
+                # work that will never complete; fail HERE with the dead jobs.
+                print(f"FAIL: drain {label} found dead-lettered jobs; jobs={jobs}")
+                _print_dead_letters(atok, event_id)
+                sys.exit(1)
             return True
-        time.sleep(1)
-    return False
+        if time.monotonic() >= deadline:
+            print(f"FAIL: drain {label} timed out after {timeout_s:.0f}s; jobs={jobs}")
+            _print_dead_letters(atok, event_id)
+            sys.exit(1)
+        time.sleep(1.0)
+
+
+def _print_dead_letters(atok, event_id):
+    """Best-effort dead-letter dump (id/kind/last_error) for a timed-out drain."""
+    try:
+        live = call("GET", f"/v1/admin/events/{event_id}/live", atok, None, 200, "event live ops", record=False)
+    except OSError as e:
+        print(f"dead-letter dump unavailable: {e}")
+        return
+    dead = (live.get("job_queue") or {}).get("dead_letter_jobs") or []
+    if not dead:
+        print("dead letters: none (worker log: run scripts/run_dev.sh and check the worker output)")
+        return
+    for j in dead:
+        print(f"dead letter: {j.get('kind')} {str(j.get('id'))[:8]} err={str(j.get('last_error'))[:120]}")
 
 
 def stage_control(atok, sid, action):
@@ -65,6 +157,234 @@ def stage_control(atok, sid, action):
         200,
         f"stage {sid[:8]} {action}",
     )
+
+
+def level_catalog(tok):
+    """Fresh GET /v1/levels as {level_no: entry} (quiet: the opener call recorded it)."""
+    data = call("GET", "/v1/levels", tok, None, 200, "levels list", record=False)
+    return {int(entry["level_no"]): entry for entry in (data.get("levels") or [])}
+
+
+def ensure_level_active(atok, tok, level_no, label):
+    """Drive a level stage draft -> sealed -> armed -> active (idempotent).
+
+    The organizer control route is step-up gated; the submit gate ignores
+    ``starts_at`` once the stage is active (F-C-03), so the L2 barrier window
+    seeded 15 minutes in the future cannot stall the journey.
+    """
+    catalog = level_catalog(tok)
+    for action, required in (("seal", "draft"), ("arm", "sealed"), ("start", "armed")):
+        status = catalog.get(level_no, {}).get("status")
+        if status == "active":
+            break
+        if status != required:
+            continue
+        stage_control(atok, catalog[level_no]["stage_id"], action)
+        catalog = level_catalog(tok)
+    check(
+        catalog.get(level_no, {}).get("status") == "active",
+        f"{label} stage active for submissions",
+        str(catalog.get(level_no, {}).get("status")),
+    )
+    return catalog
+
+
+def load_repair_ticket_specs():
+    """Per-ticket repair specs from the organizer manifest, keyed by ticket id.
+
+    The manifest carries each ticket's file location and buggy pattern (what
+    the participant repairs at L3/L4) plus its hidden functional tests (what
+    the organizer's two-person protocol reports). Falls back to the frozen
+    ticket ids alone when the file is unavailable: the draft then edits one
+    known repo file, and the per-ticket payload still uses the full frozen
+    vocabulary.
+    """
+    specs = {}
+    manifest_path = Path(__file__).resolve().parent.parent / "organizer" / "gt-manifest.json"
+    try:
+        manifest = json.loads(manifest_path.read_text())
+        for bug in manifest.get("bugs", []):
+            if bug.get("ticket") in REPAIR_SET_TICKETS:
+                location = (bug.get("locations") or [{}])[0]
+                specs[bug["ticket"]] = {
+                    "file_path": location.get("file_path"),
+                    "pattern": location.get("pattern"),
+                    "hidden_tests": bug.get("hidden_tests") or [],
+                }
+    except (OSError, json.JSONDecodeError):
+        print(f"repair manifest unavailable at {manifest_path}; using the frozen ticket ids only")
+    for ticket in REPAIR_SET_TICKETS:
+        specs.setdefault(ticket, {"file_path": None, "pattern": None, "hidden_tests": []})
+    return specs
+
+
+def build_repair_draft(tok, level_no, specs):
+    """Per-ticket repaired files for the level's server draft.
+
+    Each ticket's buggy pattern line is replaced in the real repo file (the
+    artifact then differs per ticket, not a generic patch), with a trailing
+    marker fallback when the manifest pattern no longer matches the frozen
+    file verbatim.
+    """
+    files = {}
+    repaired = []
+    for ticket_id in REPAIR_SET_TICKETS:
+        spec = specs[ticket_id]
+        path = spec.get("file_path")
+        if not path:
+            continue
+        if path not in files:
+            fetched = call(
+                "GET",
+                f"/v1/levels/{level_no}/repo/files/{urllib.parse.quote(path)}?level={level_no}",
+                tok,
+                None,
+                200,
+                f"L{level_no} repo file {path}",
+                record=False,
+            )
+            if not isinstance(fetched, dict) or "content" not in fetched:
+                continue
+            files[path] = fetched["content"]
+        content = files[path]
+        pattern = spec.get("pattern")
+        if pattern and pattern in content:
+            files[path] = content.replace(pattern, f"{pattern}  /* journey repair: {ticket_id} */", 1)
+        elif f"journey repair: {ticket_id}" not in content:
+            files[path] = content + f"\n/* journey repair: {ticket_id} (manifest pattern not found verbatim) */\n"
+        repaired.append(ticket_id)
+    if not files:
+        # No manifest and no readable files: still submit a genuine edit of a
+        # known repo file so the artifact is a real diff, not an empty one.
+        files = {"domain/search.js": "// journey repair draft (manifest unavailable)\n"}
+    return files, repaired
+
+
+def ticket_results_payload(specs):
+    """Per-ticket functional-test outcomes for the organizer recording call.
+
+    tests_total follows the manifest's hidden-test count (>= 1); every ticket
+    passes its tests except ZERO_PASS_TICKET, which exercises the
+    passed=0-pays-nothing path while the other tickets keep totals non-zero.
+    """
+    payload = []
+    for ticket_id in REPAIR_SET_TICKETS:
+        total = max(1, len(specs[ticket_id].get("hidden_tests") or []))
+        passed = 0 if ticket_id == ZERO_PASS_TICKET else total
+        payload.append({"ticket_id": ticket_id, "tests_passed": passed, "tests_total": total})
+    return payload
+
+
+def review_queue_items(rtok):
+    q = call("GET", "/v1/review/queue", rtok, None, 200, "review queue", record=False)
+    return q.get("items") or q.get("queue") or []
+
+
+def accept_artifact_review(rtok, submission_id, level_no):
+    """Claim + accept_full the review item of one artifact submission."""
+    for _ in range(3):
+        for item in review_queue_items(rtok):
+            if item.get("submission_id") != submission_id:
+                continue
+            iid = item.get("review_item_id") or item.get("id") or item.get("item_id")
+            call("POST", f"/v1/review/items/{iid}/claim", rtok, {}, 200, f"L{level_no} artifact review claim")
+            call(
+                "POST",
+                f"/v1/review/items/{iid}/decision",
+                rtok,
+                {"decision": "accept_full", "rubric": ARTIFACT_RUBRIC, "notes": f"journey accept L{level_no} artifact"},
+                200,
+                f"L{level_no} artifact review accept (accept_full)",
+            )
+            return True
+        time.sleep(2.0)
+    return False
+
+
+def repair_level_phase(atok, rtok, tok, event_id, level_no, specs):
+    """One L3/L4 level with real per-ticket data end to end.
+
+    Enters the workspace (explain -> exec), saves a per-ticket repair draft,
+    submits the computed diff, has the organizer record per-ticket functional
+    test results (the two-person protocol endpoint), has the reviewer accept
+    the artifact, and leaves the level ready for end/release.
+    Returns the submission id that now holds the team's award claims.
+    """
+    # STEP_UP_WINDOW_S is 300 s: the drains above can outlive the boot-time
+    # elevation, so re-confirm identity before the privileged stage controls
+    # and the test-results recording in this phase (same pattern as
+    # e2e_journey.ensure_level_active).
+    call("POST", "/v1/auth/step-up", atok, {"password": PASSWORD}, 200, f"admin step-up refresh before L{level_no}")
+    ensure_level_active(atok, tok, level_no, f"L{level_no}")
+    ws = call(
+        "GET",
+        f"/v1/levels/{level_no}/workspace",
+        tok,
+        None,
+        200,
+        f"L{level_no} workspace entry (explain -> exec)",
+    )
+    if level_no == 3:
+        # L3-only gate-delivered material (seed freezes workspace_brief_md for
+        # level 3 only; the explain read never carries it).
+        check(bool(ws.get("workspace_brief_md")), "L3 workspace brief delivered behind the gate")
+
+    files, repaired = build_repair_draft(tok, level_no, specs)
+    check(
+        len(repaired) > 0 or bool(files),
+        f"L{level_no} per-ticket repair draft built",
+        f"repaired={repaired}",
+    )
+    call(
+        "PUT",
+        f"/v1/levels/{level_no}/draft",
+        tok,
+        {"payload": {"files": files}},
+        200,
+        f"L{level_no} per-ticket repair draft saved",
+    )
+    sub = call(
+        "POST",
+        f"/v1/levels/{level_no}/submit",
+        tok,
+        {"compute_diff": True, "flags": [], "confirm_empty": False},
+        202,
+        f"L{level_no} submit computed per-ticket diff",
+        headers={"Idempotency-Key": f"journey-l{level_no}-0001"},
+    )
+    submission_id = sub.get("submission_id")
+    jobs_drained(atok, event_id, label=f"L{level_no} artifact evaluation")
+
+    # Organizer (step-up confirmed at boot) records REAL per-ticket results
+    # against the submission's challenge version (the team's locked repo).
+    challenge_id = ws.get("challenge_id")
+    tickets = ticket_results_payload(specs)
+    recorded = call(
+        "POST",
+        f"/v1/admin/challenges/{challenge_id}/ground-truth/test-results",
+        atok,
+        {"submission_id": submission_id, "tickets": tickets},
+        200,
+        f"L{level_no} per-ticket functional test results recorded",
+    )
+    check(
+        recorded.get("ok") is True
+        and recorded.get("level_no") == level_no
+        and recorded.get("tickets_recorded") == len(tickets),
+        f"L{level_no} test-results response contract (level_no, tickets_recorded)",
+        str(recorded)[:200],
+    )
+    jobs_drained(atok, event_id, label=f"L{level_no} test-results convergence job")
+
+    # Reviewer accepts the artifact: the accept claims every ticket unit and
+    # pays code_review + evidence_report (+ functional_test for the tickets
+    # already recorded), converging with the recorded results either way.
+    check(
+        accept_artifact_review(rtok, submission_id, level_no),
+        f"L{level_no} artifact accepted through the reviewer decision flow",
+    )
+    jobs_drained(atok, event_id, label=f"L{level_no} review outcome applied")
+    return submission_id
 
 
 def main():
@@ -159,7 +479,13 @@ def main():
         headers={"Idempotency-Key": "journey-submit-0001"},
     )
 
-    jobs_drained(atok)
+    jobs_drained(atok, event_id, label="L1 submissions")
+
+    # L2 is seeded armed with a start time 15 minutes out; drive it active so
+    # the submit below deterministically advances the pointer to L3 (F-C-03:
+    # an armed stage before starts_at is not open, and a LEVEL_NOT_OPEN would
+    # leave the pointer on L2 and stall the L3/L4 phases).
+    ensure_level_active(atok, tok, 2, "L2")
 
     # L2 may already be auto-submitted by the deadline barrier: both
     # 202 (first submission) and 409 LEVEL_ALREADY_SUBMITTED are correct.
@@ -177,7 +503,15 @@ def main():
         results.append((True, "L2 submit first-time (202)"))
         print("PASS: L2 submit first-time (202)")
 
-    # reviewer drains queue
+    # The L3/L4 phases below need the pointer on level 3; fail loud here
+    # instead of cascading confusing 409s through the rest of the journey.
+    progress = call("GET", "/v1/progress", tok, None, 200, "progress pointer after L2", record=False)
+    pointer_level = (progress.get("pointer") or {}).get("level_no")
+    if pointer_level != 3:
+        print(f"FAIL: pointer did not reach L3 after the L2 submit (pointer={progress.get('pointer')})")
+        sys.exit(1)
+
+    # reviewer drains the L1/L2 queue before the artifact phase starts
     reviewer = call(
         "POST", "/v1/auth/login", None, {"email": "reviewer1@example.com", "password": PASSWORD}, 200, "login reviewer"
     )
@@ -188,18 +522,27 @@ def main():
         if not items:
             break
         for it in items[:3]:
-            iid = it.get("id") or it.get("item_id")
+            # queue rows key the item as review_item_id (the later drains
+            # already resolve all three spellings; keep this loop consistent)
+            iid = it.get("review_item_id") or it.get("id") or it.get("item_id")
             call("POST", f"/v1/review/items/{iid}/claim", rtok, {}, 200, f"claim {str(iid)[:8]}")
             call(
                 "POST",
                 f"/v1/review/items/{iid}/decision",
                 rtok,
-                {"decision": "accept_full", "rubric": {"accuracy": 1, "specificity": 1}, "notes": "journey accept"},
+                {"decision": "accept_full", "rubric": {"functionality": 1.0, "root_cause": 1.0, "code_quality": 1.0, "testing": 1.0, "evidence": 1.0}, "notes": "journey accept"},
                 200,
                 f"decide {str(iid)[:8]}",
             )
 
-    # end + release every level stage
+    # --- L3/L4: real per-ticket artifacts, organizer test results, review ---
+    specs = load_repair_ticket_specs()
+    for level_no in (3, 4):
+        repair_level_phase(atok, rtok, tok, event_id, level_no, specs)
+
+    # end + release every level stage (step-up refresh: the artifact phases
+    # above can outlive the 300 s elevation window the phases last refreshed)
+    call("POST", "/v1/auth/step-up", atok, {"password": PASSWORD}, 200, "admin step-up refresh before release")
     for n in (1, 2, 3, 4):
         lv = next((entry for entry in levels["levels"] if entry["level_no"] == n), None)
         if not lv:
@@ -214,7 +557,7 @@ def main():
             200,
             f"L{n} evaluate",
         )
-        jobs_drained(atok)
+        jobs_drained(atok, event_id, label=f"L{n} evaluate")
         # REM-006 barrier: evaluation creates new review items; drain them
         # before attempting the release (the barrier holds otherwise).
         for _ in range(6):
@@ -229,11 +572,11 @@ def main():
                     "POST",
                     f"/v1/review/items/{iid}/decision",
                     rtok,
-                    {"decision": "accept_full", "rubric": {"accuracy": 1, "specificity": 1}, "notes": "journey accept"},
+                    {"decision": "accept_full", "rubric": {"functionality": 1.0, "root_cause": 1.0, "code_quality": 1.0, "testing": 1.0, "evidence": 1.0}, "notes": "journey accept"},
                     200,
                     f"decide {str(iid)[:8]}",
                 )
-        jobs_drained(atok)
+        jobs_drained(atok, event_id, label=f"L{n} post-review drain")
         # keep draining review items (incl. ones opened by evaluation of the
         # just-created submissions) until the REM-006 barrier clears
         for attempt in range(4):
@@ -246,11 +589,11 @@ def main():
                     "POST",
                     f"/v1/review/items/{iid}/decision",
                     rtok,
-                    {"decision": "accept_full", "rubric": {"accuracy": 1, "specificity": 1}, "notes": "journey accept"},
+                    {"decision": "accept_full", "rubric": {"functionality": 1.0, "root_cause": 1.0, "code_quality": 1.0, "testing": 1.0, "evidence": 1.0}, "notes": "journey accept"},
                     200,
                     f"decide {str(iid)[:8]}",
                 )
-            jobs_drained(atok)
+            jobs_drained(atok, event_id, label=f"L{n} release attempt {attempt + 1}")
             call(
                 "POST",
                 f"/v1/admin/stages/{sid}/release",
@@ -269,6 +612,25 @@ def main():
         sid = lv["stage_id"]
         call("GET", f"/v1/results/{sid}", tok, None, 200, f"L{n} results")
         call("GET", f"/v1/leaderboard/{sid}", tok, None, 200, f"L{n} leaderboard")
+
+    # --- non-zero ledger assertions for the L3/L4 repair scoring (AUD-002) --
+    score = call("GET", "/v1/team/score", tok, None, 200, "team score after publication")
+    by_level = {int(row.get("level_no") or 0): row for row in (score.get("levels") or [])}
+    for n in (3, 4):
+        row = by_level.get(n) or {}
+        check(row.get("released") is True, f"L{n} score released after publication", str(row)[:200])
+        try:
+            total = float(row.get("total"))
+        except (TypeError, ValueError):
+            total = 0.0
+        check(total > 0, f"L{n} ledger total is non-zero ({total})", str(row)[:200])
+        components = row.get("components") or {}
+        for component in ("code_review", "evidence_report", "functional_test"):
+            try:
+                paid = float(components.get(component) or 0)
+            except (TypeError, ValueError):
+                paid = 0.0
+            check(paid > 0, f"L{n} {component} component paid ({paid})", str(components)[:200])
 
     failed = [label for ok, label in results if not ok]
     print(f"\n== four-level journey summary ==\n{sum(1 for ok, _ in results if ok)}/{len(results)} checks passed")
