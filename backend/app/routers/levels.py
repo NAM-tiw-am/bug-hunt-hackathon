@@ -26,6 +26,7 @@ from __future__ import annotations
 import json as jsonlib
 import math
 import os
+import uuid
 from datetime import timedelta
 
 from fastapi import APIRouter, Depends, File, Header, Query, Request, UploadFile
@@ -33,7 +34,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
-from .. import flow, security, storage
+from .. import artifact_lifecycle, flow, security, storage
 from ..audit import audit_write
 from ..db import app_session, db_now, uuid7
 from ..deps import Principal, get_principal, rate_limit, require_rules_accepted
@@ -1065,6 +1066,15 @@ def upload_artifact(
         st = flow.get_level_status(s, p.id, level)
         if st in flow.DONE_STATUSES:
             raise ApiError("LEVEL_ALREADY_SUBMITTED")
+        # REM-045: per-team quota, server-owned. Checked before the bytes are
+        # written so a rejected upload leaves no orphaned storage object.
+        quota = settings.artifact_team_quota_bytes
+        used = artifact_lifecycle.team_used_bytes(s, str(member["event_id"]), str(member["team_id"]))
+        if used + len(data) > quota:
+            raise ApiError(
+                "ARTIFACT_QUOTA_EXCEEDED",
+                details={"limit_bytes": quota, "used_bytes": used},
+            )
         saved = storage.save(p.id, level, kind, filename, data)
         artifact_id = str(uuid7())
         s.execute(
@@ -1108,6 +1118,127 @@ def upload_artifact(
         "level_no": level,
         "status": "staged",
     }
+
+
+def _artifact_uuid(value: str) -> str:
+    try:
+        return str(uuid.UUID(value))
+    except (ValueError, AttributeError, TypeError):
+        raise ApiError("VALIDATION_ERROR", details={"artifact_id": "Must be a valid UUID."}) from None
+
+
+def _own_artifact(s, artifact_id: str, p: Principal) -> dict:
+    row = (
+        s.execute(
+            text(
+                "SELECT id, owner_id, event_id, level_no, kind, filename, size_bytes, status, storage_key, created_at "
+                "FROM app.submission_artifacts WHERE id = CAST(:i AS uuid) AND owner_id = CAST(:o AS uuid)"
+            ),
+            {"i": artifact_id, "o": p.id},
+        )
+        .mappings()
+        .first()
+    )
+    if row is None:
+        raise ApiError("NOT_FOUND")
+    return dict(row)
+
+
+@router.get("/uploads")
+def list_artifacts(p: Principal = Depends(get_principal), status: str | None = Query(default=None)):
+    """List the caller's own artifacts with their lifecycle status (REM-045)."""
+    require_rules_accepted(p)
+    if status is not None and status not in ("staged", "submitted", "used", "abandoned"):
+        raise ApiError("VALIDATION_ERROR", details={"status": "Unknown artifact status."})
+    from ..config import settings
+
+    with app_session() as s:
+        member = _member(s, p)
+        _require_live_event(member)
+        rows = (
+            s.execute(
+                text(
+                    "SELECT id, level_no, kind, filename, size_bytes, status, created_at "
+                    "FROM app.submission_artifacts "
+                    "WHERE owner_id = CAST(:o AS uuid) AND event_id = CAST(:e AS uuid) "
+                    "AND (CAST(:st AS text) IS NULL OR status = CAST(:st AS text)) "
+                    "ORDER BY created_at DESC, id"
+                ),
+                {"o": p.id, "e": str(member["event_id"]), "st": status},
+            )
+            .mappings()
+            .all()
+        )
+        used = artifact_lifecycle.team_used_bytes(s, str(member["event_id"]), str(member["team_id"]))
+    return {
+        "artifacts": [
+            {
+                "artifact_id": str(r["id"]),
+                "level_no": int(r["level_no"]),
+                "kind": r["kind"],
+                "filename": r["filename"],
+                "size_bytes": int(r["size_bytes"]),
+                "status": r["status"],
+                "created_at": r["created_at"].isoformat(),
+            }
+            for r in rows
+        ],
+        "used_bytes": used,
+        "quota_bytes": settings.artifact_team_quota_bytes,
+    }
+
+
+@router.get("/uploads/{artifact_id}")
+def get_artifact(artifact_id: str, p: Principal = Depends(get_principal)):
+    """Status of one of the caller's own artifacts (REM-045)."""
+    require_rules_accepted(p)
+    artifact_id = _artifact_uuid(artifact_id)
+    with app_session() as s:
+        row = _own_artifact(s, artifact_id, p)
+    return {
+        "artifact_id": str(row["id"]),
+        "level_no": int(row["level_no"]),
+        "kind": row["kind"],
+        "filename": row["filename"],
+        "size_bytes": int(row["size_bytes"]),
+        "status": row["status"],
+        "created_at": row["created_at"].isoformat(),
+    }
+
+
+@router.delete("/uploads/{artifact_id}")
+def delete_artifact(artifact_id: str, request: Request, p: Principal = Depends(get_principal)):
+    """Delete one of the caller's own STAGED artifacts (REM-045).
+
+    Only ``staged`` rows may be deleted; a submitted/used artifact is immutable
+    metadata and is never removed here.
+    """
+    require_rules_accepted(p)
+    artifact_id = _artifact_uuid(artifact_id)
+    with app_session() as s:
+        row = _own_artifact(s, artifact_id, p)
+        if row["status"] != "staged":
+            raise ApiError(
+                "ARTIFACT_INVALID",
+                details={"status": "Only staged artifacts can be deleted."},
+            )
+        storage.delete(row["storage_key"])
+        s.execute(
+            text("DELETE FROM app.submission_artifacts WHERE id = CAST(:i AS uuid) AND status = 'staged'"),
+            {"i": artifact_id},
+        )
+        audit_write(
+            s,
+            actor_id=p.id,
+            actor_role=p.role,
+            action="artifact.deleted",
+            entity_type="artifact",
+            entity_id=artifact_id,
+            request_id=request.state.request_id,
+            details={"level": int(row["level_no"]), "kind": row["kind"]},
+            event_scope=f"event:{row['event_id']}",
+        )
+    return {"ok": True, "artifact_id": artifact_id}
 
 
 # --- level submission (the durable, idempotent final act) ------------------------
@@ -1572,6 +1703,12 @@ def run_hidden_tests(level_no: int, request: Request, p: Principal = Depends(get
         _require_live_event(member)
         require_team_in_tenant(s, str(member["team_id"]), p.tenant_id)
         require_event_in_tenant(s, str(member["event_id"]), p.tenant_id)
+        # Review finding 2: the runner receives a client-supplied level number,
+        # so apply the same per-level gate the level-content and workspace routes
+        # use. Without it a forged level_no would run the runner for a level the
+        # team's pointer has not reached.
+        flow.init_participant_flow(s, str(member["event_id"]), p.id)
+        flow.require_gate(s, str(member["event_id"]), p.id, str(member["team_id"]), level_no, db_now(s))
         choice = _team_choice(s, str(member["team_id"]))
         if choice is None:
             raise ApiError("REPO_NOT_LOCKED")

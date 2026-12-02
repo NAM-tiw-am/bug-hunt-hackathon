@@ -840,3 +840,72 @@ def test_acceptance_records_the_current_version_once_and_opens_the_rules_gate(cl
     assert len(rows) == 1
     assert rows[0]["rules_version"] == 2
     assert rows[0]["accepted_at"] == acceptance["accepted_at"]
+
+
+def test_refresh_grace_path_rejects_an_absent_user(client, monkeypatch):
+    """F-A-11: the grace re-select must not 500 when the user row is gone."""
+    from conftest import PGPORT, TEST_DB
+    from sqlalchemy import create_engine
+    from sqlalchemy import text as _text
+
+    login = _login(client, "p1.team1@example.com")
+    old_raw = _refresh_cookie(login).value
+    session_id = security.decode_access_token(login.json()["access_token"])["sid"]
+    rotation = client.post("/v1/auth/refresh", headers=CSRF_HEADERS)
+    assert rotation.status_code == 200, rotation.text
+    old_row = next(row for row in _refresh_rows(session_id) if row["token_hash"] == security.token_hash(old_raw))
+    _FrozenDateTime.current = old_row["rotated_at"] + timedelta(seconds=settings.refresh_reuse_grace_s - 1)
+    monkeypatch.setattr(auth_router, "datetime", _FrozenDateTime)
+
+    # Remove the user row (FKs/triggers bypassed) to simulate the absent-user case.
+    admin = create_engine(f"postgresql+psycopg://pgadmin@127.0.0.1:{PGPORT}/{TEST_DB}")
+    with admin.begin() as conn:
+        conn.execute(_text("SET session_replication_role = 'replica'"))
+        conn.execute(_text("DELETE FROM app.users WHERE email = 'p1.team1@example.com'"))
+
+    client.cookies.clear()
+    client.cookies.set(REFRESH_COOKIE, old_raw)
+    retry = client.post("/v1/auth/refresh", headers=CSRF_HEADERS)
+    _assert_error(retry, 401, "AUTH_SESSION_REVOKED")
+
+
+def test_refresh_reuse_revocation_is_audited(client, monkeypatch):
+    """F-A-12: reuse outside grace revokes the family AND writes an audit row."""
+    login = _login(client, "p1.team1@example.com")
+    old_raw = _refresh_cookie(login).value
+    session_id = security.decode_access_token(login.json()["access_token"])["sid"]
+    rotation = client.post("/v1/auth/refresh", headers=CSRF_HEADERS)
+    assert rotation.status_code == 200, rotation.text
+    old_row = next(row for row in _refresh_rows(session_id) if row["token_hash"] == security.token_hash(old_raw))
+    _FrozenDateTime.current = old_row["rotated_at"] + timedelta(seconds=settings.refresh_reuse_grace_s + 1)
+    monkeypatch.setattr(auth_router, "datetime", _FrozenDateTime)
+    client.cookies.clear()
+    client.cookies.set(REFRESH_COOKIE, old_raw)
+
+    reuse = client.post("/v1/auth/refresh", headers=CSRF_HEADERS)
+
+    _assert_error(reuse, 401, "AUTH_SESSION_REVOKED")
+    with app_session() as session:
+        count = session.execute(
+            text("SELECT count(*) FROM audit.entries WHERE action = 'auth.refresh_reuse_revoked' AND entity_id = :sid"),
+            {"sid": session_id},
+        ).scalar_one()
+    assert count == 1
+
+
+def test_accept_rules_rejects_a_stale_client_version(client):
+    """F-A-14: the server clamps the rules version; a stale value is rejected."""
+    with app_session() as session:
+        session.execute(text("UPDATE app.events SET status = 'ready', rules_version = 2"))
+    token = _login(client, "p1.team1@example.com").json()["access_token"]
+    user_id = security.decode_access_token(token)["sub"]
+
+    stale = client.post("/v1/me/acceptances", headers=_auth(token), json={"version": 1})
+
+    _assert_error(stale, 422, "VALIDATION_ERROR")
+    with app_session() as session:
+        count = session.execute(
+            text("SELECT count(*) FROM app.acceptances WHERE user_id = CAST(:uid AS uuid)"),
+            {"uid": user_id},
+        ).scalar_one()
+    assert count == 0

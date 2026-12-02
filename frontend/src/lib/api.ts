@@ -12,10 +12,12 @@
 // payloads pass through; a single-key {data: ...} envelope is unwrapped), and
 // GET requests honor ETag/If-None-Match: an unchanged 304 answer resolves to
 // the last successful payload instead of failing on the empty body.
-// REM-033: a successful refresh broadcasts the new access token to other tabs
-// via localStorage ('auth:broadcast'); a 401 AUTH_SESSION_REVOKED clears the
-// session, notifies subscribers (AuthProvider) and broadcasts the revocation
-// so every open tab drops its stale authenticated state.
+// REM-033: a successful refresh broadcasts a TOKENLESS signal to other tabs
+// over BroadcastChannel; a 401 AUTH_SESSION_REVOKED clears the session,
+// notifies subscribers (AuthProvider) and broadcasts the revocation so every
+// open tab drops its stale authenticated state. The access token itself is
+// never written to storage (audit Bug 2): each tab refreshes its own token
+// from the shared HttpOnly refresh cookie.
 
 export class ApiRequestError extends Error {
   code: string
@@ -76,23 +78,44 @@ interface RefreshResponse {
 
 /* ---------- cross-tab auth broadcast (REM-033) ---------- */
 
-const AUTH_BROADCAST_KEY = 'auth:broadcast'
-
+// Tokenless cross-tab signal. The access token is never persisted (audit
+// Bug 2): a receiving tab refreshes its own token from the shared HttpOnly
+// refresh cookie, and the server's reuse grace lets parallel tabs converge on
+// the same successor token.
 interface AuthBroadcast {
   t: number
-  access_token?: string
-  revoked?: boolean
+  reason: 'rotated' | 'revoked'
+}
+
+const AUTH_CHANNEL_NAME = 'auth:broadcast'
+
+let authChannel: BroadcastChannel | null = null
+
+function getAuthChannel(): BroadcastChannel | null {
+  if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') return null
+  if (!authChannel) {
+    try {
+      authChannel = new BroadcastChannel(AUTH_CHANNEL_NAME)
+    } catch {
+      return null
+    }
+  }
+  return authChannel
 }
 
 function writeAuthBroadcast(message: AuthBroadcast): void {
-  if (typeof window === 'undefined') return
+  const channel = getAuthChannel()
+  if (!channel) return
   try {
-    window.localStorage.setItem(AUTH_BROADCAST_KEY, JSON.stringify(message))
+    channel.postMessage(message)
   } catch {
-    // Storage unavailable (private mode, quota): the single-tab flow still
-    // works; only cross-tab coordination degrades.
+    // Coordination degrades to single-tab only; the token still works here.
   }
 }
+
+// Set while a refresh is adopted from another tab's broadcast, so adopting a
+// rotated token does not re-broadcast and ping-pong between tabs.
+let suppressBroadcast = false
 
 /* ---------- session revocation (REM-033) ---------- */
 
@@ -120,8 +143,8 @@ function markSessionRevoked(): void {
   if (sessionRevoked) return
   sessionRevoked = true
   accessToken = null
-  // Other tabs learn about the revocation through the storage event.
-  writeAuthBroadcast({ t: Date.now(), revoked: true })
+  // Other tabs learn about the revocation through the broadcast channel.
+  writeAuthBroadcast({ t: Date.now(), reason: 'revoked' })
   for (const listener of sessionRevokedListeners) {
     try {
       listener()
@@ -153,9 +176,10 @@ async function performRefresh(): Promise<boolean> {
     }
     const data = (await res.json()) as RefreshResponse
     accessToken = data.access_token
-    // REM-033: tell the other tabs about the rotated token so they adopt it
-    // instead of racing their own refresh against the same token family.
-    writeAuthBroadcast({ t: Date.now(), access_token: data.access_token })
+    // REM-033: tell the other tabs the token family rotated so they adopt a
+    // fresh token instead of racing their own refresh against the same family.
+    // The signal carries no token (audit Bug 2).
+    if (!suppressBroadcast) writeAuthBroadcast({ t: Date.now(), reason: 'rotated' })
     return true
   } catch {
     return false
@@ -170,6 +194,17 @@ export function refreshSession(): Promise<boolean> {
     })
   }
   return refreshInFlight
+}
+
+/**
+ * Adopt another tab's rotation: refresh from the shared HttpOnly cookie without
+ * re-broadcasting, so two tabs cannot ping-pong rotations forever.
+ */
+export function refreshSessionFromBroadcast(): Promise<boolean> {
+  suppressBroadcast = true
+  return refreshSession().finally(() => {
+    suppressBroadcast = false
+  })
 }
 
 export interface ApiOptions {
