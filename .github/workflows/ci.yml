@@ -97,6 +97,7 @@ jobs:
               tests/test_auth.py tests/test_auth_http_lifecycle.py
               tests/test_auth_security_primitives.py tests/test_root.py
               tests/test_auth_session_ownership.py tests/test_virtual_paths.py
+              tests/test_argon2_bound.py
           - group: evaluator
             tests: >-
               tests/test_security_dependencies.py tests/test_evaluator_handlers.py
