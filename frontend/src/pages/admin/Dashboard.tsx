@@ -823,7 +823,8 @@ function SystemHealthSection() {
 /* ---------------- reviewer workload (REM-027) ---------------- */
 
 function ReviewerWorkloadSection() {
-  // GET /v1/review/queue (require_staff) already returns a filter-matched
+  // GET /v1/review/queue (staff-monitorable per the DEC-6 role matrix; claim/
+  // decide/release are reviewer-only) already returns a filter-matched
   // `total`; that count is the reviewer workload summary. Per-status detail
   // would need status-filtered calls, so this card stays at one fetch.
   const openQ = useQuery({

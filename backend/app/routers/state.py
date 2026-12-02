@@ -150,8 +150,18 @@ def round_state(
             return {"server_time": db_now(s).isoformat(), "round": None}
         now = db_now(s)
         eff_end = _effective_end(s, stage, p.id)
+        # Review fix (wave 3, cycle 1): the announcements version must count
+        # only announcements the CALLER can see. Counting all rows would leak
+        # the existence of staff-only notices to participants as a version
+        # bump with no visible row (metadata side channel, meaningful since
+        # AUD-008 made audience persistable). Filter mirrors the read side's
+        # audience filter in routers/announcements.py (_audience_filter).
+        ann_audience = "('all','participants')" if p.role == "participant" else "('all','participants','staff')"
         ann_v = s.execute(
-            text("SELECT count(*) FROM app.announcements WHERE event_id = CAST(:e AS uuid)"),
+            text(  # nosec B608  # the audience f-string interpolates a role-derived module-level literal (auth-derived, not request input), mirroring announcements.py _audience_filter; event id bound via :e
+                "SELECT count(*) FROM app.announcements WHERE event_id = CAST(:e AS uuid) "
+                f"AND audience IN {ann_audience}"
+            ),
             {"e": str(stage["event_id"])},
         ).scalar_one()
         lb = s.execute(

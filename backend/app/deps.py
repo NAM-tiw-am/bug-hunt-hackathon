@@ -326,6 +326,10 @@ def load_role_matrix(path: pathlib.Path) -> dict[str, frozenset[str]]:
         raise RoleMatrixError(f"role matrix: cannot read {path}: {err}.") from err
     except json.JSONDecodeError as err:
         raise RoleMatrixError(f"role matrix: {path} is not valid JSON: {err}.") from err
+    except UnicodeDecodeError as err:
+        # Review fix (wave 3, cycle 1): a non-UTF-8 matrix file must surface
+        # as the documented boot error, not an unrelated codec traceback.
+        raise RoleMatrixError(f"role matrix: {path} is not valid UTF-8: {err}.") from err
     return {action: frozenset(roles) for action, roles in validate_role_matrix(raw).items()}
 
 

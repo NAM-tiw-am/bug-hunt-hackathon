@@ -10,6 +10,7 @@ import pytest
 from app.db import app_session
 from conftest import login
 from fastapi.testclient import TestClient
+from flow_helpers import go_live
 from sqlalchemy import text
 
 QUEUE_ITEM_KEYS = {
@@ -771,3 +772,41 @@ def test_admin_announcement_audience_is_persisted_and_gates_read_visibility(clie
     assert participant_feed.status_code == 200, participant_feed.text
     participant_items = {item["body"]: item["audience"] for item in participant_feed.json()["announcements"]}
     assert participant_items == {public_body: "all"}
+
+
+def test_state_announcements_version_is_audience_scoped(client):
+    """Review cycle 1 (wave 3): a staff-only announcement must not bump the
+    PARTICPANT-visible announcements_version on /v1/state (a count of all rows
+    would leak the existence of staff-only notices as a version bump with no
+    visible row); staff see the bump."""
+    organizer = _authenticated_client(client, "organizer@example.com")
+    reviewer = _authenticated_client(client, "reviewer1@example.com")
+    participant = _authenticated_client(client, "p1.team1@example.com")
+    go_live(client)
+    with app_session() as s:
+        event_id = str(s.execute(text("SELECT id FROM app.events ORDER BY created_at DESC LIMIT 1")).scalar_one())
+        s.execute(text("DELETE FROM app.announcements"))
+
+    def version_for(cli):
+        r = cli.get("/v1/state")
+        assert r.status_code == 200, r.text
+        return int(r.json()["announcements_version"])
+
+    participant_before = version_for(participant)
+    staff_before = version_for(reviewer)
+
+    r = organizer.post(
+        f"/v1/admin/events/{event_id}/announcements", json={"audience": "staff", "body": "Staff-only briefing."}
+    )
+    assert r.status_code == 201, r.text
+
+    # The participant's version is unchanged: no side channel on staff notices.
+    assert version_for(participant) == participant_before
+    # The staff caller's version counts the new staff-only row.
+    assert version_for(reviewer) == staff_before + 1
+
+    # A visible ('all') announcement bumps both.
+    r = organizer.post(f"/v1/admin/events/{event_id}/announcements", json={"body": "Public notice."})
+    assert r.status_code == 201, r.text
+    assert version_for(participant) == participant_before + 1
+    assert version_for(reviewer) == staff_before + 2
