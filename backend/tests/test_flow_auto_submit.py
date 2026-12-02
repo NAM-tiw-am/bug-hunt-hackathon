@@ -281,3 +281,31 @@ def test_over_cap_draft_flags_are_dropped_explicitly(client):
         ).scalar_one()
     assert "over the 12-flag cap were dropped" in payload["auto_note"]
     assert len(payload["flags"]) == 12
+
+
+def test_paused_stage_is_not_auto_submitted(client):
+    """F-B-03: a paused stage's stopped clock must not trigger auto-submit."""
+    go_live(client)
+    pcs = {e: flow_client(client, e) for e in TEAM1}
+    lock_repo(pcs[TEAM1[0]]).raise_for_status()
+    for pc in pcs.values():
+        enter_workspace(pc, 1)
+    _expire_level(1)
+    from flow_helpers import db_exec
+
+    db_exec("UPDATE app.stages SET status = 'paused' WHERE kind = 'level' AND ordinal = 1", {})
+
+    from app import auto_submit
+    from app.db import app_session
+    from sqlalchemy import text
+
+    assert auto_submit.scan_and_submit() == 0
+    with app_session() as s:
+        count = s.execute(
+            text(
+                "SELECT count(*) FROM app.submissions s JOIN app.stages st ON st.id = s.stage_id "
+                "WHERE st.kind = 'level' AND st.ordinal = 1 AND s.author_id = CAST(:u AS uuid)"
+            ),
+            {"u": pcs[TEAM1[0]].get("/v1/me").json()["id"]},
+        ).scalar_one()
+    assert count == 0

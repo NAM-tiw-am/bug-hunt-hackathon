@@ -42,7 +42,7 @@ def _expired_levels(session) -> list[dict]:
             text(
                 "SELECT st.id, st.event_id, st.ordinal, st.ends_at, st.ended_at, st.grace_seconds, st.config, st.status "
                 "FROM app.stages st JOIN app.events e ON e.id = st.event_id "
-                "WHERE st.kind = 'level' AND st.status IN ('active', 'paused', 'ended', 'evaluating', 'released', 'final') "
+                "WHERE st.kind = 'level' AND st.status IN ('active', 'ended', 'evaluating', 'released', 'final') "
                 "AND st.results_published_at IS NULL "
                 "AND st.ends_at IS NOT NULL AND e.status IN ('ready', 'live', 'closed')"
             )
@@ -238,6 +238,10 @@ def _auto_submit_one(member: dict, user_id: str, level_no: int, stage: dict) -> 
             # its in-flight participants the deadline promise. Any job this
             # creates is serialized against publication by the worker-side
             # barrier re-check (jobs.stage_release_blockers).
+            return None
+        # F-B-03: a paused stage's clock is stopped, so the deadline has not
+        # passed; never auto-submit its participants.
+        if stage_state["status"] == "paused":
             return None
         now = s.execute(text("SELECT clock_timestamp()")).scalar_one()
         if choice is None:
