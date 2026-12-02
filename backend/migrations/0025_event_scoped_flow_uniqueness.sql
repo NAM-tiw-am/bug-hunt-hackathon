@@ -1,6 +1,7 @@
 -- 0025_event_scoped_flow_uniqueness.sql: event-scope the migration-0003
--- participant flow uniqueness keys (TODO §3 "Migration 0003 uniqueness keys
--- still omit event_id" / DB-4 slice; AUD-040).
+-- participant flow uniqueness keys (open-work tracker section 3 item
+-- "Migration 0003 uniqueness keys still omit event_id" / DB-4 slice;
+-- AUD-040).
 --
 -- 0003_four_level_flow.sql made participant flow state unique per user only:
 --   participant_pointers  UNIQUE (user_id)
