@@ -1,0 +1,49 @@
+# Local Execution Audit (Agent 6)
+
+Status: describes the actual local execution path as read from the repo (README quick-start, scripts, backend code, CI recipe). No processes were started by this audit; the orchestrator owns execution. Date: 2026-12-01.
+
+## 1. Processes and what starts them
+
+| Process | Started by | Command (cwd `backend/`) | Port / socket |
+| --- | --- | --- | --- |
+| PostgreSQL 16/17 (dev cluster) | `scripts/dev_db.sh` (also called by `scripts/run_dev.sh` step 1, and by `backend/tests/conftest.py` when not `CI_PREPARED_DB=1`) | `initdb -D ../tools/pgdata -U pgadmin --auth=trust` then `pg_ctl -D ... -o "-p 5434 -k /tmp -c listen_addresses=127.0.0.1" start` | 127.0.0.1:5434 (env `PGPORT`; log `../tools/pg.log`; unix socket dir `/tmp`) |
+| Migrator (short-lived) | `scripts/migrate.sh` | `psql -w -d bughunt -f backend/migrations/*.sql` as `PGUSER=pgadmin` | — |
+| Seeder (short-lived) | manual `python seed.py --reset`, or `scripts/run_dev.sh` | `env -u PYTHONPATH backend/.venv/bin/python seed.py --reset` | — |
+| API (FastAPI/uvicorn) | `scripts/run_dev.sh` (nohup) or manual | `python -m uvicorn app.main:app --host 127.0.0.1 --port 8100` | 127.0.0.1:8100; logs `logs/api.log` |
+| Worker (durable job worker) | `scripts/run_dev.sh` (nohup) or manual | `python worker.py` | none (polls app.jobs every 2 s); logs `logs/worker.log` |
+| Frontend (Vite dev server) | manual only | `npm run dev` in `frontend/` | 5173 (strictPort), proxies `/v1` + `/health` to 8100 |
+| Marina challenge app (participant target, optional) | manual only | `cd challenge-app && npm install && npm start` | 4173 (`config/default.js` port; env `MARINA_PORT`/`MARINA_HOST`) |
+
+Startup order that actually works: dev_db.sh (PG up + roles + schemas) → migrate.sh (schemas exist; self-bootstraps `app.schema_migrations`) → venv deps → `seed.py --reset` → uvicorn API → worker.py → frontend `npm run dev`. `scripts/run_dev.sh [--no-seed|--reset-seed]` chains steps 1-4 (DB, migrate, seed, API+worker nohup, health curl) but never the frontend.
+
+## 2. Background workers
+
+A real worker exists: `backend/worker.py` (one trusted process, D1 profile). It claims jobs from `app.jobs` with `FOR UPDATE SKIP LOCKED` + leases, runs handlers outside the claim transaction, retries with backoff, dead-letters after max attempts, polls every 2 s (`POLL_INTERVAL_S`), runs a singleton auto-submit deadline scan every 10 s guarded by a session advisory lock (`AUTO_SUBMIT_LEADER_LOCK_KEY`, REM-021 leader election), and drains on SIGTERM/SIGINT (REM-070). The API does NOT start the worker; both must be launched separately (run_dev.sh does both). Evaluator handlers are registered via imports (`app.evaluator`, `app.evaluator_level`, `app.artifacts`, `app.workspace_submissions`).
+
+API startup (`backend/app/main.py` lifespan): `validate_production_config()` fail-closed check (production only; dev boots on dev defaults), logs profile/environment, then serves. `/health` probes both DB engines; `/readyz` additionally requires `app.schema_migrations`, `app.jobs`, `app.feature_flags` to exist (i.e. migrations 0014+ applied).
+
+## 3. Required environment variables (dev)
+
+None are required: `backend/app/config.py` ships dev defaults matching the dev cluster exactly (DB URLs `app_api:app_api_dev@127.0.0.1:5434/bughunt`, `gt_admin:gt_admin_dev@...`, JWT dev secret, `frontend_origin=http://localhost:5173`). A `backend/.env` file is optional (pydantic-settings reads it; `extra="ignore"`). `backend/.env.example` documents the full template (`PROFILE`, `ENVIRONMENT`, `DATABASE_URL_APP`, `DATABASE_URL_GT`, `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `JWT_SECRET`, `JWT_ALGORITHM`, `ACCESS_TOKEN_TTL_S`, `REFRESH_TOKEN_TTL_S`, `COOKIE_DOMAIN`, `MAX_SESSIONS_PER_USER`, `PASSWORD_MIN_LENGTH`, `MAX_BODY_BYTES`, `SUBMISSION_MAX_DESC_CHARS`, `MAX_CONCURRENT_REQUESTS_PER_USER`, `RUNNER_ENABLED`, `AI_ASSESSMENT_ENABLED`, `TELEMETRY_ENABLED`, `LOG_LEVEL`, `FRONTEND_ORIGIN`).
+
+Env vars the scripts use: `DB` (database name, default `bughunt`), `PGPORT` (5434), `PGHOST`, `PGUSER` (pgadmin), `PGPASSWORD`, `PGDATA` (default `$REPO_ROOT/../tools/pgdata`), `PG_BIN` (override binary dir), `PYTHON` (run_dev.sh; prefers `backend/.venv/bin/python`). Tests: `TEST_DB`, `PGPORT`, `CI_PREPARED_DB`, `JWT_SECRET` (set by conftest itself).
+
+Roles created by dev_db.sh / ci_bootstrap_db.sh: `app_api` (password `app_api_dev`), `gt_admin` (`gt_admin_dev`), `scheduler` (`scheduler_dev`) — known dev-only passwords; `pgadmin` superuser has no password (trust auth).
+
+## 4. External service dependencies
+
+None beyond PostgreSQL. No Redis, no runner VM, no email, no Docker locally (CI uses a `postgres:17-alpine` service container, trust auth, `POSTGRES_USER=pgadmin`). The Marina challenge app is a standalone Node/Express + SQLite app (its own port 4173, sqlite file, `npm install`). Parity harness `scripts/check_challenge_parity.py` spins both Marina variants on separate loopback ports with temporary SQLite DBs. Optional external: `HIDDEN_TEST_RUNNER_PATH` executable (unset by default).
+
+## 5. What the README quick-start actually does, step by step
+
+1. `DB=bughunt scripts/dev_db.sh` — locates PG binaries (PG_BIN → `../tools/pg17/bin` → PATH → `/usr/lib/postgresql/*/bin`), initdb trust auth into `../tools/pgdata` if absent (repairing stale pid file and empty runtime dirs), `pg_ctl start` on 127.0.0.1:5434 with socket dir `/tmp`, connectivity guard (psql -w as pgadmin; a foreign cluster aborts with a pointer to `PGPORT=5435`), creates DB `bughunt` + schemas app/gt/audit + roles + grants (same grant block as ci_bootstrap_db.sh).
+2. `DB=bughunt PGUSER=pgadmin scripts/migrate.sh` — same binary discovery, self-bootstraps schemas + `app.schema_migrations`, applies `backend/migrations/*.sql` in filename order (19 files, 0001–0019), idempotent via the tracking table.
+3. venv: `cd backend && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt` (fastapi 0.165.0, uvicorn[standard] 0.44.0, sqlalchemy, psycopg[binary], argon2-cffi, pyjwt, pydantic-settings, httpx, brotli...).
+4. Seed: `cd backend && .venv/bin/python seed.py --reset` — Fall Back event preset (6 Dec 2026), staff + 9 participants in 2 teams, two challenge versions (papyrus from `challenge-app/` via PARTICIPANT_FILES.json, marina from `challenge-app-option-b/`), GT from `organizer/gt-manifest.json` + sidequest flags from `organizer/sidequest-plaintext.json`; prints dev credentials (password `Dev-only!Passw0rd!`).
+5. API + worker + frontend: uvicorn 8100 (background), worker.py (background), `npm install && npm run dev` (5173, proxying /v1 to 8100).
+
+Verification: `scripts/e2e_journey.py` (46 checks; expects running API+worker+seeded DB; organizer lifecycle → participant submissions with idempotency/cooldown → reviewer queue → flags → release → results/leaderboard/audit chain/CSV export → dispute). Demo accounts `organizer@`, `reviewer1@`, `p1.team1@`.. `example.com`. Marina optional on 4173.
+
+## 6. CI recipe (reference for a headless local run)
+
+`.github/workflows/ci.yml` `backend-e2e` job is the canonical "clean environment" recipe: postgres:17-alpine service (trust, pgadmin, host port 5433) → `bash scripts/ci_bootstrap_db.sh` (`CI_DB=bughunt`, `PGPORT=5433`; creates DB, schemas, roles, grants) → `bash scripts/migrate.sh` with `DB=bughunt PGUSER=pgadmin` → `cd backend && python seed.py --reset` → start uvicorn 8100 + worker.py in background → poll `/health` up to 30 s → `python scripts/e2e_journey.py` with `DATABASE_URL_APP`/`DATABASE_URL_GT` env overrides pointing at 127.0.0.1:5433. Test shards use `CI_DB=bughunt_test`, `CI_PREPARED_DB=1` so conftest skips re-bootstrapping. Frontend CI: node 22, `npm ci`, `npm audit`, `npm run lint` (oxlint), `npm test` (node --test), `npm run build` (tsc -b && vite build).
