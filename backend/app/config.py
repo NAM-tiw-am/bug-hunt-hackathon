@@ -42,6 +42,15 @@ class Settings(BaseSettings):
     database_url_app: str = "postgresql+psycopg://app_api:app_api_dev@127.0.0.1:5434/bughunt"
     # Only the evaluator/ground-truth paths use this restricted connection.
     database_url_gt: str = "postgresql+psycopg://gt_admin:gt_admin_dev@127.0.0.1:5434/bughunt"
+    # F-D-06/07 (DB-5): privileged (database-owner) connection used ONLY by the
+    # dev seed's --reset path to TRUNCATE append-only tables (score ledger,
+    # workspace revisions/receipts, execution plane) and to clear the
+    # append-only audit.entries chain. The runtime API/worker processes never
+    # build an engine from this URL; only backend/seed.py materializes one, and
+    # only behind the dev-target guard. Dev default follows scripts/dev_db.sh
+    # (pgadmin owner role, trust auth, no password) and is blocked in
+    # production via the _DEV_ONLY_SENTINELS check below.
+    database_url_admin: str = "postgresql+psycopg://pgadmin@127.0.0.1:5434/bughunt"
     db_pool_size: int = 8
     db_max_overflow: int = 4
     # F-D-03: server-side timeouts so a stuck query cannot pin a pool slot or a
@@ -294,6 +303,7 @@ _DEV_ONLY_SENTINELS = {
     "jwt_secret": "dev-only-insecure-secret-replace-me",
     "database_url_app": "postgresql+psycopg://app_api:app_api_dev@127.0.0.1:5434/bughunt",
     "database_url_gt": "postgresql+psycopg://gt_admin:gt_admin_dev@127.0.0.1:5434/bughunt",
+    "database_url_admin": "postgresql+psycopg://pgadmin@127.0.0.1:5434/bughunt",
 }
 
 # The exact-URL sentinels above only catch the local-dev defaults. A container

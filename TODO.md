@@ -45,7 +45,7 @@ The REM register in `docs/remediation/README.md` (with `scripts/findings/REM-*.j
 - [x] F-D-01: process supervision is still nohup via `scripts/run_dev.sh`; no compose/systemd/Dockerfile. Landed: `Dockerfile`, `docker-compose.yml` (postgres, one-shot db-init, api and worker as separate services with `restart: unless-stopped`, API healthcheck, 300 s worker drain window) and `deploy/systemd/bughunt-{api,worker}.service` (`Restart=on-failure`, hardened); documented in `docs/DEPLOYMENT_RUNBOOK.md` section 6 and linked from the README. `run_dev.sh` stays as the local-dev path. Image build and stack boot remain runtime-unverified (no container runtime in the authoring environment).
 - [x] F-D-02: auto-submit still holds the stage row lock across diff and artifact I/O (`backend/app/auto_submit.py`).
 - [x] F-D-03: no PostgreSQL statement/lock/idle timeouts; only `connect_timeout` is set (`backend/app/db.py`).
-- [ ] F-D-06/07: `seed.py --reset` still TRUNCATEs without a guard, and `app_api` GRANT ALL (including TRUNCATE) persists across migrations; ledger protection is still trigger-only. (being worked on by Archit)
+- [x] F-D-06/07: `seed.py --reset` TRUNCATE guard + explicit flags, `app_api` GRANT ALL narrowed (no TRUNCATE), ledger protection moved beyond trigger-only (landed with DB-5, see §5). (was: being worked on by Archit)
 - [x] F-D-08: `scripts/migrate.sh` still runs migrations per-statement without a single transaction or advisory lock; 0001 is not re-runnable.
 - [ ] **PR #84 review follow-up:** CI has no container smoke job (`docker build`, then `docker compose up --wait` with secrets set, then a `/health` check plus a database-backed endpoint read, because the health probe only runs `SELECT clock_timestamp()` and would stay green through a bootstrap/grant failure); the container path is validated statically and structurally only. One ubuntu-latest CI job closes the runtime-unverified gap permanently.
 
@@ -97,12 +97,10 @@ The REM register in `docs/remediation/README.md` (with `scripts/findings/REM-*.j
 Noted while working the items above; not yet implemented.
 
 - [ ] **AUD-042 — no React-render test harness.** **Assigned to: Devansh.** Frontend wiring (provider/component behavior behind the workspace/auth/admin findings) is covered only by logic-level `npm test` + `npm run build`, not by rendered component/router tests. Add a render-test setup (e.g. Testing Library) for AuthProvider, LevelWorkspace, the admin route guard and the real Participants/Operations pages; include loading, error, retry, role, and stale-data states.
-- [ ] **`seed.py --reset` does not clear append-only `audit.entries`.** Stale audit rows accumulate in a long-lived dev/test database and can make `audit_verify` report a broken chain. The proper fix (a privileged reset path or a fresh test DB per session) is tracked with F-D-06/07.
-- [ ] **Local venv missing declared `brotli`.** `test_architecture_harnesses.py` needs `brotli` (declared in `backend/requirements.txt`); it was absent from the local venv and had to be installed. CI installs requirements so it is unaffected, but local setup should install it.
 - [x] **No React-render test harness.** Frontend wiring (provider/component behavior behind F-F-01, F-F-08, F-F-07, F-G-01, F-G-04, F-G-17, and the deadline status/retry) is covered only by `npm test` + `npm run build`, not by dedicated render tests. Add a render-test setup (e.g., Testing Library) for the participant workspace.
-- [x] **`seed.py --reset` does not clear append-only `audit.entries`.** Stale audit rows accumulate in a long-lived dev/test database and can make `audit_verify` report a broken chain. The proper fix (a privileged reset path or a fresh test DB per session) is tracked with F-D-06/07.
+- [x] **`seed.py --reset` does not clear append-only `audit.entries`.** Fixed with DB-5: the reset clears `audit.entries` (and restarts `entries_seq`) on the privileged `DATABASE_URL_ADMIN` connection; `audit_verify` no longer sees stale pre-reset chains. Regression-tested in `tests/test_seed_reset_safety.py`.
 - [x] **Local venv missing declared `brotli`.** `test_architecture_harnesses.py` needs `brotli` (declared in `backend/requirements.txt`); it was absent from the local venv and had to be installed. CI installs requirements so it is unaffected, but local setup should install it.
-- [ ] **Deferred remainders (tracked above, repeated here for visibility):** TODO §1 item 7 (middleware streaming counter), F-D-06/07 grants/ledger, F-A-02 full per-family re-key, and the migration-0003 `event_id` uniqueness refactor each shipped only a safe slice (or nothing) and remain open with a documented plan.
+- [ ] **Deferred remainders (tracked above, repeated here for visibility):** TODO §1 item 7 (middleware streaming counter), F-A-02 full per-family re-key, and the migration-0003 `event_id` uniqueness refactor each shipped only a safe slice (or nothing) and remain open with a documented plan.
 
 ## 7. DB robustness work (single task, whole scope)
 
@@ -134,13 +132,20 @@ current tree before starting.
   `event_id` to the migration-0003 uniqueness keys (level_drafts,
   participant_progress, participant_pointers) via a forward migration (this
   supersedes the standalone migration-0003 item in §3).
-- [ ] **DB-5. Seed/reset and grant safety (F-D-06/07).** Add a production guard
+- [x] **DB-5. Seed/reset and grant safety (F-D-06/07).** Add a production guard
   that refuses to run `seed.py` against a non-dev `DATABASE_URL`; guard
   `seed.py --reset` TRUNCATE behind an explicit flag; tighten the `app_api`
   `GRANT ALL` (including TRUNCATE) so it does not persist across migrations; move
   ledger protection beyond trigger-only; provide a privileged reset path for
   append-only `audit.entries` (or a fresh test DB per session). Supersedes the
   §3 F-D-06/07 and §4 audit-entries items.
+  Landed 2026-12-02: `ENVIRONMENT=production` is a hard stop for seed/reset, plain
+  seeding refuses non-dev DB names (`ALLOW_DEV_SEED=1` overrides; `ALLOW_DEV_RESET=1`
+  for --reset), grants narrowed in `scripts/dev_db.sh` + `scripts/ci_bootstrap_db.sh`
+  (REVOKE-based, re-runnable), migration 0023 adds a statement-level TRUNCATE guard
+  on the ledger, and the reset runs its TRUNCATEs + the `audit.entries` cleanup on
+  the new privileged `DATABASE_URL_ADMIN` connection. Tests:
+  `tests/test_seed_reset_safety.py`.
 - [ ] **DB-6. Migration robustness (F-D-08).** Run each migration file in a single
   transaction under an advisory lock and make 0001 re-runnable (verify current
   state first (§3 marks F-D-08 partially landed).
