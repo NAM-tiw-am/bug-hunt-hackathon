@@ -550,11 +550,15 @@ def put_level_draft(level_no: int, body: DraftIn, p: Principal = Depends(get_pri
         # auto-save racing a manual save). INSERT ... ON CONFLICT DO NOTHING
         # makes the loser fall through to the locked update path instead of
         # surfacing the unique constraint as a 500.
+        # Migration 0025 replaced the per-user draft key with
+        # UNIQUE (event_id, author_id, level_no); the conflict target must
+        # name the current key or the insert fails with "no unique or
+        # exclusion constraint matching the ON CONFLICT specification".
         inserted = s.execute(
             text(
                 "INSERT INTO app.level_drafts (id, author_id, event_id, level_no, payload, version) "
                 "VALUES (CAST(:id AS uuid), CAST(:u AS uuid), CAST(:e AS uuid), :l, CAST(:p AS jsonb), 1) "
-                "ON CONFLICT (author_id, level_no) DO NOTHING"
+                "ON CONFLICT (event_id, author_id, level_no) DO NOTHING"
             ),
             {"id": str(uuid7()), "u": p.id, "e": str(member["event_id"]), "l": level_no, "p": payload},
         ).rowcount
