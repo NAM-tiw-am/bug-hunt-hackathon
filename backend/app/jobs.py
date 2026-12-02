@@ -251,9 +251,16 @@ def requeue_expired_leases(session: Session, *, now: datetime | None = None) -> 
     drifts the other way.
     """
     now = now or db_now(session)
+    # F-A/lease-requeue: a job that outlives its lease is re-claimed forever
+    # unless attempts are counted. Increment attempts and route to 'dead' once
+    # max_attempts is reached, mirroring fail().
     res = session.execute(
         text(
-            "UPDATE app.jobs SET status='queued', lease_until=NULL, lease_owner=NULL, updated_at=:now "
+            "UPDATE app.jobs SET "
+            "status = CASE WHEN attempts + 1 >= max_attempts THEN 'dead' ELSE 'queued' END, "
+            "attempts = attempts + 1, lease_until = NULL, lease_owner = NULL, "
+            "last_error = CASE WHEN attempts + 1 >= max_attempts THEN 'lease expired' ELSE last_error END, "
+            "updated_at = :now "
             "WHERE status='running' AND lease_until < :now"
         ),
         {"now": now},

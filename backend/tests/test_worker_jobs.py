@@ -199,7 +199,7 @@ def test_retry_backoff_saturates_and_dead_letters_at_max_attempts(seeded_db, fro
         assert jobs.claim_next(session, kinds=["retry"]) is None
 
 
-def test_requeue_expired_leases_preserves_attempts_and_other_states(seeded_db, frozen_job_clock):
+def test_requeue_expired_leases_counts_attempts_and_leaves_live_leases(seeded_db, frozen_job_clock):
     with app_session() as session:
         expired = jobs.enqueue(session, "lease", {})
         active = jobs.enqueue(session, "lease", {})
@@ -223,7 +223,8 @@ def test_requeue_expired_leases_preserves_attempts_and_other_states(seeded_db, f
         assert jobs.requeue_expired_leases(session) == 1
 
     assert _job(expired)["status"] == "queued"
-    assert _job(expired)["attempts"] == 2
+    # F-A/lease-requeue: the expired attempt is counted (2 -> 3), still below the cap.
+    assert _job(expired)["attempts"] == 3
     assert _job(expired)["lease_until"] is None
     assert _job(active)["status"] == "running"
     assert _job(active)["attempts"] == 1
@@ -262,3 +263,26 @@ def test_drain_stops_at_its_bound_and_leaves_remaining_jobs_queued(seeded_db, mo
     assert all(_job(job_id)["lease_until"] is None for job_id in job_ids)
     assert jobs.drain(max_jobs=0) == 0
     assert sorted(handled) == [1, 2, 3, 4]
+
+
+def test_expired_lease_dead_letters_at_max_attempts(client):
+    """A job that outlives its lease must not be re-claimed forever."""
+    with app_session() as s:
+        job_id = jobs.enqueue(s, "coverage_expired", {}, max_attempts=1)
+        s.execute(
+            text(
+                "UPDATE app.jobs SET status='running', attempts=1, "
+                "lease_until = now() - interval '1 minute' WHERE id = CAST(:j AS uuid)"
+            ),
+            {"j": job_id},
+        )
+    with app_session() as s:
+        jobs.requeue_expired_leases(s)
+    with app_session() as s:
+        row = s.execute(
+            text("SELECT status, attempts, last_error FROM app.jobs WHERE id = CAST(:j AS uuid)"),
+            {"j": job_id},
+        ).one()
+    assert row.status == "dead"
+    assert row.attempts == 2
+    assert row.last_error == "lease expired"
