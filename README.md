@@ -62,9 +62,13 @@ cd backend && .venv/bin/python worker.py &
 cd frontend && npm install && npm run dev   # proxies /v1 to :8100
 ```
 
-Verification: `scripts/e2e_journey.py` runs 46 checks against a running stack.
-Use the CI run for the exact candidate commit as the source of truth for both
-E2E and PostgreSQL-backed pytest pass/fail results. Collection is not execution.
+Verification: `scripts/e2e_journey.py` and `scripts/four_level_journey.py`
+run the legacy and four-level journeys against a running stack; each script
+prints its own checks-passed summary (the check count grows with the seeded
+roster and each wave's coverage — trust the script summary, not a fixed
+number here). Use the CI run for the exact candidate commit as the source of
+truth for both E2E and PostgreSQL-backed pytest pass/fail results. Collection
+is not execution.
 
 Demo accounts (dev only, password `Dev-only!Passw0rd!`): `organizer@`,
 `reviewer1@`, `p1.team1@` ... `example.com`. The Marina challenge app runs
@@ -119,7 +123,8 @@ capability gaps: `docs/ADMIN_CONSOLE_GAPS_SPEC.md`.
   with readiness gate, challenge publishing, idempotent submissions, hidden
   feedback, deterministic matching, reviewer queue, scoring ledger, CTF flag
   verification with caps, leaderboard snapshots, disputes, audit chain, CSV
-  exports, the 46-check E2E journey, PostgreSQL-backed pytest suite, and frontend build (see exact-head CI for current results).
+  exports, the E2E journeys (legacy v1 loop plus the four-level flow with
+  per-ticket L3/L4 scoring assertions), PostgreSQL-backed pytest suite, and frontend build (see exact-head CI for current results).
 - Deliberately not in v1: participant code execution (no isolated runner;
   ADR-010 fallback), AI scoring (disabled by default, DEC-13), email delivery
   (accounts are admin-registered; participants claim an initial password on first sign-in, staff passwords are admin-assigned, and resets are admin-only), SSE (5 s polling),
