@@ -41,6 +41,10 @@ services:
     # entrypoint itself to run its own process.
     entrypoint: ["bash", "-lc", "bash /app/scripts/ci_bootstrap_db.sh && DB=bughunt bash /app/scripts/migrate.sh"]
     environment:
+      # Bootstrap the SAME database the app and migrations use: the script's
+      # default is bughunt_test (the CI database), and bootstrapping it here
+      # would leave bughunt without its role grants.
+      CI_DB: bughunt
       PGHOST: postgres
       PGPORT: "5432"
       PGUSER: pgadmin
