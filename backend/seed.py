@@ -13,9 +13,12 @@ Creates deterministic demo data that exercises every role and state:
   (the clean nginx + FastAPI + SQLite tree; its file list comes from
   challenge-app-option-b/PARTICIPANT_FILES.json through the same validation)
 - ground truth for option A seeded from organizer/gt-manifest.json (level
-  scoped, pattern-resolved locations, DAT-06 anchor hashes) plus the side
-  quest flag hashes from organizer/sidequest-plaintext.json; option B (Marina)
-  has no planted defects yet (GT_BUGS_B = []) and shares the 8 side quest flags
+  scoped, pattern-resolved locations, DAT-06 anchor hashes) plus the FLAG-1
+  and side quest hashes from the packaging-time generated, untracked
+  organizer manifests (organizer/flag-1-plaintext.json and
+  organizer/sidequest-plaintext.json; flag plaintexts are never committed);
+  option B (Marina) has no planted defects yet (GT_BUGS_B = []) and shares
+  the 8 side quest flags
 - rules document, announcements, admin-managed participants (no invitation tokens)
 
 Never run against a live deployment: known credentials are dev-only, and the
@@ -215,23 +218,26 @@ def _level3_workspace_brief() -> str:
 
 
 def _load_sidequest_flags() -> list[dict]:
-    """Side quest codes live in plaintext in organizer-restricted storage;
-    seed derives the runtime HMAC so verification matches whatever
-    JWT_SECRET the deployment runs under. organizer/sidequest-flags.json
-    keeps baked hashes plus a secret fingerprint for ops verification."""
+    """Side quest codes live in plaintext in untracked organizer-restricted
+    storage generated at packaging time; seed derives the runtime HMAC so
+    verification matches whatever JWT_SECRET the deployment runs under.
+    organizer/sidequest-flags.json keeps baked hashes plus a secret fingerprint
+    for ops verification."""
     path = ORGANIZER_DIR / "sidequest-flags.json"
     if not path.exists():
         raise SystemExit(
-            "organizer/sidequest-flags.json is missing; run python scripts/build_marina_challenge.py first"
+            "organizer/sidequest-flags.json is missing; run python scripts/build_marina_challenge.py --flags-only first"
         )
-    # Seeding derives the HMAC from plaintext at runtime (organizer-restricted
-    # storage), so side quest verification matches whatever JWT_SECRET the
-    # deployment runs under. organizer/sidequest-flags.json keeps the baked
-    # hashes plus a secret fingerprint for ops verification only.
+    # Seeding derives the HMAC from plaintext at runtime (untracked
+    # organizer-restricted storage produced by the packaging step), so side
+    # quest verification matches whatever JWT_SECRET the deployment runs
+    # under. organizer/sidequest-flags.json keeps the baked hashes plus a
+    # secret fingerprint for ops verification only.
     plaintext_path = ORGANIZER_DIR / "sidequest-plaintext.json"
     if not plaintext_path.exists():
         raise SystemExit(
-            "organizer/sidequest-plaintext.json is missing; run python scripts/build_marina_challenge.py first"
+            "organizer/sidequest-plaintext.json is missing; "
+            "run python scripts/build_marina_challenge.py --flags-only first"
         )
     data = json.loads(plaintext_path.read_text())
     return [
@@ -246,21 +252,36 @@ def _load_sidequest_flags() -> list[dict]:
     ]
 
 
+def _load_flag1() -> tuple[str, str, int, int, str]:
+    """FLAG-1 (admin corner, broken access control) is generated at packaging
+    time into the untracked organizer-only manifest; it is never hardcoded
+    here. Seed derives the runtime HMAC from the plaintext like the side
+    quests do."""
+    path = ORGANIZER_DIR / "flag-1-plaintext.json"
+    if not path.exists():
+        raise SystemExit(
+            "organizer/flag-1-plaintext.json is missing; "
+            "run python scripts/build_marina_challenge.py --flags-only first"
+        )
+    data = json.loads(path.read_text())
+    flag1 = data["flag_1"]
+    return (
+        "FLAG-1",
+        str(flag1["plaintext"]).strip(),
+        int(flag1["points"]),
+        int(flag1["max_awards"]),
+        str(flag1["position_label"]),
+    )
+
+
 GT_BUGS = _load_manifest_bugs()
 
 # Option A flags: the admin-corner flag (FLAG-1, obtainable through the
-# injected client-side admin gate) plus the eight side quest hashes. The old
-# FLAG-2 artifact (a base64 token inside a participant file) is banned by the
-# leakage rules for the generated tree, so it does not ship.
-GT_FLAGS = [
-    (
-        "FLAG-1",
-        "FLAG{client_gates_1e_0nly_9f2a}",
-        30,
-        99,
-        "Admin notice returned by the unauthenticated admin overview API (broken access control).",
-    )
-]
+# injected client-side admin gate; its plaintext comes from the untracked
+# packaging-time manifest, never from this file) plus the eight side quest
+# flags. The old FLAG-2 artifact (a base64 token inside a participant file) is
+# banned by the leakage rules for the generated tree, so it does not ship.
+GT_FLAGS = [_load_flag1()]
 SIDEQUEST_FLAGS = _load_sidequest_flags()
 
 # Repair set R (expansion spec 6.1): the tickets Level 3 and Level 4 score.

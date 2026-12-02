@@ -13,15 +13,31 @@ Run scripts/run_dev.sh first.
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
 import uuid
+from pathlib import Path
 
 import httpx
 
 BASE = "http://127.0.0.1:8100"
 PARTICIPANT_PW = "Dev-only!Passw0rd!"
 STAFF_PW = "Dev-only!Passw0rd!"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def flag1_plaintext() -> str:
+    """FLAG-1 is packaging-time generated (AUD-041); read it from the
+    untracked organizer manifest instead of hardcoding a value here."""
+    path = REPO_ROOT / "organizer" / "flag-1-plaintext.json"
+    if not path.exists():
+        sys.exit(
+            "organizer/flag-1-plaintext.json is missing; "
+            "run python scripts/build_marina_challenge.py --flags-only first"
+        )
+    return json.loads(path.read_text(encoding="utf-8"))["flag_1"]["plaintext"]
+
 
 results: list[tuple[str, bool, str]] = []
 c: httpx.Client
@@ -517,7 +533,7 @@ def main() -> int:
     check("wrong flag accepted as submission", r.status_code == 202, r.text[:150])
     # REM-058: CTF flag submissions share the per-file report cooldown, so the
     # correct flag retries until the cooldown window passes (bounded wait).
-    flag_ok = {"kind": "ctf_flag", "flag_code": "FLAG{client_gates_1e_0nly_9f2a}", "title": "admin gate bypass flag"}
+    flag_ok = {"kind": "ctf_flag", "flag_code": flag1_plaintext(), "title": "admin gate bypass flag"}
     deadline = time.time() + 45
     while True:
         r = pc.post(f"{BASE}/v1/submissions", json=flag_ok, headers={"Idempotency-Key": str(uuid.uuid4())})
