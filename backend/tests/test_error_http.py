@@ -89,7 +89,7 @@ def test_health_reports_real_readiness_and_public_security_headers(client):
     body = response.json()
     assert body["status"] == "ok"
     assert body["database_app"] == "up"
-    assert body["database_gt"] == "up"
+    assert body["database_gt"] == "owned-by-evaluator"
     assert datetime.fromisoformat(body["clock"]).tzinfo is not None
     assert response.headers["X-Request-Id"] == "health-request"
     assert response.headers["X-Content-Type-Options"] == "nosniff"
@@ -97,30 +97,47 @@ def test_health_reports_real_readiness_and_public_security_headers(client):
     assert response.headers["Cache-Control"] == "public, max-age=10"
 
 
-def test_health_detail_full_is_private_and_uncached(client):
-    """The staff-only detailed probe must never be cached (audit Bug 8)."""
-    organizer = organizer_client(client)
-
-    response = organizer.get("/health", params={"detail": "full"})
-
-    assert response.status_code == 200
-    assert response.headers["Cache-Control"] == "private, no-store"
-
-
 def test_health_returns_503_when_application_database_is_down(client, monkeypatch):
     monkeypatch.setattr(
         db,
         "health_probe",
-        lambda: {"database_app": "down", "database_gt": "up", "clock": None},
+        lambda: {"database_app": "down", "database_gt": "owned-by-evaluator", "clock": None},
     )
 
     response = client.get("/health")
 
     assert response.status_code == 503
-    assert response.json() == {"status": "degraded", "database_app": "down", "database_gt": "up", "clock": None}
+    assert response.json() == {
+        "status": "degraded",
+        "database_app": "down",
+        "database_gt": "owned-by-evaluator",
+        "clock": None,
+    }
     assert response.headers["X-Request-Id"]
     assert response.headers["Cache-Control"] == "public, max-age=10"
     assert response.headers["X-Content-Type-Options"] == "nosniff"
+
+
+def test_health_detail_full_is_not_publicly_cached(client):
+    """Staff-only /health?detail=full must keep private no-store (audit Bug 8).
+
+    The public 10-second cache policy is only for the unauthenticated probe:
+    the detailed response exposes job counts, lease owners and scheduler-lock
+    state, and a shared cache that ignores Authorization must never reuse it.
+    """
+    organizer = organizer_client(client)
+
+    response = organizer.get("/health?detail=full")
+
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "private, no-store"
+
+
+def test_health_detail_full_requires_staff(client):
+    response = client.get("/health?detail=full")
+
+    assert response.status_code == 401
+    assert response.headers["Cache-Control"] == "private, no-store"
 
 
 def test_public_event_returns_only_public_fields_with_public_cache_policy(client):
@@ -180,3 +197,13 @@ def test_cors_preflight_allows_only_the_configured_exact_origin(client):
     assert response.headers["Access-Control-Allow-Credentials"] == "true"
     assert response.headers["Access-Control-Max-Age"] == "600"
     assert "Content-Type" in response.headers["Access-Control-Allow-Headers"]
+
+
+def test_malformed_uuid_path_param_is_404(client):
+    """F-C-10: a malformed UUID path param is a missing object, not a 500."""
+    organizer = organizer_client(client)
+
+    response = organizer.get("/v1/admin/events/not-a-uuid/live")
+
+    assert response.status_code == 404, response.text
+    assert response.json()["error"]["code"] == "NOT_FOUND"

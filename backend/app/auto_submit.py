@@ -42,7 +42,7 @@ def _expired_levels(session) -> list[dict]:
             text(
                 "SELECT st.id, st.event_id, st.ordinal, st.ends_at, st.ended_at, st.grace_seconds, st.config, st.status "
                 "FROM app.stages st JOIN app.events e ON e.id = st.event_id "
-                "WHERE st.kind = 'level' AND st.status IN ('active', 'paused', 'ended', 'evaluating', 'released', 'final') "
+                "WHERE st.kind = 'level' AND st.status IN ('active', 'ended', 'evaluating', 'released', 'final') "
                 "AND st.results_published_at IS NULL "
                 "AND st.ends_at IS NOT NULL AND e.status IN ('ready', 'live', 'closed')"
             )
@@ -109,7 +109,14 @@ def _auto_payload_for(
     if level_no <= 2:
         flags_out = []
         dropped = 0
-        for raw in (draft.get("flags") or [])[: int(cfg.get("max_flags_per_level", 12))]:
+        raw_flags = draft.get("flags") or []
+        max_flags = int(cfg.get("max_flags_per_level", 12))
+        # F-B-09: an over-cap draft is truncated explicitly (recorded in the
+        # note), never silently.
+        over_cap = max(0, len(raw_flags) - max_flags)
+        if over_cap:
+            note += f"; {over_cap} draft flag(s) over the {max_flags}-flag cap were dropped"
+        for raw in raw_flags[:max_flags]:
             try:
                 flag = FlagIn(
                     title=str(raw.get("title") or ""),
@@ -193,6 +200,23 @@ def _auto_submit_one(member: dict, user_id: str, level_no: int, stage: dict) -> 
     receipt/one award, never a 500.
     """
     event_id = str(member["event_id"])
+    cfg = stage["config"] or {}
+    # F-D-02: do the slow work (repo choice read, draft validation, diff and
+    # artifact staging) BEFORE taking the stage row lock, so the lock is held
+    # only for the fast insert/commit. A phase-1 artifact that ends up unused
+    # (a concurrent manual submit won the race) stays 'staged' and is reaped
+    # by the artifact cleanup job.
+    with app_session() as s:
+        choice = s.execute(
+            text("SELECT challenge_version_id FROM app.team_repo_choices WHERE team_id = CAST(:t AS uuid)"),
+            {"t": str(member["team_id"])},
+        ).first()
+    payload = artifact_meta = note = None
+    challenge_version_id = None
+    if choice is not None:
+        challenge_version_id = str(choice[0])
+        with app_session() as s:
+            payload, artifact_meta, note = _auto_payload_for(s, member, user_id, level_no, challenge_version_id, cfg)
     with app_session() as s:
         ptr = flow.get_pointer_for_update(s, user_id)
         if ptr is None or int(ptr["level_no"]) != level_no or str(ptr["node"]) not in ("explain", "exec"):
@@ -200,10 +224,6 @@ def _auto_submit_one(member: dict, user_id: str, level_no: int, stage: dict) -> 
         st = flow.get_level_status(s, user_id, level_no)
         if st in flow.DONE_STATUSES:
             return None
-        choice = s.execute(
-            text("SELECT challenge_version_id FROM app.team_repo_choices WHERE team_id = CAST(:t AS uuid)"),
-            {"t": str(member["team_id"])},
-        ).first()
         stage_state = (
             s.execute(
                 text("SELECT status, results_published_at FROM app.stages WHERE id = CAST(:s AS uuid) FOR UPDATE"),
@@ -219,8 +239,11 @@ def _auto_submit_one(member: dict, user_id: str, level_no: int, stage: dict) -> 
             # creates is serialized against publication by the worker-side
             # barrier re-check (jobs.stage_release_blockers).
             return None
+        # F-B-03: a paused stage's clock is stopped, so the deadline has not
+        # passed; never auto-submit its participants.
+        if stage_state["status"] == "paused":
+            return None
         now = s.execute(text("SELECT clock_timestamp()")).scalar_one()
-        cfg = stage["config"] or {}
         if choice is None:
             # repo never locked and the window closed: record the miss, do not fabricate a submission
             flow.set_level_status(s, user_id, level_no, "missed")
@@ -239,8 +262,6 @@ def _auto_submit_one(member: dict, user_id: str, level_no: int, stage: dict) -> 
             assert nxt is not None
             flow.advance_pointer(s, user_id, nxt[0], nxt[1])
             return "missed"
-        challenge_version_id = str(choice[0])
-        payload, artifact_meta, note = _auto_payload_for(s, member, user_id, level_no, challenge_version_id, cfg)
         submission_id = str(uuid7())
         receipt = security.receipt_code(submission_id, now)
         primary = (payload.get("flags") or [None])[0] if payload.get("flags") else None

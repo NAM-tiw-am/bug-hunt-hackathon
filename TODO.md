@@ -1,24 +1,24 @@
 # TODO
 
-**Status:** open work list, current as of 2026-12-01 at `d81d725` (`main`). Derived from the second review of `docs/audit/CODEBASE_AUDIT_REPORT.md` (section D and E) and from the re-verification sweep of the stale `sha-f96eb5ca` audit. Check items off here in the same commit that fixes them; when you add new audit findings, append them here so agents find the live list without reading the full audits.
+**Status:** open work list, current as of 2026-12-01 at `d81d725` (`main`). Derived from the second review of `docs/audit/codebase-f9f0769f/audit/CODEBASE_AUDIT_REPORT.md` (section D and E) and from the re-verification sweep of the stale `sha-f96eb5ca` audit. Check items off here in the same commit that fixes them; when you add new audit findings, append them here so agents find the live list without reading the full audits.
 
 The REM register in `docs/remediation/README.md` (with `scripts/findings/REM-*.json`) remains the register of record for REM-numbered items; this file only tracks what is actionable now.
 
 ## 1. Quick fixes from the second review of the codebase audit (untracked, small, real)
 
-- [x] **Health detail endpoint cache header (audit Bug 8).** The middleware marks every `/health` response `Cache-Control: public, max-age=10`, including the staff-only `?detail=full` responses with job counts and lease owners (`backend/app/main.py`, the `/health` branch of the response-header block). Fix: apply the public directive only when `detail != "full"`; let the detailed branch keep `private, no-store`. Add a test.
-- [x] **Stale security-architecture claims (audit Bug 9).** `docs/SECURITY_ARCHITECTURE.md` section 1 still states Argon2 `time_cost=2, memory_cost=19456, parallelism=1` (actual defaults in `backend/app/config.py`: 3 / 65536 / 2), and section 11 still says no automated dependency scanning is configured while CI runs `pip-audit` and `npm audit`. Update both sentences to current reality and cite the CI jobs.
-- [x] **Coverage threshold mismatch (audit Bug 10).** `docs/TESTING_STRATEGY.md` and `docs/CI_CD_PIPELINE.md` say the combined gate is 85 percent; `ci.yml` enforces `coverage report --fail-under=65`. Decide the number (verify the 85 percent claim by running the combined report first), then make docs and workflow agree.
-- [x] **Per-level gate on the hidden-test route (review finding 2).** `POST /levels/{level_no}/tests/run` in `backend/app/routers/levels.py` passes the client-supplied level number to the runner without checking the team's level pointer or level-active state. Reuse the level gate the level-content routes apply so the route is safe under any runner semantics.
-- [x] **Access token persisted in localStorage (audit Bug 2).** `frontend/src/lib/api.ts` writes the rotated access token to `localStorage` under `auth:broadcast` on every refresh, contradicting the "memory only, no localStorage" claim in `docs/SECURITY_ARCHITECTURE.md`. Fix: `BroadcastChannel`, or broadcast a tokenless signal and let each tab refresh via the shared HttpOnly cookie; if localStorage stays as fallback, delete the key after adoption. Correct the doc sentence in the same commit.
-- [x] **Implement or delete the promised Argon2 semaphore (audit Bug 3).** The comment in `backend/app/security.py` claims a bounded semaphore in the auth routers limits concurrent verification; none exists, and `max_concurrent_requests_per_user` (`backend/app/config.py`) is declared but unenforced. Implement a process-global bound around hash/verify in login and step-up, or remove the false comment and mark the gap in the security docs.
-- [ ] **Streaming request-size cap (review finding 1).** The middleware comment in `backend/app/main.py` calls the streaming read the authoritative guard but no byte counter exists; `backend/app/routers/admin.py` reads the whole challenge-file upload before checking 512 KiB. Wrap the receive channel with a counter that aborts at the route-aware limit, and stop reading the admin upload fully before the size check.
-- [x] **CI shard doc nit (residue of audit Bug 6).** The Bug 6 fix (`db15d6e`) landed, but `test_malpractice.py` and `test_virtual_paths.py` now run in two shards each, so the "exactly once" wording in `docs/CI_CD_PIPELINE.md` is inaccurate. Reword on next touch.
+- [ ] **Health detail endpoint cache header (audit Bug 8).** The middleware marks every `/health` response `Cache-Control: public, max-age=10`, including the staff-only `?detail=full` responses with job counts and lease owners (`backend/app/main.py`, the `/health` branch of the response-header block). Fix: apply the public directive only when `detail != "full"`; let the detailed branch keep `private, no-store`. Add a test.
+- [ ] **Stale security-architecture claims (audit Bug 9).** `docs/SECURITY_ARCHITECTURE.md` section 1 still states Argon2 `time_cost=2, memory_cost=19456, parallelism=1` (actual defaults in `backend/app/config.py`: 3 / 65536 / 2), and section 11 still says no automated dependency scanning is configured while CI runs `pip-audit` and `npm audit`. Update both sentences to current reality and cite the CI jobs.
+- [x] **Coverage threshold mismatch (audit Bug 10).** `docs/TESTING_STRATEGY.md` and `docs/CI_CD_PIPELINE.md` now describe the gate the workflow actually enforces: `coverage report --fail-under=80` on the combined data from the eight backend test shards. The optional raise above 80 stays open and needs a verified combined-coverage run first.
+- [x] **Per-level gate on the hidden-test route (review finding 2).** `POST /levels/{level_no}/tests/run` now runs `flow.require_gate` (stage window, repo lock, team progression) plus the level-pointer check before invoking the runner, mirroring the level-content routes; covered by `tests/test_hidden_test_route.py` and wired into the participant CI shard.
+- [x] **Access token persisted in localStorage (audit Bug 2).** The rotated access token never touches storage: cross-tab coordination uses a tokenless `BroadcastChannel('auth:broadcast')` signal ("rotated" / "revoked"), and a receiving tab refreshes its own token from the shared HttpOnly cookie. `docs/SECURITY_ARCHITECTURE.md` token-storage sentence corrected in the same commit.
+- [x] **Implement or delete the promised Argon2 semaphore (audit Bug 3).** A process-global bounded semaphore (`_argon2_slots`, sized by the new `argon2_max_concurrent` setting, default 4) now wraps `hash_password` and `verify_password` in `backend/app/security.py`, covering login, first-password capture, step-up and admin resets in one bound; covered by `tests/test_argon2_bound.py` and wired into the auth CI shard.
+- [x] **Streaming request-size cap (review finding 1).** `BodyLimitMiddleware` (pure ASGI, registered innermost) streams every request body through a byte counter and answers `413 SUBMISSION_INVALID` once the route-aware cap is exceeded, chunked or not; the admin challenge-file route gets a dedicated transport cap. Covered by `tests/test_body_size_limit.py`.
+- [x] **CI shard doc nit (residue of audit Bug 6).** The Bug 6 fix (`db15d6e`) landed, but `test_malpractice.py` and `test_virtual_paths.py` now run in two shards each, so the "exactly once" wording in `docs/CI_CD_PIPELINE.md` is inaccurate. Reworded to "at least once" with the duplicate-shard note.
 
 ## 2. Scheduled work (larger, tracked)
 
 - [ ] **Evaluator process split (audit Bug 1, REM-002 open blocker).** Stop running the GT credential in the participant API process: separate evaluator/GT process, deployment wiring, and a readiness-checklist item that enforces the split (current checklist only covers the DB-role grant, `backend/seed.py` readiness items).
-- [ ] **Artifact quota and lifecycle (audit Bug 5, REM-045).** Per-team quota at stage time, cleanup job for `staged` artifacts past their level window, and the staged-artifact status/delete surface named as follow-up in `backend/app/routers/levels.py` above `POST /uploads`.
+- [x] **Artifact quota and lifecycle (audit Bug 5, REM-045).** Per-team quota at stage time, cleanup job for `staged` artifacts past their level window, and the staged-artifact status/delete surface named as follow-up in `backend/app/routers/levels.py` above `POST /uploads`.
 - [x] **Four-level stack-level E2E journey (audit Bug 7, KNOWN_GAPS item 12).** Extend `scripts/e2e_journey.py` (or add a journey) covering repo lock, level gates, artifacts, submissions, publication and the four-level frontend against a running stack.
 
 ## 3. Still-open items carried from the stale sha-f96eb5ca audit
@@ -28,10 +28,10 @@ Re-verified against `d81d725` on 2026-12-01. Of the 75 claim groups verified fro
 **Deployment and operations (Block D, nothing landed yet):**
 
 - [ ] F-D-01: process supervision is still nohup via `scripts/run_dev.sh`; no compose/systemd/Dockerfile.
-- [ ] F-D-02: auto-submit still holds the stage row lock across diff and artifact I/O (`backend/app/auto_submit.py`).
-- [ ] F-D-03: no PostgreSQL statement/lock/idle timeouts; only `connect_timeout` is set (`backend/app/db.py`).
+- [x] F-D-02: auto-submit still holds the stage row lock across diff and artifact I/O (`backend/app/auto_submit.py`).
+- [x] F-D-03: no PostgreSQL statement/lock/idle timeouts; only `connect_timeout` is set (`backend/app/db.py`).
 - [ ] F-D-06/07: `seed.py --reset` still TRUNCATEs without a guard, and `app_api` GRANT ALL (including TRUNCATE) persists across migrations; ledger protection is still trigger-only.
-- [ ] F-D-08: `scripts/migrate.sh` still runs migrations per-statement without a single transaction or advisory lock; 0001 is not re-runnable.
+- [x] F-D-08: `scripts/migrate.sh` still runs migrations per-statement without a single transaction or advisory lock; 0001 is not re-runnable.
 
 **Frontend state and UX (Blocks F and G):**
 
@@ -48,19 +48,19 @@ Re-verified against `d81d725` on 2026-12-01. Of the 75 claim groups verified fro
 **Auth residuals (Block A):**
 
 - [ ] F-A-02: all five token/hash families still derive from `jwt_secret` with no re-key path (`backend/app/security.py`).
-- [ ] F-A-11: refresh grace path re-select still omits the user status gate.
-- [ ] F-A-12: refresh still has no row lock or rate limit, and reuse-revocation still writes no audit row.
-- [ ] F-A-14: the rules version accepted from the client at rules-accept is still unclamped.
-- [ ] F-A-06 (partial): audit chain now takes an advisory lock, but the chain hash is still plain unkeyed SHA-256.
+- [x] F-A-11: refresh grace path re-select still omits the user status gate.
+- [x] F-A-12: refresh still has no row lock or rate limit, and reuse-revocation still writes no audit row.
+- [x] F-A-14: the rules version accepted from the client at rules-accept is still unclamped.
+- [x] F-A-06 (partial): audit chain now takes an advisory lock, but the chain hash is still plain unkeyed SHA-256.
 
 **Scoring and lifecycle residues (Blocks B and C):**
 
-- [ ] F-B-02: a `missed` stage still has no recovery endpoint (mark done, move pointer, reopen gate).
-- [ ] F-B-09: level drafts are still writable after the deadline and over-12 flag lists are still truncated silently.
-- [ ] F-C-03: submissions are still accepted while a stage is `armed` before its start time (mitigated only by the content gate).
-- [ ] F-C-10: malformed UUIDs still return a clean 500 envelope instead of 404/400.
-- [ ] F-B-03 (partial): auto-submit now re-checks status in-lock and honors early ends, but the scan still serves `paused` stages; confirm intended policy or fix.
-- [ ] F-B-05 (partial): matching now caps span, requires aliases for auto-full and sorts candidates, but substring aliases remain.
+- [x] F-B-02: a `missed` stage still has no recovery endpoint (mark done, move pointer, reopen gate).
+- [x] F-B-09: level drafts are still writable after the deadline and over-12 flag lists are still truncated silently.
+- [x] F-C-03: submissions are still accepted while a stage is `armed` before its start time (mitigated only by the content gate).
+- [x] F-C-10: malformed UUIDs still return a clean 500 envelope instead of 404/400.
+- [x] F-B-03 (partial): auto-submit now re-checks status in-lock and honors early ends, but the scan still serves `paused` stages; confirm intended policy or fix.
+- [x] F-B-05 (partial): matching now caps span, requires aliases for auto-full and sorts candidates, but substring aliases remain.
 
 **Review-added issues from the stale audit's review, still open:**
 

@@ -62,7 +62,7 @@ Environment variables (all optional in dev, see `backend/app/config.py`):
 
 - `DATABASE_URL_APP`, `DATABASE_URL_GT`, `JWT_SECRET`, `ENVIRONMENT`, `FRONTEND_ORIGIN`, `PROFILE`.
 - Kill-switch ceilings: `RUNNER_ENABLED` / `AI_ASSESSMENT_ENABLED` / `TELEMETRY_ENABLED` (all default false).
-- `EVALUATOR_SPLIT`: required to be `1` for any `ENVIRONMENT=production` boot (pre-split acknowledgment, see SECURITY_ARCHITECTURE Section 13 and KNOWN_GAPS item 9).
+- `EVALUATOR_SPLIT`: required to be `1` for any `ENVIRONMENT=production` boot (pre-split acknowledgment, see SECURITY_ARCHITECTURE Section 13 and KNOWN_GAPS item 9). Going live additionally requires the seeded readiness item `gt_process_split` (the operator certifies the deployment runs without the GT credential and boots without this acknowledgment); the `ready` transition refuses while it is unchecked.
 - `MINIMUM_CLIENT_VERSION`: when set, `/v1` requests from clients older than this version (or sending no `X-Client-Version` header) are rejected with 426 `CLIENT_VERSION_UNSUPPORTED`; empty means the gate is off.
 - `HIDDEN_TEST_RUNNER_PATH`: optional external runner executable for hidden functional tests (REM-043; leave unset to disable the runner).
 - A `.env` file next to the backend is read by pydantic-settings.

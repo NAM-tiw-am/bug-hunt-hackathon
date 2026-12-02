@@ -127,3 +127,13 @@ def test_alias_evidence_weighted_fraction():
     assert alias_evidence("the delete call removes the wrong note", aliases) == 1.0
     assert 0.0 < alias_evidence("delete", aliases) < 1.0
     assert alias_evidence("nothing relevant", aliases) == 0.0
+
+
+def test_alias_matching_requires_whole_tokens():
+    """F-B-05: an alias must not match inside a longer word."""
+    from app.matching import alias_evidence
+
+    aliases = [("cat", 1.0)]
+    assert alias_evidence("the cat sat", aliases) == 1.0
+    assert alias_evidence("concatenate the values", aliases) == 0.0
+    assert alias_evidence("certificate", aliases) == 0.0

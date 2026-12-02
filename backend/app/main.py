@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import MutableMapping
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -73,6 +75,84 @@ def _client_version_lt(candidate: str, minimum: str) -> bool:
         return False
 
 
+class _BodyTooLarge(BaseException):
+    """Raised by the streaming body counter once a request body exceeds its cap.
+
+    Subclasses BaseException, not Exception: FastAPI's request handler wraps body
+    parsing in a broad ``except Exception`` that would otherwise convert this
+    short-circuit into a 400 "error parsing the body" before BodyLimitMiddleware
+    can answer 413. BaseException lets it propagate to the middleware's handler.
+    """
+
+
+def _route_body_limit(path: str, method: str) -> int:
+    """Route-aware request-body caps, mirroring the early Content-Length check.
+
+    The admin challenge-file route gets its own cap: the endpoint enforces
+    512 KiB per file exactly, so the transport cap only adds headroom for
+    multipart encoding overhead instead of the plain global cap.
+    """
+    if path == "/v1/uploads":
+        return settings.max_upload_bytes
+    if method == "PATCH" and path.startswith("/v1/workspaces/") and path.endswith("/changes"):
+        return settings.workspace_max_bytes
+    if method == "POST" and path.startswith("/v1/admin/challenges/") and path.endswith("/files"):
+        return settings.max_admin_file_body_bytes
+    return settings.max_body_bytes
+
+
+class BodyLimitMiddleware:
+    """REM-024 authoritative request-size guard (audit review finding 1).
+
+    Streams every request body through a byte counter and aborts with the 413
+    envelope once the route-aware cap is exceeded. This closes the gap the
+    early Content-Length check cannot: a chunked request without a
+    Content-Length header used to bypass the early check and be buffered in
+    full by the endpoint before its own size check ran.
+
+    Registered first so it sits directly inside the HTTP middleware: the 413
+    response still flows through the outer layers, keeping the uniform
+    security headers and the standard error envelope (request id included).
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: MutableMapping[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        limit = _route_body_limit(scope.get("path", ""), scope.get("method", ""))
+        received = 0
+
+        async def counting_receive():
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body") or b"")
+                if received > limit:
+                    raise _BodyTooLarge()
+            return message
+
+        try:
+            await self.app(scope, counting_receive, send)
+        except _BodyTooLarge:
+            request_id = str(scope.get("state", {}).get("request_id", ""))
+            response = JSONResponse(
+                status_code=413,
+                content={
+                    "error": {
+                        "code": "SUBMISSION_INVALID",
+                        "message": "Request body too large.",
+                        "request_id": request_id,
+                        "details": {},
+                    }
+                },
+                headers={"X-Request-Id": request_id, "Cache-Control": "private, no-store"},
+            )
+            await response(scope, receive, send)
+
+
 # REM-036: runtime feature flags (operator kill switches) live in the
 # app.feature_flags table; backend/app/feature_flags.py owns the catalog,
 # the fail-closed environment ceilings and the read cache. GET /v1/ops/flags
@@ -113,6 +193,10 @@ def create_app() -> FastAPI:
     )
 
     # Exact-origin CORS allow-list; no wildcards (NET-05).
+    # BodyLimitMiddleware is added FIRST so it lands innermost: it must count
+    # the bytes the endpoint is about to buffer, and its 413 responses still
+    # pass through the HTTP middleware's header/envelope post-processing.
+    app.add_middleware(BodyLimitMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cors_origins(),
@@ -177,11 +261,11 @@ def create_app() -> FastAPI:
             limit = settings.max_body_bytes
         cl = request.headers.get("content-length")
         if cl:
-            # Content-Length is client-controlled and only a hint; enforce it
-            # early to shed obvious abuse. Route handlers additionally bound
-            # their own reads (e.g. the admin upload aborts past 512 KiB), so a
-            # lying or absent Content-Length cannot buffer an unbounded body
-            # into a handler (REM-024).
+            # Content-Length is client-controlled and only a hint; we still
+            # enforce it early to shed obvious abuse, but the streaming byte
+            # counter in BodyLimitMiddleware is the authoritative guard
+            # (REM-024): it also caps chunked requests that arrive without a
+            # Content-Length header.
             try:
                 cl_int = int(cl)
             except ValueError:
@@ -354,12 +438,10 @@ def create_app() -> FastAPI:
 
         probe = health_probe()
         checks: dict[str, str] = {"database_app": probe.get("database_app", "down")}
-        # Pre-split profile (REM-002): this process still runs evaluation jobs,
-        # so readiness includes the GT connection: an API that is "up" but
-        # cannot evaluate is not ready to serve the event. Liveness on /health
-        # deliberately stays app-surface only so a GT outage does not pull
-        # the API out of load balancing for static flows.
-        checks["database_gt"] = probe.get("database_gt", "down")
+        # REM-002 (post-split): this process holds no gt credential and does
+        # not run evaluation, so readiness is the app surface only (app DB,
+        # schema, jobs). The evaluator/GT process reports its own readiness;
+        # a GT outage must not pull the participant API out of load balancing.
         if checks["database_app"] == "up":
             try:
                 with app_session() as s:
@@ -374,7 +456,7 @@ def create_app() -> FastAPI:
                 checks["schema"] = "down"
         else:
             checks["schema"] = "unknown"
-        ready = checks["database_app"] == "up" and checks["database_gt"] == "up" and checks.get("schema") == "up"
+        ready = checks["database_app"] == "up" and checks.get("schema") == "up"
         return JSONResponse(
             status_code=200 if ready else 503,
             content={"status": "ready" if ready else "not-ready", "checks": checks},
