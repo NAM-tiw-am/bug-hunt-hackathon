@@ -25,7 +25,7 @@ The REM register in `docs/remediation/README.md` (with `scripts/findings/REM-*.j
 
 Re-verified against `d81d725` on 2026-12-01. Of the 75 claim groups verified from that audit and its review: 25 fixed at HEAD, 10 moot (the planted-defect challenge app was replaced by the clean Marina tree), 1 was a false positive (F-I-02), 2 became documented intended decisions, 8 partially fixed, 29 still present. The still-present list below is what remains of that audit's work; group order is roughly by risk.
 
-**Deployment and operations (Block D, nothing landed yet):**
+**Deployment and operations (Block D; F-D-01, F-D-02, F-D-03 and F-D-08 landed, F-D-06/07 open):**
 
 - [x] F-D-01: process supervision is still nohup via `scripts/run_dev.sh`; no compose/systemd/Dockerfile. Landed: `Dockerfile`, `docker-compose.yml` (postgres, one-shot db-init, api and worker as separate services with `restart: unless-stopped`, API healthcheck, 300 s worker drain window) and `deploy/systemd/bughunt-{api,worker}.service` (`Restart=on-failure`, hardened); documented in `docs/DEPLOYMENT_RUNBOOK.md` section 6 and linked from the README. `run_dev.sh` stays as the local-dev path. Image build and stack boot remain runtime-unverified (no container runtime in the authoring environment).
 - [x] F-D-02: auto-submit still holds the stage row lock across diff and artifact I/O (`backend/app/auto_submit.py`).
