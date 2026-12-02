@@ -693,7 +693,9 @@ def control_stage(
                 )
             s.execute(
                 text(
-                    "UPDATE app.stages SET status='active', started_at=:now, ends_at=:now + make_interval(mins => e.duration_minutes) FROM app.events e WHERE app.stages.id = CAST(:s AS uuid) AND e.id = app.stages.event_id"
+                    "UPDATE app.stages SET status='active', started_at=:now, "
+                    "ends_at=:now + make_interval(mins => COALESCE(app.stages.duration_minutes, e.duration_minutes)) "
+                    "FROM app.events e WHERE app.stages.id = CAST(:s AS uuid) AND e.id = app.stages.event_id"
                 ),
                 {"now": now, "s": stage_id},
             )

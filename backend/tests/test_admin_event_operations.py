@@ -1122,3 +1122,27 @@ def test_non_organizers_cannot_read_or_mutate_admin_event_operations(client, ema
         }
         assert int(session.execute(text("SELECT count(*) FROM audit.entries")).scalar_one()) == audit_count
     assert after == counts
+
+
+def test_stage_start_uses_a_per_stage_duration(client):
+    """A stage's own duration_minutes overrides the event default at start."""
+    from app.db import app_session
+    from flow_helpers import db_exec
+
+    organizer = _staff(client, step_up=True)
+    event_id = _create_event(organizer)
+    stage_id = _create_stage(organizer, event_id)
+    db_exec(
+        "UPDATE app.stages SET duration_minutes = 5 WHERE id = CAST(:s AS uuid)",
+        {"s": stage_id},
+    )
+    _control(organizer, stage_id, "seal")
+    _control(organizer, stage_id, "arm")
+    _control(organizer, stage_id, "start")
+
+    with app_session() as session:
+        span = session.execute(
+            text("SELECT ends_at - started_at FROM app.stages WHERE id = CAST(:s AS uuid)"),
+            {"s": stage_id},
+        ).scalar_one()
+    assert span == timedelta(minutes=5)
