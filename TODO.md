@@ -1,6 +1,6 @@
 # TODO
 
-**Status:** open work list, current as of 2026-12-02 at `43125fc` (`main`). Derived from the second review of `docs/audit/codebase-f9f0769f/audit/CODEBASE_AUDIT_REPORT.md` (section D and E) and from the re-verification sweep of the stale `sha-f96eb5ca` audit. Check items off here in the same commit that fixes them; when you add new audit findings, append them here so agents find the live list without reading the full audits. Sections 1-3 have been worked through; the remaining `[ ]` items are intentionally deferred (each with a plan in the commit history) or blocked on a real deploy.
+**Status:** open work list, current as of 2026-12-02 at `43125fc` (`main`). Derived from the second review of `docs/audit/codebase-f9f0769f/audit/CODEBASE_AUDIT_REPORT.md` (section D and E) and from the re-verification sweep of the stale `sha-f96eb5ca` audit. Check items off here in the same commit that fixes them; when you add new audit findings, append them here so agents find the live list without reading the full audits. Sections 1-3 have been worked through; the remaining `[ ]` items are intentionally deferred (each with a plan in the commit history) or blocked on a real deploy. Section 5 is the consolidated DB robustness task (whole scope, tracked as one unit).
 
 The REM register in `docs/remediation/README.md` (with `scripts/findings/REM-*.json`) remains the register of record for REM-numbered items; this file only tracks what is actionable now.
 
@@ -85,6 +85,58 @@ Noted while working the items above; not yet implemented.
 - [ ] **Local venv missing declared `brotli`.** `test_architecture_harnesses.py` needs `brotli` (declared in `backend/requirements.txt`); it was absent from the local venv and had to be installed. CI installs requirements so it is unaffected, but local setup should install it.
 - [ ] **Deferred remainders (tracked above, repeated here for visibility):** TODO §1 item 7 (middleware streaming counter), F-D-06/07 grants/ledger, F-A-02 full per-family re-key, and the migration-0003 `event_id` uniqueness refactor each shipped only a safe slice (or nothing) and remain open with a documented plan.
 
-## 5. Explicitly closed by later work (do not redo)
+## 5. DB robustness work (single task, whole scope)
+
+One consolidated task covering every database-robustness item raised across the
+DB audit (`docs/audit/database/database-audit.md` §6), the load-readiness review
+(`docs/audit/architecture/performance-and-optimization.md` §6), and the open
+items above. Track and land it as a single unit of work (its own commit series
+and tests), not as scattered one-line fixes. Revalidate line numbers against the
+current tree before starting.
+
+- [ ] **DB-1. Connection/session timeouts (F-D-03).** Add `statement_timeout`,
+  `lock_timeout`, and `idle_in_transaction_session_timeout` per engine in
+  `backend/app/db.py` (only `connect_timeout` is set today). Decide which routes
+  legitimately run long (worker execution attempts run outside transactions, so a
+  global timeout is safe).
+- [ ] **DB-2. Shrink the auto-submit lock scope (F-D-02).** In
+  `backend/app/auto_submit.py::_auto_submit_one`, compute the draft read, whole-repo
+  diff, and artifact staging *before* taking the stage row `FOR UPDATE`, reducing
+  the critical section to read-check-insert.
+- [ ] **DB-3. Queue terminal-state correctness.** Make `requeue_expired_leases`
+  (`backend/app/jobs.py`) honor `attempts`/`max_attempts` so a lease-expiry loop
+  reaches `dead`; fix the participant "evaluating" vs organizer "blocked" mismatch
+  for dead jobs.
+- [ ] **DB-4. Constraint and index hardening.** Tenant-scope `app.users.email`
+  uniqueness; add FK + `(challenge_version_id, revision_no)` unique to
+  `gt.gt_revisions`; add missing FKs on the 0019 execution plane
+  (`execution_jobs.team_id`/`worker_id`, `execution_leases.worker_id`,
+  `execution_results.lease_id`); add a status index on `review_items`; add
+  `event_id` to the migration-0003 uniqueness keys (level_drafts,
+  participant_progress, participant_pointers) via a forward migration (this
+  supersedes the standalone migration-0003 item in §3).
+- [ ] **DB-5. Seed/reset and grant safety (F-D-06/07).** Add a production guard
+  that refuses to run `seed.py` against a non-dev `DATABASE_URL`; guard
+  `seed.py --reset` TRUNCATE behind an explicit flag; tighten the `app_api`
+  `GRANT ALL` (including TRUNCATE) so it does not persist across migrations; move
+  ledger protection beyond trigger-only; provide a privileged reset path for
+  append-only `audit.entries` (or a fresh test DB per session). Supersedes the
+  §3 F-D-06/07 and §4 audit-entries items.
+- [ ] **DB-6. Migration robustness (F-D-08).** Run each migration file in a single
+  transaction under an advisory lock and make 0001 re-runnable (verify current
+  state first — §3 marks F-D-08 partially landed).
+- [ ] **DB-7. Upload read-before-size-check.** Replace the unbounded
+  `await file.read()` before the cap in the admin upload route with a bounded
+  stream read (also a memory-spike fix).
+- [ ] **DB-8. Per-family key re-key path (F-A-02).** Add a re-key path so the five
+  token/hash families are not all bound to a single `jwt_secret`. Supersedes the
+  §3 F-A-02 item.
+
+Exit criteria: all sub-items landed with regression tests (constraint/concurrency
+tests for DB-4, timeout behavior for DB-1, lease-wedge for DB-3), `cd backend &&
+pytest` green, and the DB-audit §2 weaknesses marked resolved or documented as
+accepted. Tick each sub-item here in the same commit that fixes it.
+
+## 6. Explicitly closed by later work (do not redo)
 
 For orientation: the stale audit's F-B-01, F-B-04, F-B-06, F-C-01, F-C-02, F-C-05, F-C-06, F-C-07, F-C-14, F-A-01 (disqualified resurrection, status column removed in migration 0007), F-A-03, F-A-07, F-A-16, F-A-17, F-A-25, F-C-08, F-D-14, F-E-01, F-E-02, F-E-01/F-I-04 test-count chaos, F-F-02, F-G-05, F-G-08, F-G-15, F-I-18, F-J-01, F-J-04, the whole F-H challenge-app cluster, and the newer audit's Bug 6 are verified fixed, superseded by documented decisions, or moot at HEAD. Do not reopen them without new evidence.

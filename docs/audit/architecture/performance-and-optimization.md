@@ -89,6 +89,57 @@ At D1 scale (the docs' own arithmetic: ~0.4 accepted submissions/s peak, worker 
 - Frontend polling cadence (§4): documented, conditional when hot, background-gated.
 - `__import__` inline imports (6 occurrences): hygiene noise from the architecture report, not measurable overhead.
 
+## 6. DB robustness work (single task, whole scope)
+
+One consolidated task covering every database-robustness item raised across the
+DB audit, the load-readiness review, and `TODO.md`. Treat it as a single unit of
+work: land it as its own tracked task (with its own commit series and tests), not
+as scattered one-line fixes. Each sub-item names its source so the evidence is
+traceable; revalidate line numbers against the current tree before starting.
+
+- [ ] **DB-1. Connection/session timeouts (F-D-03).** Add `statement_timeout`,
+  `lock_timeout`, and `idle_in_transaction_session_timeout` per engine in
+  `backend/app/db.py` (only `connect_timeout` is set today). Decide which routes
+  legitimately run long (worker execution attempts run outside transactions, so a
+  global timeout is safe). Source: performance-and-optimization.md §3.
+- [ ] **DB-2. Shrink the auto-submit lock scope (F-D-02).** In
+  `backend/app/auto_submit.py::_auto_submit_one`, compute the draft read, whole-repo
+  diff, and artifact staging *before* taking the stage row `FOR UPDATE`, reducing
+  the critical section to read-check-insert. Source: performance-and-optimization.md §2.
+- [ ] **DB-3. Queue terminal-state correctness.** Make `requeue_expired_leases`
+  (`backend/app/jobs.py`) honor `attempts`/`max_attempts` so a lease-expiry loop
+  reaches `dead`; fix the participant "evaluating" vs organizer "blocked" mismatch
+  for dead jobs. Source: performance-and-optimization.md §5; TODO §3.
+- [ ] **DB-4. Constraint and index hardening.** Tenant-scope `app.users.email`
+  uniqueness; add FK + `(challenge_version_id, revision_no)` unique to
+  `gt.gt_revisions`; add missing FKs on the 0019 execution plane
+  (`execution_jobs.team_id`/`worker_id`, `execution_leases.worker_id`,
+  `execution_results.lease_id`); add a status index on `review_items`; add
+  `event_id` to the migration-0003 uniqueness keys (level_drafts,
+  participant_progress, participant_pointers) via a forward migration.
+  Source: database-audit.md §2; TODO §3.
+- [ ] **DB-5. Seed/reset and grant safety (F-D-06/07).** Add a production guard
+  that refuses to run `seed.py` against a non-dev `DATABASE_URL`; guard
+  `seed.py --reset` TRUNCATE behind an explicit flag; tighten the `app_api`
+  `GRANT ALL` (including TRUNCATE) so it does not persist across migrations; move
+  ledger protection beyond trigger-only; provide a privileged reset path for
+  append-only `audit.entries` (or a fresh test DB per session).
+  Source: database-audit.md §5; TODO §3/§4.
+- [ ] **DB-6. Migration robustness (F-D-08).** Run each migration file in a single
+  transaction under an advisory lock and make 0001 re-runnable (verify current
+  state first — TODO §3 marks this partially landed).
+- [ ] **DB-7. Upload read-before-size-check.** Replace the unbounded
+  `await file.read()` before the cap in the admin upload route with a bounded
+  stream read (also a memory-spike fix). Source: performance-and-optimization.md §6.
+- [ ] **DB-8. Per-family key re-key path (F-A-02).** Add a re-key path so the five
+  token/hash families are not all bound to a single `jwt_secret`.
+  Source: TODO §3.
+
+Exit criteria for the whole task: all sub-items landed with regression tests
+(constraint/concurrency tests for DB-4, timeout behavior for DB-1, lease-wedge
+for DB-3), `cd backend && pytest` green, and the DB-audit weaknesses in
+database-audit.md §2 marked resolved or documented as accepted.
+
 ## 7. Bottom line
 
 The implementation is **load-ready in structure** (queue separation, single-clock transactions, bounded everything the docs promise) and **not load-proven** (no accepted rehearsal numbers, correctly held as provisional by every doc in the chain). The four residuals named for this audit are all confirmed present; the two with genuine event-day bite are F-D-02 (deadline-window serialization across I/O) and the dead-job/lease-wedge release-barrier interaction, and both have bounded, local fixes that do not require the architecture work queued in REM-050/REM-002.
