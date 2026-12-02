@@ -10,7 +10,7 @@
 
 ## 1. Evidence and inventory
 
-The historical source-audit dataset is `docs/audit/findings_all.json` (Git blob
+The historical source-audit dataset is `docs/audit/sha-f96eb5ca/findings_all.json` (Git blob
 `6145b346cf395d252d98d55fe2bf2ec9ce846e37`), prepared against audit snapshot
 `f96eb5ca`. Its paths and line numbers are relative to that snapshot and must
 be revalidated against the current tree.

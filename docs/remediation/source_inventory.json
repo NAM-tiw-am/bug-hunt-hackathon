@@ -10,7 +10,7 @@
     "merge_reconciliation": "Current main account migrations 0006-0008 are authoritative. The publication-marker migration is added as 0011_stage_results_publication.sql; stale branch copies of account migrations are not replayed. The merge preserves main updates through ea1c018db911f57b3835ece3e5e266c80bd8daf0, including the 6-shard PostgreSQL backend test matrix and combined coverage gate."
   },
   "source_dataset": {
-    "path": "docs/audit/findings_all.json",
+    "path": "docs/audit/sha-f96eb5ca/findings_all.json",
     "git_blob_sha": "6145b346cf395d252d98d55fe2bf2ec9ce846e37",
     "audit_baseline": "f96eb5ca",
     "code_review_reference": "427f268",
