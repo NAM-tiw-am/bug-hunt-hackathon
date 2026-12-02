@@ -7,8 +7,10 @@ defects, reproduce the failures, trace root causes, repair the app, and report
 everything through this platform. Verified CTF flags add capped bonus points.
 
 Everything in this repository is a v1 one-shot build: the platform runs
-locally today, is load-ready for a 50-participant rehearsal, and documents its
-own limits honestly.
+locally today. A load-test script is included, but the 50-participant rehearsal
+has not been executed, so the platform is not yet load-verified at that cap
+(see `docs/LOAD_TEST_REPORT.md`). The repository documents its own limits
+honestly.
 
 ## Repository layout
 
