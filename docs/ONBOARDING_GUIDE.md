@@ -20,7 +20,7 @@ DB=bughunt scripts/dev_db.sh
 DB=bughunt PGUSER=pgadmin scripts/migrate.sh
 
 # 4. Python dependencies (venv recommended; system Python may be externally managed)
-cd backend && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && cd ..
+cd backend && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt -r requirements-dev.txt && cd ..
 
 # 5. seed the Fall Back preset (dev-only credentials printed at the end)
 cd backend && .venv/bin/python seed.py --reset && cd ..
