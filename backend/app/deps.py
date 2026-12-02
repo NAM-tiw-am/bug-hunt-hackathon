@@ -290,12 +290,18 @@ def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict:
 def validate_role_matrix(raw: object) -> dict[str, tuple[str, ...]]:
     """Validate a parsed role matrix; return action -> ordered roles.
 
-    Fails closed (RoleMatrixError) on: non-object payload, missing/empty
-    "actions" object, empty or non-string action names, non-list role sets,
-    empty role sets, duplicate roles within an action and unknown roles.
+    Fails closed (RoleMatrixError) on: non-object payload, unknown
+    top-level keys, missing/empty "actions" object, empty or non-string
+    action names, non-list role sets, empty role sets, duplicate roles
+    within an action, unknown or non-string roles.
     """
     if not isinstance(raw, dict):
         raise RoleMatrixError("role matrix: top level must be a JSON object.")
+    unknown_top = sorted(set(raw) - {"actions"})
+    if unknown_top:
+        # Review fix (wave 3, cycle 2): a typo like "action" or "role" must
+        # fail closed, not silently produce a matrix with no entries.
+        raise RoleMatrixError(f"role matrix: unknown top-level keys {unknown_top}; expected only 'actions'.")
     actions = raw.get("actions")
     if not isinstance(actions, dict) or not actions:
         raise RoleMatrixError('role matrix: "actions" must be a non-empty JSON object.')
@@ -305,14 +311,18 @@ def validate_role_matrix(raw: object) -> dict[str, tuple[str, ...]]:
             raise RoleMatrixError("role matrix: every action name must be a non-empty string.")
         if not isinstance(roles, list) or not roles:
             raise RoleMatrixError(f"role matrix: action {action!r} must list at least one role.")
-        if len(set(roles)) != len(roles):
-            raise RoleMatrixError(f"role matrix: action {action!r} lists a duplicate role.")
+        # Review fix (wave 3, cycle 2): validate each element is a known role
+        # BEFORE the set-based duplicate check, so an unhashable element (e.g.
+        # a nested list) raises the documented RoleMatrixError instead of a
+        # raw TypeError (both fail closed, only one is the documented error).
         for role in roles:
             if not isinstance(role, str) or role not in KNOWN_ROLES:
                 raise RoleMatrixError(
                     f"role matrix: action {action!r} lists unknown role {role!r}; "
                     f"known roles: {', '.join(KNOWN_ROLES)}."
                 )
+        if len(set(roles)) != len(roles):
+            raise RoleMatrixError(f"role matrix: action {action!r} lists a duplicate role.")
         matrix[action] = tuple(roles)
     return matrix
 

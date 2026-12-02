@@ -294,15 +294,19 @@ function LiveOpsSection({ eventId }: { eventId: string }) {
     setError(null)
     setAnnounceDone(null)
     try {
-      // Follow-up (REM-027): AnnouncementIn (admin.py) has no
-      // `audience` field yet, so this selector is inert until the write side
-      // accepts it (DB column + GET filter already exist; default 'all').
+      // AUD-008 landed: the write path persists `audience`
+      // (all|participants|staff); the read side filters per role, so
+      // participants/staff notices reach only their audience.
       await api<{ ok: boolean }>(`/v1/admin/events/${eventId}/announcements`, {
         method: 'POST',
         body: { severity: announce.severity, body: announce.body.trim(), audience: announce.audience },
       })
       setAnnounce({ severity: 'info', audience: 'all', body: '' })
-      setAnnounceDone('Announcement published to every signed-in console.')
+      setAnnounceDone(
+        announce.audience === 'all'
+          ? 'Announcement published to every signed-in console.'
+          : `Announcement published to the ${announce.audience} audience only.`,
+      )
     } catch (err) {
       setError(adminErrorText(err))
     } finally {

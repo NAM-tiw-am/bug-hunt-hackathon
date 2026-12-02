@@ -23,6 +23,7 @@ from ..db import app_session, db_now
 from ..deps import Principal, get_principal, require_role
 from ..errors import ApiError
 from ..feature_flags import is_enabled as _flag_enabled
+from .announcements import _audience_filter
 
 router = APIRouter(tags=["state"])
 
@@ -154,11 +155,12 @@ def round_state(
         # only announcements the CALLER can see. Counting all rows would leak
         # the existence of staff-only notices to participants as a version
         # bump with no visible row (metadata side channel, meaningful since
-        # AUD-008 made audience persistable). Filter mirrors the read side's
-        # audience filter in routers/announcements.py (_audience_filter).
-        ann_audience = "('all','participants')" if p.role == "participant" else "('all','participants','staff')"
+        # AUD-008 made audience persistable). Review fix (cycle 2): import the
+        # read side's own _audience_filter so the vocabulary can never drift
+        # between the visible rows and the version count.
+        ann_audience = _audience_filter(p)
         ann_v = s.execute(
-            text(  # nosec B608  # the audience f-string interpolates a role-derived module-level literal (auth-derived, not request input), mirroring announcements.py _audience_filter; event id bound via :e
+            text(  # nosec B608  # the audience f-string interpolates _audience_filter(p), the same role-derived constant list the announcements read side interpolates; event id bound via :e
                 "SELECT count(*) FROM app.announcements WHERE event_id = CAST(:e AS uuid) "
                 f"AND audience IN {ann_audience}"
             ),

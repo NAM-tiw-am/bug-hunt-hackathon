@@ -776,7 +776,7 @@ def test_admin_announcement_audience_is_persisted_and_gates_read_visibility(clie
 
 def test_state_announcements_version_is_audience_scoped(client):
     """Review cycle 1 (wave 3): a staff-only announcement must not bump the
-    PARTICPANT-visible announcements_version on /v1/state (a count of all rows
+    PARTICIPANT-visible announcements_version on /v1/state (a count of all rows
     would leak the existence of staff-only notices as a version bump with no
     visible row); staff see the bump."""
     organizer = _authenticated_client(client, "organizer@example.com")

@@ -202,6 +202,12 @@ def test_require_matrix_action_rejects_undefined_action():
         ('{"actions": {"review.claim": ["reviewer", "reviewer"]}}', "duplicate role"),
         ('{"actions": {"review.claim": ["reviewer"], "review.decide": ["judge"]}}', "unknown role"),
         ('{"actions": {"review.claim": ["reviewer"], "review.claim": ["admin"]}}', "duplicate key"),
+        # review cycle 2: unhashable role elements must raise the documented
+        # error (not a raw TypeError), and unknown top-level keys fail closed.
+        ('{"actions": {"review.claim": [["reviewer"]]}}', "unknown role"),
+        ('{"actions": {"review.claim": [null]}}', "unknown role"),
+        ('{"action": {"review.claim": ["reviewer"]}}', "unknown top-level keys"),
+        ('{"actions": {"review.claim": ["reviewer"]}, "roles": []}', "unknown top-level keys"),
     ],
 )
 def test_malformed_matrix_fails_closed(tmp_path, raw, expected_fragment):
