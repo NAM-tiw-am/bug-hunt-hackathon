@@ -6,11 +6,15 @@
 # are dev-only placeholders, override them for any real deployment.
 #
 # Usage:
-#   POSTGRES_PASSWORD=... JWT_SECRET=... docker compose up --build
+#   POSTGRES_PASSWORD=... APP_API_PASSWORD=... GT_ADMIN_PASSWORD=... \
+#     JWT_SECRET=... docker compose up --build
 
 services:
   postgres:
     image: postgres:17.6-bookworm@sha256:f3bd19c606e442c3d7bdfa8002e03fe260a1023351e0ea4598032022b68dd6e3
+    # The stack is a supervision unit: the database restarts too (state lives
+    # in the named pgdata volume, so a restart is safe).
+    restart: unless-stopped
     environment:
       POSTGRES_USER: pgadmin
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dev-only-insecure-change-me}
@@ -35,6 +39,11 @@ services:
       PGPORT: "5432"
       PGUSER: pgadmin
       PGPASSWORD: ${POSTGRES_PASSWORD:-dev-only-insecure-change-me}
+      # Synced into the roles by ci_bootstrap_db.sh (which re-runs idempotently
+      # and re-sets the role passwords from these on every boot).
+      APP_API_PASSWORD: ${APP_API_PASSWORD:-app_api_dev}
+      GT_ADMIN_PASSWORD: ${GT_ADMIN_PASSWORD:-gt_admin_dev}
+      SCHEDULER_PASSWORD: ${SCHEDULER_PASSWORD:-scheduler_dev}
     depends_on:
       postgres:
         condition: service_healthy
@@ -46,18 +55,30 @@ services:
       dockerfile: Dockerfile
     image: bughunt-backend:dev
     environment:
-      DATABASE_URL_APP: postgresql+psycopg://app_api:${POSTGRES_PASSWORD:-dev-only-insecure-change-me}@postgres:5432/bughunt
-      DATABASE_URL_GT: postgresql+psycopg://gt_admin:${POSTGRES_PASSWORD:-dev-only-insecure-change-me}@postgres:5432/bughunt
+      # Role passwords match the roles the db-init bootstrap creates; with the
+      # dev defaults left in place any production boot is refused by
+      # validate_production_config (the dev URLs are exact sentinels).
+      DATABASE_URL_APP: postgresql+psycopg://app_api:${APP_API_PASSWORD:-app_api_dev}@postgres:5432/bughunt
+      DATABASE_URL_GT: postgresql+psycopg://gt_admin:${GT_ADMIN_PASSWORD:-gt_admin_dev}@postgres:5432/bughunt
       ENVIRONMENT: ${ENVIRONMENT:-development}
+      PROFILE: ${PROFILE:-d0-local}
+      FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:5173}
       JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET}
       EVALUATOR_SPLIT: "1"
     depends_on:
       db-init:
         condition: service_completed_successfully
+    # Restart on failure like the worker and the systemd units (compose
+    # defaults to no restart); the 60 s stop window mirrors the api unit.
+    restart: unless-stopped
+    stop_grace_period: 60s
     ports:
       - "127.0.0.1:8100:8100"
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/health')\""]
+      # Boot follows db-init (bootstrap + migrations); do not mark the api
+      # unhealthy while it is still starting.
+      start_period: 30s
       interval: 10s
       timeout: 5s
       retries: 10
@@ -69,15 +90,23 @@ services:
     image: bughunt-backend:dev
     command: ["python", "worker.py"]
     environment:
-      DATABASE_URL_APP: postgresql+psycopg://app_api:${POSTGRES_PASSWORD:-dev-only-insecure-change-me}@postgres:5432/bughunt
-      DATABASE_URL_GT: postgresql+psycopg://gt_admin:${POSTGRES_PASSWORD:-dev-only-insecure-change-me}@postgres:5432/bughunt
+      # Role passwords match the roles the db-init bootstrap creates; with the
+      # dev defaults left in place any production boot is refused by
+      # validate_production_config (the dev URLs are exact sentinels).
+      DATABASE_URL_APP: postgresql+psycopg://app_api:${APP_API_PASSWORD:-app_api_dev}@postgres:5432/bughunt
+      DATABASE_URL_GT: postgresql+psycopg://gt_admin:${GT_ADMIN_PASSWORD:-gt_admin_dev}@postgres:5432/bughunt
       ENVIRONMENT: ${ENVIRONMENT:-development}
+      PROFILE: ${PROFILE:-d0-local}
+      FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:5173}
       JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET}
       EVALUATOR_SPLIT: "1"
     depends_on:
       db-init:
         condition: service_completed_successfully
     restart: unless-stopped
+    # 300 s stop window so the SIGTERM drain (REM-070) finishes; mirrors
+    # TimeoutStopSec in deploy/systemd/bughunt-worker.service.
+    stop_grace_period: 300s
 
 volumes:
   pgdata:

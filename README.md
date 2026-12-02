@@ -51,7 +51,7 @@ DB=bughunt scripts/dev_db.sh
 DB=bughunt PGUSER=pgadmin scripts/migrate.sh
 
 # 3. Python dependencies (a venv is recommended; system Python may be managed)
-cd backend && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+cd backend && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt -r requirements-dev.txt
 
 # 4. seed demo data (dev-only credentials, printed at the end)
 cd backend && .venv/bin/python seed.py --reset
@@ -70,6 +70,18 @@ Demo accounts (dev only, password `Dev-only!Passw0rd!`): `organizer@`,
 `reviewer1@`, `p1.team1@` ... `example.com`. The Marina challenge app runs
 with `cd challenge-app && npm install && npm start` (port 4173).
 Compare the Node and FastAPI Marina variants with `python3 scripts/check_challenge_parity.py`, which replays one fixed scenario against both apps on separate loopback ports with temporary databases.
+
+## Supervised deployment (Docker Compose or systemd)
+
+`scripts/run_dev.sh` stays the local-dev convenience. For a deployment where a
+crashed process must come back on its own, run the API and the worker as
+separate supervised services: `docker compose up --build` (api and worker with
+`restart: unless-stopped`, an API `/health` healthcheck, and a one-shot db-init
+for roles plus migrations) or the systemd units in `deploy/systemd/`
+(`Restart=on-failure`, hardened). Both paths are documented in
+`docs/DEPLOYMENT_RUNBOOK.md` section 6. The images have not been built or run
+in CI, so this deployment path is structurally validated only (runtime
+unverified).
 
 ## The 60-second security model
 

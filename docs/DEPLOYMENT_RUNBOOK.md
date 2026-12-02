@@ -1,4 +1,4 @@
-Status: describes the implementation as of 2026-11-28
+Status: describes the implementation as of 2026-12-02
 
 # Deployment Runbook
 
@@ -67,21 +67,22 @@ Environment variables (all optional in dev, see `backend/app/config.py`):
 - `HIDDEN_TEST_RUNNER_PATH`: optional external runner executable for hidden functional tests (REM-043; leave unset to disable the runner).
 - A `.env` file next to the backend is read by pydantic-settings.
 
-## 2. D1: OCI Always Free VM deployment (procedure; artifacts to be created)
+## 2. D1: OCI Always Free VM deployment (procedure; core artifacts committed, runtime unverified)
 
 Target shape (master D1 guide):
 
 - One Oracle Cloud Always Free Ampere A1 VM (2 OCPU / 12 GB, Ubuntu ARM64).
 - Docker Compose services; Cloudflare DNS + TLS + Tunnel; static SPA on Cloudflare Pages.
 - PostgreSQL as the only durable store.
-- NOT built yet in this repo; each artifact below must be created and committed before the rehearsal.
+   - The container/systemd artifacts are committed in this repo (section 6); the images have NOT been built or run yet, and the rehearsal has not been executed.
 
 Procedure:
 
 1. Provision: create the A1 instance in a home region with an Ubuntu ARM64 image, reserve the Always Free shape, open NO inbound ports (the Tunnel connects outbound).
 2. Install Docker + Compose (ARM64); verify every image used supports linux/arm64 (master guide 13.3; CI should test this once images exist).
-3. Compose service layout (to be authored; mirrors master guide 13.2 scaled to v1):
-   - `postgres:17`, `api` (uvicorn, role `app_api`), `worker` (worker.py, uses the gt-capable engine for evaluation), `caddy` (TLS termination, body-size limits, security headers), `cloudflared` (Tunnel connector, token via env file).
+3. Compose service layout (committed in `docker-compose.yml`; mirrors master guide 13.2 scaled to v1):
+   - Committed: `postgres:17` (pinned digest), a one-shot `db-init` service (role/grant bootstrap + migrations), `api` (uvicorn, role `app_api`) and `worker` (worker.py, the gt-capable evaluator); the API and worker both restart on failure.
+   - Still to be authored at rehearsal time: `caddy` (TLS termination, body-size limits, security headers) and `cloudflared` (Tunnel connector, token via env file).
    - The master guide separates participant/admin API processes and DB roles per process; with the current single FastAPI app, the two-engine design inside one process preserves the DB-role boundary, but a split process pair is the hardening follow-up.
 4. Secrets:
    - Generate `JWT_SECRET` (32+ random bytes), DB passwords for `app_api` / `gt_admin` (replace the dev passwords), Cloudflare Tunnel token.
@@ -132,7 +133,7 @@ For releases that apply migrations `0006_remove_legacy_account_tokens.sql`, `000
 
 ## 3. Event-day launch sequence
 
-1. T-60: confirm `/health` green, worker running (`logs/worker.log` shows the handler list), job queue empty, no dead letters (`GET /v1/admin/system/health`).
+1. T-60: confirm `/health` green, worker running (D0: `logs/worker.log` shows the handler list; Compose: `docker compose logs worker`; systemd: `journalctl -u bughunt-worker`), job queue empty, no dead letters (`GET /v1/admin/system/health`).
 2. T-60: freeze configuration.
    - `POST /v1/admin/events/{id}/config` with `freeze: true` (records `rule_set_hash`).
    - Stage config and rule_set_hash were fixed at stage creation.
@@ -256,12 +257,18 @@ Images are pinned by multi-arch digest (never `latest`):
 
 ```bash
 cd /path/to/bug-hunt-hackathon
-export POSTGRES_PASSWORD=...      # dev-only placeholder in the file; override
+export POSTGRES_PASSWORD=...        # postgres superuser (pgadmin)
+export APP_API_PASSWORD=...         # participant/DB role; dev default app_api_dev
+export GT_ADMIN_PASSWORD=...        # evaluator/GT role; dev default gt_admin_dev
 export JWT_SECRET=$(openssl rand -hex 32)
 docker compose up --build
 ```
 
-Services: `postgres` (healthcheck), `db-init` (runs `scripts/ci_bootstrap_db.sh` for least-privilege roles then `scripts/migrate.sh`, exactly once), `api` (uvicorn on 127.0.0.1:8100), `worker` (the evaluator/GT process). The API and worker run as the non-root `appuser` (uid 10001). `EVALUATOR_SPLIT=1` is set because the worker holds the GT credential in this profile; going live additionally requires the `gt_process_split` readiness item.
+`db-init` re-runs are idempotent: on an existing database the bootstrap creates only missing objects and re-syncs the three role passwords from `APP_API_PASSWORD` / `GT_ADMIN_PASSWORD` / `SCHEDULER_PASSWORD`, so `docker compose up` against a kept pgdata volume succeeds after a restart or redeploy. With the dev defaults left in place, `validate_production_config` refuses any `ENVIRONMENT=production` boot (the dev database URLs are exact sentinels), so a forgotten password override fails closed.
+
+Services: `postgres` (healthcheck), `db-init` (runs `scripts/ci_bootstrap_db.sh` for least-privilege roles then `scripts/migrate.sh`, exactly once per boot), `api` (uvicorn on 127.0.0.1:8100), `worker` (the evaluator/GT process). The API and worker run as the non-root `appuser` (uid 10001) and both run with `restart: unless-stopped`, so a crashed process is restarted (the API healthcheck feeds `docker compose ps`); the worker gets a 300 s stop window and the API a 60 s window so the SIGTERM drain finishes, mirroring the systemd units. `EVALUATOR_SPLIT=1` is set because the worker holds the GT credential in this profile; going live additionally requires the `gt_process_split` readiness item. The worker has no HTTP endpoint and therefore no compose healthcheck: judge worker liveness from `GET /v1/admin/system/health` (queue age, dead letters) and `docker compose logs worker` (the startup line lists the registered handlers).
+
+For a production boot, `ENVIRONMENT=production` plus `PROFILE=d1-free-vm` are also required: `validate_production_config` (`backend/app/config.py`) refuses dev-only sentinels and the `d0-local` profile, and `EVALUATOR_SPLIT=1` (already set by the compose file) acknowledges the pre-split GT credential. Set `FRONTEND_ORIGIN` to the deployed origin so the CORS allow-list matches. The `caddy` TLS termination and `cloudflared` Tunnel connector from the master D1 layout are still to be added at rehearsal time.
 
 ### 6.2 systemd (alternative to Compose)
 
