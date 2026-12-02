@@ -31,8 +31,12 @@ enforce the blocking ones).
   clean parity to Option A, seeded from its own `PARTICIPANT_FILES.json`. It has
   no planted defects or flags yet and still blocks READY (item 3 below).
 - The coding-agent rules, prompt template and handoff draft for Level 3 ship
-  inside the workspace (`agent/`), and the side quest pack + HMAC flag
-  manifest are generated (`organizer/sidequest-pack/`); the AI-rules
+  inside the workspace (`agent/`), and the side quest pack and HMAC flag
+  manifest are generated; since AUD-041 the pack and the plaintext manifests
+  (`organizer/sidequest-pack/`, `organizer/sidequest-plaintext.json`,
+  `organizer/flag-1-plaintext.json`) are untracked packaging output and the
+  tracked manifest keeps hashes only (see docs/PACKAGING_FLAG_GENERATION.md);
+  the AI-rules
   amendment and side quest cap remain owner decisions below.
 
 ## Blocking before READY (event-critical)
