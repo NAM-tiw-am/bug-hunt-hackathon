@@ -45,8 +45,9 @@ The REM register in `docs/remediation/README.md` (with `scripts/findings/REM-*.j
 - [x] F-D-01: process supervision is still nohup via `scripts/run_dev.sh`; no compose/systemd/Dockerfile. Landed: `Dockerfile`, `docker-compose.yml` (postgres, one-shot db-init, api and worker as separate services with `restart: unless-stopped`, API healthcheck, 300 s worker drain window) and `deploy/systemd/bughunt-{api,worker}.service` (`Restart=on-failure`, hardened); documented in `docs/DEPLOYMENT_RUNBOOK.md` section 6 and linked from the README. `run_dev.sh` stays as the local-dev path. Image build and stack boot remain runtime-unverified (no container runtime in the authoring environment).
 - [x] F-D-02: auto-submit still holds the stage row lock across diff and artifact I/O (`backend/app/auto_submit.py`).
 - [x] F-D-03: no PostgreSQL statement/lock/idle timeouts; only `connect_timeout` is set (`backend/app/db.py`).
-- [ ] F-D-06/07: `seed.py --reset` still TRUNCATEs without a guard, and `app_api` GRANT ALL (including TRUNCATE) persists across migrations; ledger protection is still trigger-only. (being worked on by Archit)
+- [x] F-D-06/07: `seed.py --reset` TRUNCATE guard + explicit flags, `app_api` GRANT ALL narrowed (no TRUNCATE), ledger protection moved beyond trigger-only (landed with DB-5, see §5). (was: being worked on by Archit)
 - [x] F-D-08: `scripts/migrate.sh` still runs migrations per-statement without a single transaction or advisory lock; 0001 is not re-runnable.
+- [ ] **PR #84 review follow-up:** CI has no container smoke job (`docker build`, then `docker compose up --wait` with secrets set, then a `/health` check plus a database-backed endpoint read, because the health probe only runs `SELECT clock_timestamp()` and would stay green through a bootstrap/grant failure); the container path is validated statically and structurally only. One ubuntu-latest CI job closes the runtime-unverified gap permanently.
 
 ## 5. P3 — polish
 
@@ -62,7 +63,7 @@ The REM register in `docs/remediation/README.md` (with `scripts/findings/REM-*.j
 
 **Auth residuals (Block A):**
 
-- [ ] F-A-02 / AUD-013: **purpose-separated keys remain open.** A versioned global `key_material()` rotation path now exists, but multiple token/hash families still originate from the same `jwt_secret`, and the Fernet key is derived directly from it. Derive separate JWT, refresh-successor/Fernet, receipt, flag, IP and audit-chain keys using explicit domain labels/HKDF, preserve legacy verification during rotation, and add rotation/retired-key tests. Source: `backend/app/security.py::key_material`, `_fernet`, `_audit_chain_key`; `docs/audit/issue-registry.md` AUD-013.
+- [x] F-A-02 / AUD-013: **closed** — purpose-separated keys landed. Every keyed family (JWT signing, session-lease JWTs, successor/Fernet encryption, receipts, flag hashes, IP hashes, audit chain, execution receipts) derives HKDF-SHA256 material with the family label and version in the HKDF info through `security.key_material(family, version)`; per-family version settings (`security_<family>_key_version`, default inheriting `security_key_version`) re-key one family without touching the others. Version 0 stays byte-compatible and every verification path (flag candidates, audit-link candidates, JWT decode, successor decrypt, receipt verify) probes the current and retired keys. Covered by `backend/tests/test_per_family_rekey.py`; rotation recipes in `docs/SECURITY_ARCHITECTURE.md` section 1.
 - [x] F-A-11: **closed/retired** — the old user-status check is no longer a valid contract after the status column was removed; session revocation is rechecked by the principal-resolution path. Do not reintroduce the removed status field.
 - [x] F-A-12: **closed** — refresh now uses a row lock/rate limit and records reuse-revocation in the audit trail.
 - [x] F-A-14: **closed** — `accept_rules` derives the active version from the event row and rejects a mismatched client version (`backend/app/routers/auth.py`); callers cannot accept an obsolete version.
@@ -89,21 +90,19 @@ The REM register in `docs/remediation/README.md` (with `scripts/findings/REM-*.j
 
 **Secret hygiene (from F-H-04/F-H-06/F-J-12, partially resolved):**
 
-- [ ] **AUD-041 / secret hygiene:** event flag plaintexts (dev seed flag in `backend/seed.py` and side-quest plaintexts in `organizer/sidequest-plaintext.json` / the challenge build inputs) remain committed. Keep synthetic dev-only values clearly separated, but generate fresh production/event flags outside the public repository at packaging time, store only HMAC hashes in the platform, and put plaintexts under organizer-only custody. Verify neither the participant tree, CI artifacts nor logs contain production values. The shipped challenge trees being clean does not close the source-secret issue.
+- [x] **AUD-041 / secret hygiene (closed 2026-12-02):** event flag plaintexts no longer committed. `scripts/build_marina_challenge.py` generates fresh random FLAG-1 and side-quest plaintexts at packaging time into gitignored organizer-only manifests (`organizer/sidequest-plaintext.json`, `organizer/flag-1-plaintext.json`); `backend/seed.py` reads both manifests instead of hardcoding FLAG-1; `organizer/sidequest-flags.json` stays tracked with HMAC hashes only; the pack and the plaintext manifests are untracked. `scripts/flag_hygiene_lint.py` fails when a plaintext or an encoded fragment of a live flag is committed (CI + tests in `backend/tests/test_flag_hygiene.py`); CI generates the manifests before the test shards and the e2e seed. Dev-only synthetic fixture values (backend tests) stay clearly separate. See `docs/PACKAGING_FLAG_GENERATION.md`. Note: values already in git history and audit records are retired by the pre-event rotation; history itself is not rewritten.
 
-## 4. Subpar observations and deferred remainders
+## 6. Subpar observations and deferred remainders
 
 Noted while working the items above; not yet implemented.
 
-- [ ] **AUD-042 — no React-render test harness.** **Assigned to: Devansh.** Frontend wiring (provider/component behavior behind the workspace/auth/admin findings) is covered only by logic-level `npm test` + `npm run build`, not by rendered component/router tests. Add a render-test setup (e.g. Testing Library) for AuthProvider, LevelWorkspace, the admin route guard and the real Participants/Operations pages; include loading, error, retry, role, and stale-data states.
-- [ ] **`seed.py --reset` does not clear append-only `audit.entries`.** Stale audit rows accumulate in a long-lived dev/test database and can make `audit_verify` report a broken chain. The proper fix (a privileged reset path or a fresh test DB per session) is tracked with F-D-06/07.
-- [ ] **Local venv missing declared `brotli`.** `test_architecture_harnesses.py` needs `brotli` (declared in `backend/requirements.txt`); it was absent from the local venv and had to be installed. CI installs requirements so it is unaffected, but local setup should install it.
+- [ ] **AUD-042 — no React-render test harness.** **Assigned to: Devansh.** Frontend wiring (provider/component behavior behind the workspace/auth/admin findings) is covered only by logic-level `npm test` + `npm run build`, not by rendered component/router tests. Add a render-test setup (e.g. Testing Library) for AuthProvider, LevelWorkspace, the admin route guard and the real Participants/Operations pages; include loading, error, retry, role, and stale-data states. (being worked on by Archit)
 - [x] **No React-render test harness.** Frontend wiring (provider/component behavior behind F-F-01, F-F-08, F-F-07, F-G-01, F-G-04, F-G-17, and the deadline status/retry) is covered only by `npm test` + `npm run build`, not by dedicated render tests. Add a render-test setup (e.g., Testing Library) for the participant workspace.
-- [x] **`seed.py --reset` does not clear append-only `audit.entries`.** Stale audit rows accumulate in a long-lived dev/test database and can make `audit_verify` report a broken chain. The proper fix (a privileged reset path or a fresh test DB per session) is tracked with F-D-06/07.
+- [x] **`seed.py --reset` does not clear append-only `audit.entries`.** Fixed with DB-5: the reset clears `audit.entries` (and restarts `entries_seq`) on the privileged `DATABASE_URL_ADMIN` connection; `audit_verify` no longer sees stale pre-reset chains. Regression-tested in `tests/test_seed_reset_safety.py`.
 - [x] **Local venv missing declared `brotli`.** `test_architecture_harnesses.py` needs `brotli` (declared in `backend/requirements.txt`); it was absent from the local venv and had to be installed. CI installs requirements so it is unaffected, but local setup should install it.
-- [ ] **Deferred remainders (tracked above, repeated here for visibility):** TODO §1 item 7 (middleware streaming counter), F-D-06/07 grants/ledger, F-A-02 full per-family re-key, and the migration-0003 `event_id` uniqueness refactor each shipped only a safe slice (or nothing) and remain open with a documented plan.
+- [ ] **Deferred remainders (tracked above, repeated here for visibility):** TODO §1 item 7 (middleware streaming counter), F-D-06/07 grants/ledger, and the migration-0003 `event_id` uniqueness refactor each shipped only a safe slice (or nothing) and remain open with a documented plan. (F-A-02 per-family re-key completed 2026-12-02 and removed from this list.) (being worked on by Archit)
 
-## 5. DB robustness work (single task, whole scope)
+## 7. DB robustness work (single task, whole scope)
 
 One consolidated task covering every database-robustness item raised across the
 DB audit (`docs/audit/database/database-audit.md` §6), the load-readiness review
@@ -133,21 +132,34 @@ current tree before starting.
   `event_id` to the migration-0003 uniqueness keys (level_drafts,
   participant_progress, participant_pointers) via a forward migration (this
   supersedes the standalone migration-0003 item in §3).
-- [ ] **DB-5. Seed/reset and grant safety (F-D-06/07).** Add a production guard
+- [x] **DB-5. Seed/reset and grant safety (F-D-06/07).** Add a production guard
   that refuses to run `seed.py` against a non-dev `DATABASE_URL`; guard
   `seed.py --reset` TRUNCATE behind an explicit flag; tighten the `app_api`
   `GRANT ALL` (including TRUNCATE) so it does not persist across migrations; move
   ledger protection beyond trigger-only; provide a privileged reset path for
   append-only `audit.entries` (or a fresh test DB per session). Supersedes the
   §3 F-D-06/07 and §4 audit-entries items.
+  Landed 2026-12-02: `ENVIRONMENT=production` is a hard stop for seed/reset, plain
+  seeding refuses non-dev DB names (`ALLOW_DEV_SEED=1` overrides; `ALLOW_DEV_RESET=1`
+  for --reset), grants narrowed in `scripts/dev_db.sh` + `scripts/ci_bootstrap_db.sh`
+  (REVOKE-based, re-runnable), migration 0023 adds a statement-level TRUNCATE guard
+  on the ledger, and the reset runs its TRUNCATEs + the `audit.entries` cleanup on
+  the new privileged `DATABASE_URL_ADMIN` connection. Tests:
+  `tests/test_seed_reset_safety.py`.
 - [ ] **DB-6. Migration robustness (F-D-08).** Run each migration file in a single
   transaction under an advisory lock and make 0001 re-runnable (verify current
   state first (§3 marks F-D-08 partially landed).
 - [ ] **DB-7. Upload read-before-size-check.** Replace the unbounded
   `await file.read()` before the cap in the admin upload route with a bounded
   stream read (also a memory-spike fix).
-- [ ] **DB-8. Per-family key re-key path (F-A-02).** Add a re-key path so the five
-  token/hash families are not all bound to a single `jwt_secret`. Supersedes the
+- [x] **DB-8. Per-family key re-key path (F-A-02).** Landed: each keyed family
+  (jwt signing, session-lease JWTs, successor encryption, receipts, flag hashes,
+  IP hashes, audit chain, execution receipts) derives HKDF-SHA256 key material
+  with the family label and version in the HKDF info through
+  `security.key_material(family, version)`; per-family version settings in
+  `config.py` (default `None` inherits `security_key_version`), v0 stays
+  byte-compatible, and every verification path accepts the current and retired
+  keys. Covered by `backend/tests/test_per_family_rekey.py`. Supersedes the
   §3 F-A-02 item.
 
 Exit criteria: all sub-items landed with regression tests (constraint/concurrency
@@ -155,7 +167,7 @@ tests for DB-4, timeout behavior for DB-1, lease-wedge for DB-3), `cd backend &&
 pytest` green, and the DB-audit §2 weaknesses marked resolved or documented as
 accepted. Tick each sub-item here in the same commit that fixes it.
 
-## 6. Explicitly closed by later work (do not redo)
+## 8. Explicitly closed by later work (do not redo)
 
 The closure list below is historical evidence, not permission to ignore a regression or a later source contradiction. AUD-001, AUD-002 and AUD-025 were recorded as closed in an earlier registry update but are **re-opened at current main**: the reset page calls an absent route, artifact scoring still lacks award claims/test-results support, and Landing still says “Ten planted defects”. Their current remediation is in §§3 and 5. F-G-17's old route redirect is intentional compatibility; its stale CTA residual is open in §5.
 

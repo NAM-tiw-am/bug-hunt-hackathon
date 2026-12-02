@@ -37,7 +37,7 @@ from ..config import settings
 from ..db import db_now, uuid7
 from ..errors import ApiError
 from ..feature_flags import is_enabled as flag_enabled
-from ..security import sha256_hex
+from ..security import key_candidates, key_material, sha256_hex
 from .executors import AttemptRequest, get_executor
 
 PRIORITY_RANK = {"P0_CORE": 0, "P1_OFFICIAL_DETERMINISTIC": 1, "P2_PRACTICE": 2}
@@ -49,9 +49,10 @@ NONCE_BYTES = 24
 
 
 def _receipt_key() -> bytes:
-    # Derived (not raw) from the boot secret; receipts are server-authenticity
-    # proofs, never exposed to workers or participants.
-    return hashlib.sha256(("bh-execution-receipts-v1:" + settings.jwt_secret).encode("utf-8")).digest()
+    # Derived (not raw) from the boot secret through the per-family derivation
+    # (F-A-02); receipts are server-authenticity proofs, never exposed to
+    # workers or participants.
+    return key_material("execution_receipt")
 
 
 def canonical_receipt_bytes(payload: dict) -> bytes:
@@ -63,7 +64,13 @@ def sign_receipt(payload: dict) -> str:
 
 
 def verify_receipt(payload: dict, signature: str) -> bool:
-    return hmac.compare_digest(sign_receipt(payload), str(signature or ""))
+    # F-A-02: accept a receipt signed under any still-accepted family key, so a
+    # re-key does not invalidate receipts already handed out.
+    for key in key_candidates("execution_receipt"):
+        expected = hmac.new(key, canonical_receipt_bytes(payload), hashlib.sha256).hexdigest()
+        if hmac.compare_digest(expected, str(signature or "")):
+            return True
+    return False
 
 
 # --- job enqueue ---------------------------------------------------------------

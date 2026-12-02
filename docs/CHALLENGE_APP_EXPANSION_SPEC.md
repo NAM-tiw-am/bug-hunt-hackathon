@@ -146,8 +146,10 @@ organizer/
   gt-manifest.json            restricted: codes, level, points, aliases, anchors
   injection-manifest.json     restricted: ordered patches applied to reference
   answer-key.md               restricted: reproduction, root cause, fix guidance
-  sidequest-plaintext.json    restricted: side quest flag plaintext for hashing
-  sidequest-pack/             participant download, not part of the file tree
+  sidequest-plaintext.json    restricted, untracked: side quest plaintext generated at packaging time
+  flag-1-plaintext.json       restricted, untracked: FLAG-1 plaintext generated at packaging time
+  sidequest-flags.json        non-secret: baked HMAC hashes + secret fingerprint
+  sidequest-pack/             untracked participant download built at packaging time, not part of the file tree
   hidden_tests/               restricted: offline checks used by the builder
 scripts/
   challenge_content.py        defect authoring source (restricted)

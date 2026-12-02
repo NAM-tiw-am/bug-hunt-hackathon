@@ -98,7 +98,7 @@ jobs:
               tests/test_auth_security_primitives.py tests/test_root.py
               tests/test_auth_session_ownership.py tests/test_virtual_paths.py
               tests/test_argon2_bound.py tests/test_config.py
-              tests/test_seed_reset.py
+              tests/test_flag_hygiene.py tests/test_per_family_rekey.py
           - group: evaluator
             tests: >-
               tests/test_security_dependencies.py tests/test_evaluator_handlers.py
@@ -132,6 +132,7 @@ jobs:
               tests/test_flow_submissions.py tests/test_flow_repo_lock.py
               tests/test_flow_auto_submit.py tests/test_scoring.py
               tests/test_idempotency.py tests/test_gt_isolation.py
+              tests/test_seed_reset_safety.py
               tests/test_worker_jobs.py tests/test_worker_flow.py
               tests/test_worker_auto_submit.py
               tests/test_artifact_quota_cleanup.py
@@ -192,6 +193,11 @@ jobs:
           backend/.venv/bin/pip install -r backend/requirements.txt -r backend/requirements-dev.txt
       - name: Activate backend virtualenv
         run: echo "$PWD/backend/.venv/bin" >> "$GITHUB_PATH"
+      # AUD-041: flag plaintexts are packaging output, not repo files. Every
+      # shard generates the untracked manifests (fresh random event flags per
+      # checkout) before seeding or submitting flag codes.
+      - name: Generate packaging-time flag manifests
+        run: python scripts/build_marina_challenge.py --flags-only
       # Create database, roles and schemas on the CI service via the shared
       # bootstrap script (single source of truth with the e2e job).
       - name: Create database, roles and schemas
@@ -288,6 +294,10 @@ jobs:
       PGPORT: 5433
       DATABASE_URL_APP: postgresql+psycopg://app_api:app_api_dev@127.0.0.1:5433/bughunt
       DATABASE_URL_GT: postgresql+psycopg://gt_admin:gt_admin_dev@127.0.0.1:5433/bughunt
+      # F-D-06/07 (DB-5): seed.py --reset runs its TRUNCATE statements on the
+      # privileged owner connection (pgadmin, trust auth in the service
+      # container); the app_api runtime role no longer holds TRUNCATE.
+      DATABASE_URL_ADMIN: postgresql+psycopg://pgadmin@127.0.0.1:5433/bughunt
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (actions/checkout)
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0 (actions/setup-python)
@@ -318,6 +328,9 @@ jobs:
         env:
           DB: bughunt
           PGUSER: pgadmin
+      # AUD-041: the seed reads the untracked packaging-time flag manifests.
+      - name: Generate packaging-time flag manifests
+        run: python scripts/build_marina_challenge.py --flags-only
       - name: Seed demo data
         run: |
           cd backend
@@ -424,3 +437,5 @@ jobs:
       - name: No TODO/Lorem/XXX in platform code
         run: |
           ! grep -rnE "TODO|Lorem|XXX" frontend/src/ backend/app/ backend/tests/ backend/seed.py backend/worker.py backend/migrations/ scripts/
+      - name: No committed flag plaintext (AUD-041)
+        run: python scripts/flag_hygiene_lint.py

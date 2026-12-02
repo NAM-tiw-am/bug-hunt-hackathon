@@ -2,6 +2,9 @@
 # Idempotency-Key headers and idempotency_key kwargs), not secrets. The default
 # generic-api-key rule false-positives on their test fixtures. This allowlist is
 # scoped to that shape only; every other generic-api-key match still fails the scan.
+# The bughunt-rekey-v1 literal is the same story: a public HKDF info label for the
+# versioned family keys (F-A-02 / DB-8), not a secret; the rule false-positives on
+# the constant name containing "key". Scoped to that exact literal only.
 [extend]
 useDefault = true
 
@@ -9,4 +12,4 @@ useDefault = true
 id = "generic-api-key"
 [rules.allowlist]
 regexTarget = "match"
-regexes = ['(?i)idempotency[-_]?key']
+regexes = ['(?i)idempotency[-_]?key', 'bughunt-rekey-v1']

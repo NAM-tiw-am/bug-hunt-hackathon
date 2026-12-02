@@ -25,11 +25,47 @@ TEST_DB = os.environ.get("TEST_DB", "bughunt_test")
 PGPORT = os.environ.get("PGPORT", "5434")
 APP_URL = f"postgresql+psycopg://app_api:app_api_dev@127.0.0.1:{PGPORT}/{TEST_DB}?options=-c%20timezone%3DUTC"
 GT_URL = f"postgresql+psycopg://gt_admin:gt_admin_dev@127.0.0.1:{PGPORT}/{TEST_DB}?options=-c%20timezone%3DUTC"
+# F-D-06/07 (DB-5): the seed reset's TRUNCATE statements and the audit.entries
+# cleanup run on the privileged owner role (pgadmin, trust auth locally and in
+# the CI service container), never on the app_api runtime role.
+ADMIN_URL = f"postgresql+psycopg://pgadmin@127.0.0.1:{PGPORT}/{TEST_DB}?options=-c%20timezone%3DUTC"
 
 os.environ["DATABASE_URL_APP"] = APP_URL
 os.environ["DATABASE_URL_GT"] = GT_URL
+os.environ["DATABASE_URL_ADMIN"] = ADMIN_URL
 os.environ["ENVIRONMENT"] = "development"
 os.environ["JWT_SECRET"] = "test-secret-not-for-production-0123456789abcdef32bytes"
+
+
+def _ensure_packaging_flag_manifests() -> None:
+    """AUD-041: flag plaintexts are untracked packaging output, not repo files.
+
+    The side quest plaintexts and FLAG-1 live in untracked organizer-only
+    manifests that scripts/build_marina_challenge.py produces. Seeding (and
+    the tests that submit flag codes) need them to exist, so a fresh checkout
+    bootstraps them here exactly like the database bootstrap below keeps bare
+    `pytest` working. Values generated this way are fresh random event flags;
+    they never print and never get committed.
+    """
+    needed = [
+        REPO_ROOT / "organizer" / "sidequest-plaintext.json",
+        REPO_ROOT / "organizer" / "flag-1-plaintext.json",
+    ]
+    if all(path.exists() for path in needed):
+        return
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "build_marina_challenge.py"), "--flags-only"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0 or not all(path.exists() for path in needed):
+        raise RuntimeError(
+            "packaging bootstrap failed: could not generate the untracked flag manifests "
+            "(python scripts/build_marina_challenge.py --flags-only).\n" + (proc.stderr or proc.stdout)[-1500:]
+        )
+
+
+_ensure_packaging_flag_manifests()
 
 
 @pytest.fixture(scope="session")

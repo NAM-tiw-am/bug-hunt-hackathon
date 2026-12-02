@@ -11,11 +11,21 @@ Steps (spec 3.2):
   5. write PARTICIPANT_FILES.json for challenge-app-injected/, challenge-app/, and challenge-app-option-b/
   6. resolve anchors to line ranges + 3-line window hashes -> organizer/gt-manifest.json
   7. generate organizer/hidden_tests/ and organizer/answer-key.md
-  8. build the side quest pack + HMAC flag manifests (8 quests: SQ-1..SQ-8)
+  8. generate packaging-time flag material (SQ-1..SQ-8 + FLAG-1) into the
+     untracked organizer-only plaintext manifests, sync the audit-seed
+     fragments in both challenge trees, build the side quest pack and write
+     the HMAC hash manifest (8 quests: SQ-1..SQ-8)
   9. run the gates (npm test on both trees, hidden tests red/green)
  10. print the diff summary for the two-reviewer audit
 
+Flag plaintexts are never committed: they are generated fresh at packaging
+time (or loaded from the local manifests when present) and stay under
+organizer-only custody. See docs/PACKAGING_FLAG_GENERATION.md and
+scripts/flag_hygiene_lint.py, which fails when a plaintext or an encoded
+fragment reaches a committed blob.
+
 Usage: python scripts/build_marina_challenge.py [--skip-tests] [--sidequests-only]
+       python scripts/build_marina_challenge.py --flags-only [--regenerate-flags]
 """
 
 from __future__ import annotations
@@ -26,6 +36,7 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -40,6 +51,8 @@ ORGANIZER = REPO / "organizer"
 FRONTEND = REPO / "frontend"
 MANIFEST_PATH = ORGANIZER / "injection-manifest.json"
 BACKEND = REPO / "backend"
+PLAINTEXT_MANIFEST = ORGANIZER / "sidequest-plaintext.json"
+FLAG1_MANIFEST = ORGANIZER / "flag-1-plaintext.json"
 
 TC_TEMPLATE = """"use strict";
 // Generated Level 1 check {tc_id}: {title}
@@ -250,6 +263,7 @@ def sidequest_participant_leakage_lint() -> None:
     banned = (
         "FLAG{",
         "sidequest-plaintext.json",
+        "flag-1-plaintext.json",
         "sidequest-flags.json",
         "SIDEQUESTS_ROUND3.md",
         "answer-key.md",
@@ -270,6 +284,16 @@ def sidequest_participant_leakage_lint() -> None:
                     hits.append(f"{path.relative_to(REPO)}: contains restricted token {token!r}")
     if hits:
         fail("side-quest leakage lint:\n" + "\n".join(hits))
+
+
+def run_flag_hygiene_lint() -> None:
+    """Fail the build when a live plaintext (or encoded fragment) is committed."""
+    import flag_hygiene_lint  # scripts/ is sys.path[0] when run as a script
+
+    findings = flag_hygiene_lint.collect_findings()
+    if findings:
+        fail("flag hygiene lint:\n" + "\n".join(findings))
+    print("flag hygiene lint: no committed flag plaintext or encoded fragment")
 
 
 def write_participant_manifest(root: Path, *, generated_by: str) -> list[str]:
@@ -429,80 +453,259 @@ def generate_answer_key(manifest: dict, flags: list[dict]) -> None:
         if entry.get("tc"):
             lines.append(f"Level 1 check: {entry['tc']['id']} ({entry['tc']['title']})")
         lines.append("Hidden tests: " + ", ".join(entry["hidden_tests"]))
-    lines += ["", "## Side quest flags (plaintext, organizer only)", ""]
+    lines += ["", "## Side quest flags (organizer only)", ""]
     for flag in flags:
-        lines.append(f"- {flag['flag_key']}: {flag['plaintext']} ({flag['points']} points) - {flag['position_label']}")
+        lines.append(f"- {flag['flag_key']}: {flag['points']} points - {flag['position_label']}")
+    lines += [
+        "",
+        "Plaintexts are not reproduced in this file: they are generated at packaging time",
+        "and live in the untracked organizer-only manifests (organizer/sidequest-plaintext.json",
+        "and organizer/flag-1-plaintext.json). This answer key is committed and must stay",
+        "plaintext-free; scripts/flag_hygiene_lint.py fails when a plaintext or an encoded",
+        "fragment of a live flag reaches a committed blob.",
+    ]
     (ORGANIZER / "answer-key.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def flag_code_hash(code: str) -> str:
-    """Mirrors app.security.flag_code_hash exactly: HMAC-SHA256 of the stripped
-    code under settings.jwt_secret (env override JWT_SECRET honored, same
-    pydantic-settings default). Keep the two in sync."""
+    """Mirrors app.security.flag_code_hash under the default (version 0)
+    settings, where the flag family's key material is the raw jwt_secret
+    (F-A-02 legacy compatibility). Ops verification only: seeding derives the
+    authoritative runtime HMAC through app.security itself. Keep in sync with
+    the version-0 semantics if the default changes."""
     secret = os.environ.get("JWT_SECRET", "dev-only-insecure-secret-replace-me")
     return hmac.new(secret.encode(), code.strip().encode(), hashlib.sha256).hexdigest()
 
 
-def build_sidequests() -> list[dict]:
-    """Deterministic side quest pack (spec 6.3). Plaintext stays in the answer key."""
-    flags = [
-        {
-            "flag_key": "SQ-1",
-            "plaintext": "FLAG{layer_by_layer_b64_5e21}",
-            "points": 30,
-            "max_awards": 99,
-            "position_label": "field notes",
-        },
-        {
-            "flag_key": "SQ-2",
-            "plaintext": "FLAG{gateway_7f3a9c21}",
-            "points": 30,
-            "max_awards": 99,
-            "position_label": "gateway log",
-        },
-        {
-            "flag_key": "SQ-3",
-            "plaintext": "FLAG{ghost_commit_9a1c}",
-            "points": 30,
-            "max_awards": 99,
-            "position_label": "ghost bundle",
-        },
-        {
-            "flag_key": "SQ-4",
-            "plaintext": "FLAG{vigenere_fallback_2b7d}",
-            "points": 40,
-            "max_awards": 99,
-            "position_label": "notice board",
-        },
-        {
-            "flag_key": "SQ-5",
-            "plaintext": "FLAG{lsb_pixels_e64f}",
-            "points": 40,
-            "max_awards": 99,
-            "position_label": "campus photo",
-        },
-        {
-            "flag_key": "SQ-6",
-            "plaintext": "FLAG{last_row_included_7c1d}",
-            "points": 30,
-            "max_awards": 99,
-            "position_label": "audit pages",
-        },
-        {
-            "flag_key": "SQ-7",
-            "plaintext": "FLAG{retry_once_cursor_9f42}",
-            "points": 40,
-            "max_awards": 99,
-            "position_label": "audit digest",
-        },
-        {
-            "flag_key": "SQ-8",
-            "plaintext": "FLAG{ist_due_boundary_3a8b}",
-            "points": 30,
-            "max_awards": 99,
-            "position_label": "audit schedule",
-        },
-    ]
+# Non-secret side quest metadata (points, award caps, delivery surface). The
+# plaintext values are NOT stored here: they are generated at packaging time
+# into the untracked organizer-only manifests (see generate_flag_material).
+FLAG_SPECS = [
+    {"flag_key": "SQ-1", "points": 30, "max_awards": 99, "position_label": "field notes"},
+    {"flag_key": "SQ-2", "points": 30, "max_awards": 99, "position_label": "gateway log"},
+    {"flag_key": "SQ-3", "points": 30, "max_awards": 99, "position_label": "ghost bundle"},
+    {"flag_key": "SQ-4", "points": 40, "max_awards": 99, "position_label": "notice board"},
+    {"flag_key": "SQ-5", "points": 40, "max_awards": 99, "position_label": "campus photo"},
+    {"flag_key": "SQ-6", "points": 30, "max_awards": 99, "position_label": "audit pages"},
+    {"flag_key": "SQ-7", "points": 40, "max_awards": 99, "position_label": "audit digest"},
+    {"flag_key": "SQ-8", "points": 30, "max_awards": 99, "position_label": "audit schedule"},
+]
+
+# FLAG-1 (admin corner, broken access control) is generated the same way and
+# kept in its own manifest so the side quest manifest keeps its exact schema.
+# The position_label mirrors the note seed.py historically stored for FLAG-1.
+FLAG1_SPEC = {
+    "points": 30,
+    "max_awards": 99,
+    "position_label": "Admin notice returned by the unauthenticated admin overview API (broken access control).",
+}
+
+FRESH_FLAG_BODY_BYTES = 16  # 32 hex characters: 128 bits of flag entropy.
+
+
+def _fresh_flag_plaintext() -> str:
+    return f"FLAG{{{secrets.token_hex(FRESH_FLAG_BODY_BYTES)}}}"
+
+
+def _split_text(text: str, parts: int) -> list[str]:
+    """Split text into near-equal chunks in order (deterministic)."""
+    size, remainder = divmod(len(text), parts)
+    chunks = []
+    start = 0
+    for index in range(parts):
+        end = start + size + (1 if index < remainder else 0)
+        chunks.append(text[start:end])
+        start = end
+    return chunks
+
+
+def _b64(text: str) -> str:
+    return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+
+def _load_sidequest_plaintexts() -> list[dict]:
+    data = json.loads(PLAINTEXT_MANIFEST.read_text(encoding="utf-8"))
+    rows = data.get("flags")
+    expected_keys = [spec["flag_key"] for spec in FLAG_SPECS]
+    if not isinstance(rows, list) or [row.get("flag_key") for row in rows] != expected_keys:
+        fail(f"{PLAINTEXT_MANIFEST.name} has an unexpected shape; rotate with --regenerate-flags")
+    for row in rows:
+        plaintext = row.get("plaintext")
+        if not isinstance(plaintext, str) or not (plaintext.startswith("FLAG{") and plaintext.endswith("}")):
+            fail(f"{PLAINTEXT_MANIFEST.name}: invalid plaintext for {row.get('flag_key')}")
+    return rows
+
+
+def _load_flag1_plaintext() -> dict:
+    data = json.loads(FLAG1_MANIFEST.read_text(encoding="utf-8"))
+    row = data.get("flag_1")
+    if not isinstance(row, dict) or not str(row.get("plaintext", "")).startswith("FLAG{"):
+        fail(f"{FLAG1_MANIFEST.name} has an unexpected shape; rotate with --regenerate-flags")
+    return row
+
+
+def generate_flag_material(regenerate: bool = False) -> tuple[list[dict], dict]:
+    """Load or generate the packaging-time flag material (RESTRICTED).
+
+    The plaintext manifests live under organizer/ only and are untracked
+    (gitignored). Without --regenerate-flags an existing pair is loaded as-is,
+    so re-running the build never rotates the event values silently. Fresh
+    values are 128-bit random FLAG{...} strings; they are never printed or
+    logged here.
+    """
+    if regenerate or not PLAINTEXT_MANIFEST.exists() or not FLAG1_MANIFEST.exists():
+        if not regenerate and (PLAINTEXT_MANIFEST.exists() or FLAG1_MANIFEST.exists()):
+            fail(
+                "flag manifests are half present "
+                f"({PLAINTEXT_MANIFEST.name}: {PLAINTEXT_MANIFEST.exists()}, "
+                f"{FLAG1_MANIFEST.name}: {FLAG1_MANIFEST.exists()}); "
+                "regenerate the pair together with --regenerate-flags"
+            )
+        flags = [
+            {
+                "flag_key": spec["flag_key"],
+                "plaintext": _fresh_flag_plaintext(),
+                "points": spec["points"],
+                "max_awards": spec["max_awards"],
+                "position_label": spec["position_label"],
+            }
+            for spec in FLAG_SPECS
+        ]
+        flag1 = {
+            "plaintext": _fresh_flag_plaintext(),
+            "points": FLAG1_SPEC["points"],
+            "max_awards": FLAG1_SPEC["max_awards"],
+            "position_label": FLAG1_SPEC["position_label"],
+        }
+        PLAINTEXT_MANIFEST.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "note": (
+                        "RESTRICTED: packaging-time generated side quest codes. Untracked "
+                        "organizer-only custody; never ships to participants or commits."
+                    ),
+                    "flags": flags,
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        FLAG1_MANIFEST.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "note": (
+                        "RESTRICTED: packaging-time generated FLAG-1 code. Untracked "
+                        "organizer-only custody; never ships to participants or commits."
+                    ),
+                    "flag_1": flag1,
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        print(
+            "flag material: generated fresh plaintext manifests (untracked) for "
+            f"{len(flags)} side quests + FLAG-1; rotate explicitly with --regenerate-flags"
+        )
+    else:
+        flags = _load_sidequest_plaintexts()
+        flag1 = _load_flag1_plaintext()
+    return flags, flag1
+
+
+AUDIT_SEED_JS = REFERENCE / "db" / "seeds" / "audit.js"
+AUDIT_SEED_PY = OPTION_B / "db" / "seeds" / "audit.py"
+
+
+def _audit_seed_js_content(pages: list[str], digest: list[str], schedule: list[str]) -> str:
+    return (
+        '"use strict";\n'
+        "\n"
+        "// Deterministic fixtures for the optional audit routes. These rows are local\n"
+        "// to the side-quest surface and never touch the main campus tables.\n"
+        "\n"
+        'const AUDIT_NOW = "2026-12-06T09:00:00.000Z";\n'
+        "\n"
+        "const AUDIT_PAGE_ROWS = [\n"
+        f'  {{ seq: 1, note: "Library hours", fragment: "{_b64(pages[0])}" }},\n'
+        f'  {{ seq: 2, note: "Lab booking", fragment: "{_b64(pages[1])}" }},\n'
+        f'  {{ seq: 3, note: "Exam roster", fragment: "{_b64(pages[2])}" }},\n'
+        "];\n"
+        "\n"
+        "const AUDIT_DIGEST_EVENTS = [\n"
+        f'  {{ ordinal: 1, event_id: "EV-1", title: "Library hours", fragment: "{_b64(digest[0])}" }},\n'
+        f'  {{ ordinal: 2, event_id: "EV-2", title: "Campus wifi maintenance", fragment: "{_b64(digest[1])}" }},\n'
+        f'  {{ ordinal: 3, event_id: "EV-3", title: "Exam roster", fragment: "{_b64(digest[2])}" }},\n'
+        "];\n"
+        "\n"
+        "const AUDIT_SCHEDULE_ROWS = [\n"
+        f'  {{ id: "library", title: "Library hours", due_on: "2026-12-06", fragment: "{_b64(schedule[0])}" }},\n'
+        f'  {{ id: "lab", title: "Lab access", due_on: "2026-12-07", fragment: "{_b64(schedule[1])}" }},\n'
+        "];\n"
+        "\n"
+        "module.exports = { AUDIT_NOW, AUDIT_PAGE_ROWS, AUDIT_DIGEST_EVENTS, AUDIT_SCHEDULE_ROWS };\n"
+    )
+
+
+def _audit_seed_py_content(pages: list[str], digest: list[str], schedule: list[str]) -> str:
+    return (
+        '"""Deterministic fixtures for the optional side-quest audit routes.\n'
+        "\n"
+        "These rows are local to the side-quest surface and never touch the main campus\n"
+        "tables. Values are fixed so both challenge variants return identical responses.\n"
+        '"""\n'
+        "\n"
+        'AUDIT_NOW = "2026-12-06T09:00:00.000Z"\n'
+        "\n"
+        "AUDIT_PAGE_ROWS = [\n"
+        f'    {{"seq": 1, "note": "Library hours", "fragment": "{_b64(pages[0])}"}},\n'
+        f'    {{"seq": 2, "note": "Lab booking", "fragment": "{_b64(pages[1])}"}},\n'
+        f'    {{"seq": 3, "note": "Exam roster", "fragment": "{_b64(pages[2])}"}},\n'
+        "]\n"
+        "\n"
+        "AUDIT_DIGEST_EVENTS = [\n"
+        f'    {{"ordinal": 1, "event_id": "EV-1", "title": "Library hours", "fragment": "{_b64(digest[0])}"}},\n'
+        f'    {{"ordinal": 2, "event_id": "EV-2", "title": "Campus wifi maintenance", "fragment": "{_b64(digest[1])}"}},\n'
+        f'    {{"ordinal": 3, "event_id": "EV-3", "title": "Exam roster", "fragment": "{_b64(digest[2])}"}},\n'
+        "]\n"
+        "\n"
+        "AUDIT_SCHEDULE_ROWS = [\n"
+        f'    {{"id": "library", "title": "Library hours", "due_on": "2026-12-06", "fragment": "{_b64(schedule[0])}"}},\n'
+        f'    {{"id": "lab", "title": "Lab access", "due_on": "2026-12-07", "fragment": "{_b64(schedule[1])}"}},\n'
+        "]\n"
+    )
+
+
+def sync_audit_fragments(flags: list[dict]) -> None:
+    """Regenerate the SQ-6..SQ-8 fragment fixtures in both challenge trees.
+
+    The audit routes surface the flag as base64 fragments, so a packaging-time
+    rotation must reach the shipped fixtures too: the platform verifies HMAC
+    hashes of the fresh plaintexts while participants decode the fragments the
+    routes return. The rewritten fixtures are working-tree output of the
+    packaging run and must not be committed;
+    scripts/flag_hygiene_lint.py fails when an encoded fragment of a live
+    plaintext reaches a committed blob.
+    """
+    by_key = {flag["flag_key"]: flag["plaintext"] for flag in flags}
+    # pages: three rows, middle row is a dummy; digest: three rows in order;
+    # schedule: two rows in order.
+    pages = [by_key["SQ-6"][: len(by_key["SQ-6"]) // 2], "dummy", by_key["SQ-6"][len(by_key["SQ-6"]) // 2 :]]
+    digest = _split_text(by_key["SQ-7"], 3)
+    schedule = _split_text(by_key["SQ-8"], 2)
+    AUDIT_SEED_JS.write_text(_audit_seed_js_content(pages, digest, schedule), encoding="utf-8")
+    AUDIT_SEED_PY.write_text(_audit_seed_py_content(pages, digest, schedule), encoding="utf-8")
+    print("audit fragment fixtures regenerated in challenge-app and challenge-app-option-b (packaging output)")
+
+
+def build_sidequests(flags: list[dict]) -> list[dict]:
+    """Deterministic side quest pack (spec 6.3), built from the packaging-time
+    plaintexts. The pack encodes the answers, so it is untracked organizer
+    material regenerated on every packaging run."""
     pack = ORGANIZER / "sidequest-pack"
     if pack.exists():
         shutil.rmtree(pack)
@@ -521,6 +724,7 @@ def build_sidequests() -> list[dict]:
     )
 
     # SQ-2: gateway log, 400 lines, token split across two headers.
+    gateway_parts = _split_text(flags[1]["plaintext"], 2)
     log = []
     for i in range(400):
         line = (
@@ -529,9 +733,9 @@ def build_sidequests() -> list[dict]:
         )
         log.append(line)
         if i == 87:
-            log.append('2026-12-06T09:01:27Z gw-1 hdr retry-x: session=j83k x-flag-part: "FLAG{gateway_"')
+            log.append(f'2026-12-06T09:01:27Z gw-1 hdr retry-x: session=j83k x-flag-part: "{gateway_parts[0]}"')
         if i == 231:
-            log.append('2026-12-06T09:03:51Z gw-1 hdr probe: upstream=notes x-flag-part: "7f3a9c21}"')
+            log.append(f'2026-12-06T09:03:51Z gw-1 hdr probe: upstream=notes x-flag-part: "{gateway_parts[1]}"')
     (pack / "gateway.log").write_text("\n".join(log) + "\n", encoding="utf-8")
 
     # SQ-3: git bundle with a reverted commit (built in a temp repo).
@@ -572,7 +776,7 @@ def build_sidequests() -> list[dict]:
 
     # SQ-4: Vigenere with a known crib.
     key = "FALLBACK"
-    plaintext = "the library closes at nine tonight. the access phrase is FLAG{vigenere_fallback_2b7d}"
+    plaintext = f"the library closes at nine tonight. the access phrase is {flags[3]['plaintext']}"
 
     def vigenere(text: str, key: str) -> str:
         out = []
@@ -593,13 +797,16 @@ def build_sidequests() -> list[dict]:
     )
 
     # SQ-5: PNG with the flag in the least significant bits + offline decoder.
+    # The payload is length-prefixed so the decoder recovers any length up to
+    # 255 bytes; the old hand-built pair omitted the prefix and truncated the
+    # first character on decode.
     from PIL import Image
 
-    flag = flags[4]["plaintext"]
-    payload = flag.encode()
+    payload = flags[4]["plaintext"].encode()
+    data = bytes([len(payload)]) + payload
     img = Image.new("RGB", (64, 64), (36, 64, 96))
     pixels = img.load()
-    bits = "".join(f"{byte:08b}" for byte in payload) + "0" * 8
+    bits = "".join(f"{byte:08b}" for byte in data)
     idx = 0
     for y in range(64):
         for x in range(64):
@@ -609,6 +816,9 @@ def build_sidequests() -> list[dict]:
             pixels[x, y] = ((r & 0xFE) | int(bits[idx]), g, b)
             idx += 1
     img.save(pack / "campus.png")
+    # The decoder reads the length prefix first, so any payload length up to
+    # 255 bytes decodes; packaging-time flags are longer than the old
+    # hand-written ones and must not be truncated by a fixed cap.
     (pack / "decode_lsb.py").write_text(
         '"""Offline helper: read the length-prefixed LSB payload from campus.png."""\n'
         "from PIL import Image\n"
@@ -618,10 +828,7 @@ def build_sidequests() -> list[dict]:
         "for y in range(img.height):\n"
         "    for x in range(img.width):\n"
         "        bits.append(img.getpixel((x, y))[0] & 1)\n"
-        "        if len(bits) >= 8 * (1 + 32):  # length byte + longest plausible payload\n"
-        "            break\n"
-        "    if len(bits) >= 8 * 33:\n"
-        "        break\n"
+        "\n"
         "def to_bytes(bitlist, n):\n"
         "    out = bytearray()\n"
         "    for i in range(n):\n"
@@ -631,13 +838,15 @@ def build_sidequests() -> list[dict]:
         "        out.append(byte)\n"
         "    return bytes(out)\n"
         "length = to_bytes(bits, 1)[0]\n"
+        "if not 1 <= length <= 255 or len(bits) < 8 * (1 + length):\n"
+        "    raise SystemExit('no length-prefixed payload found')\n"
         "print(to_bytes(bits[8:], length).decode(errors='replace'))\n",
         encoding="utf-8",
     )
     return flags
 
 
-def write_flag_manifest(flags: list[dict]) -> None:
+def write_hash_manifest(flags: list[dict]) -> None:
     data = [
         {
             "flag_key": f["flag_key"],
@@ -648,36 +857,22 @@ def write_flag_manifest(flags: list[dict]) -> None:
         }
         for f in flags
     ]
-    # Restricted plaintext manifest: seed derives the runtime HMAC itself, so
-    # side quest verification works under any deployment JWT_SECRET (same
-    # semantics as the FLAG-1 plaintext tuple). RESTRICTED storage, like the
-    # answer key.
-    (ORGANIZER / "sidequest-plaintext.json").write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "note": "RESTRICTED: plaintext side quest codes for seeding; never ships to participants.",
-                "flags": [
-                    {
-                        "flag_key": f["flag_key"],
-                        "plaintext": f["plaintext"],
-                        "points": f["points"],
-                        "max_awards": f["max_awards"],
-                        "position_label": f["position_label"],
-                    }
-                    for f in flags
-                ],
-            },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    # Hash manifest (non-secret, tracked): baked HMAC hashes under the
+    # build-time JWT_SECRET plus a fingerprint of that secret for ops
+    # verification. The plaintexts live only in the untracked packaging-time
+    # manifests; seeding derives fresh HMACs at runtime from them, so
+    # deployment secret rotation needs no rebuild.
     (ORGANIZER / "sidequest-flags.json").write_text(
         json.dumps(
             {
                 "version": 1,
-                "note": "Ops verification only: baked HMAC hashes under the build-time JWT_SECRET plus its sha256 fingerprint (first 16 hex). Seeding derives fresh HMACs at runtime from organizer/sidequest-plaintext.json, so deployment secret rotation needs no rebuild.",
+                "note": (
+                    "Ops verification only: baked HMAC hashes under the build-time JWT_SECRET plus its "
+                    "sha256 fingerprint (first 16 hex). Plaintexts are never committed; they are generated "
+                    "at packaging time into the untracked manifests organizer/sidequest-plaintext.json and "
+                    "organizer/flag-1-plaintext.json, and seeding derives fresh HMACs at runtime from them, "
+                    "so deployment secret rotation needs no rebuild."
+                ),
                 "secret_fingerprint": hashlib.sha256(
                     os.environ.get("JWT_SECRET", "dev-only-insecure-secret-replace-me").encode()
                 ).hexdigest()[:16],
@@ -755,21 +950,46 @@ def diff_summary(manifest: dict, files: list[str]) -> None:
         if p.is_file() and "node_modules" not in p.parts
     )
     print(f"\nparticipant tree: {len(files)} files, ~{total_lines} lines")
-    print("organizer artifacts: gt-manifest.json, answer-key.md, hidden_tests/, sidequest-flags.json, sidequest-pack/")
+    print(
+        "organizer artifacts: gt-manifest.json, answer-key.md, hidden_tests/, sidequest-flags.json; "
+        "sidequest-pack/ and the plaintext manifests are untracked packaging output"
+    )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--skip-tests", action="store_true", help="skip npm and hidden-test gates")
     parser.add_argument("--sidequests-only", action="store_true", help="only rebuild the side quest pack")
+    parser.add_argument(
+        "--flags-only",
+        action="store_true",
+        help="only produce the flag manifests and hash manifest (no pack, no challenge tree writes)",
+    )
+    parser.add_argument(
+        "--regenerate-flags",
+        action="store_true",
+        help="rotate: generate fresh flag plaintexts instead of loading the existing manifests",
+    )
     args = parser.parse_args()
+
+    if args.flags_only:
+        sidequest_participant_leakage_lint()
+        flags, _flag1 = generate_flag_material(args.regenerate_flags)
+        write_hash_manifest(flags)
+        generate_answer_key(json.loads(MANIFEST_PATH.read_text()), flags)
+        run_flag_hygiene_lint()
+        print("flag material ready: plaintext manifests are untracked organizer-only files")
+        return
 
     if args.sidequests_only:
         sidequest_participant_leakage_lint()
         write_source_participant_manifests()
-        flags = build_sidequests()
-        write_flag_manifest(flags)
+        flags, _flag1 = generate_flag_material(args.regenerate_flags)
+        sync_audit_fragments(flags)
+        build_sidequests(flags)
+        write_hash_manifest(flags)
         generate_answer_key(json.loads(MANIFEST_PATH.read_text()), flags)
+        run_flag_hygiene_lint()
         print("side quest pack rebuilt")
         return
 
@@ -777,6 +997,8 @@ def main() -> None:
         fail("challenge-app/ and organizer/injection-manifest.json must exist")
 
     manifest = json.loads(MANIFEST_PATH.read_text())
+    flags, _flag1 = generate_flag_material(args.regenerate_flags)
+    sync_audit_fragments(flags)
     copy_tree()
     apply_patches(manifest)
     generate_level1_files(manifest)
@@ -784,8 +1006,8 @@ def main() -> None:
     sidequest_participant_leakage_lint()
     files = participant_files()
     resolve_anchors(manifest)
-    flags = build_sidequests()
-    write_flag_manifest(flags)
+    build_sidequests(flags)
+    write_hash_manifest(flags)
     generate_hidden_tests(manifest)
     generate_answer_key(manifest, flags)
 
@@ -793,6 +1015,7 @@ def main() -> None:
         run_gates(manifest)
 
     diff_summary(manifest, files)
+    run_flag_hygiene_lint()
     print("\nbuild complete: challenge-app-injected/ regenerated deterministically")
 
 
