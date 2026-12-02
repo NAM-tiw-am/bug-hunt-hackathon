@@ -35,5 +35,5 @@ Read-only audit of mismatches between README / ONBOARDING_GUIDE / DEPLOYMENT_RUN
 - Port defaults agree everywhere: PG 5434 (dev_db.sh, config.py, conftest default, .env.example), API 8100 (README, run_dev.sh, vite.config.ts proxy, e2e_journey.py default base, load_test.py default), frontend 5173 (vite strictPort, config.py frontend_origin default, .env.example).
 - Role names/passwords agree between dev_db.sh, ci_bootstrap_db.sh, config.py defaults, conftest URLs, and CI env.
 - `migrate.sh` self-bootstraps schemas, so it works against a bare database even without dev_db.sh (F-C-26 fix confirmed in code).
-- e2e_journey.py flags `FLAG{client_gates_1e_0nly_9f2a}` and demo emails match the seed (seed.py header + organizer/ manifests).
+- e2e_journey.py flags the seeded FLAG-1 code (generated at packaging time into the untracked organizer manifest; the literal value was redacted here, see AUD-041 and docs/PACKAGING_FLAG_GENERATION.md) and demo emails match the seed (seed.py header + organizer/ manifests).
 - CI's e2e env (`DATABASE_URL_APP`/`_GT` at 127.0.0.1:5433) correctly overrides code defaults for the service-container port.
