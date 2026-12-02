@@ -1,60 +1,60 @@
 {
   "version": 1,
   "note": "Ops verification only: baked HMAC hashes under the build-time JWT_SECRET plus its sha256 fingerprint (first 16 hex). Plaintexts are never committed; they are generated at packaging time into the untracked manifests organizer/sidequest-plaintext.json and organizer/flag-1-plaintext.json, and seeding derives fresh HMACs at runtime from them, so deployment secret rotation needs no rebuild.",
-  "secret_fingerprint": "9fc025743d77cf6d",
+  "secret_fingerprint": "ed6fc5a31c370d48",
   "flags": [
     {
       "flag_key": "SQ-1",
-      "code_hash": "82afe111f1cf18da5a491b9ce7315ab0b23e5de825502d54ad7696408c2d4ab2",
+      "code_hash": "01799ab05a12f912378caed7465156041549af8201f5ffeb286145dec54e9ec0",
       "points": 30,
       "max_awards": 99,
       "position_label": "field notes"
     },
     {
       "flag_key": "SQ-2",
-      "code_hash": "34ae6f557d2f48e10a55a78ba138e61ca14117091faf9383fe6b31e077a5bd2a",
+      "code_hash": "99cf7d90d122647fd776b456b3110cafccb66e2e6c7a5f43c4128d00542fce8f",
       "points": 30,
       "max_awards": 99,
       "position_label": "gateway log"
     },
     {
       "flag_key": "SQ-3",
-      "code_hash": "80f31e6815839edd61b895ab20da7cc8862ffee306b7cec4c5f9e5a35e24b665",
+      "code_hash": "40450a8b5081d5b85f7f86f48d033d16e1ca3ef6f905235a07eee2c35c628a86",
       "points": 30,
       "max_awards": 99,
       "position_label": "ghost bundle"
     },
     {
       "flag_key": "SQ-4",
-      "code_hash": "61e60359bf7d17926be939e7038fdef86ed9124982b785b8470acbc4460f5130",
+      "code_hash": "c1d98adaa744bf8af6993d336d04cb5f6df4da68d3f01560e0cdfdae4d6a0ebd",
       "points": 40,
       "max_awards": 99,
       "position_label": "notice board"
     },
     {
       "flag_key": "SQ-5",
-      "code_hash": "36e675d57404f21d258460316472c9cf36260f59c7f76bed80591ab7447e9669",
+      "code_hash": "740ecd9de1a7d0e1df7b76d80ac7b80dfd9f9a506025a4eb8be238d77bee9195",
       "points": 40,
       "max_awards": 99,
       "position_label": "campus photo"
     },
     {
       "flag_key": "SQ-6",
-      "code_hash": "3ac4889696f1eddb456609cdbcf20f494688e8f216c026fd22bacdefae65954c",
+      "code_hash": "05632816d2fab53b3f7da430a24d34eefb2ff0a80ce296bf0f6285224cf2c3ec",
       "points": 30,
       "max_awards": 99,
       "position_label": "audit pages"
     },
     {
       "flag_key": "SQ-7",
-      "code_hash": "247b703e25815c5388f1bf05d213e0f9bdc61b7fe0d5b5a4df6c2057256b5de7",
+      "code_hash": "21d151823063c2557ab5f7cd1b2407088f94e6e43d1b61e3de05364d30422246",
       "points": 40,
       "max_awards": 99,
       "position_label": "audit digest"
     },
     {
       "flag_key": "SQ-8",
-      "code_hash": "f829ee9bce88e03c5e3376f38c810f338dd4b7a259b9b333b7ed5a26ef2a9471",
+      "code_hash": "668647e5f253609d99044cdcabf492121a9b96e9d29a62d5a9263ae7bc477b17",
       "points": 30,
       "max_awards": 99,
       "position_label": "audit schedule"
