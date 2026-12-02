@@ -287,13 +287,19 @@ Decoy patch: Return a generic 500 string only, leaving the comments route unvali
 Why the decoy is wrong: The leak stops but callers still get a 500 for bad input instead of the documented 400, and the hidden test asserts the 400 status with no driver text.
 Hidden tests: TC-P2-10
 
-## Side quest flags (plaintext, organizer only)
+## Side quest flags (organizer only)
 
-- SQ-1: FLAG{layer_by_layer_b64_5e21} (30 points) - field notes
-- SQ-2: FLAG{gateway_7f3a9c21} (30 points) - gateway log
-- SQ-3: FLAG{ghost_commit_9a1c} (30 points) - ghost bundle
-- SQ-4: FLAG{vigenere_fallback_2b7d} (40 points) - notice board
-- SQ-5: FLAG{lsb_pixels_e64f} (40 points) - campus photo
-- SQ-6: FLAG{last_row_included_7c1d} (30 points) - audit pages
-- SQ-7: FLAG{retry_once_cursor_9f42} (40 points) - audit digest
-- SQ-8: FLAG{ist_due_boundary_3a8b} (30 points) - audit schedule
+- SQ-1: 30 points - field notes
+- SQ-2: 30 points - gateway log
+- SQ-3: 30 points - ghost bundle
+- SQ-4: 40 points - notice board
+- SQ-5: 40 points - campus photo
+- SQ-6: 30 points - audit pages
+- SQ-7: 40 points - audit digest
+- SQ-8: 30 points - audit schedule
+
+Plaintexts are not reproduced in this file: they are generated at packaging time
+and live in the untracked organizer-only manifests (organizer/sidequest-plaintext.json
+and organizer/flag-1-plaintext.json). This answer key is committed and must stay
+plaintext-free; scripts/flag_hygiene_lint.py fails when a plaintext or an encoded
+fragment of a live flag reaches a committed blob.

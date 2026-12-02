@@ -31,8 +31,11 @@ pipeline:
   such as `challenge-app-injected/`, when explicitly configured), seeds
   level-scoped bugs (`gt.gt_bugs.level`, migration 0010, filtered in
   `evaluator_level._candidates_for_version`), plus all 8 side-quest flag hashes
-  from `organizer/sidequest-plaintext.json` for both Option A and Option B
-  (`organizer/sidequest-flags.json` keeps the build-time ops hashes). Repair
+  from the packaging-time generated, untracked organizer manifest
+  `organizer/sidequest-plaintext.json` for both Option A and Option B (FLAG-1
+  comes from `organizer/flag-1-plaintext.json` the same way;
+  `organizer/sidequest-flags.json` keeps the build-time ops hashes; no flag
+  plaintext is committed, see docs/PACKAGING_FLAG_GENERATION.md). Repair
   set R totals 315 points across the ten Level 3 tickets.
 - `organizer/answer-key.md` (generated) holds reproduction, root cause, fix
   guidance, decoy patches and the seed-account passwords. Regenerate instead

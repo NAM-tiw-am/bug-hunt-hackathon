@@ -20,13 +20,20 @@ This file governs any AI agent or human contributor working in
   `.env.example`, shell history, markdown, logs, screenshots, or commits.
 - RESTRICTED material lives outside the participant tree: `organizer/`
   (`gt-manifest.json`, `injection-manifest.json`, `answer-key.md`,
-  `sidequest-plaintext.json`, `hidden_tests/`) and `scripts/challenge_content.py`
+  `sidequest-plaintext.json`, `flag-1-plaintext.json`, `sidequest-pack/`,
+  `hidden_tests/`) and `scripts/challenge_content.py`
   (defect authoring source). Never ship any of it to participants, the
   participant API, or any frontend bundle; the leakage lint in
   `scripts/build_marina_challenge.py` enforces this on every rebuild. The
   platform seed ingests the participant file list from
   `challenge-app/PARTICIPANT_FILES.json` (itself a generated artifact) and the
   ground truth from `organizer/gt-manifest.json`.
+- Flag plaintexts are never committed. The side quest codes and FLAG-1 are
+  generated at packaging time into gitignored organizer-only manifests and
+  stay off the repository; `organizer/sidequest-flags.json` keeps only HMAC
+  hashes. See `docs/PACKAGING_FLAG_GENERATION.md`;
+  `scripts/flag_hygiene_lint.py` fails on committed plaintexts or encoded
+  fragments.
 - Demo credentials in `backend/seed.py` are dev-only. Before any real event,
   replace them and rotate `JWT_SECRET` via environment configuration.
 
