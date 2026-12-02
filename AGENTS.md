@@ -105,6 +105,18 @@ This file governs any AI agent or human contributor working in
 
 ## Finishing a task
 
+**Hard gate (non-negotiable): do not return a response to the user until the
+work is committed and pushed.** Committing and pushing regularly is mandatory,
+not optional and not deferred to the end. Every logical change is committed as
+soon as it is green, and the branch is pushed to `origin` before you write any
+summary back to the user. A response that reports work which is not committed
+and pushed is a failed task, regardless of how correct the code is. There is no
+"commit later", no "I will push after you review", and no finished-but-unpushed
+state. If you cannot push (auth failure, rejected non-fast-forward, CI red),
+that is a blocker to report, not a reason to return a normal completion
+message: stop, say exactly what blocked the push, and do not claim the task is
+done.
+
 Follow these steps in order and do not skip a step. If a step produces
 changes (for example, fixes from the code review), re-run the earlier step's
 checks before you move on.
@@ -117,9 +129,12 @@ checks before you move on.
    be real, others may be false flags or a misunderstanding of your intent.
    Decide for yourself what genuinely needs fixing, fix only that, then re-run
    the tests.
-3. **Push.** Pushing is compulsory before a job is considered done.
+3. **Push (hard gate).** Commit every logical change and push the branch to
+   `origin` before returning any response to the user. Pushing is compulsory
+   and is a precondition for the task being done, not a final optional step;
+   "committed but not pushed" and "pushed but CI red" both count as not done.
    The remote CI must also be green on the pushed commit; if it fails, fix it
-   and push again.
+   and push again. Never report completion on an unpushed commit.
 4. **Report.** Only after the push has landed and CI is green, report what was
    done and what is still left. In that report also name anything that is
    still subpar, or where you see room for improvement that you intentionally
@@ -127,6 +142,11 @@ checks before you move on.
 
 Rules that apply across every task:
 
+- **Commit and push before you answer (hard rule).** No response to the user is
+  complete until every change is committed and pushed to `origin`. Commit early
+  and commit often: one focused commit per logical change, pushed as you go,
+  not batched into a single end-of-task dump. If the push is blocked, report the
+  blocker instead of returning a completion message.
 - **Granular commits.** Make one focused, imperative commit per logical
   change and stage only the files for that change. Do not collapse a whole
   task into one commit.
