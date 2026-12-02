@@ -76,7 +76,7 @@ Actions are pinned to full commit SHAs with version comments, matching `ci.yml`:
 ## 3. What CI deliberately does NOT do (yet)
 
 - No deployment job: deploys are manual per `DEPLOYMENT_RUNBOOK.md` until a compose-based pipeline is proven on the real VM.
-- No arm64 image builds or image scanning (no Dockerfiles exist; the D1 guide requires arm64-tested images before event day).
+- No arm64 image builds or image scanning (the committed Dockerfile has no image build or arm64 test in CI yet; the D1 guide requires arm64-tested images before event day).
 - No load rehearsal and no external penetration test: both are readiness gates that a workflow cannot satisfy.
 - Branch protection is a GitHub repository setting, not a workflow step; its status must be checked on GitHub and cannot be inferred from this file.
 

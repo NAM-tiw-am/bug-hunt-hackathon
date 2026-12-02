@@ -99,6 +99,7 @@ jobs:
               tests/test_auth_session_ownership.py tests/test_virtual_paths.py
               tests/test_argon2_bound.py tests/test_config.py
               tests/test_per_family_rekey.py
+              tests/test_seed_reset.py
           - group: evaluator
             tests: >-
               tests/test_security_dependencies.py tests/test_evaluator_handlers.py

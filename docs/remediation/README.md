@@ -12,8 +12,10 @@
 
 The historical source-audit dataset is `docs/audit/sha-f96eb5ca/findings_all.json` (Git blob
 `6145b346cf395d252d98d55fe2bf2ec9ce846e37`), prepared against audit snapshot
-`f96eb5ca`. Its paths and line numbers are relative to that snapshot and must
-be revalidated against the current tree.
+`f96eb5ca`. That audit tree was removed from the working tree on 2026-12-02 after its claims
+were re-verified and consolidated into `docs/audit/issue-registry.md`; the dataset remains
+retrievable from git history via the blob hash above. Its paths and line numbers
+are relative to that snapshot and must be revalidated against the current tree.
 
 The dataset contains **389 unique source records**:
 
@@ -218,7 +220,7 @@ A finding is closed only when:
 3. independent review has checked the final diff and migration sequence;
 4. CI passes for the exact commit;
 5. staging evidence proves runtime, security and operational behavior where
-   the finding crosses process, network, deployment or data boundaries.
+  the finding crosses process, network, deployment or data boundaries.
 
 
 ## CI failure analysis (run #122, pre-fix head `6f76c726`)
