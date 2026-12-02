@@ -3,6 +3,11 @@
 Decisions are auditable and route into the scoring ledger (ADM-RV-01..03,
 ADM-RV-08). Participant content is served as plain text only (EVA-05); the UI
 must never render it as HTML/Markdown.
+
+DEC-6: every role check on this router is data-driven through
+app/role_matrix.json (see deps.require_matrix_action). Reviewers may claim,
+decide and release; organizers and admins are monitor-only (they keep the
+queue and detail views) and there is no admin override on decisions.
 """
 
 from __future__ import annotations
@@ -18,7 +23,7 @@ from sqlalchemy import text
 
 from ..audit import audit_write
 from ..db import app_session, uuid7
-from ..deps import Principal, require_staff
+from ..deps import Principal, require_matrix_action
 from ..errors import ApiError
 from ..jobs import enqueue
 from ..review_decisions import (
@@ -32,6 +37,15 @@ from ..tenancy import require_tenant, tenant_filter_clause
 router = APIRouter(tags=["review"])
 
 CLAIM_TIMEOUT_MIN = 10
+
+# DEC-6 role-matrix guards. Each factory call runs ONCE here, at module import
+# (process boot): if role_matrix.json lacks one of these actions the router
+# fails to import and the process refuses to boot (fail closed). Module-level
+# Depends singletons also keep the default-argument expressions B008-clean.
+_claim_guard = Depends(require_matrix_action("review.claim"))
+_release_guard = Depends(require_matrix_action("review.release"))
+_decide_guard = Depends(require_matrix_action("review.decide"))
+_view_guard = Depends(require_matrix_action("review.view"))
 
 
 def _encode_cursor(priority: int, created_at: datetime, item_id: str) -> str:
@@ -54,7 +68,7 @@ def _decode_cursor(cursor: str) -> tuple[str, str, str]:
 
 @router.get("/review/queue")
 def review_queue(
-    p: Principal = Depends(require_staff()),
+    p: Principal = _view_guard,
     limit: int = Query(50, ge=1, le=200),
     cursor: str | None = None,
     status: str | None = None,
@@ -142,8 +156,11 @@ def review_queue(
 
 
 @router.post("/review/items/{item_id}/claim")
-def claim_item(item_id: str, p: Principal = Depends(require_staff())):
-    """Claim a queue item for review (REM-001 tenant scope, REM-012 idempotency)."""
+def claim_item(item_id: str, p: Principal = _claim_guard):
+    """Claim a queue item for review (REM-001 tenant scope, REM-012 idempotency).
+
+    DEC-6: reviewer-only; organizers/admins are monitor-only on the queue.
+    """
     with app_session() as s:
         tid = require_tenant(s, p.tenant_id)
         row = (
@@ -216,8 +233,11 @@ class ReleaseIn(BaseModel):
 
 
 @router.post("/review/items/{item_id}/release")
-def release_claim(item_id: str, body: ReleaseIn, request: Request, p: Principal = Depends(require_staff())):
-    """Release the caller's own active claim; the item returns to the open pool (spec 6.7)."""
+def release_claim(item_id: str, body: ReleaseIn, request: Request, p: Principal = _release_guard):
+    """Release the caller's own active claim; the item returns to the open pool (spec 6.7).
+
+    DEC-6: reviewer-only; organizers/admins are monitor-only on the queue.
+    """
     reason = body.reason.strip()
     if not reason or len(reason) < 3:
         # REM-005: blank/short reasons are rejected for lifecycle mutations.
@@ -295,7 +315,7 @@ def release_claim(item_id: str, body: ReleaseIn, request: Request, p: Principal 
 
 
 @router.get("/review/items/{item_id}")
-def review_detail(item_id: str, p: Principal = Depends(require_staff())):
+def review_detail(item_id: str, p: Principal = _view_guard):
     """Full review context: report text (plain), code candidates, evidence, history."""
     with app_session() as s:
         tid = require_tenant(s, p.tenant_id)
@@ -378,8 +398,12 @@ class DecisionIn(BaseModel):
 
 # REFACTOR (REM-050): decision handling duplicated with evaluator.apply_review_outcome; extract a shared review-outcome service in v2.
 @router.post("/review/items/{item_id}/decision")
-def record_decision(item_id: str, body: DecisionIn, request: Request, p: Principal = Depends(require_staff())):
-    """Record a reviewer decision and queue ledger application atomically."""
+def record_decision(item_id: str, body: DecisionIn, request: Request, p: Principal = _decide_guard):
+    """Record a reviewer decision and queue ledger application atomically.
+
+    DEC-6: reviewer-only; the former admin override was removed so
+    organizers/admins are monitor-only on the review queue.
+    """
     with app_session() as s:
         tid = require_tenant(s, p.tenant_id)
         row = (
@@ -409,8 +433,10 @@ def record_decision(item_id: str, body: DecisionIn, request: Request, p: Princip
         if row["status"] == "decided":
             raise ApiError("VALIDATION_ERROR", details={"decision": "Already decided."})
         owns_claim = row["status"] == "claimed" and row["claimed_by"] is not None and str(row["claimed_by"]) == p.id
-        # REM-012: deciding requires the reviewer's own live claim; admins keep a documented override.
-        if not owns_claim and p.role != "admin":
+        # REM-012: deciding requires the reviewer's own live claim. DEC-6 removed
+        # the former admin override: organizers/admins are monitor-only on the
+        # review queue, so no role can decide without holding the claim.
+        if not owns_claim:
             raise ApiError("AUTH_FORBIDDEN", message="Claim this item before deciding.")
         if row["reason"] == "needs_second_review":
             prior_review = s.execute(

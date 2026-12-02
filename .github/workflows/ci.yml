@@ -113,6 +113,7 @@ jobs:
               tests/test_participant_review_announcements.py
               tests/test_participant_submission_responses.py
               tests/test_review_claim_release.py
+              tests/test_role_matrix.py
               tests/test_review_second_review.py tests/test_error_http.py
               tests/test_authorization.py tests/test_malpractice.py
               tests/test_hidden_test_route.py
