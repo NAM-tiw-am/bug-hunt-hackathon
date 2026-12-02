@@ -19,11 +19,14 @@ import hmac
 import secrets
 import threading
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 
 import jwt
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from .config import settings
 
@@ -48,8 +51,8 @@ _argon2_slots = threading.BoundedSemaphore(max(1, int(settings.argon2_max_concur
 
 # REM-026: the refresh cookie MUST be set with Secure, HttpOnly, SameSite=Strict
 # and Path=/v1/auth (attributes live in routers/auth.py, where the cookie is issued);
-# this key only encrypts the successor token handed back inside that cookie.
-_fernet = Fernet(base64.urlsafe_b64encode(hashlib.sha256(settings.jwt_secret.encode()).digest()))
+# the successor-family key (derived below) only encrypts the successor token
+# handed back inside that cookie.
 
 
 def hash_password(password: str) -> str:
@@ -84,37 +87,179 @@ def sha256_hex(data: str | bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-# F-A-02: versioned key material for the keyed families (receipts, flags, IP
-# hashes, audit chain). Version 0 returns jwt_secret unchanged, so existing
-# rows verify byte-for-byte; version N>0 uses the Nth retired secret (oldest
-# first) from jwt_secret_rotated. Rotation is therefore a config change plus a
-# version bump, with a verification path that also tries the retired keys.
-def key_material(version: int | None = None) -> bytes:
-    version = settings.security_key_version if version is None else version
-    if version <= 0:
-        return settings.jwt_secret.encode()
+# --- per-family key derivation (F-A-02 / DB-8) --------------------------------
+
+# Every keyed family derives its key material through key_material() instead of
+# touching jwt_secret directly, so one leak of the root secret is not
+# automatically a leak of every family key, and any single family can be
+# re-keyed without touching the others. Includes the execution-plane families
+# (session-lease JWTs, signed attempt receipts) flagged by the architecture
+# review (R1).
+KEY_FAMILIES = (
+    "jwt",
+    "session_lease",
+    "successor",
+    "receipt",
+    "flag",
+    "ip",
+    "audit_chain",
+    "execution_receipt",
+)
+
+# Domain-separation labels: the family label goes into the HKDF info, so two
+# families at the same version over the same root secret never share a key.
+_FAMILY_LABELS = {
+    "jwt": "jwt",
+    "session_lease": "session-lease",
+    "successor": "successor",
+    "receipt": "receipt",
+    "flag": "flag",
+    "ip": "ip",
+    "audit_chain": "audit-chain",
+    "execution_receipt": "execution-receipt",
+}
+
+# Version 0 keeps the shipped v0 material byte-for-byte: the raw jwt_secret for
+# the signing and HMAC families, and for the two labeled-digest families the
+# exact digest formula they have always used (audit chain "audit-chain-v1|",
+# F-A-06; execution receipts "bh-execution-receipts-v1:"), so historical rows,
+# tokens and receipts still verify.
+_FAMILY_V0_DIGEST_PREFIX = {
+    "audit_chain": b"audit-chain-v1|",
+    "execution_receipt": b"bh-execution-receipts-v1:",
+}
+
+# HKDF domain separation for versioned keys. These labels are public constants;
+# secrecy lives entirely in the root secret chain.
+_REKEY_LABEL = "bughunt-rekey-v1"
+
+
+def family_key_version(family: str) -> int:
+    """Effective key version of one family: its own setting, else the global one."""
+    if family not in _FAMILY_LABELS:
+        raise ValueError(f"unknown key family: {family}")
+    per_family = getattr(settings, f"security_{family}_key_version", None)
+    if per_family is None:
+        return settings.security_key_version
+    return per_family
+
+
+def _chain_secrets() -> list[str]:
+    """The root secret chain: the current secret first, then retired (oldest first)."""
     rotated = [s.strip() for s in settings.jwt_secret_rotated.split(",") if s.strip()]
+    return [settings.jwt_secret, *rotated]
+
+
+def _version_secret(version: int) -> str:
+    """Root secret backing a rotation-chain position.
+
+    Position 0 is the current secret; position N >= 1 is the Nth retired secret
+    (oldest first). A position beyond the end of the chain falls back to the
+    current secret so an operator who bumps a version before extending the
+    chain still gets a deterministic key instead of a crash or an empty secret.
+    """
+    if version <= 0:
+        return settings.jwt_secret
+    rotated = _chain_secrets()[1:]
     idx = version - 1
     if 0 <= idx < len(rotated):
-        return rotated[idx].encode()
-    return settings.jwt_secret.encode()
+        return rotated[idx]
+    return settings.jwt_secret
 
 
-# F-A-06: domain-separated key for the keyed audit-chain hash. The key is
-# derived from JWT_SECRET so a single secret rotation re-keys the chain; the
-# 'audit-chain-v1' label prevents cross-use with any other HMAC family.
-_audit_chain_key = hashlib.sha256(b"audit-chain-v1|" + settings.jwt_secret.encode()).digest()
+def _legacy_material(family: str, secret: str) -> bytes:
+    """v0-style key material for a family under one root secret (byte-compat)."""
+    root = secret.encode("utf-8")
+    prefix = _FAMILY_V0_DIGEST_PREFIX.get(family)
+    if prefix is not None:
+        return hashlib.sha256(prefix + root).digest()
+    return root
 
 
-def audit_chain_hash(material: str, algo: str = "hmac") -> str:
+# Derived keys are cached per (family, version, full secret chain). The auth
+# hot path decodes a token on every request; the chain tuple in the cache key
+# means a changed jwt_secret or rotated list can never serve a stale entry.
+@lru_cache(maxsize=64)
+def _derive_versioned(family: str, version: int, chain: tuple[str, ...]) -> bytes:
+    root = _version_secret(version).encode("utf-8")
+    info = f"{_REKEY_LABEL}|{_FAMILY_LABELS[family]}-key-v{version}".encode()
+    return HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=_REKEY_LABEL.encode("utf-8"),
+        info=info,
+    ).derive(root)
+
+
+def key_material(family: str, version: int | None = None) -> bytes:
+    """Key material for one keyed family at one key version (F-A-02 / DB-8).
+
+    ``family`` is one of KEY_FAMILIES (JWT signing, workspace session-lease
+    JWTs, successor-token encryption, receipt codes, flag hashes, IP hashes,
+    audit-chain links, signed execution attempt receipts).
+    With no explicit version the family's configured version is used.
+
+    Version 0 reproduces the pre-per-family material byte-for-byte (the raw
+    jwt_secret; labeled digests for the audit-chain and execution-receipt
+    families), so existing tokens, flags, receipts, IP hashes and chain links
+    verify unchanged under the default settings. Version N >= 1 derives
+    HKDF-SHA256 over the Nth secret of the rotation chain with the family label
+    and version mixed into the HKDF info: bumping one family's version changes
+    only that family, and two families never share a key even at the same
+    version.
+    """
+    if family not in _FAMILY_LABELS:
+        raise ValueError(f"unknown key family: {family}")
+    if version is None:
+        version = family_key_version(family)
+    if version <= 0:
+        return _legacy_material(family, settings.jwt_secret)
+    return _derive_versioned(family, version, tuple(_chain_secrets()))
+
+
+def key_candidates(family: str) -> list[bytes]:
+    """Every key material that a verifier of `family` must still accept.
+
+    Ordered current version first, then the older versions, then the v0-style
+    material under each secret of the rotation chain (current and retired):
+    rows written before a version bump or before a root-secret rotation verify
+    only against those older materials. Deduplicated in probe order.
+    """
+    if family not in _FAMILY_LABELS:
+        raise ValueError(f"unknown key family: {family}")
+    out: list[bytes] = []
+    # Current version first: most rows live under the current key, so the hot
+    # probe must hit on the first candidate.
+    for version in range(max(0, family_key_version(family)), -1, -1):
+        material = key_material(family, version)
+        if material not in out:
+            out.append(material)
+    for secret in _chain_secrets():
+        material = _legacy_material(family, secret)
+        if material not in out:
+            out.append(material)
+    return out
+
+
+def audit_chain_hash(material: str, algo: str = "hmac", version: int | None = None) -> str:
     """Hash one audit chain link with the row's algorithm.
 
     ``hmac`` (new rows) is keyed; ``sha256`` (historical rows) is the legacy
     unkeyed digest, kept so existing chains still verify after the upgrade.
     """
     if algo == "hmac":
-        return hmac.new(_audit_chain_key, material.encode(), hashlib.sha256).hexdigest()
+        return hmac.new(key_material("audit_chain", version), material.encode(), hashlib.sha256).hexdigest()
     return hashlib.sha256(material.encode()).hexdigest()
+
+
+def audit_chain_hash_candidates(material: str) -> list[str]:
+    """Keyed digests that may verify a link written under any accepted key (F-A-02)."""
+    seen: list[str] = []
+    for key in key_candidates("audit_chain"):
+        digest = hmac.new(key, material.encode(), hashlib.sha256).hexdigest()
+        if digest not in seen:
+            seen.append(digest)
+    return seen
 
 
 def token_hash(raw_token: str) -> str:
@@ -125,15 +270,25 @@ def new_refresh_token() -> str:
     return secrets.token_urlsafe(48)
 
 
+# The Fernet key is the sha256 digest of the successor family material, so at
+# version 0 it is exactly the shipped sha256(jwt_secret) key; at version N >= 1
+# it re-keys independently of every other family.
+@lru_cache(maxsize=16)
+def _fernet_for(material: bytes) -> Fernet:
+    return Fernet(base64.urlsafe_b64encode(hashlib.sha256(material).digest()))
+
+
 def encrypt_successor(raw_token: str) -> str:
-    return _fernet.encrypt(raw_token.encode()).decode()
+    return _fernet_for(key_material("successor")).encrypt(raw_token.encode()).decode()
 
 
 def decrypt_successor(blob: str) -> str | None:
-    try:
-        return _fernet.decrypt(blob.encode()).decode()
-    except InvalidToken:
-        return None
+    for material in key_candidates("successor"):
+        try:
+            return _fernet_for(material).decrypt(blob.encode()).decode()
+        except InvalidToken:
+            continue
+    return None
 
 
 # --- access tokens -----------------------------------------------------------
@@ -162,25 +317,38 @@ def create_access_token(
     }
     if event_id:
         claims["evt"] = event_id
-    token = jwt.encode(claims, settings.jwt_secret, algorithm=settings.jwt_algorithm)
+    token = jwt.encode(claims, key_material("jwt"), algorithm=settings.jwt_algorithm)
     return token, exp
 
 
 def decode_access_token(token: str) -> dict:
-    """Pinned-algorithm decode with iss/aud verification (AUTH-03)."""
+    """Pinned-algorithm decode with iss/aud verification (AUTH-03).
+
+    The signature must verify under one of the still-accepted jwt-family keys
+    (the current version plus the rotation candidates, F-A-02); the audience
+    keeps its fixed participant-then-admin order and the algorithm stays
+    pinned, so key rotation cannot reintroduce algorithm confusion.
+    """
+    options = {"require": ["exp", "iat", "nbf", "sub", "sid"]}
+    signature_error: jwt.InvalidSignatureError | None = None
     # Admin/reviewer tokens use the admin audience; try both but never allow alg confusion.
     for aud in ("bughunt-participant", "bughunt-admin"):
-        try:
-            return jwt.decode(
-                token,
-                settings.jwt_secret,
-                algorithms=[settings.jwt_algorithm],  # pinned: any other alg is rejected
-                audience=aud,
-                issuer="bughunt-api",
-                options={"require": ["exp", "iat", "nbf", "sub", "sid"]},
-            )
-        except jwt.InvalidAudienceError:
-            continue
+        for key in key_candidates("jwt"):
+            try:
+                return jwt.decode(
+                    token,
+                    key,
+                    algorithms=[settings.jwt_algorithm],  # pinned: any other alg is rejected
+                    audience=aud,
+                    issuer="bughunt-api",
+                    options=options,
+                )
+            except jwt.InvalidSignatureError as exc:
+                signature_error = exc  # not this rotation candidate; try the next key
+            except jwt.InvalidAudienceError:
+                break  # the signature verified under this key; the audience is wrong
+    if signature_error is not None:
+        raise signature_error
     raise jwt.InvalidTokenError()
 
 
@@ -190,7 +358,7 @@ def decode_access_token(token: str) -> dict:
 def receipt_code(submission_id: str, received_at: datetime) -> str:
     """HMAC-derived verifiable receipt (spec 10.4): organizers can confirm a participant-held receipt."""
     material = f"{submission_id}|{received_at.isoformat()}"
-    digest = hmac.new(key_material(), material.encode(), hashlib.sha256).hexdigest().upper()
+    digest = hmac.new(key_material("receipt"), material.encode(), hashlib.sha256).hexdigest().upper()
     alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
     take = "".join(alphabet[int(digest[i : i + 2], 16) % len(alphabet)] for i in range(0, 16, 2))
     return f"{take[:4]}-{take[4:]}"
@@ -198,14 +366,14 @@ def receipt_code(submission_id: str, received_at: datetime) -> str:
 
 def flag_code_hash(code: str, version: int | None = None) -> str:
     """HMAC hash of a CTF flag; plaintext flags never rest in the app schema."""
-    return hmac.new(key_material(version), code.strip().encode(), hashlib.sha256).hexdigest()
+    return hmac.new(key_material("flag", version), code.strip().encode(), hashlib.sha256).hexdigest()
 
 
 def flag_code_hash_candidates(code: str) -> list[str]:
-    """Hashes for the current and every retired key version (F-A-02 rotation)."""
+    """Hashes for every flag key a stored row may still be under (F-A-02 rotation)."""
     seen: list[str] = []
-    for version in range(settings.security_key_version + 1):
-        digest = flag_code_hash(code, version)
+    for material in key_candidates("flag"):
+        digest = hmac.new(material, code.strip().encode(), hashlib.sha256).hexdigest()
         if digest not in seen:
             seen.append(digest)
     return seen
@@ -214,7 +382,7 @@ def flag_code_hash_candidates(code: str) -> list[str]:
 def ip_hash(ip: str | None) -> str | None:
     if not ip:
         return None
-    return hmac.new(key_material(), ip.encode(), hashlib.sha256).hexdigest()[:32]
+    return hmac.new(key_material("ip"), ip.encode(), hashlib.sha256).hexdigest()[:32]
 
 
 def canonical_payload_hash(payload: dict) -> str:
