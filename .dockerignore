@@ -1,0 +1,54 @@
+# Build-context hygiene for `docker build` (context is the repo root).
+# The image needs only backend/ plus scripts/ci_bootstrap_db.sh and
+# scripts/migrate.sh; everything else here either holds local state, is
+# unrelated to the container commands, or is restricted material that must
+# never end up inside the participant API image layers.
+
+# Git and CI metadata
+.git
+.github
+.opencode
+.gitleaks.toml
+
+# Local Python state: a host venv copied into the image would shadow the
+# pinned install (and can carry another architecture's wheels), and a host
+# backend/.env would be read by pydantic-settings at container runtime and
+# silently override the compose environment with build-host secrets.
+.venv
+venv
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/.coverage
+**/.mypy_cache
+**/.ruff_cache
+backend/.venv
+backend/.env
+backend/htmlcov
+
+# Node and frontend output
+node_modules
+frontend
+
+# Local databases, logs, artifact stores and dev tooling
+*.sqlite
+*.db
+logs
+data
+pgdata
+tools
+
+# Unrelated source trees (the container never runs them)
+challenge-app
+challenge-app-option-b
+challenge-app-injected
+docs
+
+# RESTRICTED material (AGENTS.md trust rules): the defect authoring source,
+# the organizer manifests and answer keys, and the REM findings store.
+# None of them are needed by any container command; keeping them out of the
+# build context guarantees they cannot leak into image layers.
+organizer
+scripts/challenge_content.py
+scripts/findings
+scripts/architecture
