@@ -1,6 +1,6 @@
 # TODO
 
-**Status:** open work list, current as of 2026-12-01 at `d81d725` (`main`). Derived from the second review of `docs/audit/codebase-f9f0769f/audit/CODEBASE_AUDIT_REPORT.md` (section D and E) and from the re-verification sweep of the stale `sha-f96eb5ca` audit. Check items off here in the same commit that fixes them; when you add new audit findings, append them here so agents find the live list without reading the full audits.
+**Status:** open work list, current as of 2026-12-02 at `43125fc` (`main`). Derived from the second review of `docs/audit/codebase-f9f0769f/audit/CODEBASE_AUDIT_REPORT.md` (section D and E) and from the re-verification sweep of the stale `sha-f96eb5ca` audit. Check items off here in the same commit that fixes them; when you add new audit findings, append them here so agents find the live list without reading the full audits. Sections 1-3 have been worked through; the remaining `[ ]` items are intentionally deferred (each with a plan in the commit history) or blocked on a real deploy.
 
 The REM register in `docs/remediation/README.md` (with `scripts/findings/REM-*.json`) remains the register of record for REM-numbered items; this file only tracks what is actionable now.
 
@@ -76,6 +76,15 @@ Re-verified against `d81d725` on 2026-12-01. Of the 75 claim groups verified fro
 
 - [ ] Event flag plaintexts (the dev seed flag in `backend/seed.py` and the sidequest plaintexts in `scripts/build_marina_challenge.py`) are still committed; regenerate all flags at packaging time for the real event and keep the event flags out of the repo. The shipped challenge trees are clean at HEAD.
 
-## 4. Explicitly closed by later work (do not redo)
+## 4. Subpar observations and deferred remainders
+
+Noted while working the items above; not yet implemented.
+
+- [ ] **No React-render test harness.** Frontend wiring (provider/component behavior behind F-F-01, F-F-08, F-F-07, F-G-01, F-G-04, F-G-17, and the deadline status/retry) is covered only by `npm test` + `npm run build`, not by dedicated render tests. Add a render-test setup (e.g., Testing Library) for the participant workspace.
+- [ ] **`seed.py --reset` does not clear append-only `audit.entries`.** Stale audit rows accumulate in a long-lived dev/test database and can make `audit_verify` report a broken chain. The proper fix (a privileged reset path or a fresh test DB per session) is tracked with F-D-06/07.
+- [ ] **Local venv missing declared `brotli`.** `test_architecture_harnesses.py` needs `brotli` (declared in `backend/requirements.txt`); it was absent from the local venv and had to be installed. CI installs requirements so it is unaffected, but local setup should install it.
+- [ ] **Deferred remainders (tracked above, repeated here for visibility):** TODO §1 item 7 (middleware streaming counter), F-D-06/07 grants/ledger, F-A-02 full per-family re-key, and the migration-0003 `event_id` uniqueness refactor each shipped only a safe slice (or nothing) and remain open with a documented plan.
+
+## 5. Explicitly closed by later work (do not redo)
 
 For orientation: the stale audit's F-B-01, F-B-04, F-B-06, F-C-01, F-C-02, F-C-05, F-C-06, F-C-07, F-C-14, F-A-01 (disqualified resurrection, status column removed in migration 0007), F-A-03, F-A-07, F-A-16, F-A-17, F-A-25, F-C-08, F-D-14, F-E-01, F-E-02, F-E-01/F-I-04 test-count chaos, F-F-02, F-G-05, F-G-08, F-G-15, F-I-18, F-J-01, F-J-04, the whole F-H challenge-app cluster, and the newer audit's Bug 6 are verified fixed, superseded by documented decisions, or moot at HEAD. Do not reopen them without new evidence.
