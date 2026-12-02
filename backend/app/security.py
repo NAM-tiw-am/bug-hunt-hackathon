@@ -249,7 +249,7 @@ def audit_chain_hash(material: str, algo: str = "hmac", version: int | None = No
     """
     if algo == "hmac":
         return hmac.new(key_material("audit_chain", version), material.encode(), hashlib.sha256).hexdigest()
-    return hashlib.sha256(material.encode()).hexdigest()
+    return sha256_hex(material)
 
 
 def audit_chain_hash_candidates(material: str) -> list[str]:
