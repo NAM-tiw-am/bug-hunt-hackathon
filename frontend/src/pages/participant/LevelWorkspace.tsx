@@ -368,6 +368,10 @@ export default function LevelWorkspace() {
     return ''
   }, [activePath, editable, editedFiles, fileQ.data])
 
+  // F-G-01: never accept keystrokes while the file body is still loading or
+  // failed to load; editing an empty placeholder would silently drop work.
+  const fileLoadBlocked = Boolean(activePath) && (fileQ.isLoading || fileQ.isError)
+
   function openFile(path: string) {
     setActivePath(path)
     setTabs((t) => (t.includes(path) ? t : [...t, path].slice(-8)))
@@ -763,6 +767,15 @@ export default function LevelWorkspace() {
               )}
               {activePath && editable && (
                 <div style={{ display: 'grid', gap: 8 }}>
+                  {fileLoadBlocked && (
+                    <div className="banner banner-tone-warn" role="status">
+                      <div className="small">
+                        {fileQ.isError
+                          ? 'Could not load this file. It stays read-only until it loads.'
+                          : 'Loading this file. Editing is paused until it arrives.'}
+                      </div>
+                    </div>
+                  )}
                   <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                     <Chip tone={activePath in editedFiles ? 'signal' : 'muted'}>
                       {activePath in editedFiles ? 'edited' : 'unmodified'}
@@ -786,7 +799,7 @@ export default function LevelWorkspace() {
                     lease={leaseSnapshot}
                     leaseToken={activeLease?.lease_token ?? null}
                     deadlineMs={ws?.ends_at_effective ? Date.parse(ws.ends_at_effective) : null}
-                    frozen={wsFrozen}
+                    frozen={wsFrozen || fileLoadBlocked}
                     allowedCommands={ws?.allowed_commands ?? null}
                     /* The server challenge_version_id keys the execution
                        allowlist + practice dispatch (CommandPanel). */

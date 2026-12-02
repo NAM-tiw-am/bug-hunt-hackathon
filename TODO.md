@@ -39,7 +39,7 @@ Re-verified against `d81d725` on 2026-12-01. Of the 75 claim groups verified fro
 - [ ] F-F-06: draft reconciliation still compares client clocks (`frontend/src/lib/persistence.ts`).
 - [x] F-F-07/F-G-02: conflict dialog still wires both buttons to one state object (`LevelWorkspace.tsx`).
 - [x] F-F-08: `queryClient.clear` is still never called on logout; `clearAllForUser` has zero callers.
-- [ ] F-G-01: editor still accepts keystrokes while the file fetch is pending or failed.
+- [x] F-G-01: editor still accepts keystrokes while the file fetch is pending or failed.
 - [ ] F-G-04: submit still does not check the flush/save outcome before proceeding.
 - [ ] F-G-06/07: deadline modal still has no status/retry state on poll failure, and its copy still asserts auto-submission no code path confirms (modal itself is intended).
 - [x] F-G-17: `/app/workspace` route still dead-ends at a dashboard redirect.
