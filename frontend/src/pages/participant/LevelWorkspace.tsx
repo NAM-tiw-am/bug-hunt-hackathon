@@ -261,7 +261,9 @@ export default function LevelWorkspace() {
       const local = await loadWorkspaceState(user.id, n).catch(() => null)
       const outcome = reconcileWorkspace(local, ws.draft)
       if (outcome.chosen === 'conflict' && outcome.state) {
-        setConflict({ local: outcome.state, serverState: outcome.state })
+        // F-F-07/F-G-02: the two actions must offer genuinely different states.
+        const serverState = serverDraftToWorkspace(ws.draft, user.id, n)
+        setConflict({ local: local ?? serverState, serverState })
       }
       const chosen =
         outcome.chosen === 'server'
