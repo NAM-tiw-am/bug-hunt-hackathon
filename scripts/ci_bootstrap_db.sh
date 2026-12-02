@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Bootstrap a CI PostgreSQL service container for the Bug Hunt CTF platform.
 #
-# Creates the database, the three schemas (app, gt, audit) and the
+# Creates the database (if missing), the three schemas and the
 # least-privilege roles (app_api, gt_admin, scheduler) with the same grants
 # scripts/dev_db.sh applies locally. This is the single source of truth shared
 # by the backend test shards and the e2e job in .github/workflows/ci.yml, so
@@ -9,6 +9,13 @@
 #
 # The CI service container is already up and trusts pgadmin (POSTGRES_USER=
 # pgadmin, POSTGRES_HOST_AUTH_METHOD=trust), so no password is used.
+#
+# The script is idempotent and password-parameterized so the compose db-init
+# service can re-run it against a kept data volume: re-running creates only
+# the missing objects and re-syncs the three role passwords from
+# APP_API_PASSWORD / GT_ADMIN_PASSWORD / SCHEDULER_PASSWORD. The defaults
+# below are the historical dev-only passwords; CI and the local test suite
+# rely on them staying exactly these values.
 #
 # Usage:
 #   PGPORT=5433 CI_DB=bughunt_test scripts/ci_bootstrap_db.sh
@@ -19,15 +26,31 @@ PGPORT="${PGPORT:-5433}"
 PGHOST="${PGHOST:-127.0.0.1}"
 PGUSER="${PGUSER:-pgadmin}"
 DB="${CI_DB:-${DB:-bughunt_test}}"
+APP_API_PASSWORD="${APP_API_PASSWORD:-app_api_dev}"
+GT_ADMIN_PASSWORD="${GT_ADMIN_PASSWORD:-gt_admin_dev}"
+SCHEDULER_PASSWORD="${SCHEDULER_PASSWORD:-scheduler_dev}"
 
-PSQL="psql -w -h $PGHOST -p $PGPORT -U $PGUSER -d postgres -v ON_ERROR_STOP=1"
+PSQL="psql -w -h $PGHOST -p $PGPORT -U $PGUSER"
 
-$PSQL -c "CREATE DATABASE $DB"
-$PSQL -d "$DB" -f - <<'SQL'
-CREATE SCHEMA app; CREATE SCHEMA gt; CREATE SCHEMA audit;
-CREATE ROLE app_api LOGIN PASSWORD 'app_api_dev';
-CREATE ROLE gt_admin LOGIN PASSWORD 'gt_admin_dev';
-CREATE ROLE scheduler LOGIN PASSWORD 'scheduler_dev';
+if [ "$($PSQL -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname = '$DB'")" != "1" ]; then
+  $PSQL -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE $DB"
+fi
+
+$PSQL -d "$DB" -v ON_ERROR_STOP=1 \
+  -v app_api_password="$APP_API_PASSWORD" \
+  -v gt_admin_password="$GT_ADMIN_PASSWORD" \
+  -v scheduler_password="$SCHEDULER_PASSWORD" \
+  -f - <<'SQL'
+CREATE SCHEMA IF NOT EXISTS app; CREATE SCHEMA IF NOT EXISTS gt; CREATE SCHEMA IF NOT EXISTS audit;
+SELECT format('CREATE ROLE app_api LOGIN PASSWORD %L', :'app_api_password') AS create_role
+WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_api') \gexec
+SELECT format('CREATE ROLE gt_admin LOGIN PASSWORD %L', :'gt_admin_password') AS create_role
+WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'gt_admin') \gexec
+SELECT format('CREATE ROLE scheduler LOGIN PASSWORD %L', :'scheduler_password') AS create_role
+WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'scheduler') \gexec
+ALTER ROLE app_api PASSWORD :'app_api_password';
+ALTER ROLE gt_admin PASSWORD :'gt_admin_password';
+ALTER ROLE scheduler PASSWORD :'scheduler_password';
 GRANT USAGE ON SCHEMA app TO app_api, gt_admin, scheduler;
 GRANT CREATE ON SCHEMA app TO gt_admin;
 ALTER ROLE app_api SET search_path = app;

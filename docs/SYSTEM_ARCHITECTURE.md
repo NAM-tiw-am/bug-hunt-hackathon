@@ -59,7 +59,7 @@ Runtime dependencies (from `backend/requirements.txt`): FastAPI 0.128.0, uvicorn
                   +------------------------------------------+
 ```
 
-The frontend talks to the API same-origin in dev (Vite proxies `/v1` and `/health` to `127.0.0.1:8100`, see `frontend/vite.config.ts`), so the refresh cookie stays first-party. In the D1 target the SPA is served from Cloudflare Pages and the API behind a Cloudflare Tunnel; that deployment is documented in `DEPLOYMENT_RUNBOOK.md` and is not yet built in this repo (no Dockerfile, compose file, or cloudflared config exists as of 2026-11-22).
+The frontend talks to the API same-origin in dev (Vite proxies `/v1` and `/health` to `127.0.0.1:8100`, see `frontend/vite.config.ts`), so the refresh cookie stays first-party. In the D1 target the SPA is served from Cloudflare Pages and the API behind a Cloudflare Tunnel; that deployment is documented in `DEPLOYMENT_RUNBOOK.md` sections 2 and 6. The Dockerfile and the compose/systemd supervision artifacts are committed (since 2026-12-02) but have not been built or run, and the cloudflared config is still to be authored.
 
 ## 3. Trust domains and the two-engine boundary
 

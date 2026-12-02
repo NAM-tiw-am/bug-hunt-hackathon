@@ -31,6 +31,8 @@ The REM register in `docs/remediation/README.md` (with `scripts/findings/REM-*.j
 - [ ] **AUD-009: `/v1/config`+`/v1/state` level filter.** Both selectors in `backend/app/routers/state.py:84,150` exclude `kind='level'`; on a level-only event `GET /v1/state` returns `round: null` and `GET /v1/config` returns 404. Select a current level stage when no classic stage exists, preserve the tenant filter and define deterministic ordering. Add a level-only integration test for both endpoints and the workspace's config read.
 - [ ] **AUD-038 / REM-002: evaluator-GT process split.** Deployment artifacts now exist, but the API process still mounts organizer/GT routes and has access to the GT credential path. Run participant API with `app_api` only and no `DATABASE_URL_GT`; run evaluator/GT operations in a separate service/process with its own restricted credentials; move GT-writing admin actions behind that boundary; wire the existing Compose/systemd units accordingly; and make readiness verify the process/credential split, not merely SQL grants or an operator checkbox. Audit refs: `docs/audit/architecture/security-review.md`, `docs/audit/issue-registry.md`, `docs/SECURITY_ARCHITECTURE.md` §13.
 
+**Deployment and operations (Block D; F-D-01, F-D-02, F-D-03 and F-D-08 landed, F-D-06/07 open):**
+
 ## 4. P2 — hardening and correctness
 
 - [x] F-D-01: **closed** — the D1 Dockerfile/Compose/systemd deployment artifacts landed in commit `43125fc`; `scripts/run_dev.sh` remains a local-development helper that uses nohup, not the production supervisor.
@@ -38,6 +40,11 @@ The REM register in `docs/remediation/README.md` (with `scripts/findings/REM-*.j
 - [x] F-D-03: **closed** — `backend/app/db.py::_with_timeouts` applies statement, lock and idle-in-transaction timeouts to both engines in addition to the connection timeout.
 - [ ] F-D-06/07: **residual only** — the production/non-dev and explicit `BHCTF_ALLOW_RESET=1` guard for `seed.py --reset` is closed (AUD-011; do not redo). Still harden the `app_api` grants on migrations 0017/0019 (they include TRUNCATE), move ledger immutability beyond a trigger-only convention, and choose a privileged reset path or fresh test DB for append-only `audit.entries`. See AUD-039 / DB-5 below.
 - [x] F-D-08: **closed** — `scripts/migrate.sh` now applies each migration file transactionally under an advisory lock; migration 0001 is rerunnable. Keep the migration runner's tests as the regression guard.
+- [x] F-D-01: process supervision is still nohup via `scripts/run_dev.sh`; no compose/systemd/Dockerfile. Landed: `Dockerfile`, `docker-compose.yml` (postgres, one-shot db-init, api and worker as separate services with `restart: unless-stopped`, API healthcheck, 300 s worker drain window) and `deploy/systemd/bughunt-{api,worker}.service` (`Restart=on-failure`, hardened); documented in `docs/DEPLOYMENT_RUNBOOK.md` section 6 and linked from the README. `run_dev.sh` stays as the local-dev path. Image build and stack boot remain runtime-unverified (no container runtime in the authoring environment).
+- [x] F-D-02: auto-submit still holds the stage row lock across diff and artifact I/O (`backend/app/auto_submit.py`).
+- [x] F-D-03: no PostgreSQL statement/lock/idle timeouts; only `connect_timeout` is set (`backend/app/db.py`).
+- [ ] F-D-06/07: `seed.py --reset` still TRUNCATEs without a guard, and `app_api` GRANT ALL (including TRUNCATE) persists across migrations; ledger protection is still trigger-only. (being worked on by Archit)
+- [x] F-D-08: `scripts/migrate.sh` still runs migrations per-statement without a single transaction or advisory lock; 0001 is not re-runnable.
 
 ## 5. P3 — polish
 
@@ -103,14 +110,43 @@ items above. Track and land it as a single unit of work (its own commit series
 and tests), not as scattered one-line fixes. Revalidate line numbers against the
 current tree before starting.
 
-- [x] **DB-1. Connection/session timeouts (F-D-03; closed).** `backend/app/db.py::_with_timeouts` now applies `statement_timeout`, `lock_timeout` and `idle_in_transaction_session_timeout` to both engines in addition to `connect_timeout`. Keep timeout behavior covered by config/connection tests.
-- [x] **DB-2. Auto-submit lock scope (F-D-02; closed).** `backend/app/auto_submit.py::_auto_submit_one` now reads the repo choice and prepares the draft/diff/artifact before acquiring the stage `FOR UPDATE`; the critical section is the final authoritative check and insert.
-- [x] **DB-3. Queue terminal-state correctness (closed; AUD-020).** `requeue_expired_leases` increments attempts and transitions an exhausted lease to `dead`; participant evaluation state and the release blocker now agree on dead jobs.
-- [ ] **DB-4. Constraint and index hardening (AUD-026, AUD-040).** Tenant-scope `app.users.email` uniqueness (or explicitly document global identity as the product contract); add an FK to `gt.gt_revisions.challenge_version_id` and UNIQUE `(challenge_version_id, revision_no)`; add missing 0019 execution-plane FKs (`execution_jobs.team_id`/worker, `execution_leases.worker_id`, `execution_results.lease_id`); add the missing `review_items.status` index; add `event_id` to the migration-0003 uniqueness keys for `level_drafts`, `participant_progress` and `participant_pointers`, and update every corresponding query/read/write to include event scope. Use a forward migration and constraint/concurrency tests; do not edit historical migrations already applied.
-- [ ] **DB-5. Seed/reset and grant safety (F-D-06/07; AUD-039).** The production/non-dev and explicit `BHCTF_ALLOW_RESET=1` guard for `seed.py --reset` is already closed (AUD-011; do not redo). Remaining: narrow the `app_api` grants in migrations 0017/0019 (current grants include TRUNCATE), enforce ledger immutability beyond the trigger-only convention, and provide a privileged test-only reset of append-only `audit.entries` or use a fresh test database per session. Add real-role permission tests proving `app_api` cannot truncate/disable ledger protections.
-- [x] **DB-6. Migration robustness (F-D-08; closed; AUD-027).** Each migration file is applied in one transaction under an advisory lock and migration 0001 can be rerun safely; preserve the migration runner tests.
-- [x] **DB-7. Upload read-before-size-check (closed; AUD-024).** The body-size middleware now enforces a streaming byte cap before buffering, and the admin upload path no longer buffers an arbitrarily large request before rejecting it. Preserve chunked/no-Content-Length regression coverage.
-- [ ] **DB-8. Per-purpose key separation (AUD-013 / F-A-02).** A global versioned key-rotation path exists, but HMAC families and the Fernet successor key are still derived from one `jwt_secret`. Derive independent purpose-labelled keys, maintain a legacy verification window and test rotation. Supersedes the §4 F-A-02 shorthand.
+- [ ] **DB-1. Connection/session timeouts (F-D-03).** Add `statement_timeout`,
+  `lock_timeout`, and `idle_in_transaction_session_timeout` per engine in
+  `backend/app/db.py` (only `connect_timeout` is set today). Decide which routes
+  legitimately run long (worker execution attempts run outside transactions, so a
+  global timeout is safe).
+- [ ] **DB-2. Shrink the auto-submit lock scope (F-D-02).** In
+  `backend/app/auto_submit.py::_auto_submit_one`, compute the draft read, whole-repo
+  diff, and artifact staging *before* taking the stage row `FOR UPDATE`, reducing
+  the critical section to read-check-insert.
+- [ ] **DB-3. Queue terminal-state correctness.** Make `requeue_expired_leases`
+  (`backend/app/jobs.py`) honor `attempts`/`max_attempts` so a lease-expiry loop
+  reaches `dead`; fix the participant "evaluating" vs organizer "blocked" mismatch
+  for dead jobs.
+- [ ] **DB-4. Constraint and index hardening.** Tenant-scope `app.users.email`
+  uniqueness; add FK + `(challenge_version_id, revision_no)` unique to
+  `gt.gt_revisions`; add missing FKs on the 0019 execution plane
+  (`execution_jobs.team_id`/`worker_id`, `execution_leases.worker_id`,
+  `execution_results.lease_id`); add a status index on `review_items`; add
+  `event_id` to the migration-0003 uniqueness keys (level_drafts,
+  participant_progress, participant_pointers) via a forward migration (this
+  supersedes the standalone migration-0003 item in §3).
+- [ ] **DB-5. Seed/reset and grant safety (F-D-06/07).** Add a production guard
+  that refuses to run `seed.py` against a non-dev `DATABASE_URL`; guard
+  `seed.py --reset` TRUNCATE behind an explicit flag; tighten the `app_api`
+  `GRANT ALL` (including TRUNCATE) so it does not persist across migrations; move
+  ledger protection beyond trigger-only; provide a privileged reset path for
+  append-only `audit.entries` (or a fresh test DB per session). Supersedes the
+  §3 F-D-06/07 and §4 audit-entries items.
+- [ ] **DB-6. Migration robustness (F-D-08).** Run each migration file in a single
+  transaction under an advisory lock and make 0001 re-runnable (verify current
+  state first (§3 marks F-D-08 partially landed).
+- [ ] **DB-7. Upload read-before-size-check.** Replace the unbounded
+  `await file.read()` before the cap in the admin upload route with a bounded
+  stream read (also a memory-spike fix).
+- [ ] **DB-8. Per-family key re-key path (F-A-02).** Add a re-key path so the five
+  token/hash families are not all bound to a single `jwt_secret`. Supersedes the
+  §3 F-A-02 item.
 
 Exit criteria: all sub-items landed with regression tests (constraint/concurrency
 tests for DB-4, timeout behavior for DB-1, lease-wedge for DB-3), `cd backend &&
