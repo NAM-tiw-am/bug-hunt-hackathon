@@ -41,7 +41,7 @@ Re-verified against `d81d725` on 2026-12-01. Of the 75 claim groups verified fro
 - [x] F-F-08: `queryClient.clear` is still never called on logout; `clearAllForUser` has zero callers.
 - [x] F-G-01: editor still accepts keystrokes while the file fetch is pending or failed.
 - [x] F-G-04: submit still does not check the flush/save outcome before proceeding.
-- [ ] F-G-06/07: deadline modal still has no status/retry state on poll failure, and its copy still asserts auto-submission no code path confirms (modal itself is intended).
+- [x] F-G-06/07: deadline modal still has no status/retry state on poll failure, and its copy still asserts auto-submission no code path confirms (modal itself is intended).
 - [x] F-G-17: `/app/workspace` route still dead-ends at a dashboard redirect.
 - [x] F-F-03/F-G-03 (partial): workspace views use `ends_at_effective` now, but the levels list, warnings and progress bar still compare raw `ends_at`, so adjusted schedules warn early.
 

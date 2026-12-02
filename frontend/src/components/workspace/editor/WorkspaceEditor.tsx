@@ -51,6 +51,9 @@ export interface WorkspaceEditorProps {
   onSave: () => void
   /** Hydrate the page after the server document is adopted. */
   onAdoptServerFiles: (files: FileMap) => void
+  /** F-G-06/07: deadline poll state surfaced by the status bar. */
+  deadlineStatus?: { status: 'idle' | 'polling' | 'failed'; attempts: number }
+  onRetryDeadline?: () => void
 }
 
 export function WorkspaceEditor(props: WorkspaceEditorProps): JSX.Element {
@@ -169,6 +172,8 @@ export function WorkspaceEditor(props: WorkspaceEditorProps): JSX.Element {
         level={policy.level}
         frozen={frozen}
         lastDurableRevision={lastDurableRevision}
+        deadlineStatus={props.deadlineStatus}
+        onRetryDeadline={props.onRetryDeadline}
         onFlushNow={() => {
           sync.flushNow()
           onSave()

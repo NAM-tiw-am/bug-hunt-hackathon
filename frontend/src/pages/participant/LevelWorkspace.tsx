@@ -826,6 +826,10 @@ export default function LevelWorkspace() {
                     }}
                     onSave={() => void flushNow()}
                     onAdoptServerFiles={adoptServerFiles}
+                    deadlineStatus={
+                      nowMs === null ? { status: 'failed', attempts: 1 } : { status: 'idle', attempts: 0 }
+                    }
+                    onRetryDeadline={() => window.location.reload()}
                   />
                 </div>
               )}
