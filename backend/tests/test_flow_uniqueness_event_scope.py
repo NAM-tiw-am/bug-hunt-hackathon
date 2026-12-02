@@ -92,7 +92,7 @@ def _insert_flow_rows(conn, event_id: str, user_id: str) -> None:
     )
     conn.execute(
         "INSERT INTO app.level_drafts (id, author_id, event_id, level_no, payload, version) "
-        "VALUES (%s, %s, %s, 1, '{\"flags\":[\"evt\"]}'::jsonb, 1)",
+        'VALUES (%s, %s, %s, 1, \'{"flags":["evt"]}\'::jsonb, 1)',
         (str(uuid_lib.uuid4()), user_id, event_id),
     )
 
@@ -116,9 +116,7 @@ def test_migration_0025_replaced_the_0003_uniqueness_keys(seeded_db):
             assert cur.fetchone()[0] == 1, f"missing event-scoped constraint {conname} on {table}"
         # the replacement index keeps user-only pointer lookups (flow.get_pointer,
         # the FOR UPDATE lock paths) indexed after UNIQUE (user_id) disappeared
-        cur = conn.execute(
-            "SELECT count(*) FROM pg_indexes WHERE indexname = 'ix_app_participant_pointers_user_id'"
-        )
+        cur = conn.execute("SELECT count(*) FROM pg_indexes WHERE indexname = 'ix_app_participant_pointers_user_id'")
         assert cur.fetchone()[0] == 1
 
 
@@ -143,7 +141,7 @@ def test_same_user_holds_independent_flow_rows_in_two_events(seeded_db):
             ("app.level_drafts", "author_id"),
         ):
             rows = conn.execute(
-                f"SELECT DISTINCT event_id::text FROM {table} WHERE {id_col} = %s AND level_no = 1",  # noqa: S608
+                f"SELECT DISTINCT event_id::text FROM {table} WHERE {id_col} = %s AND level_no = 1",
                 (ids["user_id"],),
             ).fetchall()
             assert {r[0] for r in rows} == {ids["event_id"], event_b}, (
@@ -216,9 +214,7 @@ def test_migration_0025_guard_refuses_to_run_over_duplicates(seeded_db):
                     (str(uuid_lib.uuid4()), ids["user_id"], ids["event_id"]),
                 )
                 conn.execute(MIGRATION_SQL)
-        cur = conn.execute(
-            "SELECT count(*) FROM pg_constraint WHERE conname = 'ux_level_drafts_event_author_level'"
-        )
+        cur = conn.execute("SELECT count(*) FROM pg_constraint WHERE conname = 'ux_level_drafts_event_author_level'")
         assert cur.fetchone()[0] == 1, "rolled-back guard left the constraint dropped"
         cur = conn.execute("SELECT count(*) FROM app.level_drafts WHERE author_id = %s", (ids["user_id"],))
         assert cur.fetchone()[0] == 0, "rolled-back guard left duplicate rows behind"
@@ -263,8 +259,7 @@ def test_concurrent_first_draft_saves_commit_exactly_one_row(client):
         )
     with psycopg.connect(PGADMIN_DSN) as conn:
         cur = conn.execute(
-            "SELECT count(*) FROM app.level_drafts "
-            "WHERE author_id = %s AND event_id = %s AND level_no = 1",
+            "SELECT count(*) FROM app.level_drafts WHERE author_id = %s AND event_id = %s AND level_no = 1",
             (ids["user_id"], ids["event_id"]),
         )
         assert cur.fetchone()[0] == 1
@@ -299,10 +294,7 @@ def test_draft_upsert_survives_the_event_scoped_key_via_the_api(client):
 
     with app_session() as s:
         rows = s.execute(
-            text(
-                "SELECT version FROM app.level_drafts WHERE author_id = CAST(:u AS uuid) "
-                "AND level_no = 1"
-            ),
+            text("SELECT version FROM app.level_drafts WHERE author_id = CAST(:u AS uuid) AND level_no = 1"),
             {"u": ids["user_id"]},
         ).all()
         assert len(rows) == 1 and int(rows[0][0]) == 2
