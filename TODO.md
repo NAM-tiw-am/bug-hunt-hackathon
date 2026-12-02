@@ -1,81 +1,43 @@
 # TODO
 
-**Status:** open work list, current as of 2026-12-01 at `d81d725` (`main`). Derived from the second review of `docs/audit/codebase-f9f0769f/audit/CODEBASE_AUDIT_REPORT.md` (section D and E) and from the re-verification sweep of the stale `sha-f96eb5ca` audit. Check items off here in the same commit that fixes them; when you add new audit findings, append them here so agents find the live list without reading the full audits.
+**Status:** open work list, current as of 2026-12-02 at `238450f` (fork `main`; upstream fixes through `43125fc`). This pass removed every completed item — landing evidence lives in `docs/audit/issue-registry.md`'s closure table and the commit history — plus the local-environment-only note and the superseded audit trees (`docs/audit/codebase-f9f0769f/`, `sha-f96eb5ca/`, `marina-wave1/`; their unique still-open claims were adopted into the registry as AUD-038..042). Check items off here in the same commit that fixes them; append new audit findings here.
 
-The REM register in `docs/remediation/README.md` (with `scripts/findings/REM-*.json`) remains the register of record for REM-numbered items; this file only tracks what is actionable now.
+The REM register in `docs/remediation/README.md` (with `scripts/findings/REM-*.json`) remains the register of record for REM-numbered items.
 
-## 1. Quick fixes from the second review of the codebase audit (untracked, small, real)
+## 1. P0 — the admin console's second face
 
-- [ ] **Health detail endpoint cache header (audit Bug 8).** The middleware marks every `/health` response `Cache-Control: public, max-age=10`, including the staff-only `?detail=full` responses with job counts and lease owners (`backend/app/main.py`, the `/health` branch of the response-header block). Fix: apply the public directive only when `detail != "full"`; let the detailed branch keep `private, no-store`. Add a test.
-- [ ] **Stale security-architecture claims (audit Bug 9).** `docs/SECURITY_ARCHITECTURE.md` section 1 still states Argon2 `time_cost=2, memory_cost=19456, parallelism=1` (actual defaults in `backend/app/config.py`: 3 / 65536 / 2), and section 11 still says no automated dependency scanning is configured while CI runs `pip-audit` and `npm audit`. Update both sentences to current reality and cite the CI jobs.
-- [x] **Coverage threshold mismatch (audit Bug 10).** `docs/TESTING_STRATEGY.md` and `docs/CI_CD_PIPELINE.md` now describe the gate the workflow actually enforces: `coverage report --fail-under=80` on the combined data from the eight backend test shards. The optional raise above 80 stays open and needs a verified combined-coverage run first.
-- [x] **Per-level gate on the hidden-test route (review finding 2).** `POST /levels/{level_no}/tests/run` now runs `flow.require_gate` (stage window, repo lock, team progression) plus the level-pointer check before invoking the runner, mirroring the level-content routes; covered by `tests/test_hidden_test_route.py` and wired into the participant CI shard.
-- [x] **Access token persisted in localStorage (audit Bug 2).** The rotated access token never touches storage: cross-tab coordination uses a tokenless `BroadcastChannel('auth:broadcast')` signal ("rotated" / "revoked"), and a receiving tab refreshes its own token from the shared HttpOnly cookie. `docs/SECURITY_ARCHITECTURE.md` token-storage sentence corrected in the same commit.
-- [x] **Implement or delete the promised Argon2 semaphore (audit Bug 3).** A process-global bounded semaphore (`_argon2_slots`, sized by the new `argon2_max_concurrent` setting, default 4) now wraps `hash_password` and `verify_password` in `backend/app/security.py`, covering login, first-password capture, step-up and admin resets in one bound; covered by `tests/test_argon2_bound.py` and wired into the auth CI shard.
-- [x] **Streaming request-size cap (review finding 1).** `BodyLimitMiddleware` (pure ASGI, registered innermost) streams every request body through a byte counter and answers `413 SUBMISSION_INVALID` once the route-aware cap is exceeded, chunked or not; the admin challenge-file route gets a dedicated transport cap. Covered by `tests/test_body_size_limit.py`.
-- [x] **CI shard doc nit (residue of audit Bug 6).** The Bug 6 fix (`db15d6e`) landed, but `test_malpractice.py` and `test_virtual_paths.py` now run in two shards each, so the "exactly once" wording in `docs/CI_CD_PIPELINE.md` is inaccurate. Reworded to "at least once" with the duplicate-shard note.
+- [ ] **AUD-003: route the real Participants page and gate the mock twin.** `App.tsx:183` still serves the placeholder twin; the API-backed `Participants.tsx` has zero importers; the six mock surfaces read the localStorage store with no DEV gate (`admin/store.tsx:142,167`).
+- [ ] **AUD-004: wire the four-level bootstrap family into the admin UI** (`admin_levels.py:40,133,235` — still zero frontend callers, re-verified 2026-12-02).
 
-## 2. Scheduled work (larger, tracked)
+## 2. Owner-approved decision work (answers in commit `238450f`; distilled in `docs/audit/discovery/confirmed-decisions.md`)
 
-- [ ] **Evaluator process split (audit Bug 1, REM-002 open blocker).** Stop running the GT credential in the participant API process: separate evaluator/GT process, deployment wiring, and a readiness-checklist item that enforces the split (current checklist only covers the DB-role grant, `backend/seed.py` readiness items).
-- [x] **Artifact quota and lifecycle (audit Bug 5, REM-045).** Per-team quota at stage time, cleanup job for `staged` artifacts past their level window, and the staged-artifact status/delete surface named as follow-up in `backend/app/routers/levels.py` above `POST /uploads`.
-- [x] **Four-level stack-level E2E journey (audit Bug 7, KNOWN_GAPS item 12).** Extend `scripts/e2e_journey.py` (or add a journey) covering repo lock, level gates, artifacts, submissions, publication and the four-level frontend against a running stack.
+- [ ] **AUD-006 / DEC-2 (denied — both options are core to the event): build real Option B content** — plant defects + GT + hidden tests for the Marina clean tree, certify A/B parity, keep the unscoreable-option lock guard until B is scoreable.
+- [ ] **AUD-007 / DEC-3 (approved): rewrite handbook + rules to the four-level flow**, delete the leaked worked example, and keep `/rules` and the handbook in lockstep (fold in the DEC-7 missed-level recovery sentence).
+- [ ] **DEC-6 (approved, with the owner's requirement that role abilities/limits be easy to change in code via a YAML or JSON file): make the role matrix data-driven**, then scope review claim/decide to reviewers (organizer/admin monitor-only) and add the organizer-403 test.
 
-## 3. Still-open items carried from the stale sha-f96eb5ca audit
+## 3. P1 — event-day essentials
 
-Re-verified against `d81d725` on 2026-12-01. Of the 75 claim groups verified from that audit and its review: 25 fixed at HEAD, 10 moot (the planted-defect challenge app was replaced by the clean Marina tree), 1 was a false positive (F-I-02), 2 became documented intended decisions, 8 partially fixed, 29 still present. The still-present list below is what remains of that audit's work; group order is roughly by risk.
+- [ ] **AUD-008: announcement `audience` on the write path** (`admin.py:2273-2281` — the INSERT drops it; the read side already filters).
+- [ ] **AUD-009: `/v1/config`+`/v1/state` level filter** — include level stages (preference order) so level-only events do not 404 (`state.py:84,150`).
+- [ ] **AUD-038 / REM-002: evaluator-GT process split** — wire the separate privileged runtime into the new `Dockerfile`/`docker-compose.yml`/`deploy/systemd/` artifacts and extend the readiness checklist beyond the DB grant.
 
-**Deployment and operations (Block D, nothing landed yet):**
+## 4. P2 — hardening and correctness
 
-- [ ] F-D-01: process supervision is still nohup via `scripts/run_dev.sh`; no compose/systemd/Dockerfile.
-- [x] F-D-02: auto-submit still holds the stage row lock across diff and artifact I/O (`backend/app/auto_submit.py`).
-- [x] F-D-03: no PostgreSQL statement/lock/idle timeouts; only `connect_timeout` is set (`backend/app/db.py`).
-- [ ] F-D-06/07: `seed.py --reset` still TRUNCATEs without a guard, and `app_api` GRANT ALL (including TRUNCATE) persists across migrations; ledger protection is still trigger-only.
-- [x] F-D-08: `scripts/migrate.sh` still runs migrations per-statement without a single transaction or advisory lock; 0001 is not re-runnable.
+- [ ] AUD-013: per-family key derivation / re-key path for `jwt_secret` (F-A-02).
+- [ ] AUD-017: move the level-submission helpers out of `routers/levels.py` (REM-050) so the worker stops importing router internals.
+- [ ] AUD-021: refresh the published leaderboard snapshot after a malpractice penalty.
+- [ ] AUD-022: derive `level_no` from the team pointer, not the client payload.
+- [ ] AUD-026: decide tenant-scoped vs global email uniqueness (needs a migration).
+- [ ] AUD-039: F-D-06/07 remainder — least-privilege grants for `app_api` (drop TRUNCATE), a non-trigger ledger protection (or an explicit policy), and `--reset` clearing `audit.entries` (or a privileged reset path).
+- [ ] AUD-040: new migration adding `event_id` to the 0003 uniqueness keys.
+- [ ] AUD-042: React render-test harness for the participant workspace fixes.
 
-**Frontend state and UX (Blocks F and G):**
+## 5. P3 — polish
 
-- [x] F-F-01: refresh failure still collapses the session to logged-out with no retry state (`frontend/src/lib/auth.tsx`, `api.ts`).
-- [x] F-F-06: draft reconciliation still compares client clocks (`frontend/src/lib/persistence.ts`).
-- [x] F-F-07/F-G-02: conflict dialog still wires both buttons to one state object (`LevelWorkspace.tsx`).
-- [x] F-F-08: `queryClient.clear` is still never called on logout; `clearAllForUser` has zero callers.
-- [x] F-G-01: editor still accepts keystrokes while the file fetch is pending or failed.
-- [x] F-G-04: submit still does not check the flush/save outcome before proceeding.
-- [x] F-G-06/07: deadline modal still has no status/retry state on poll failure, and its copy still asserts auto-submission no code path confirms (modal itself is intended).
-- [x] F-G-17: `/app/workspace` route still dead-ends at a dashboard redirect.
-- [x] F-F-03/F-G-03 (partial): workspace views use `ends_at_effective` now, but the levels list, warnings and progress bar still compare raw `ends_at`, so adjusted schedules warn early.
+- [ ] AUD-031 dead-exports sweep; AUD-032 stale "0016" comments; AUD-033 `load_test.py` docstring; AUD-034 `run_dev.sh` health-check exit status; AUD-035 README `npm ci`; AUD-037 Lobby copy references.
+- [ ] AUD-041: regenerate event flags at packaging; keep real event flags out of the repo.
+- [ ] Confirm the auto-submit paused-stage scan policy (F-B-03 remainder) and finish the full streaming-counter slice deferred with the body-size fix.
 
-**Auth residuals (Block A):**
+## 6. Explicitly closed by later work (do not redo)
 
-- [ ] F-A-02: all five token/hash families still derive from `jwt_secret` with no re-key path (`backend/app/security.py`).
-- [x] F-A-11: refresh grace path re-select still omits the user status gate.
-- [x] F-A-12: refresh still has no row lock or rate limit, and reuse-revocation still writes no audit row.
-- [x] F-A-14: the rules version accepted from the client at rules-accept is still unclamped.
-- [x] F-A-06 (partial): audit chain now takes an advisory lock, but the chain hash is still plain unkeyed SHA-256.
-
-**Scoring and lifecycle residues (Blocks B and C):**
-
-- [x] F-B-02: a `missed` stage still has no recovery endpoint (mark done, move pointer, reopen gate).
-- [x] F-B-09: level drafts are still writable after the deadline and over-12 flag lists are still truncated silently.
-- [x] F-C-03: submissions are still accepted while a stage is `armed` before its start time (mitigated only by the content gate).
-- [x] F-C-10: malformed UUIDs still return a clean 500 envelope instead of 404/400.
-- [x] F-B-03 (partial): auto-submit now re-checks status in-lock and honors early ends, but the scan still serves `paused` stages; confirm intended policy or fix.
-- [x] F-B-05 (partial): matching now caps span, requires aliases for auto-full and sorts candidates, but substring aliases remain.
-
-**Review-added issues from the stale audit's review, still open:**
-
-- [x] `['team-score']` invalidation key mismatch in `frontend/src/pages/participant/LevelWorkspace.tsx` (the query key is `['team-points']`); post-submit points refresh stays dead until the 5-second poll.
-- [x] Stage start still derives `ends_at` from the event-level `duration_minutes` instead of a per-stage duration (`backend/app/routers/admin.py` start-stage handler).
-- [ ] Migration 0003 uniqueness keys still omit `event_id` (level_drafts, participant_progress, participant_pointers): collides when a second event is created in the same database. Fix forward with a new migration.
-- [x] Admin extend action still has no status gate and silently no-ops (returns ok) when `ends_at` IS NULL.
-- [x] Lease requeue still ignores attempts/max_attempts (`backend/app/jobs.py`): a job that kills the worker or outlives the lease is re-claimed forever.
-- [x] Dead jobs now have an operator requeue endpoint (step-up protected), but `evaluation_status` still counts dead jobs as "evaluating" on the participant card.
-- [x] F-I-01: the README headline still overclaims load readiness while `docs/LOAD_TEST_REPORT.md` is marked unrun; reword the headline.
-
-**Secret hygiene (from F-H-04/F-H-06/F-J-12, partially resolved):**
-
-- [ ] Event flag plaintexts (the dev seed flag in `backend/seed.py` and the sidequest plaintexts in `scripts/build_marina_challenge.py`) are still committed; regenerate all flags at packaging time for the real event and keep the event flags out of the repo. The shipped challenge trees are clean at HEAD.
-
-## 4. Explicitly closed by later work (do not redo)
-
-For orientation: the stale audit's F-B-01, F-B-04, F-B-06, F-C-01, F-C-02, F-C-05, F-C-06, F-C-07, F-C-14, F-A-01 (disqualified resurrection, status column removed in migration 0007), F-A-03, F-A-07, F-A-16, F-A-17, F-A-25, F-C-08, F-D-14, F-E-01, F-E-02, F-E-01/F-I-04 test-count chaos, F-F-02, F-G-05, F-G-08, F-G-15, F-I-18, F-J-01, F-J-04, the whole F-H challenge-app cluster, and the newer audit's Bug 6 are verified fixed, superseded by documented decisions, or moot at HEAD. Do not reopen them without new evidence.
+Verified fixed, superseded by documented decisions, or moot at HEAD: the stale audit's F-A-01, F-A-03, F-A-06 (keyed HMAC chain live, `audit.py:70`), F-A-07, F-A-16, F-A-17, F-A-25, F-B-01, F-B-02, F-B-04, F-B-05 partial (substring aliases kept as a documented choice), F-B-06, F-B-09, F-C-01, F-C-02, F-C-03, F-C-05, F-C-06, F-C-07, F-C-08, F-C-10, F-C-14, F-D-01 (container + systemd artifacts, `43125f`), F-D-02, F-D-03, F-D-06 reset guard (`9988ba3`), F-D-08, F-E-01, F-E-02, F-I-01, F-I-02 (false positive), F-F-01..F-F-08, F-G-01..F-G-17, the whole F-H challenge-app cluster, round-1 audit Bugs 2, 3, 5, 6, 7, 8, 9, 10 and both review findings, marina-wave1 M1..M35 (adjudicated 2026-11-29, fixes live in `challenge-app/`), and registry items AUD-001, AUD-002, AUD-005, AUD-010, AUD-011, AUD-012, AUD-014, AUD-015, AUD-016, AUD-018, AUD-019, AUD-020, AUD-023, AUD-024, AUD-025, AUD-027, AUD-028, AUD-029, AUD-030, AUD-036 (closure evidence in `docs/audit/issue-registry.md`). Do not reopen without new evidence.
