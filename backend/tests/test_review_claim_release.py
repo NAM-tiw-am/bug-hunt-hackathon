@@ -443,3 +443,40 @@ def test_release_of_unknown_item_is_not_found(client):
     response = reviewer.post(f"/v1/review/items/{uuid.uuid4()}/release", json={"reason": "Unknown item release."})
     assert response.status_code == 404, response.text
     assert response.json()["error"]["code"] == "NOT_FOUND"
+
+
+def test_release_after_takeover_is_forbidden_for_original_claimer(client):
+    """Review cycle 2: after a stale claim is taken over by a second reviewer,
+    the ORIGINAL claimer must not be able to release the item (ownership moved
+    with the takeover; only the new claimer may release)."""
+    context = _review_context()
+    stale = datetime(2026, 1, 1, tzinfo=UTC)
+    fixture = _insert_review_item(context, status="claimed", claimed_by=str(context["reviewer_id"]), claimed_at=stale)
+    reviewer_one = _authenticated_client(client, "reviewer1@example.com")
+    reviewer_two = _authenticated_client(client, "reviewer2@example.com")
+
+    # the second reviewer takes over the stale claim (documented remedy)
+    takeover = reviewer_two.post(f"/v1/review/items/{fixture['item_id']}/claim")
+    assert takeover.status_code == 200, takeover.text
+
+    # the original claimer is now a foreign claimer
+    response = reviewer_one.post(
+        f"/v1/review/items/{fixture['item_id']}/release",
+        json={"reason": "Original claimer tries to release after takeover."},
+    )
+    assert response.status_code == 403, response.text
+    assert response.json()["error"]["code"] == "AUTH_FORBIDDEN"
+    state = _item_state(fixture["item_id"])
+    assert state["status"] == "claimed"
+    assert state["claimed_by"] is not None and str(state["claimed_by"]) != str(context["reviewer_id"])
+    assert _release_audit_count(fixture["item_id"]) == 0
+
+    # the new claimer CAN release it
+    response = reviewer_two.post(
+        f"/v1/review/items/{fixture['item_id']}/release",
+        json={"reason": "New claimer releases after taking over."},
+    )
+    assert response.status_code == 200, response.text
+    state = _item_state(fixture["item_id"])
+    assert state["status"] == "open" and state["claimed_by"] is None
+    assert _release_audit_count(fixture["item_id"]) == 1

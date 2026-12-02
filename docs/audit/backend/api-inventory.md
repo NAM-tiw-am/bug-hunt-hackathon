@@ -95,9 +95,9 @@ Auth roles: **P** = any authenticated principal (`get_principal`); **PART** = pa
 | --- | --- | --- | --- | --- | --- |
 | GET | `/v1/review/queue` | STAFF | Reviewer queue (tenant-scoped) | yes | `review.py:49-135` |
 | POST | `/v1/review/items/{item_id}/claim` | STAFF | Claim/takeover item | yes | `review.py:138-204`; 10-min takeover; second-review identity rule |
-| POST | `/v1/review/items/{item_id}/release` | STAFF | Claimer-only claim release (spec 6.7) | yes | `review.py:214-286`; audited `review.claim_released`; decided 422, published 422, repeat idempotent |
-| GET | `/v1/review/items/{item_id}` | STAFF | Full review context | yes | `review.py:207-267` |
-| POST | `/v1/review/items/{item_id}/decision` | STAFF | Record decision (+apply job) | partial | `review.py:288-420`; `duplicate` decision enqueues an evaluator branch that does nothing; decision map duplicated with evaluator (REM-050) |
+| POST | `/v1/review/items/{item_id}/release` | STAFF | Claimer-only claim release (spec 6.7) | yes | `review.py:213-294`; audited `review.claim_released`; decided 422, published 422, repeat idempotent |
+| GET | `/v1/review/items/{item_id}` | STAFF | Full review context | yes | `review.py:297-360` |
+| POST | `/v1/review/items/{item_id}/decision` | STAFF | Record decision (+apply job) | partial | `review.py:380-506`; `duplicate` decision enqueues an evaluator branch that does nothing; decision map duplicated with evaluator (REM-050) |
 
 ## admin.py (organizer/admin)
 
@@ -228,4 +228,4 @@ Auth roles: **P** = any authenticated principal (`get_principal`); **PART** = pa
 
 ## Counts
 
-~131 routes total: auth 9, state 3, challenges 3, levels 17, submissions 6, leaderboard 2, announcements 1, review 5, admin 41, admin_levels 5, malpractice 8, workspace 21, execution 19, public 2, app-level 4. Implemented: 117 yes / 14 partial or stub (noted above).
+~131 routes total: auth 9, state 3, challenges 3, levels 17, submissions 6, leaderboard 2, announcements 1, review 5, admin 41, admin_levels 5, malpractice 8, workspace 21, execution 19, public 2, app-level 4. Implemented: 118 yes / 13 partial or stub (noted above).
