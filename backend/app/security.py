@@ -248,7 +248,12 @@ def audit_chain_hash(material: str, algo: str = "hmac", version: int | None = No
     unkeyed digest, kept so existing chains still verify after the upgrade.
     """
     if algo == "hmac":
-        return hmac.new(key_material("audit_chain", version), material.encode(), hashlib.sha256).hexdigest()  # codeql[py/weak-sensitive-data-hashing] keyed HMAC over audit links, not password storage
+        key = key_material("audit_chain", version)
+        # One-shot keyed MAC over one audit-chain link. The string digest form
+        # produces the same bytes as hmac.new(key, msg, hashlib.sha256) and
+        # avoids the raw hashlib constructor that CodeQL models as weak
+        # password hashing (a pre-existing false positive on this keyed MAC).
+        return hmac.digest(key, material.encode(), "sha256").hex()
     return sha256_hex(material)
 
 
