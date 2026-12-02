@@ -255,6 +255,15 @@ export interface ReviewQueueItem {
 export interface ReviewDetail {
   review_item_id: string
   status: 'open' | 'claimed' | 'decided'
+  /**
+   * Spec 6.7 claim visibility for the release control: true when the
+   * signed-in reviewer holds the live claim. The server computes it from
+   * the token (the queue row carries the same flag), so the client never
+   * decides claim ownership on its own.
+   */
+  claimed_by_me?: boolean
+  /** User id of the reviewer holding the live claim, or null when unclaimed. */
+  claimed_by?: string | null
   submission: {
     id: string
     kind: SubmissionKind

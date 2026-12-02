@@ -21,6 +21,11 @@ interface ReviewQueueResponse {
 
 const PAGE_SIZE = 20
 
+// Spec 6.7 claim release: the server requires a 3..500 character reason
+// (REM-005 lifecycle reason) and only the current claimer may release.
+const MIN_RELEASE_REASON = 3
+const MAX_RELEASE_REASON = 500
+
 export default function ReviewQueue() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
@@ -28,6 +33,10 @@ export default function ReviewQueue() {
   const [claimError, setClaimError] = useState<{ id: string; message: string } | null>(null)
   const [claiming, setClaiming] = useState<string | null>(null)
   const [cursor, setCursor] = useState<string | null>(null)
+  const [releaseFor, setReleaseFor] = useState<string | null>(null)
+  const [releaseReason, setReleaseReason] = useState('')
+  const [releasing, setReleasing] = useState<string | null>(null)
+  const [releaseError, setReleaseError] = useState<{ id: string; message: string } | null>(null)
 
   const q = useQuery({
     queryKey: ['review-queue', cursor],
@@ -83,6 +92,44 @@ export default function ReviewQueue() {
     }
   }
 
+  // Spec 6.7: release the caller's own live claim. The button only renders
+  // for claimed_by_me rows, and the server re-checks ownership (403) plus the
+  // 3..500 reason (422), so this validation is UX only.
+  async function release(item: ReviewQueueItem) {
+    const reason = releaseReason.trim()
+    setReleaseError(null)
+    if (reason.length < MIN_RELEASE_REASON) {
+      setReleaseError({ id: item.review_item_id, message: `Give a reason of at least ${MIN_RELEASE_REASON} characters.` })
+      return
+    }
+    setReleasing(item.review_item_id)
+    try {
+      await api<{ ok: boolean }>(`/v1/review/items/${item.review_item_id}/release`, {
+        method: 'POST',
+        body: { reason },
+      })
+      setReleaseFor(null)
+      setReleaseReason('')
+      await queryClient.invalidateQueries({ queryKey: ['review-queue'] })
+    } catch (err) {
+      if (err instanceof ApiRequestError) {
+        // The envelope carries the specific refusal under details.release or
+        // details.reason; AUTH_FORBIDDEN carries its message directly.
+        const detail =
+          typeof err.details.release === 'string'
+            ? err.details.release
+            : typeof err.details.reason === 'string'
+              ? err.details.reason
+              : err.serverMessage
+        setReleaseError({ id: item.review_item_id, message: detail })
+      } else {
+        setReleaseError({ id: item.review_item_id, message: 'Release failed unexpectedly.' })
+      }
+    } finally {
+      setReleasing(null)
+    }
+  }
+
   return (
     <div className="stack-lg">
       <header style={{ display: 'grid', gap: 8 }}>
@@ -95,8 +142,9 @@ export default function ReviewQueue() {
           <Chip tone="ok">{counts.mine} claimed by you</Chip>
         </div>
         <p className="muted small" style={{ maxWidth: '74ch' }}>
-          Claims hold for 10 minutes before the item returns to the open pool. Participant content arrives as plain
-          text only; the review desk never renders it as rich markup.
+          Claims hold for 10 minutes before the item returns to the open pool. You can release a claim you hold at
+          any time; a short reason is recorded in the audit trail. Participant content arrives as plain text only;
+          the review desk never renders it as rich markup.
         </p>
       </header>
 
@@ -149,47 +197,109 @@ export default function ReviewQueue() {
                 </tr>
               </thead>
               <tbody>
-                {rows.map((item) => (
-                  <tr key={item.review_item_id}>
-                    <td className="mono small">{fmtDateTime(item.received_at)}</td>
-                    <td>
-                      {item.kind === 'ctf_flag' ? (
-                        <span style={{ display: 'inline-flex', gap: 5, alignItems: 'center' }}>
-                          <FlagIcon size={12} /> flag
-                        </span>
-                      ) : (
-                        'report'
-                      )}
-                    </td>
-                    <td style={{ minWidth: 180 }}>{item.title}</td>
-                    <td className="mono small">
-                      {item.file_path ? `${item.file_path}:${item.line_range[0] ?? ''}-${item.line_range[1] ?? ''}` : ''}
-                    </td>
-                    <td className="small">{item.category?.replaceAll('_', ' ') ?? ''}</td>
-                    <td>
-                      <span style={{ display: 'inline-flex', gap: 6, flexWrap: 'wrap' }}>
-                        <StatusChip value={item.status} />
-                        {item.claimed_by_me && <Chip tone="ok">yours</Chip>}
-                      </span>
-                    </td>
-                    <td>
-                      <span style={{ display: 'inline-flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                        {item.status === 'open' ? (
-                          <button className="btn btn-sm" disabled={claiming === item.review_item_id} onClick={() => void claim(item)}>
-                            {claiming === item.review_item_id ? 'Claiming' : 'Claim'}
-                          </button>
+                {rows.map((item) => {
+                  // Spec 6.7: the release control exists only for the live claim
+                  // the signed-in reviewer holds.
+                  const releaseable = item.claimed_by_me && item.status === 'claimed'
+                  return (
+                    <tr key={item.review_item_id}>
+                      <td className="mono small">{fmtDateTime(item.received_at)}</td>
+                      <td>
+                        {item.kind === 'ctf_flag' ? (
+                          <span style={{ display: 'inline-flex', gap: 5, alignItems: 'center' }}>
+                            <FlagIcon size={12} /> flag
+                          </span>
                         ) : (
-                          <Link className="btn btn-sm" to={`/review/items/${item.review_item_id}`}>
-                            Open
-                          </Link>
+                          'report'
                         )}
-                        {claimError?.id === item.review_item_id && (
-                          <span className="field-error" role="alert">{claimError.message}</span>
-                        )}
-                      </span>
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                      <td style={{ minWidth: 180 }}>{item.title}</td>
+                      <td className="mono small">
+                        {item.file_path ? `${item.file_path}:${item.line_range[0] ?? ''}-${item.line_range[1] ?? ''}` : ''}
+                      </td>
+                      <td className="small">{item.category?.replaceAll('_', ' ') ?? ''}</td>
+                      <td>
+                        <span style={{ display: 'inline-flex', gap: 6, flexWrap: 'wrap' }}>
+                          <StatusChip value={item.status} />
+                          {item.claimed_by_me && <Chip tone="ok">yours</Chip>}
+                        </span>
+                      </td>
+                      <td>
+                        <span style={{ display: 'inline-flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                          {item.status === 'open' ? (
+                            <button className="btn btn-sm" disabled={claiming === item.review_item_id} onClick={() => void claim(item)}>
+                              {claiming === item.review_item_id ? 'Claiming' : 'Claim'}
+                            </button>
+                          ) : (
+                            <Link className="btn btn-sm" to={`/review/items/${item.review_item_id}`}>
+                              Open
+                            </Link>
+                          )}
+                          {releaseable && releaseFor !== item.review_item_id && (
+                            <button
+                              className="btn btn-sm"
+                              onClick={() => {
+                                setReleaseFor(item.review_item_id)
+                                setReleaseReason('')
+                                setReleaseError(null)
+                              }}
+                            >
+                              Release
+                            </button>
+                          )}
+                          {releaseable && releaseFor === item.review_item_id && (
+                            <form
+                              onSubmit={(e) => {
+                                e.preventDefault()
+                                void release(item)
+                              }}
+                              style={{ display: 'inline-flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}
+                              aria-label="Release this claim"
+                            >
+                              <label className="sr-only" htmlFor={`release-reason-${item.review_item_id}`}>
+                                Release reason
+                              </label>
+                              <input
+                                id={`release-reason-${item.review_item_id}`}
+                                className="input"
+                                value={releaseReason}
+                                onChange={(e) => setReleaseReason(e.target.value)}
+                                placeholder="Reason for releasing"
+                                maxLength={MAX_RELEASE_REASON}
+                                style={{ width: 190 }}
+                              />
+                              <button
+                                type="submit"
+                                className="btn btn-sm btn-primary"
+                                disabled={releasing === item.review_item_id || releaseReason.trim().length < MIN_RELEASE_REASON}
+                              >
+                                {releasing === item.review_item_id ? 'Releasing' : 'Confirm release'}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                disabled={releasing === item.review_item_id}
+                                onClick={() => {
+                                  setReleaseFor(null)
+                                  setReleaseReason('')
+                                  setReleaseError(null)
+                                }}
+                              >
+                                Cancel
+                              </button>
+                            </form>
+                          )}
+                          {claimError?.id === item.review_item_id && (
+                            <span className="field-error" role="alert">{claimError.message}</span>
+                          )}
+                          {releaseError?.id === item.review_item_id && (
+                            <span className="field-error" role="alert">{releaseError.message}</span>
+                          )}
+                        </span>
+                      </td>
+                    </tr>
+                  )
+                })}
               </tbody>
             </table>
           </div>
