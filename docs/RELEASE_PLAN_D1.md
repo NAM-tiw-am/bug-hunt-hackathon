@@ -22,6 +22,7 @@ Values map to `backend/app/config.py`. All via environment (systemd `Environment
 | `environment` | `production` | enables strict posture |
 | `DATABASE_URL_APP` | `postgresql+psycopg://app_api:<prod password>@127.0.0.1:5432/bughunt` | app role, no gt access |
 | `DATABASE_URL_GT` | `postgresql+psycopg://gt_admin:<prod password>@127.0.0.1:5432/bughunt` | evaluator/worker only |
+| `DATABASE_URL_ADMIN` | `postgresql+psycopg://<owner role>:<prod password>@127.0.0.1:5432/bughunt` | seed `--reset` maintenance path only (F-D-06/07); never used by the API/worker runtime |
 | `JWT_SECRET` | 32+ byte random string | rotate per event; never reuse dev value |
 | `cookie_domain` | the event domain, e.g. `.example.org` | empty only for host-only local dev |
 | `frontend_origin` | `https://<event domain>` | exact CORS allow-list entry; comma-separated extras |

@@ -52,9 +52,9 @@ All are appropriate for a pre-event one-shot platform; none performs data deleti
 ## Seed data (`backend/seed.py`)
 
 - **Profile**: dev/test only, clearly marked — docstring lines 1–22 ("DEV/TEST PROFILES ONLY... Never run against a live deployment: known credentials are dev-only"); shared password `Dev-only!Passw0rd!` (line 63); synthetic stage windows labeled "NOT event times" (lines 289–290).
-- **--reset**: truncates in FK-safe order, using `TRUNCATE` where append-only triggers reject `DELETE` (score ledger, workspace revisions/receipts, execution tables; lines 384–461). Deliberately does **not** clear `feature_flags` (0014) or the append-only `audit.entries`.
+- **--reset**: truncates in FK-safe order, using `TRUNCATE` where append-only triggers reject `DELETE` (score ledger, workspace revisions/receipts, execution tables; lines 384–461). Deliberately does **not** clear `feature_flags` (0014). (Updated 2026-12-02, DB-5: the reset now also clears the append-only `audit.entries` and restarts `entries_seq`, on the privileged `DATABASE_URL_ADMIN` connection rather than the runtime roles; the TRUNCATEs no longer run as `app_api`.)
 - **Legitimacy verdict**: seed is legitimate development scaffolding (staff/organizer/reviewer accounts, two Marina challenge versions, GT manifest from `organizer/gt-manifest.json`, synthetic teams). It is **not** fake production data — nothing presents seeded rows as real event results.
-- **Gap (open)**: no mechanical guard — nothing checks environment or `DATABASE_URL` before `--reset` TRUNCATEs; only the docstring warns. A `--yes-I-mean-it` flag or DSN check would make the guard real. Tracked as REG-DB-05 in the issue registry.
+- **Gap (closed 2026-12-02, DB-5)**: the mechanical guard exists — `ENVIRONMENT=production` is a hard stop for seed/reset, non-dev-looking `DATABASE_URL` names are refused (`ALLOW_DEV_SEED=1` / `ALLOW_DEV_RESET=1` overrides), and the reset's TRUNCATEs run on the privileged owner connection. Regression-tested in `tests/test_seed_reset_safety.py` (was REG-DB-05).
 
 ## Priority takeaways
 

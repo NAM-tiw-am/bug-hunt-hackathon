@@ -18,7 +18,7 @@ Layout: `backend/tests/`, driven by `pytest.ini` (`testpaths = tests`, 120 s tim
 
 `conftest.py` behavior:
 
-- Sets `DATABASE_URL_APP/GT` to the isolated `bughunt_test` database BEFORE importing the app.
+- Sets `DATABASE_URL_APP/GT/ADMIN` to the isolated `bughunt_test` database BEFORE importing the app (`ADMIN` is the privileged owner connection the seed reset's TRUNCATEs run on; F-D-06/07).
 - Creates and migrates that database once per session via `dev_db.sh` + `migrate.sh`.
 - Reseeds before every test (order independence).
 - Clears the in-process rate-limit bucket between tests.
