@@ -60,7 +60,8 @@ services:
     environment:
       # Role passwords match the roles the db-init bootstrap creates; with the
       # dev defaults left in place any production boot is refused by
-      # validate_production_config (the dev URLs are exact sentinels).
+      # validate_production_config (the dev role password is a refusal
+      # trigger), so a forgotten override fails closed.
       DATABASE_URL_APP: postgresql+psycopg://app_api:${APP_API_PASSWORD:-app_api_dev}@postgres:5432/bughunt
       DATABASE_URL_GT: postgresql+psycopg://gt_admin:${GT_ADMIN_PASSWORD:-gt_admin_dev}@postgres:5432/bughunt
       ENVIRONMENT: ${ENVIRONMENT:-development}
@@ -97,7 +98,8 @@ services:
     environment:
       # Role passwords match the roles the db-init bootstrap creates; with the
       # dev defaults left in place any production boot is refused by
-      # validate_production_config (the dev URLs are exact sentinels).
+      # validate_production_config (the dev role password is a refusal
+      # trigger), so a forgotten override fails closed.
       DATABASE_URL_APP: postgresql+psycopg://app_api:${APP_API_PASSWORD:-app_api_dev}@postgres:5432/bughunt
       DATABASE_URL_GT: postgresql+psycopg://gt_admin:${GT_ADMIN_PASSWORD:-gt_admin_dev}@postgres:5432/bughunt
       ENVIRONMENT: ${ENVIRONMENT:-development}
