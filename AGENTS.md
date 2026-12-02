@@ -117,7 +117,7 @@ checks before you move on.
    be real, others may be false flags or a misunderstanding of your intent.
    Decide for yourself what genuinely needs fixing, fix only that, then re-run
    the tests.
-3. **Push to `main`.** Pushing is compulsory before a job is considered done.
+3. **Push.** Pushing is compulsory before a job is considered done.
    The remote CI must also be green on the pushed commit; if it fails, fix it
    and push again.
 4. **Report.** Only after the push has landed and CI is green, report what was

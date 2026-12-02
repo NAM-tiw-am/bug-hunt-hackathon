@@ -1,6 +1,6 @@
 # TODO
 
-**Status:** open work list, current as of 2026-12-02 at `238450f` (fork `main`; upstream fixes through `43125fc`). This pass removed every completed item — landing evidence lives in `docs/audit/issue-registry.md`'s closure table and the commit history — plus the local-environment-only note and the superseded audit trees (`docs/audit/codebase-f9f0769f/`, `sha-f96eb5ca/`, `marina-wave1/`; their unique still-open claims were adopted into the registry as AUD-038..042). Check items off here in the same commit that fixes them; append new audit findings here.
+**Status:** open work list, current as of 2026-12-02 after merging upstream `main` through `32cc1bc` (fork rewrite base `238450f`). This pass removed every completed item — landing evidence lives in `docs/audit/issue-registry.md`'s closure table and the commit history — plus the local-environment-only note and the superseded audit trees (`docs/audit/codebase-f9f0769f/`, `sha-f96eb5ca/`, `marina-wave1/`; their unique still-open claims were adopted into the registry as AUD-038..042). Check items off here in the same commit that fixes them; append new audit findings here. Upstream's 2026-12-02 TODO additions (subpar observations §4 and the DB-robustness plan DB-1..DB-8) were adjudicated on merge: DB-1/2/3/6/7 verified already fixed at HEAD, DB-5 and DB-8 map to AUD-039 and AUD-013, and the genuinely-open DB-4 remainder is appended to §4 below.
 
 The REM register in `docs/remediation/README.md` (with `scripts/findings/REM-*.json`) remains the register of record for REM-numbered items.
 
@@ -31,6 +31,7 @@ The REM register in `docs/remediation/README.md` (with `scripts/findings/REM-*.j
 - [ ] AUD-039: F-D-06/07 remainder — least-privilege grants for `app_api` (drop TRUNCATE), a non-trigger ledger protection (or an explicit policy), and `--reset` clearing `audit.entries` (or a privileged reset path).
 - [ ] AUD-040: new migration adding `event_id` to the 0003 uniqueness keys.
 - [ ] AUD-042: React render-test harness for the participant workspace fixes.
+- [ ] **DB-4 remainder (upstream's consolidated DB-robustness plan, `docs/audit/database/database-audit.md` §6):** add the `gt.gt_revisions` FK + `(challenge_version_id, revision_no)` unique, the missing FKs on the 0019 execution plane (`execution_jobs.team_id`/`worker_id`, `execution_leases.worker_id`, `execution_results.lease_id`), and a status index on `review_items`. The plan's other sub-items are already covered (AUD-026, AUD-039, AUD-040) or verified fixed at HEAD (DB-1 timeouts, DB-2 lock scope, DB-3 terminal-state, DB-6 migrations, DB-7 upload read).
 
 ## 5. P3 — polish
 
