@@ -47,7 +47,7 @@ Re-verified against `d81d725` on 2026-12-01. Of the 75 claim groups verified fro
 
 **Auth residuals (Block A):**
 
-- [ ] F-A-02: all five token/hash families still derive from `jwt_secret` with no re-key path (`backend/app/security.py`). (being worked on by Archit)
+- [x] F-A-02: the five token/hash families (plus JWT signing) now derive per-family, domain-separated keys through `security.key_material(family, version)` with per-family versions; version 0 stays byte-compatible and every verification path accepts retired keys (`backend/app/security.py`). Fixed with DB-8.
 - [x] F-A-11: refresh grace path re-select still omits the user status gate.
 - [x] F-A-12: refresh still has no row lock or rate limit, and reuse-revocation still writes no audit row.
 - [x] F-A-14: the rules version accepted from the client at rules-accept is still unclamped.
@@ -83,7 +83,7 @@ Noted while working the items above; not yet implemented.
 - [ ] **No React-render test harness.** Frontend wiring (provider/component behavior behind F-F-01, F-F-08, F-F-07, F-G-01, F-G-04, F-G-17, and the deadline status/retry) is covered only by `npm test` + `npm run build`, not by dedicated render tests. Add a render-test setup (e.g., Testing Library) for the participant workspace.
 - [ ] **`seed.py --reset` does not clear append-only `audit.entries`.** Stale audit rows accumulate in a long-lived dev/test database and can make `audit_verify` report a broken chain. The proper fix (a privileged reset path or a fresh test DB per session) is tracked with F-D-06/07.
 - [ ] **Local venv missing declared `brotli`.** `test_architecture_harnesses.py` needs `brotli` (declared in `backend/requirements.txt`); it was absent from the local venv and had to be installed. CI installs requirements so it is unaffected, but local setup should install it.
-- [ ] **Deferred remainders (tracked above, repeated here for visibility):** TODO §1 item 7 (middleware streaming counter), F-D-06/07 grants/ledger, F-A-02 full per-family re-key, and the migration-0003 `event_id` uniqueness refactor each shipped only a safe slice (or nothing) and remain open with a documented plan.
+- [ ] **Deferred remainders (tracked above, repeated here for visibility):** TODO §1 item 7 (middleware streaming counter), F-D-06/07 grants/ledger, and the migration-0003 `event_id` uniqueness refactor each shipped only a safe slice (or nothing) and remain open with a documented plan. (F-A-02 per-family re-key was completed on 2026-12-02 and removed from this list.)
 
 ## 5. DB robustness work (single task, whole scope)
 
@@ -128,9 +128,16 @@ current tree before starting.
 - [ ] **DB-7. Upload read-before-size-check.** Replace the unbounded
   `await file.read()` before the cap in the admin upload route with a bounded
   stream read (also a memory-spike fix).
-- [ ] **DB-8. Per-family key re-key path (F-A-02).** Add a re-key path so the five
-  token/hash families are not all bound to a single `jwt_secret`. Supersedes the
-  §3 F-A-02 item.
+- [x] **DB-8. Per-family key re-key path (F-A-02).** Landed: each keyed family (jwt
+  signing, session-lease JWTs, successor encryption, receipts, flag hashes, IP
+  hashes, audit chain, execution receipts) derives HKDF-SHA256 key material with
+  the family label and version in the HKDF info through
+  `security.key_material(family, version)`; per-family version settings in
+  `config.py` (default `None` inherits `security_key_version`), v0 stays
+  byte-compatible, and every verification path (flag candidates, audit-chain
+  link candidates, JWT decode, successor decrypt, receipt verify) accepts the
+  current and retired keys. Covered by `backend/tests/test_per_family_rekey.py`.
+  Supersedes the §3 F-A-02 item.
 
 Exit criteria: all sub-items landed with regression tests (constraint/concurrency
 tests for DB-4, timeout behavior for DB-1, lease-wedge for DB-3), `cd backend &&
