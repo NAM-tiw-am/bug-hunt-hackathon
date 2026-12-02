@@ -54,6 +54,10 @@ services:
     depends_on:
       db-init:
         condition: service_completed_successfully
+    # Restart on failure like the worker and the systemd units (compose
+    # defaults to no restart); the 60 s stop window mirrors the api unit.
+    restart: unless-stopped
+    stop_grace_period: 60s
     ports:
       - "127.0.0.1:8100:8100"
     healthcheck:
@@ -78,6 +82,9 @@ services:
       db-init:
         condition: service_completed_successfully
     restart: unless-stopped
+    # 300 s stop window so the SIGTERM drain (REM-070) finishes; mirrors
+    # TimeoutStopSec in deploy/systemd/bughunt-worker.service.
+    stop_grace_period: 300s
 
 volumes:
   pgdata:
