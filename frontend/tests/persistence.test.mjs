@@ -207,3 +207,32 @@ test('every IndexedDB entry point rejects clearly when the API is absent (SSR)',
     await assert.rejects(() => persistence.clearAllForUser('user-1'), /IndexedDB unavailable/)
   })
 })
+
+test('serverNowMs makes the server draft win a tie with differing content', async () => {
+  await withPersistenceModule(async (persistence) => {
+    const local = localState({ updatedAt: BASE_MS + 1000, flags: [FLAG_ALT] })
+    const draft = serverDraft({ flags: [] }, BASE_MS)
+    const outcome = persistence.reconcileWorkspace(local, draft, BASE_MS + 500)
+    assert.equal(outcome.chosen, 'conflict')
+    assert.deepEqual(outcome.state.flags, [], 'the carried state is the server draft')
+  })
+})
+
+test('a skewed client clock cannot make a stale local draft win', async () => {
+  await withPersistenceModule(async (persistence) => {
+    const local = localState({ updatedAt: BASE_MS + 60000, flags: [FLAG_ALT] })
+    const draft = serverDraft({ flags: [] }, BASE_MS)
+    const outcome = persistence.reconcileWorkspace(local, draft, BASE_MS)
+    assert.equal(outcome.chosen, 'server')
+    assert.deepEqual(outcome.state.flags, [])
+  })
+})
+
+test('without serverNowMs the 2-arg behaviour is unchanged', async () => {
+  await withPersistenceModule(async (persistence) => {
+    const local = localState({ updatedAt: BASE_MS + 10000, flags: [FLAG_ALT] })
+    const draft = serverDraft({ flags: [] }, BASE_MS)
+    const outcome = persistence.reconcileWorkspace(local, draft)
+    assert.equal(outcome.chosen, 'local')
+  })
+})

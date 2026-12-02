@@ -261,7 +261,7 @@ export default function LevelWorkspace() {
     draftVersionRef.current = ws.draft.version
     void (async () => {
       const local = await loadWorkspaceState(user.id, n).catch(() => null)
-      const outcome = reconcileWorkspace(local, ws.draft)
+      const outcome = reconcileWorkspace(local, ws.draft, nowMs ?? undefined)
       if (outcome.chosen === 'conflict' && outcome.state) {
         // F-F-07/F-G-02: the two actions must offer genuinely different states.
         const serverState = serverDraftToWorkspace(ws.draft, user.id, n)
@@ -287,7 +287,7 @@ export default function LevelWorkspace() {
       if (chosen.selection) setSelection(chosen.selection)
       if (outcome.chosen === 'server') setSaveStatus('saved-server')
     })()
-  }, [ws, n, user, files])
+  }, [ws, n, user, files, nowMs])
 
   /* ---------- offline outbox (REM-030) ---------- */
 

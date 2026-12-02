@@ -407,14 +407,24 @@ function freshEmptyState(userId: string, levelNo: number): WorkspacePersistedSta
 /**
  * Pick the surviving workspace state from the local copy and the server draft.
  *
- * The newer side wins; when both timestamps sit within 5 s of each other and
- * their content differs, the outcome is 'conflict' carrying the newer state so
- * the participant can decide. With no local state the server draft is adopted;
- * with neither side the result is a fresh empty local state. Identity is only
- * known from the inputs, so a state derived with both sides missing carries
- * placeholder identity ('' / 0) that callers should rebind before saving.
+ * When ``serverNowMs`` is supplied (the API's server time), both timestamps are
+ * judged against that server clock and the server draft wins ties, so a skewed
+ * client clock cannot decide the outcome (F-F-06). Without it the server draft
+ * timestamp is the only server-owned reference; behaviour is unchanged for
+ * existing callers.
+ *
+ * When both timestamps sit within 5 s of each other and their content differs,
+ * the outcome is 'conflict' so the participant can decide. With no local state
+ * the server draft is adopted; with neither side the result is a fresh empty
+ * local state. Identity is only known from the inputs, so a state derived with
+ * both sides missing carries placeholder identity ('' / 0) that callers should
+ * rebind before saving.
  */
-export function reconcileWorkspace(local: WorkspacePersistedState | null, server: ServerDraft | null): ReconcileOutcome {
+export function reconcileWorkspace(
+  local: WorkspacePersistedState | null,
+  server: ServerDraft | null,
+  serverNowMs?: number,
+): ReconcileOutcome {
   if (local === null) {
     if (server === null) {
       return { chosen: 'local', state: freshEmptyState('', 0) }
@@ -428,8 +438,24 @@ export function reconcileWorkspace(local: WorkspacePersistedState | null, server
   const serverState = serverDraftToWorkspace(server, local.userId, local.levelNo)
   const serverTime = parseEpochMs(server.updated_at)
   const newerIsLocal = local.updatedAt > serverTime
-  const withinTolerance = Math.abs(local.updatedAt - serverTime) <= RECONCILE_TOLERANCE_MS
 
+  if (serverNowMs !== undefined) {
+    // F-F-06: judge both sides against the server clock (server authority).
+    const localFresh = Math.abs(serverNowMs - local.updatedAt) <= RECONCILE_TOLERANCE_MS
+    const serverFresh = Math.abs(serverNowMs - serverTime) <= RECONCILE_TOLERANCE_MS
+    if (localFresh && serverFresh) {
+      if (contentDiffers(local, serverState)) {
+        // Server authority on ties: the server draft is the safe default.
+        return { chosen: 'conflict', state: serverState }
+      }
+      return newerIsLocal ? { chosen: 'local', state: local } : { chosen: 'server', state: serverState }
+    }
+    if (serverFresh) return { chosen: 'server', state: serverState }
+    if (localFresh) return { chosen: 'local', state: local }
+    // Both stale: fall through to the newer-timestamp rule below.
+  }
+
+  const withinTolerance = Math.abs(local.updatedAt - serverTime) <= RECONCILE_TOLERANCE_MS
   if (withinTolerance && contentDiffers(local, serverState)) {
     return { chosen: 'conflict', state: newerIsLocal ? local : serverState }
   }
