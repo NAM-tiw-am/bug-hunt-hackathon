@@ -133,7 +133,7 @@ For releases that apply migrations `0006_remove_legacy_account_tokens.sql`, `000
 
 ## 3. Event-day launch sequence
 
-1. T-60: confirm `/health` green, worker running (`logs/worker.log` shows the handler list), job queue empty, no dead letters (`GET /v1/admin/system/health`).
+1. T-60: confirm `/health` green, worker running (D0: `logs/worker.log` shows the handler list; Compose: `docker compose logs worker`; systemd: `journalctl -u bughunt-worker`), job queue empty, no dead letters (`GET /v1/admin/system/health`).
 2. T-60: freeze configuration.
    - `POST /v1/admin/events/{id}/config` with `freeze: true` (records `rule_set_hash`).
    - Stage config and rule_set_hash were fixed at stage creation.
@@ -257,12 +257,16 @@ Images are pinned by multi-arch digest (never `latest`):
 
 ```bash
 cd /path/to/bug-hunt-hackathon
-export POSTGRES_PASSWORD=...      # dev-only placeholder in the file; override
+export POSTGRES_PASSWORD=...        # postgres superuser (pgadmin)
+export APP_API_PASSWORD=...         # participant/DB role; dev default app_api_dev
+export GT_ADMIN_PASSWORD=...        # evaluator/GT role; dev default gt_admin_dev
 export JWT_SECRET=$(openssl rand -hex 32)
 docker compose up --build
 ```
 
-Services: `postgres` (healthcheck), `db-init` (runs `scripts/ci_bootstrap_db.sh` for least-privilege roles then `scripts/migrate.sh`, exactly once), `api` (uvicorn on 127.0.0.1:8100), `worker` (the evaluator/GT process). The API and worker run as the non-root `appuser` (uid 10001) and both run with `restart: unless-stopped`, so a crashed process is restarted (the API healthcheck feeds `docker compose ps`); the worker gets a 300 s stop window and the API a 60 s window so the SIGTERM drain finishes, mirroring the systemd units. `EVALUATOR_SPLIT=1` is set because the worker holds the GT credential in this profile; going live additionally requires the `gt_process_split` readiness item.
+`db-init` re-runs are idempotent: on an existing database the bootstrap creates only missing objects and re-syncs the three role passwords from `APP_API_PASSWORD` / `GT_ADMIN_PASSWORD` / `SCHEDULER_PASSWORD`, so `docker compose up` against a kept pgdata volume succeeds after a restart or redeploy. With the dev defaults left in place, `validate_production_config` refuses any `ENVIRONMENT=production` boot (the dev database URLs are exact sentinels), so a forgotten password override fails closed.
+
+Services: `postgres` (healthcheck), `db-init` (runs `scripts/ci_bootstrap_db.sh` for least-privilege roles then `scripts/migrate.sh`, exactly once per boot), `api` (uvicorn on 127.0.0.1:8100), `worker` (the evaluator/GT process). The API and worker run as the non-root `appuser` (uid 10001) and both run with `restart: unless-stopped`, so a crashed process is restarted (the API healthcheck feeds `docker compose ps`); the worker gets a 300 s stop window and the API a 60 s window so the SIGTERM drain finishes, mirroring the systemd units. `EVALUATOR_SPLIT=1` is set because the worker holds the GT credential in this profile; going live additionally requires the `gt_process_split` readiness item. The worker has no HTTP endpoint and therefore no compose healthcheck: judge worker liveness from `GET /v1/admin/system/health` (queue age, dead letters) and `docker compose logs worker` (the startup line lists the registered handlers).
 
 For a production boot, `ENVIRONMENT=production` plus `PROFILE=d1-free-vm` are also required: `validate_production_config` (`backend/app/config.py`) refuses dev-only sentinels and the `d0-local` profile, and `EVALUATOR_SPLIT=1` (already set by the compose file) acknowledges the pre-split GT credential. Set `FRONTEND_ORIGIN` to the deployed origin so the CORS allow-list matches. The `caddy` TLS termination and `cloudflared` Tunnel connector from the master D1 layout are still to be added at rehearsal time.
 
