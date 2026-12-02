@@ -28,20 +28,23 @@ from cryptography.fernet import Fernet, InvalidToken
 from .config import settings
 
 # REM-072: Argon2 resource bounds come from settings so operators can size the
-# hash/verify cost for the deployment instead of hardcoded defaults.
+# hash/verify cost for the deployment instead of hardcoded defaults. The
+# process-global semaphore below bounds concurrent verification CPU/memory
+# (audit Bug 3): it lives here rather than in the routers so every hash/verify
+# call site (login, first-password capture, step-up, admin resets) is covered
+# by one bound.
 _ph = PasswordHasher(
     time_cost=settings.argon2_time_cost,
     memory_cost=settings.argon2_memory_cost,
     parallelism=settings.argon2_parallelism,
 )  # OWASP-minimum baseline (AUTH-07)
 
-# Argon2id is deliberately memory-hard, so an unbounded burst of login/step-up
-# calls could exhaust worker CPU and memory. This process-global bound caps
-# in-flight hash/verify operations at the declared per-user request ceiling
-# (settings.max_concurrent_requests_per_user); callers block briefly instead of
-# piling up unbounded work. It is not re-entrant, so no code path may hold a
-# slot while calling another function that needs one.
-_argon2_slots = threading.BoundedSemaphore(max(1, settings.max_concurrent_requests_per_user))
+# The auth routes are sync handlers that Starlette runs in its threadpool, so
+# a threading semaphore is the right primitive: it serializes the Argon2
+# section without blocking the event loop. The bound is process-local on
+# purpose; capping aggregate concurrency across replicas stays the per-IP /
+# per-email rate limits' job.
+_argon2_slots = threading.BoundedSemaphore(max(1, int(settings.argon2_max_concurrent)))
 
 # REM-026: the refresh cookie MUST be set with Secure, HttpOnly, SameSite=Strict
 # and Path=/v1/auth (attributes live in routers/auth.py, where the cookie is issued);
@@ -64,14 +67,14 @@ _DUMMY_PASSWORD_HASH = _ph.hash("bughunt-dummy-credential-not-for-authentication
 def verify_password(password: str, password_hash: str | None) -> bool:
     dummy = password_hash is None
     encoded_hash = password_hash if password_hash is not None else _DUMMY_PASSWORD_HASH
-    try:
-        with _argon2_slots:
+    with _argon2_slots:
+        try:
             verified = _ph.verify(encoded_hash, password)
-    except VerifyMismatchError:
-        verified = False
-    except (VerificationError, InvalidHashError):
-        # Malformed or foreign-format hashes are unverifiable, never fatal.
-        verified = False
+        except VerifyMismatchError:
+            verified = False
+        except (VerificationError, InvalidHashError):
+            # Malformed or foreign-format hashes are unverifiable, never fatal.
+            verified = False
     return verified and not dummy
 
 

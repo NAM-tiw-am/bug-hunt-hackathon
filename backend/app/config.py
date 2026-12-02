@@ -71,6 +71,12 @@ class Settings(BaseSettings):
     argon2_time_cost: int = 3
     argon2_memory_cost: int = 65536  # 64 MiB
     argon2_parallelism: int = 2
+    # Process-global cap on concurrent Argon2 hash/verify operations (audit
+    # Bug 3): per-IP and per-email rate limits do not bound aggregate
+    # concurrency across identities, and each verification allocates
+    # memory_cost KiB, so this setting bounds the process's worst-case hash
+    # memory at argon2_max_concurrent * memory_cost.
+    argon2_max_concurrent: int = 4
 
     # --- client compatibility (REM-075) --------------------------------------
     # Minimum frontend build the API will serve.  A request whose
