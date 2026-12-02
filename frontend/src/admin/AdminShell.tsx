@@ -19,7 +19,7 @@ interface NavItem {
 
 const NAV: NavItem[] = [
   { to: '/admin', label: 'Overview', end: true, icon: GridIcon },
-  { to: '/admin/participants', label: 'Participants & Teams', icon: UsersIcon },
+  { to: '/admin/participants', label: 'Participants', icon: UsersIcon },
   { to: '/admin/evaluations', label: 'Evaluations', icon: ClipboardCheckIcon },
   { to: '/admin/scoreboard', label: 'Scoreboard', icon: TrophyIcon },
   { to: '/admin/malpractice', label: 'Malpractice & Activity', icon: IncidentIcon },

@@ -127,7 +127,7 @@ export default function AdminAccounts() {
             <div className="mono" style={{ fontSize: 18, wordBreak: 'break-all', marginTop: 6, color: 'var(--signal)' }}>{issuedToken}</div>
             <div className="muted small mono" style={{ marginTop: 6 }}>account id: {resetFor.id}</div>
           </div>
-          <p className="muted small">Reset link: <span className="mono">/admin/admins/reset?id={resetFor.id}&token={issuedToken}</span></p>
+          <p className="muted small">No reset link: ask another authorized admin to reset this password via the step-up-protected admin operation.</p>
         </Modal>
       )}
 
