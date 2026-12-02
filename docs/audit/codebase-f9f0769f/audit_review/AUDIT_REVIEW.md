@@ -4,7 +4,7 @@
 
 ## Scope and method
 
-This review independently traced all 10 findings in [`CODEBASE_AUDIT_REPORT.md`](CODEBASE_AUDIT_REPORT.md) against the checked-out source, tests, configuration and cited documentation. It also checked for significant omissions in request handling and the optional hidden-test path. Restricted organizer material and `scripts/challenge_content.py` were not opened. No tests or live services were run; production proxy/cache behavior, deployed settings, host capacity and the external test runner could not be inspected. Line references below refer to the checked-out commit above.
+This review independently traced all 10 findings in [`CODEBASE_AUDIT_REPORT.md`](../audit/CODEBASE_AUDIT_REPORT.md) against the checked-out source, tests, configuration and cited documentation. It also checked for significant omissions in request handling and the optional hidden-test path. Restricted organizer material and `scripts/challenge_content.py` were not opened. No tests or live services were run; production proxy/cache behavior, deployed settings, host capacity and the external test runner could not be inspected. Line references below refer to the checked-out commit above.
 
 | Verdict | Count |
 | --- | ---: |

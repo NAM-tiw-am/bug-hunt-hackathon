@@ -1508,9 +1508,20 @@ async def upload_files(
 ):
     """Multipart upload of one source file (path passed as filename). Content is
     stored inertly as text; never executed (SEC-03). Size and count limits apply."""
-    content = await file.read()
-    if len(content) > 512 * 1024:
-        raise ApiError("VALIDATION_ERROR", details={"file": "Max 512 KiB per file."})
+    # Read in bounded chunks and abort as soon as the 512 KiB cap is exceeded,
+    # instead of buffering the whole upload before checking its size.
+    limit = 512 * 1024
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(64 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise ApiError("VALIDATION_ERROR", details={"file": "Max 512 KiB per file."})
+        chunks.append(chunk)
+    content = b"".join(chunks)
     path = file.filename or ""
     norm = normalize_virtual_path(path)
     if norm is None:
