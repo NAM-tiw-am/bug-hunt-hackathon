@@ -174,13 +174,14 @@ export default function LevelWorkspace() {
   )
 
   const flushServerSave = useCallback(
-    async (state: WorkspacePersistedState): Promise<void> => {
-      if (!ws) return
+    async (state: WorkspacePersistedState): Promise<boolean> => {
+      if (!ws) return true
       setSaveStatus('saving-server')
       try {
         const res = await putLevelDraft(n, { payload: draftPayload(state), version: draftVersionRef.current })
         draftVersionRef.current = res.version
         setSaveStatus('saved-server')
+        return true
       } catch (err) {
         if (err instanceof ApiRequestError && err.code === 'DRAFT_VERSION_CONFLICT') {
           try {
@@ -189,33 +190,34 @@ export default function LevelWorkspace() {
             const res = await putLevelDraft(n, { payload: draftPayload(state), version: latest.version })
             draftVersionRef.current = res.version
             setSaveStatus('saved-server')
-            return
+            return true
           } catch {
             setSaveStatus('save-failed')
-            return
+            return false
           }
         }
         setSaveStatus('save-failed')
+        return false
       }
     },
     [ws, n, draftPayload],
   )
 
-  const flushNow = useCallback(async (): Promise<void> => {
+  const flushNow = useCallback(async (): Promise<boolean> => {
     if (localTimerRef.current !== null) window.clearTimeout(localTimerRef.current)
     if (serverTimerRef.current !== null) window.clearTimeout(serverTimerRef.current)
     localTimerRef.current = null
     serverTimerRef.current = null
     const state = toPersisted()
     const hasContent = (state.flags !== null && state.flags.length > 0) || (state.files !== null && Object.keys(state.files).length > 0)
-    if (!hasContent) return
+    if (!hasContent) return true
     try {
       await saveWorkspaceState(state)
       if (saveStatus === 'idle' || saveStatus === 'saved-local') setSaveStatus('saved-local')
     } catch {
       // Local quota or unavailability: the server draft remains the source.
     }
-    await flushServerSave(state)
+    return flushServerSave(state)
   }, [toPersisted, flushServerSave, saveStatus])
 
   // Debounced local save.
@@ -417,7 +419,22 @@ export default function LevelWorkspace() {
         : { compute_diff: true }
       : { flags, confirm_empty: submitConfirmEmpty }
     try {
-      await flushNow()
+      // F-G-04: do not submit until the current draft is safely flushed to the
+      // server; otherwise the graded submission would omit the latest edits.
+      const flushed = await flushNow()
+      if (!flushed) {
+        setSaveStatus('save-failed')
+        setSubmitError(
+          new ApiRequestError({
+            code: 'SAVE_FAILED',
+            serverMessage: 'Your latest changes could not be saved. Retry the save before submitting.',
+            status: 0,
+            network: true,
+          }),
+        )
+        setSubmitting(false)
+        return
+      }
       await submitLevelWithKey(n, body, idemKeyRef.current)
       // Acknowledged: only now clear local level data.
       await clearWorkspaceState(user?.id ?? '', n).catch(() => undefined)
