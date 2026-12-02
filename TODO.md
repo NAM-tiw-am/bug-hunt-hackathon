@@ -69,7 +69,7 @@ Re-verified against `d81d725` on 2026-12-01. Of the 75 claim groups verified fro
 - [ ] Migration 0003 uniqueness keys still omit `event_id` (level_drafts, participant_progress, participant_pointers): collides when a second event is created in the same database. Fix forward with a new migration.
 - [x] Admin extend action still has no status gate and silently no-ops (returns ok) when `ends_at` IS NULL.
 - [x] Lease requeue still ignores attempts/max_attempts (`backend/app/jobs.py`): a job that kills the worker or outlives the lease is re-claimed forever.
-- [ ] Dead jobs now have an operator requeue endpoint (step-up protected), but `evaluation_status` still counts dead jobs as "evaluating" on the participant card.
+- [x] Dead jobs now have an operator requeue endpoint (step-up protected), but `evaluation_status` still counts dead jobs as "evaluating" on the participant card.
 - [x] F-I-01: the README headline still overclaims load readiness while `docs/LOAD_TEST_REPORT.md` is marked unrun; reword the headline.
 
 **Secret hygiene (from F-H-04/F-H-06/F-J-12, partially resolved):**

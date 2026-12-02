@@ -839,7 +839,7 @@ def team_score(p: Principal = Depends(get_principal)):
                     "SELECT st.id AS stage_id, COUNT(s.id) AS submission_count, "
                     "COALESCE(BOOL_OR("
                     "EXISTS (SELECT 1 FROM app.jobs j WHERE j.payload ->> 'submission_id' = s.id::text "
-                    "AND j.status IN ('queued', 'running', 'dead')) OR "
+                    "AND j.status IN ('queued', 'running')) OR "
                     "EXISTS (SELECT 1 FROM app.review_items r WHERE r.submission_id = s.id AND r.status <> 'decided') OR "
                     "s.status IN ('needs_review', 'in_review')"
                     "), false) AS evaluating "
