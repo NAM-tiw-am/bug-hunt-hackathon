@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import psycopg
 import pytest
-from conftest import ADMIN_URL, APP_URL, GT_URL, _test_db, seeded_db  # noqa: F401  (fixtures)
+from conftest import ADMIN_URL, APP_URL, GT_URL
 
 # Same DSNs as conftest (PGPORT-aware), in plain libpq form for psycopg.
 APP_DSN = APP_URL.replace("+psycopg", "")
@@ -45,8 +45,7 @@ def test_app_api_grants_are_dml_only_on_every_app_table(_test_db):
     every app table carries the full DML quartet so normal operation works."""
     with psycopg.connect(ADMIN_DSN) as conn, conn.cursor() as cur:
         cur.execute(
-            "SELECT count(*) FROM information_schema.tables "
-            "WHERE table_schema = 'app' AND table_type = 'BASE TABLE'"
+            "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'app' AND table_type = 'BASE TABLE'"
         )
         table_count = cur.fetchone()[0]
         assert table_count > 0
@@ -55,16 +54,14 @@ def test_app_api_grants_are_dml_only_on_every_app_table(_test_db):
             "WHERE grantee = 'app_api' AND table_schema = 'app' GROUP BY privilege_type"
         )
         grants = dict(cur.fetchall())
-        assert grants == {ptype: table_count for ptype in APP_API_DML}
+        assert grants == dict.fromkeys(APP_API_DML, table_count)
 
 
 def test_app_api_holds_no_sequence_grants_beyond_usage_select_update(_test_db):
     """ALL on sequences means exactly USAGE/SELECT/UPDATE; the app schema has no
     sequences today, so the grant set must be empty rather than ALL-flavored."""
     with psycopg.connect(ADMIN_DSN) as conn, conn.cursor() as cur:
-        cur.execute(
-            "SELECT count(*) FROM information_schema.sequences WHERE sequence_schema = 'app'"
-        )
+        cur.execute("SELECT count(*) FROM information_schema.sequences WHERE sequence_schema = 'app'")
         seq_count = cur.fetchone()[0]
         cur.execute(
             "SELECT DISTINCT privilege_type FROM information_schema.role_usage_grants "
@@ -86,7 +83,7 @@ def test_app_role_cannot_truncate_append_only_tables(table, _test_db):
     not fire for TRUNCATE), so app_api must not hold it on any protected table."""
     with psycopg.connect(APP_DSN) as conn, conn.cursor() as cur:
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
-            cur.execute(f"TRUNCATE app.{table}")  # noqa: S608  (fixed table names)
+            cur.execute(f"TRUNCATE app.{table}")
 
 
 def test_app_role_cannot_truncate_any_app_table(_test_db):
@@ -102,7 +99,7 @@ def test_app_role_cannot_truncate_any_app_table(_test_db):
     with psycopg.connect(APP_DSN) as conn, conn.cursor() as cur:
         for table in tables:
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
-                cur.execute(f"TRUNCATE app.{table}")  # noqa: S608  (fixed table names)
+                cur.execute(f"TRUNCATE app.{table}")
             conn.rollback()  # the failed statement aborted the transaction
 
 
@@ -225,9 +222,8 @@ def test_seed_reset_runs_truncates_on_privileged_connection(seeded_db):
     TRUNCATEs run on the owner connection and the ledger guard bypass is wired
     (a run on the runtime role would fail with InsufficientPrivilege)."""
     from app.db import app_session
-    from sqlalchemy import text
-
     from seed import main as seed_main
+    from sqlalchemy import text
 
     seed_main(reset=True)
     with app_session() as s:
