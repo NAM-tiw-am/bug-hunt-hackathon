@@ -258,6 +258,13 @@ def test_unknown_families_are_rejected():
         security.family_key_version("not-a-family")
 
 
+def test_every_registered_family_has_a_version_setting():
+    """A family registered without its config field would silently inherit the
+    global version instead of carrying its own, so pin the registry to config."""
+    for family in security.KEY_FAMILIES:
+        assert hasattr(settings, f"security_{family}_key_version"), family
+
+
 def test_audit_chain_verify_survives_a_mid_chain_rekey(seeded_db, monkeypatch):
     """DB-8: links written under the old key and links written after the re-key
     coexist in one intact chain.
