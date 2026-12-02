@@ -4,6 +4,8 @@
 
 The REM register in `docs/remediation/README.md` (with `scripts/findings/REM-*.json`) remains the register of record for REM-numbered items.
 
+**Devansh implementation package:** [Implementation specification](docs/DEVANSH_IMPLEMENTATION_SPEC.md) and [sub-agent execution prompt](docs/PROMPT_DEVANSH_IMPLEMENTATION.md). These documents cover the 15 tasks marked Assigned to: Devansh; they do not close or take ownership of any TODO item.
+
 ## 1. P0 — the admin console's second face
 
 - [ ] **AUD-003: route the real Participants page and quarantine the mock admin twin.** **Assigned to: Devansh.** `frontend/src/App.tsx:30-31,174` imports/routes `ParticipantsTeams.tsx` (local-store data), while the API-backed `pages/admin/Participants.tsx` has no importer. Route `/admin/participants` to the real page, then remove or move the local twin and its local-only CSV wizard to an explicit development preview. Gate all remaining localStorage/sample-store admin pages and seeded mock data behind `DEMO_MODE` or a dev-only route; a small “sample data” disclaimer is not enough for controls presented in the live organizer sidebar. Replace Overview quick actions that navigate to mock pages. Keep real Operations, Setup, Challenge Tools and roster flows as the production surfaces. Also decide page-by-page whether Scoreboard, Evaluations, Malpractice, Infrastructure demo charts, EventConfig, AdminAccounts and NotificationCentre will be wired to their real API counterparts or hidden from the live navigation. Audit refs: `docs/audit/frontend/frontend-audit.md` §§2-4, `route-and-page-inventory.md`, `cleanup/removal-and-cleanup-candidates.md`, `cleanup/mock-and-placeholder-inventory.md`, `integration/missing-integrations.md`.
@@ -89,7 +91,7 @@ The REM register in `docs/remediation/README.md` (with `scripts/findings/REM-*.j
 
 - [ ] **AUD-041 / secret hygiene:** event flag plaintexts (dev seed flag in `backend/seed.py` and side-quest plaintexts in `organizer/sidequest-plaintext.json` / the challenge build inputs) remain committed. Keep synthetic dev-only values clearly separated, but generate fresh production/event flags outside the public repository at packaging time, store only HMAC hashes in the platform, and put plaintexts under organizer-only custody. Verify neither the participant tree, CI artifacts nor logs contain production values. The shipped challenge trees being clean does not close the source-secret issue.
 
-## 4. Subpar observations and deferred remainders
+## 6. Subpar observations and deferred remainders
 
 Noted while working the items above; not yet implemented.
 
@@ -101,7 +103,7 @@ Noted while working the items above; not yet implemented.
 - [x] **Local venv missing declared `brotli`.** `test_architecture_harnesses.py` needs `brotli` (declared in `backend/requirements.txt`); it was absent from the local venv and had to be installed. CI installs requirements so it is unaffected, but local setup should install it.
 - [ ] **Deferred remainders (tracked above, repeated here for visibility):** TODO §1 item 7 (middleware streaming counter), F-D-06/07 grants/ledger, and the migration-0003 `event_id` uniqueness refactor each shipped only a safe slice (or nothing) and remain open with a documented plan. (F-A-02 per-family re-key completed 2026-12-02 and removed from this list.)
 
-## 5. DB robustness work (single task, whole scope)
+## 7. DB robustness work (single task, whole scope)
 
 One consolidated task covering every database-robustness item raised across the
 DB audit (`docs/audit/database/database-audit.md` §6), the load-readiness review
@@ -159,7 +161,7 @@ tests for DB-4, timeout behavior for DB-1, lease-wedge for DB-3), `cd backend &&
 pytest` green, and the DB-audit §2 weaknesses marked resolved or documented as
 accepted. Tick each sub-item here in the same commit that fixes it.
 
-## 6. Explicitly closed by later work (do not redo)
+## 8. Explicitly closed by later work (do not redo)
 
 The closure list below is historical evidence, not permission to ignore a regression or a later source contradiction. AUD-001, AUD-002 and AUD-025 were recorded as closed in an earlier registry update but are **re-opened at current main**: the reset page calls an absent route, artifact scoring still lacks award claims/test-results support, and Landing still says “Ten planted defects”. Their current remediation is in §§3 and 5. F-G-17's old route redirect is intentional compatibility; its stale CTA residual is open in §5.
 
