@@ -21,6 +21,12 @@ from ..db import app_session, uuid7
 from ..deps import Principal, require_staff
 from ..errors import ApiError
 from ..jobs import enqueue
+from ..review_decisions import (
+    REVIEW_DECISIONS,
+    REVIEW_ITEM_DECIDED_STATUS,
+    requeues_second_review,
+    submission_status_for,
+)
 from ..tenancy import require_tenant, tenant_filter_clause
 
 router = APIRouter(tags=["review"])
@@ -277,9 +283,8 @@ class RubricScores(BaseModel):
 
 # MANUAL-REVALIDATION (REM-061): decision payload contract needs boundary tests against docs/API_REFERENCE.md.
 class DecisionIn(BaseModel):
-    decision: str = Field(
-        pattern="^(accept_full|accept_partial|duplicate|reject_invalid|unplanned_valid|needs_second_review)$"
-    )
+    # The vocabulary is single-sourced in app.review_decisions (AUD-017/REM-050).
+    decision: str = Field(pattern="^(" + "|".join(REVIEW_DECISIONS) + ")$")
     rubric: RubricScores
     notes: str | None = Field(default=None, max_length=2000)
 
@@ -336,17 +341,11 @@ def record_decision(item_id: str, body: DecisionIn, request: Request, p: Princip
                     details={"decision": "A second review cannot request another second review."},
                 )
 
-        # REM-012: terminal-state mapping kept in lockstep with evaluator.apply_review_outcome.
+        # REM-012: terminal-state mapping single-sourced in app.review_decisions and
+        # shared with evaluator.apply_review_outcome (AUD-017/REM-050, formerly duplicated).
         # unplanned_valid is terminal here (the evaluator scores it); needs_second_review requeues
         # the item as 'open' so a second reviewer can claim it.
-        sub_status = {
-            "accept_full": "decided",
-            "accept_partial": "decided",
-            "duplicate": "duplicate",
-            "reject_invalid": "rejected_auto",
-            "unplanned_valid": "decided",
-            "needs_second_review": "in_review",
-        }[body.decision]
+        sub_status = submission_status_for(body.decision)
         review_id = str(uuid7())
         s.execute(
             text(
@@ -363,7 +362,7 @@ def record_decision(item_id: str, body: DecisionIn, request: Request, p: Princip
                 "n": body.notes,
             },
         )
-        if body.decision == "needs_second_review":
+        if requeues_second_review(body.decision):
             # REM-012: reopen for the second reviewer (evaluator.apply_review_outcome expects
             # review_item 'open' with claimed_by NULL for this decision).
             s.execute(
@@ -381,16 +380,16 @@ def record_decision(item_id: str, body: DecisionIn, request: Request, p: Princip
             # without waiting for the async apply_review_outcome worker.
             s.execute(
                 text(
-                    "UPDATE app.review_items SET status='decided' "
-                    "WHERE submission_id = CAST(:sid AS uuid) AND status <> 'decided'"
+                    "UPDATE app.review_items SET status=:decided "
+                    "WHERE submission_id = CAST(:sid AS uuid) AND status <> :decided"
                 ),
-                {"sid": str(row["submission_id"])},
+                {"sid": str(row["submission_id"]), "decided": REVIEW_ITEM_DECIDED_STATUS},
             )
         s.execute(
             text("UPDATE app.submissions SET status=:st WHERE id = CAST(:sid AS uuid)"),
             {"st": sub_status, "sid": str(row["submission_id"])},
         )
-        if body.decision == "needs_second_review":
+        if requeues_second_review(body.decision):
             # Keep the submission in review and create the second task in the
             # same transaction. The first reviewer cannot complete that task.
             s.execute(

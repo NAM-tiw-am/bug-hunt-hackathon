@@ -21,6 +21,7 @@ from sqlalchemy import text
 from . import jobs
 from .db import app_session, gt_session
 from .matching import GtBugView, GtLocation, decide
+from .review_decisions import REVIEW_ITEM_DECIDED_STATUS, requeues_second_review, submission_status_for
 from .scoring import add_ledger_entry, build_leaderboard, claim_award_unit, compute_award_points, save_snapshot
 
 
@@ -457,8 +458,8 @@ def apply_review_outcome(payload: dict) -> None:
                     dedupe_award=True,
                 )
             session.execute(
-                text("UPDATE app.submissions SET status='decided' WHERE id = CAST(:sid AS uuid)"),
-                {"sid": submission_id},
+                text("UPDATE app.submissions SET status=:st WHERE id = CAST(:sid AS uuid)"),
+                {"st": submission_status_for(decision), "sid": submission_id},
             )
         elif decision == "reject_invalid":
             # REM-011: a rejected report that was auto-awarded (evidence_report ledger
@@ -525,8 +526,8 @@ def apply_review_outcome(payload: dict) -> None:
                     },
                 )
             session.execute(
-                text("UPDATE app.submissions SET status='rejected_auto' WHERE id = CAST(:sid AS uuid)"),
-                {"sid": submission_id},
+                text("UPDATE app.submissions SET status=:st WHERE id = CAST(:sid AS uuid)"),
+                {"st": submission_status_for(decision), "sid": submission_id},
             )
         elif decision == "unplanned_valid":
             # REM-012: a valid-but-unkeyed defect is treated as an accept and scored on
@@ -595,8 +596,8 @@ def apply_review_outcome(payload: dict) -> None:
                         note=f"rubric={json.dumps(rubric, default=str)[:300]}",
                     )
                 session.execute(
-                    text("UPDATE app.submissions SET status='decided' WHERE id = CAST(:sid AS uuid)"),
-                    {"sid": submission_id},
+                    text("UPDATE app.submissions SET status=:st WHERE id = CAST(:sid AS uuid)"),
+                    {"st": submission_status_for(decision), "sid": submission_id},
                 )
             else:
                 # another team already holds the unit: terminal duplicate, no requeue
@@ -607,12 +608,12 @@ def apply_review_outcome(payload: dict) -> None:
             # REM-012: every decision ends with the review item decided
             session.execute(
                 text(
-                    "UPDATE app.review_items SET status='decided' "
-                    "WHERE submission_id = CAST(:sid AS uuid) AND status <> 'decided'"
+                    "UPDATE app.review_items SET status=:decided "
+                    "WHERE submission_id = CAST(:sid AS uuid) AND status <> :decided"
                 ),
-                {"sid": submission_id},
+                {"sid": submission_id, "decided": REVIEW_ITEM_DECIDED_STATUS},
             )
-        elif decision == "needs_second_review":
+        elif requeues_second_review(decision):
             # REM-012: requeue for the second review instead of dead-ending. The router
             # marked this item 'decided' and the queue only selects open/claimed rows,
             # so the submission sat in 'in_review' with no visible work left. Reopen the
