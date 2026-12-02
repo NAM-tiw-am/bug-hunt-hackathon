@@ -7,6 +7,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from app import evaluator
 from app.db import app_session
 from conftest import login, participant_client
 from fastapi.testclient import TestClient
@@ -302,6 +303,93 @@ def test_live_leaderboard_uses_latest_snapshot_regardless_of_age(client):
         "snapshot": {"rows": [{"version": 2}]},
         "generated_at": recent.isoformat(),
     }
+
+
+@pytest.mark.parametrize("mode", ["hidden", "frozen", "live"])
+def test_participant_cannot_see_leaderboard_points_before_release(client, mode):
+    stage = _main_stage()
+    _set_stage(
+        str(stage["id"]),
+        status="active",
+        config={"leaderboard_mode": mode, "leaderboard_delay_s": 3600},
+    )
+    payload = {"rows": [{"team_id": "team-secret", "score": 999.5}]}
+    _insert_snapshot(
+        stage,
+        1,
+        payload,
+        visibility="public",
+        created_at=datetime.now(UTC) - timedelta(hours=3),
+    )
+    participant = participant_client(client, "p1.team1@example.com")
+
+    response = participant.get(f"/v1/leaderboard/{stage['id']}")
+
+    assert response.status_code == 200
+    assert response.json() == {"visible": False, "message": "Results have not been released yet."}
+    assert "snapshot" not in response.json()
+    assert "999.5" not in response.text
+
+
+def test_participant_cannot_query_restricted_snapshot_after_config_change(client):
+    stage = _main_stage()
+    published_at = datetime(2025, 1, 1, tzinfo=UTC)
+    _set_stage(
+        str(stage["id"]),
+        status="released",
+        config={"leaderboard_mode": "hidden"},
+        results_published_at=published_at,
+    )
+    payload = {"rows": [{"team_id": "team-secret", "score": 777.25}]}
+    _insert_snapshot(stage, 1, payload, visibility="restricted", created_at=datetime.now(UTC))
+    _set_stage(
+        str(stage["id"]),
+        status="released",
+        config={"leaderboard_mode": "live"},
+        results_published_at=published_at,
+    )
+    participant = participant_client(client, "p1.team1@example.com")
+
+    response = participant.get(f"/v1/leaderboard/{stage['id']}")
+
+    assert response.status_code == 200
+    assert response.json() == {"visible": True, "snapshot": None, "message": "No results published yet."}
+    assert "777.25" not in response.text
+
+
+def test_staff_can_read_restricted_snapshot_before_release(client):
+    stage = _main_stage()
+    _set_stage(str(stage["id"]), status="active", config={"leaderboard_mode": "hidden"})
+    payload = {"rows": [{"team_id": "team-secret", "score": 888.75}]}
+    _insert_snapshot(stage, 1, payload, visibility="restricted", created_at=datetime.now(UTC))
+    reviewer = _authenticated_client(client, "reviewer1@example.com")
+
+    response = reviewer.get(f"/v1/leaderboard/{stage['id']}")
+
+    assert response.status_code == 200
+    assert response.json()["snapshot"] == payload
+    assert "888.75" in response.text
+
+
+@pytest.mark.parametrize("payload_visibility", [None, "public"])
+def test_pre_release_refresh_never_stores_public_snapshot(client, payload_visibility):
+    stage = _main_stage()
+    _set_stage(str(stage["id"]), status="active", config={"leaderboard_mode": "live"})
+    payload = {"stage_id": str(stage["id"])}
+    if payload_visibility is not None:
+        payload["visibility"] = payload_visibility
+
+    evaluator.refresh_leaderboard(payload)
+
+    with app_session() as s:
+        visibility = s.execute(
+            text(
+                "SELECT visibility FROM app.leaderboard_snapshots WHERE stage_id = CAST(:s AS uuid) "
+                "ORDER BY version DESC LIMIT 1"
+            ),
+            {"s": str(stage["id"])},
+        ).scalar_one()
+    assert visibility == "restricted"
 
 
 def test_visible_leaderboard_without_snapshot_has_explicit_empty_state(client):

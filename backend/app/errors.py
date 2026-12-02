@@ -23,6 +23,7 @@ CATALOG: dict[str, tuple[int, str]] = {
     "ROUND_NOT_ACTIVE": (409, "This round is not active."),
     "ROUND_PAUSED": (409, "The round is paused. Your timer is stopped."),
     "ROUND_ENDED": (409, "Time is up. This report was not accepted."),
+    "PAYLOAD_TOO_LARGE": (413, "The request body is too large."),
     "SUBMISSION_INVALID": (422, "Some fields are invalid."),
     "SUBMISSION_CAP_REACHED": (429, "You have reached the report limit for this file."),
     "SUBMISSION_COOLDOWN": (429, "Please wait {n} seconds before another report on this file."),
@@ -99,6 +100,15 @@ CATALOG: dict[str, tuple[int, str]] = {
     "PROVIDER_NOT_APPROVED": (422, "This advisory provider is not in the approved registry."),
     "ADVISORY_DISABLED": (503, "Advisory judging is disabled."),
 }
+
+
+def error_response(code: str, request_id: str, details: dict | None = None, message: str | None = None) -> JSONResponse:
+    status, default = CATALOG.get(code, (400, "Request failed."))
+    rendered = message or default
+    with contextlib.suppress(KeyError, IndexError):
+        rendered = rendered.format(request_id=request_id, **(details or {}))
+    body = {"error": {"code": code, "message": rendered, "request_id": request_id, "details": details or {}}}
+    return JSONResponse(status_code=status, content=body, headers={"X-Request-Id": request_id})
 
 
 class ApiError(Exception):

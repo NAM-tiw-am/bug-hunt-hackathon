@@ -257,7 +257,7 @@ def test_config_revisions_hash_freeze_and_reject_invalid_weights_atomically(clie
     assert revisions[1]["frozen_at"] is not None
     assert current["config"] == frozen_config
     assert current["config_version"] == 2
-    assert current["rules_version"] == original["rules_version"]
+    assert current["rules_version"] == original["rules_version"] + 1
     assert _audit_count("event.config_revised", event_id) == 2
 
 
@@ -1122,3 +1122,55 @@ def test_non_organizers_cannot_read_or_mutate_admin_event_operations(client, ema
         }
         assert int(session.execute(text("SELECT count(*) FROM audit.entries")).scalar_one()) == audit_count
     assert after == counts
+
+
+def test_stage_start_uses_a_per_stage_duration(client):
+    """A stage's own duration_minutes overrides the event default at start."""
+    from app.db import app_session
+    from flow_helpers import db_exec
+
+    organizer = _staff(client, step_up=True)
+    event_id = _create_event(organizer)
+    stage_id = _create_stage(organizer, event_id)
+    db_exec(
+        "UPDATE app.stages SET duration_minutes = 5 WHERE id = CAST(:s AS uuid)",
+        {"s": stage_id},
+    )
+    _control(organizer, stage_id, "seal")
+    _control(organizer, stage_id, "arm")
+    _control(organizer, stage_id, "start")
+
+    with app_session() as session:
+        span = session.execute(
+            text("SELECT ends_at - started_at FROM app.stages WHERE id = CAST(:s AS uuid)"),
+            {"s": stage_id},
+        ).scalar_one()
+    assert span == timedelta(minutes=5)
+
+
+def test_extend_requires_an_active_stage_and_a_deadline(client):
+    from app.db import app_session
+
+    organizer = _staff(client, step_up=True)
+    event_id = _create_event(organizer)
+    stage_id = _create_stage(organizer, event_id)
+
+    # draft stage: no status gate passes
+    draft = organizer.post(
+        f"/v1/admin/stages/{stage_id}/control",
+        json={"action": "extend", "seconds": 60, "reason": "ADM-COVERAGE"},
+    )
+    assert draft.status_code == 422, draft.text
+
+    # active stage with no deadline: a clear error, not a silent no-op
+    _control(organizer, stage_id, "seal")
+    _control(organizer, stage_id, "arm")
+    _control(organizer, stage_id, "start")
+    with app_session() as session:
+        session.execute(text("UPDATE app.stages SET ends_at = NULL WHERE id = CAST(:s AS uuid)"), {"s": stage_id})
+    no_deadline = organizer.post(
+        f"/v1/admin/stages/{stage_id}/control",
+        json={"action": "extend", "seconds": 60, "reason": "ADM-COVERAGE"},
+    )
+    assert no_deadline.status_code == 422, no_deadline.text
+    assert no_deadline.json()["error"]["details"]["ends_at"] == "This stage has no deadline to extend."

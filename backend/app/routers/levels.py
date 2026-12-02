@@ -313,6 +313,7 @@ def list_levels(p: Principal = Depends(get_principal)):
         levels = []
         for r in rows:
             gate = flow.compute_gate(s, str(member["event_id"]), p.id, str(member["team_id"]), int(r["ordinal"]), now)
+            eff_end = flow._effective_end(s, dict(r), p.id)
             levels.append(
                 {
                     "level_no": int(r["ordinal"]),
@@ -321,6 +322,7 @@ def list_levels(p: Principal = Depends(get_principal)):
                     "status": r["status"],
                     "starts_at": r["starts_at"].isoformat() if r["starts_at"] else None,
                     "ends_at": r["ends_at"].isoformat() if r["ends_at"] else None,
+                    "ends_at_effective": eff_end.isoformat() if eff_end else None,
                     "grace_seconds": r["grace_seconds"],
                     "max_points": _configured_max_points(r["config"]),
                     "gate_allowed": gate["allowed"],
@@ -837,7 +839,7 @@ def team_score(p: Principal = Depends(get_principal)):
                     "SELECT st.id AS stage_id, COUNT(s.id) AS submission_count, "
                     "COALESCE(BOOL_OR("
                     "EXISTS (SELECT 1 FROM app.jobs j WHERE j.payload ->> 'submission_id' = s.id::text "
-                    "AND j.status IN ('queued', 'running', 'dead')) OR "
+                    "AND j.status IN ('queued', 'running')) OR "
                     "EXISTS (SELECT 1 FROM app.review_items r WHERE r.submission_id = s.id AND r.status <> 'decided') OR "
                     "s.status IN ('needs_review', 'in_review')"
                     "), false) AS evaluating "

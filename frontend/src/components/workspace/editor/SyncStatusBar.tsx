@@ -11,7 +11,7 @@ import type { AutosaveSnapshot } from '../../../lib/workspace-sync/autosave'
 import { leaseRecheckOutcome } from '../../../lib/workspace-sync/clipboard-policy'
 import type { LeaseSnapshot, WorkspaceLevel } from '../../../lib/workspace-sync/clipboard-policy'
 import { fmtCountdown, fmtDateTime } from '../../../lib/format'
-import { Chip } from '../../../ui/components'
+import { Button, Chip } from '../../../ui/components'
 
 const DEGRADE_WARNING_LEAD_MS = 5 * 60 * 1000
 
@@ -26,8 +26,13 @@ export function SyncStatusBar(props: {
   frozen: boolean
   lastDurableRevision: number | null
   onFlushNow: () => void
+  /** F-G-06/07: deadline poll state so a failed poll is visible and retryable. */
+  deadlineStatus?: { status: 'idle' | 'polling' | 'failed'; attempts: number }
+  onRetryDeadline?: () => void
 }): JSX.Element {
-  const { snapshot, deadlineMs, nowMs, lease, level, frozen, lastDurableRevision, onFlushNow } = props
+  const { snapshot, deadlineMs, nowMs, lease, level, frozen, lastDurableRevision, onFlushNow, onRetryDeadline } = props
+  const deadlineStatus = props.deadlineStatus ?? { status: 'idle' as const, attempts: 0 }
+  const canRetryDeadline = deadlineStatus.status === 'failed' && deadlineStatus.attempts < 3
 
   const phaseInfo = useMemo(() => {
     if (!snapshot) return { label: 'Local workspace', tone: 'muted' as const, serverSaved: false }
@@ -89,6 +94,21 @@ export function SyncStatusBar(props: {
             Your write lease is no longer valid, so the server will reject further saves until it is renewed.
             Your edits are kept locally and labeled local only, not server-saved.
           </div>
+        </div>
+      )}
+
+      {deadlineStatus.status === 'failed' && !frozen && (
+        <div className="banner banner-tone-warn" role="alert">
+          <span className="banner-title">Deadline status unavailable</span>
+          <div className="small">
+            The server deadline could not be refreshed, so the countdown may be out of date.
+            {canRetryDeadline ? ' Retry the refresh to get the current server time.' : ''}
+          </div>
+          {canRetryDeadline && (
+            <Button size="sm" onClick={onRetryDeadline}>
+              Retry
+            </Button>
+          )}
         </div>
       )}
 

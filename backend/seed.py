@@ -55,6 +55,7 @@ sys.path.insert(0, str(BACKEND))
 
 from app import security  # noqa: E402
 from app.audit import audit_write  # noqa: E402
+from app.config import settings  # noqa: E402
 from app.db import app_session, gt_session, uuid7  # noqa: E402
 from app.flow import init_participant_flow  # noqa: E402
 from sqlalchemy import text  # noqa: E402
@@ -380,8 +381,19 @@ def anchor_hash(path: Path, lineno: int) -> str:
     return hashlib.sha256(window.encode()).hexdigest()
 
 
+def _is_dev_reset_target() -> bool:
+    """F-D-06/07: refuse a destructive reset on a production-looking database."""
+    if os.environ.get("ALLOW_DEV_RESET") == "1":
+        return True
+    name = (settings.database_url_app.rsplit("/", 1)[-1] or "").lower()
+    name = name.split("?")[0]
+    return name in ("bughunt", "bughunt_test") or name.endswith(("_test", "_dev")) or "scratch" in name
+
+
 def main(reset: bool) -> None:
     if reset:
+        if not _is_dev_reset_target():
+            raise SystemExit("refusing to reset: target is not a dev/test database (set ALLOW_DEV_RESET=1 to override)")
         with app_session() as s:
             for stmt in (
                 # v3.6 execution plane (migration 0019): clear volatile

@@ -4,25 +4,48 @@ import { fmtDateTime } from '../../lib/format'
 import { useAdmin } from '../../admin/store'
 import { Modal, ConfirmDialog, useToast } from '../../admin/ui'
 import { PlusIcon } from '../../admin/icons'
+import { api } from '../../lib/api'
 import type { AdminAccount, AdminRole, AdminStatus } from '../../admin/types'
 
 const ROLES: AdminRole[] = ['super_admin', 'admin', 'organizer', 'viewer']
 const STATUSES: AdminStatus[] = ['active', 'pending', 'suspended', 'revoked']
 
 export default function AdminAccounts() {
-  const { state, addAdmin, updateAdmin, revokeAdmin, resetAdminPassword, revokeSession } = useAdmin()
+  const { state, addAdmin, updateAdmin, revokeAdmin, revokeSession } = useAdmin()
   const toast = useToast()
   const [adding, setAdding] = useState(false)
   const [editing, setEditing] = useState<AdminAccount | null>(null)
   const [revoking, setRevoking] = useState<AdminAccount | null>(null)
   const [resetFor, setResetFor] = useState<AdminAccount | null>(null)
   const [issuedToken, setIssuedToken] = useState<string | null>(null)
+  const [deliveredOutOfBand, setDeliveredOutOfBand] = useState<AdminAccount | null>(null)
 
-  function issueReset(acct: AdminAccount) {
-    const token = resetAdminPassword(acct.id, 'admin')
+  async function issueReset(acct: AdminAccount) {
     setResetFor(acct)
-    setIssuedToken(token)
-    toast.push({ kind: 'warning', title: 'Reset token issued', body: 'Shown once. Hand it to the admin out of band.' })
+    try {
+      const result = await api<{ ok: boolean; token?: string }>('/v1/auth/password/reset-request', {
+        method: 'POST',
+        body: { email: acct.email },
+      })
+      if (result?.token) {
+        setIssuedToken(result.token)
+        toast.push({ kind: 'info', title: 'Reset requested', body: 'Single-use token shown once. Hand it to the admin securely.' })
+      } else {
+        // The API accepted the request but did not return the token: it is
+        // delivered out of band. Never render a locally fabricated value in a
+        // security-sensitive flow - the server has never seen it.
+        setResetFor(null)
+        setDeliveredOutOfBand(acct)
+        toast.push({ kind: 'info', title: 'Reset requested', body: 'The platform delivered the one-time token out of band.' })
+      }
+    } catch {
+      setResetFor(null)
+      toast.push({
+        kind: 'critical',
+        title: 'Reset request failed',
+        body: 'The platform API did not accept the request. No token was issued; try again.',
+      })
+    }
   }
 
   return (
@@ -105,6 +128,20 @@ export default function AdminAccounts() {
             <div className="muted small mono" style={{ marginTop: 6 }}>account id: {resetFor.id}</div>
           </div>
           <p className="muted small">Reset link: <span className="mono">/admin/admins/reset?id={resetFor.id}&token={issuedToken}</span></p>
+        </Modal>
+      )}
+
+      {deliveredOutOfBand && (
+        <Modal
+          title="Reset requested"
+          onClose={() => setDeliveredOutOfBand(null)}
+          actions={<Button onClick={() => setDeliveredOutOfBand(null)}>Done</Button>}
+        >
+          <p className="muted small" style={{ marginTop: 0 }}>
+            A password reset was requested for {deliveredOutOfBand.name} ({deliveredOutOfBand.email}). The platform
+            delivered the single-use token out of band; this console never displays or fabricates it. A password
+            change is forced after the reset is completed.
+          </p>
         </Modal>
       )}
     </div>

@@ -19,9 +19,9 @@ export type WarningMoment = 'start_2min' | 'deadline_5min' | 'deadline_3min' | '
 
 const MOMENT_COPY: Record<WarningMoment, string> = {
   start_2min: 'A level starts in 2 minutes.',
-  deadline_5min: 'Your work will auto-submit in 5 minutes.',
-  deadline_3min: 'Your work will auto-submit in 3 minutes.',
-  deadline_1min: 'Your work will auto-submit in 1 minute.',
+  deadline_5min: 'The server deadline for this level is 5 minutes away.',
+  deadline_3min: 'The server deadline for this level is 3 minutes away.',
+  deadline_1min: 'The server deadline for this level is 1 minute away.',
   explain_lastmin: 'Time is almost up. Head to the execution page.',
   deadline_passed: "Time's up. Auto-submitting...",
 }
@@ -64,8 +64,8 @@ export function EventWarnings({ levels, progress, nowMs, onDeadline, onFinalMinu
 
     // Deadline warnings for the pointer's level.
     if (current && pointer && pointer.node !== 'done') {
-      if (!current.ends_at) return out
-      const msLeft = new Date(current.ends_at).getTime() - nowMs
+      if (!current.ends_at_effective) return out
+      const msLeft = new Date(current.ends_at_effective).getTime() - nowMs
       if (msLeft <= 0) {
         out.push({ key: `${current.level_no}:deadline_passed`, moment: 'deadline_passed', levelNo: current.level_no, persistent: true })
       } else if (msLeft <= 60_000) {

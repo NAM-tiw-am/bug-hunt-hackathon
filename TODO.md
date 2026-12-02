@@ -35,15 +35,15 @@ Re-verified against `d81d725` on 2026-12-01. Of the 75 claim groups verified fro
 
 **Frontend state and UX (Blocks F and G):**
 
-- [ ] F-F-01: refresh failure still collapses the session to logged-out with no retry state (`frontend/src/lib/auth.tsx`, `api.ts`).
-- [ ] F-F-06: draft reconciliation still compares client clocks (`frontend/src/lib/persistence.ts`).
-- [ ] F-F-07/F-G-02: conflict dialog still wires both buttons to one state object (`LevelWorkspace.tsx`).
-- [ ] F-F-08: `queryClient.clear` is still never called on logout; `clearAllForUser` has zero callers.
-- [ ] F-G-01: editor still accepts keystrokes while the file fetch is pending or failed.
-- [ ] F-G-04: submit still does not check the flush/save outcome before proceeding.
-- [ ] F-G-06/07: deadline modal still has no status/retry state on poll failure, and its copy still asserts auto-submission no code path confirms (modal itself is intended).
-- [ ] F-G-17: `/app/workspace` route still dead-ends at a dashboard redirect.
-- [ ] F-F-03/F-G-03 (partial): workspace views use `ends_at_effective` now, but the levels list, warnings and progress bar still compare raw `ends_at`, so adjusted schedules warn early.
+- [x] F-F-01: refresh failure still collapses the session to logged-out with no retry state (`frontend/src/lib/auth.tsx`, `api.ts`).
+- [x] F-F-06: draft reconciliation still compares client clocks (`frontend/src/lib/persistence.ts`).
+- [x] F-F-07/F-G-02: conflict dialog still wires both buttons to one state object (`LevelWorkspace.tsx`).
+- [x] F-F-08: `queryClient.clear` is still never called on logout; `clearAllForUser` has zero callers.
+- [x] F-G-01: editor still accepts keystrokes while the file fetch is pending or failed.
+- [x] F-G-04: submit still does not check the flush/save outcome before proceeding.
+- [x] F-G-06/07: deadline modal still has no status/retry state on poll failure, and its copy still asserts auto-submission no code path confirms (modal itself is intended).
+- [x] F-G-17: `/app/workspace` route still dead-ends at a dashboard redirect.
+- [x] F-F-03/F-G-03 (partial): workspace views use `ends_at_effective` now, but the levels list, warnings and progress bar still compare raw `ends_at`, so adjusted schedules warn early.
 
 **Auth residuals (Block A):**
 
@@ -64,13 +64,13 @@ Re-verified against `d81d725` on 2026-12-01. Of the 75 claim groups verified fro
 
 **Review-added issues from the stale audit's review, still open:**
 
-- [ ] `['team-score']` invalidation key mismatch in `frontend/src/pages/participant/LevelWorkspace.tsx` (the query key is `['team-points']`); post-submit points refresh stays dead until the 5-second poll.
-- [ ] Stage start still derives `ends_at` from the event-level `duration_minutes` instead of a per-stage duration (`backend/app/routers/admin.py` start-stage handler).
+- [x] `['team-score']` invalidation key mismatch in `frontend/src/pages/participant/LevelWorkspace.tsx` (the query key is `['team-points']`); post-submit points refresh stays dead until the 5-second poll.
+- [x] Stage start still derives `ends_at` from the event-level `duration_minutes` instead of a per-stage duration (`backend/app/routers/admin.py` start-stage handler).
 - [ ] Migration 0003 uniqueness keys still omit `event_id` (level_drafts, participant_progress, participant_pointers): collides when a second event is created in the same database. Fix forward with a new migration.
-- [ ] Admin extend action still has no status gate and silently no-ops (returns ok) when `ends_at` IS NULL.
-- [ ] Lease requeue still ignores attempts/max_attempts (`backend/app/jobs.py`): a job that kills the worker or outlives the lease is re-claimed forever.
-- [ ] Dead jobs now have an operator requeue endpoint (step-up protected), but `evaluation_status` still counts dead jobs as "evaluating" on the participant card.
-- [ ] F-I-01: the README headline still overclaims load readiness while `docs/LOAD_TEST_REPORT.md` is marked unrun; reword the headline.
+- [x] Admin extend action still has no status gate and silently no-ops (returns ok) when `ends_at` IS NULL.
+- [x] Lease requeue still ignores attempts/max_attempts (`backend/app/jobs.py`): a job that kills the worker or outlives the lease is re-claimed forever.
+- [x] Dead jobs now have an operator requeue endpoint (step-up protected), but `evaluation_status` still counts dead jobs as "evaluating" on the participant card.
+- [x] F-I-01: the README headline still overclaims load readiness while `docs/LOAD_TEST_REPORT.md` is marked unrun; reword the headline.
 
 **Secret hygiene (from F-H-04/F-H-06/F-J-12, partially resolved):**
 

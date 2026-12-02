@@ -5,7 +5,7 @@ POST /v1/submissions implements the architecture's ordered transaction (8.1):
  2. idempotency reservation with payload hash (same payload -> original receipt,
     different payload -> 409 IDEMPOTENCY_CONFLICT)
  3. lock the stage row, read clock_timestamp() once (ADR-012)
- 4. validate active state, eligibility, assignment, caps, cooldown, schema
+  4. validate active state, assignment, caps, cooldown, schema
  5. insert submission + evaluation job + audit + outbox in ONE transaction
  6. commit, then acknowledge 202 with an immutable receipt
 
@@ -141,6 +141,10 @@ def create_submission(
     payload_hash = security.canonical_payload_hash(body.model_dump())
 
     with app_session() as s:
+        s.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+            {"lock_key": f"{p.id}:{idempotency_key}"},
+        )
         # --- identity context (server-side only) -------------------------------
         member = (
             s.execute(
@@ -211,11 +215,9 @@ def create_submission(
         if eff_end is not None and now > eff_end + timedelta(seconds=grace):
             raise ApiError("ROUND_ENDED")
 
-        _validate_report_fields(body, cfg)
-
+        team_id = str(member["team_id"])
         if body.kind == "bug_report":
             # assignment + file membership (SEC-02)
-            team_id = str(member["team_id"])
             ch = s.execute(
                 text(
                     "SELECT a.challenge_version_id FROM app.assignments a "
@@ -268,10 +270,12 @@ def create_submission(
                 if last is not None:
                     since = (now - last[0]).total_seconds()
                     if since < cooldown:
+                        wait_s = int(cooldown - since)
                         raise ApiError(
                             "SUBMISSION_COOLDOWN",
-                            details={"n": int(cooldown - since), "retry_after_s": int(cooldown - since)},
+                            details={"n": wait_s, "retry_after_s": wait_s},
                         )
+            _validate_report_fields(body, cfg)
         else:
             # CTF flag: challenge binding same as reports (REM-057: lock the assignment row like the
             # bug_report branch locks its stage/assignment context before counting against caps).

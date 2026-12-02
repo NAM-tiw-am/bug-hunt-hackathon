@@ -174,13 +174,14 @@ export default function LevelWorkspace() {
   )
 
   const flushServerSave = useCallback(
-    async (state: WorkspacePersistedState): Promise<void> => {
-      if (!ws) return
+    async (state: WorkspacePersistedState): Promise<boolean> => {
+      if (!ws) return true
       setSaveStatus('saving-server')
       try {
         const res = await putLevelDraft(n, { payload: draftPayload(state), version: draftVersionRef.current })
         draftVersionRef.current = res.version
         setSaveStatus('saved-server')
+        return true
       } catch (err) {
         if (err instanceof ApiRequestError && err.code === 'DRAFT_VERSION_CONFLICT') {
           try {
@@ -189,33 +190,34 @@ export default function LevelWorkspace() {
             const res = await putLevelDraft(n, { payload: draftPayload(state), version: latest.version })
             draftVersionRef.current = res.version
             setSaveStatus('saved-server')
-            return
+            return true
           } catch {
             setSaveStatus('save-failed')
-            return
+            return false
           }
         }
         setSaveStatus('save-failed')
+        return false
       }
     },
     [ws, n, draftPayload],
   )
 
-  const flushNow = useCallback(async (): Promise<void> => {
+  const flushNow = useCallback(async (): Promise<boolean> => {
     if (localTimerRef.current !== null) window.clearTimeout(localTimerRef.current)
     if (serverTimerRef.current !== null) window.clearTimeout(serverTimerRef.current)
     localTimerRef.current = null
     serverTimerRef.current = null
     const state = toPersisted()
     const hasContent = (state.flags !== null && state.flags.length > 0) || (state.files !== null && Object.keys(state.files).length > 0)
-    if (!hasContent) return
+    if (!hasContent) return true
     try {
       await saveWorkspaceState(state)
       if (saveStatus === 'idle' || saveStatus === 'saved-local') setSaveStatus('saved-local')
     } catch {
       // Local quota or unavailability: the server draft remains the source.
     }
-    await flushServerSave(state)
+    return flushServerSave(state)
   }, [toPersisted, flushServerSave, saveStatus])
 
   // Debounced local save.
@@ -259,9 +261,11 @@ export default function LevelWorkspace() {
     draftVersionRef.current = ws.draft.version
     void (async () => {
       const local = await loadWorkspaceState(user.id, n).catch(() => null)
-      const outcome = reconcileWorkspace(local, ws.draft)
+      const outcome = reconcileWorkspace(local, ws.draft, nowMs ?? undefined)
       if (outcome.chosen === 'conflict' && outcome.state) {
-        setConflict({ local: outcome.state, serverState: outcome.state })
+        // F-F-07/F-G-02: the two actions must offer genuinely different states.
+        const serverState = serverDraftToWorkspace(ws.draft, user.id, n)
+        setConflict({ local: local ?? serverState, serverState })
       }
       const chosen =
         outcome.chosen === 'server'
@@ -283,7 +287,7 @@ export default function LevelWorkspace() {
       if (chosen.selection) setSelection(chosen.selection)
       if (outcome.chosen === 'server') setSaveStatus('saved-server')
     })()
-  }, [ws, n, user, files])
+  }, [ws, n, user, files, nowMs])
 
   /* ---------- offline outbox (REM-030) ---------- */
 
@@ -312,7 +316,7 @@ export default function LevelWorkspace() {
           setDraining(false)
           await refreshOutbox()
           void queryClient.invalidateQueries({ queryKey: ['progress'] })
-          void queryClient.invalidateQueries({ queryKey: ['team-score'] })
+          void queryClient.invalidateQueries({ queryKey: ['team-points'] })
         }
       })()
     }
@@ -366,6 +370,10 @@ export default function LevelWorkspace() {
     return ''
   }, [activePath, editable, editedFiles, fileQ.data])
 
+  // F-G-01: never accept keystrokes while the file body is still loading or
+  // failed to load; editing an empty placeholder would silently drop work.
+  const fileLoadBlocked = Boolean(activePath) && (fileQ.isLoading || fileQ.isError)
+
   function openFile(path: string) {
     setActivePath(path)
     setTabs((t) => (t.includes(path) ? t : [...t, path].slice(-8)))
@@ -411,7 +419,22 @@ export default function LevelWorkspace() {
         : { compute_diff: true }
       : { flags, confirm_empty: submitConfirmEmpty }
     try {
-      await flushNow()
+      // F-G-04: do not submit until the current draft is safely flushed to the
+      // server; otherwise the graded submission would omit the latest edits.
+      const flushed = await flushNow()
+      if (!flushed) {
+        setSaveStatus('save-failed')
+        setSubmitError(
+          new ApiRequestError({
+            code: 'SAVE_FAILED',
+            serverMessage: 'Your latest changes could not be saved. Retry the save before submitting.',
+            status: 0,
+            network: true,
+          }),
+        )
+        setSubmitting(false)
+        return
+      }
       await submitLevelWithKey(n, body, idemKeyRef.current)
       // Acknowledged: only now clear local level data.
       await clearWorkspaceState(user?.id ?? '', n).catch(() => undefined)
@@ -420,7 +443,7 @@ export default function LevelWorkspace() {
       await refreshOutbox()
       void queryClient.invalidateQueries({ queryKey: ['progress'] })
       void queryClient.invalidateQueries({ queryKey: ['levels'] })
-      void queryClient.invalidateQueries({ queryKey: ['team-score'] })
+      void queryClient.invalidateQueries({ queryKey: ['team-points'] })
       const progress = await fetchProgress().catch(() => null)
       const next = progress?.pointer ? nodePath(progress.pointer.level_no, progress.pointer.node) : '/dashboard'
       navigate(next, { replace: true })
@@ -761,6 +784,15 @@ export default function LevelWorkspace() {
               )}
               {activePath && editable && (
                 <div style={{ display: 'grid', gap: 8 }}>
+                  {fileLoadBlocked && (
+                    <div className="banner banner-tone-warn" role="status">
+                      <div className="small">
+                        {fileQ.isError
+                          ? 'Could not load this file. It stays read-only until it loads.'
+                          : 'Loading this file. Editing is paused until it arrives.'}
+                      </div>
+                    </div>
+                  )}
                   <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                     <Chip tone={activePath in editedFiles ? 'signal' : 'muted'}>
                       {activePath in editedFiles ? 'edited' : 'unmodified'}
@@ -784,7 +816,7 @@ export default function LevelWorkspace() {
                     lease={leaseSnapshot}
                     leaseToken={activeLease?.lease_token ?? null}
                     deadlineMs={ws?.ends_at_effective ? Date.parse(ws.ends_at_effective) : null}
-                    frozen={wsFrozen}
+                    frozen={wsFrozen || fileLoadBlocked}
                     allowedCommands={ws?.allowed_commands ?? null}
                     /* The server challenge_version_id keys the execution
                        allowlist + practice dispatch (CommandPanel). */
@@ -794,6 +826,10 @@ export default function LevelWorkspace() {
                     }}
                     onSave={() => void flushNow()}
                     onAdoptServerFiles={adoptServerFiles}
+                    deadlineStatus={
+                      nowMs === null ? { status: 'failed', attempts: 1 } : { status: 'idle', attempts: 0 }
+                    }
+                    onRetryDeadline={() => window.location.reload()}
                   />
                 </div>
               )}

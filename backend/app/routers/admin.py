@@ -402,7 +402,27 @@ def revise_config(event_id: str, body: ConfigIn, request: Request, p: Principal 
         raise ApiError("VALIDATION_ERROR", details={"config": "Values must be valid JSON (NaN rejected)."}) from None
     rule_set_hash = "sha256:" + hashlib.sha256(canonical.encode()).hexdigest()
     with app_session() as s:
-        require_event_in_tenant(s, event_id, p.tenant_id)  # REM-001 tenant scope
+        # Lock the event row for the read-modify-write below (same pattern as
+        # accept_rules): without FOR UPDATE, two concurrent freezes can both
+        # compare against the same pre-change config snapshot and both compute
+        # rules_bump = 1, bumping rules_version twice and forcing every
+        # participant to re-accept the same rules twice.
+        ev = require_event_in_tenant(s, event_id, p.tenant_id)  # REM-001 tenant scope
+        ev = (
+            s.execute(
+                text(
+                    "SELECT config FROM app.events WHERE id = CAST(:e AS uuid) AND tenant_id = CAST(:t AS uuid) "
+                    "FOR UPDATE"
+                ),
+                {"e": event_id, "t": p.tenant_id},
+            )
+            .mappings()
+            .first()
+        )
+        if ev is None:
+            raise ApiError("NOT_FOUND")
+        current_config = json.dumps(ev["config"] or {}, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        rules_bump = int(body.freeze and current_config != canonical)
         ver = s.execute(
             text("SELECT COALESCE(MAX(version), 0) FROM app.event_config_revisions WHERE event_id = CAST(:e AS uuid)"),
             {"e": event_id},
@@ -427,9 +447,9 @@ def revise_config(event_id: str, body: ConfigIn, request: Request, p: Principal 
         if body.freeze:
             s.execute(
                 text(
-                    "UPDATE app.events SET config = CAST(:cfg AS jsonb), config_version = config_version + 1, rules_version = rules_version + 0 WHERE id = CAST(:e AS uuid)"
+                    "UPDATE app.events SET config = CAST(:cfg AS jsonb), config_version = config_version + 1, rules_version = rules_version + :bump WHERE id = CAST(:e AS uuid)"
                 ),
-                {"cfg": canonical, "e": event_id},
+                {"cfg": canonical, "e": event_id, "bump": rules_bump},
             )
         audit_write(
             s,
@@ -693,7 +713,9 @@ def control_stage(
                 )
             s.execute(
                 text(
-                    "UPDATE app.stages SET status='active', started_at=:now, ends_at=:now + make_interval(mins => e.duration_minutes) FROM app.events e WHERE app.stages.id = CAST(:s AS uuid) AND e.id = app.stages.event_id"
+                    "UPDATE app.stages SET status='active', started_at=:now, "
+                    "ends_at=:now + make_interval(mins => COALESCE(app.stages.duration_minutes, e.duration_minutes)) "
+                    "FROM app.events e WHERE app.stages.id = CAST(:s AS uuid) AND e.id = app.stages.event_id"
                 ),
                 {"now": now, "s": stage_id},
             )
@@ -729,6 +751,15 @@ def control_stage(
             seconds = int(body.seconds or 0)
             if seconds <= 0 or seconds > 3600:
                 raise ApiError("VALIDATION_ERROR", details={"seconds": "1..3600"})
+            # F-C-10 follow-up: extend must be gated on the stage status and
+            # must not silently no-op when there is no deadline to move.
+            if st["status"] not in ("active", "paused"):
+                raise ApiError(
+                    "VALIDATION_ERROR",
+                    details={"transition": "Only an active or paused stage can be extended."},
+                )
+            if st["ends_at"] is None:
+                raise ApiError("VALIDATION_ERROR", details={"ends_at": "This stage has no deadline to extend."})
             s.execute(
                 text(
                     "UPDATE app.stages SET ends_at = ends_at + make_interval(secs => :sec) WHERE id = CAST(:s AS uuid)"

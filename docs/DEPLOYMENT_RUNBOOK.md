@@ -5,7 +5,7 @@ Status: describes the implementation as of 2026-11-28
 Two profiles exist.
 
 - D0 (local development) is fully scripted in this repository and is what all tests run against.
-- D1 (free VM, public event) is specified in the master D1 guide but has NO deployment artifacts in this repo yet (no Dockerfile, compose file, cloudflared config or systemd units as of 2026-11-22).
+- D1 (free VM, public event) is specified in the master D1 guide. Deployment artifacts now exist in this repo: `Dockerfile`, `docker-compose.yml`, and systemd units under `deploy/systemd/` (added 2026-12-02). The containers have NOT been built or run in this environment; the compose file is validated with `docker compose config` only (runtime unverified).
 - The D1 section below is the procedure to follow, with every not-yet-existing artifact marked as such.
 
 ## 1. D0: local development, step by step
@@ -243,3 +243,35 @@ Monitoring and recovery:
   `GET /v1/testing/append-counts`, `GET /v1/testing/official-jobs`,
   `GET /v1/testing/queue-state`, `POST /v1/testing/faults`) is double-gated
   (`allow_fault_injection` AND non-production) and refuses with 403 elsewhere.
+
+## 6. Container and systemd deployment
+
+Runtime status: **unverified**. The image has not been built and the stack has not been started in this environment. Validation performed: `docker compose config` (with `JWT_SECRET` set) and YAML/unit parsing only.
+
+### 6.1 Docker Compose (recommended for the VM)
+
+Images are pinned by multi-arch digest (never `latest`):
+- `python:3.12.12-slim-bookworm@sha256:593bd06e...` (backend base)
+- `postgres:17.6-bookworm@sha256:f3bd19c6...`
+
+```bash
+cd /path/to/bug-hunt-hackathon
+export POSTGRES_PASSWORD=...      # dev-only placeholder in the file; override
+export JWT_SECRET=$(openssl rand -hex 32)
+docker compose up --build
+```
+
+Services: `postgres` (healthcheck), `db-init` (runs `scripts/ci_bootstrap_db.sh` for least-privilege roles then `scripts/migrate.sh`, exactly once), `api` (uvicorn on 127.0.0.1:8100), `worker` (the evaluator/GT process). The API and worker run as the non-root `appuser` (uid 10001). `EVALUATOR_SPLIT=1` is set because the worker holds the GT credential in this profile; going live additionally requires the `gt_process_split` readiness item.
+
+### 6.2 systemd (alternative to Compose)
+
+Install the repo at `/opt/bughunt`, create the `bughunt` service user, put secrets in `/etc/bughunt/bughunt.env` (root-readable only, mode 0600), then:
+
+```bash
+sudo cp deploy/systemd/bughunt-api.service /etc/systemd/system/
+sudo cp deploy/systemd/bughunt-worker.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now bughunt-api bughunt-worker
+```
+
+`bughunt-worker.service` uses `KillSignal=SIGTERM` with a 300 s stop timeout so the graceful drain (REM-070) can finish. Both units run with `NoNewPrivileges`, `ProtectSystem=strict`, and a writable `ReadWritePaths=/opt/bughunt/data` for the artifact store.

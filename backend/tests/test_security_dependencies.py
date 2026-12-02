@@ -84,6 +84,10 @@ def _request() -> Request:
     return Request({"type": "http", "method": "POST", "path": "/", "headers": []})
 
 
+def _hits(key: str) -> list[float]:
+    return deps._bucket[key]
+
+
 def test_rate_limit_uses_frozen_monotonic_window_and_isolates_keys(_clear_rate_limits, monkeypatch):
     clock = SimpleNamespace(now=100.0)
     monkeypatch.setattr(deps.time, "monotonic", lambda: clock.now)
@@ -97,17 +101,17 @@ def test_rate_limit_uses_frozen_monotonic_window_and_isolates_keys(_clear_rate_l
     assert raised.value.status == 429
     # REM-022 (PR #61): the error details carry retry_after_s alongside n.
     assert raised.value.details == {"n": 10, "retry_after_s": 10}
-    assert deps._bucket["login:test-client"] == [100.0, 100.0]
+    assert _hits("login:test-client") == [100.0, 100.0]
 
     deps.rate_limit("login:another-client", limit=2, window_s=10)
     clock.now = 109.999
     with pytest.raises(ApiError):
         deps.rate_limit("login:test-client", limit=2, window_s=10)
-    assert deps._bucket["login:test-client"] == [100.0, 100.0]
+    assert _hits("login:test-client") == [100.0, 100.0]
 
     clock.now = 110.0
     deps.rate_limit("login:test-client", limit=2, window_s=10)
-    assert deps._bucket["login:test-client"] == [110.0]
+    assert _hits("login:test-client") == [110.0]
 
 
 def test_rate_limit_http_failure_uses_error_envelope_without_creating_auth_state(client, monkeypatch):
@@ -134,6 +138,9 @@ def test_rate_limit_http_failure_uses_error_envelope_without_creating_auth_state
     error = _assert_error(denied, 429, "AUTH_RATE_LIMITED")
     assert error["details"]["n"] == 60 and error["details"].get("retry_after_s") == 60
     assert "60 seconds" in error["message"]
+    # Documented client contract (API_REFERENCE): the 429 mirrors the retry
+    # hint as a Retry-After response header.
+    assert denied.headers["Retry-After"] == "60"
     assert _state_counts() == before
 
 

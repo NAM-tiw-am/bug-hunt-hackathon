@@ -12,7 +12,7 @@ L-03 AI scoring off. `ai_assessment_enabled=False` with a provider gate. Priorit
 
 L-04 MFA absent. Step-up for sensitive actions is password re-entry (ADR-008). Priority P1. Follow-up: WebAuthn or Cloudflare Access on the admin/reviewer surface after D1.
 
-L-05 In-process rate limiter. Limits are per replica and reset on restart; DB-backed quotas exist only for submission caps/cooldowns. Priority: accepted for single-VM D1 (P1 if a second replica is ever added). Follow-up: Redis or shared-store limiter before any horizontal scale.
+L-05 In-process rate limiter. Keys are evicted once their newest hit is older than the widest window in use (300s; lossless - an empty key behaves like a fresh key) and the map is capped at 10,000 entries with a fail-open new-key path at the cap, but limits are still per replica and reset on restart; DB-backed quotas exist only for submission caps/cooldowns. Priority: accepted for single-VM D1 (P1 if a second replica is ever added). Follow-up: Redis or shared-store limiter before any horizontal scale.
 
 L-06 SSE absent. Participants poll every 5 s (`/state`, `/time`) instead of receiving server-sent events. Priority: accepted for D1 (P2). Follow-up: SSE or WebSocket channel if polling load is visible in LOAD_TEST_REPORT.
 

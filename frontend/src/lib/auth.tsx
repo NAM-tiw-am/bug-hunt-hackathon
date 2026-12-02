@@ -1,18 +1,28 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { api, onSessionRevoked, refreshSession, refreshSessionFromBroadcast, setAccessToken } from './api'
+import { useQueryClient } from '@tanstack/react-query'
+import { DEMO_MODE } from '../arena/config'
+import { api, isSessionRevoked, onSessionRevoked, refreshSession, refreshSessionFromBroadcast, setAccessToken } from './api'
 import type { Me, LoginResponse, Role } from './types'
 
 export function homePathFor(role: Role): string {
-  if (role === 'participant') return '/dashboard'
+  // Demo builds (VITE_ARENA_DEMO explicitly true) land participants in the
+  // arena prototype; every other build - flag unset or false - must never
+  // route real participants into sample data, so they get the server-driven
+  // Dashboard.
+  if (role === 'participant') return DEMO_MODE ? '/arena/overview' : '/dashboard'
   if (role === 'reviewer') return '/review'
   return '/admin'
 }
 
 interface AuthContextValue {
   user: Me | null
-  /** loading = session restore in flight; authed = signed in; anon = signed out */
-  status: 'loading' | 'authed' | 'anon'
+  /**
+   * loading = session restore in flight; authed = signed in; anon = signed out;
+   * reconnecting = the refresh failed transiently (network/5xx) and this tab is
+   * retrying instead of collapsing to logged-out (F-F-01).
+   */
+  status: 'loading' | 'authed' | 'anon' | 'reconnecting'
   /**
    * REM-033: true after this session was revoked out from under this tab -
    * either a 401 AUTH_SESSION_REVOKED on any request, or a revocation
@@ -41,8 +51,9 @@ interface AuthBroadcastMessage {
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<Me | null>(null)
-  const [status, setStatus] = useState<'loading' | 'authed' | 'anon'>('loading')
+  const [status, setStatus] = useState<'loading' | 'authed' | 'anon' | 'reconnecting'>('loading')
   const [sessionRevoked, setSessionRevoked] = useState(false)
+  const queryClient = useQueryClient()
   const mounted = useRef(true)
   // Highest broadcast timestamp adopted so far; older/replayed messages are
   // ignored so a stale tab cannot regress a fresher token set.
@@ -60,14 +71,70 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return me
   }, [])
 
+  // F-F-01: a transient refresh failure (network/5xx) must not collapse the
+  // session to logged-out. Retry with bounded backoff; only a definitive
+  // revocation or exhausted retries lands on 'anon'.
+  const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const reconnectAttempts = useRef(0)
+
+  const scheduleReconnect = useCallback(
+    (attempt: number) => {
+      if (reconnectTimer.current) clearTimeout(reconnectTimer.current)
+      if (attempt >= 5) {
+        setAccessToken(null)
+        setStatus('anon')
+        return
+      }
+      const delay = 1000 * 2 ** attempt
+      reconnectTimer.current = setTimeout(() => {
+        void refreshSession().then((ok) => {
+          if (!mounted.current) return
+          if (!ok) {
+            if (isSessionRevoked()) {
+              setAccessToken(null)
+              setStatus('anon')
+              return
+            }
+            reconnectAttempts.current = attempt + 1
+            setStatus('reconnecting')
+            scheduleReconnect(attempt + 1)
+            return
+          }
+          reconnectAttempts.current = 0
+          void loadMe()
+            .then((me) => {
+              if (!mounted.current || me === null) return
+              setUser(me)
+              setStatus('authed')
+            })
+            .catch(() => undefined)
+        })
+      }, delay)
+    },
+    [loadMe],
+  )
+
+  useEffect(
+    () => () => {
+      if (reconnectTimer.current) clearTimeout(reconnectTimer.current)
+    },
+    [],
+  )
+
   useEffect(() => {
     let cancelled = false
     async function restore() {
       const ok = await refreshSession()
       if (cancelled) return
       if (!ok) {
-        setAccessToken(null)
-        setStatus('anon')
+        if (isSessionRevoked()) {
+          setAccessToken(null)
+          setStatus('anon')
+          return
+        }
+        reconnectAttempts.current = 0
+        setStatus('reconnecting')
+        scheduleReconnect(0)
         return
       }
       try {
@@ -85,7 +152,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true
     }
-  }, [loadMe])
+  }, [loadMe, scheduleReconnect])
 
   // REM-033: adopt session state published by other tabs over BroadcastChannel
   // (the sender never receives its own message, so this only reacts to OTHER
@@ -172,7 +239,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setAccessToken(null)
     setUser(null)
     setStatus('anon')
-  }, [])
+    // F-F-08: drop every cached query so the next account cannot see the
+    // previous account's data (clearAllForUser had no callers).
+    queryClient.clear()
+  }, [queryClient])
 
   const refreshMe = useCallback(async (): Promise<void> => {
     const me = await loadMe()

@@ -172,9 +172,15 @@ def requeue_owned_leases(session: Session, worker_id: str) -> int:
     Selectivity is the lease_owner column recorded by claim_next (jobs.py);
     migration 0012 (REM-021/070) adds it.
     """
+    # F-A/lease-requeue: count attempts and dead-letter at the cap instead of
+    # requeueing forever.
     res = session.execute(
         text(
-            "UPDATE app.jobs SET status='queued', lease_until=NULL, lease_owner=NULL, updated_at=now() "
+            "UPDATE app.jobs SET "
+            "status = CASE WHEN attempts + 1 >= max_attempts THEN 'dead' ELSE 'queued' END, "
+            "attempts = attempts + 1, lease_until=NULL, lease_owner=NULL, "
+            "last_error = CASE WHEN attempts + 1 >= max_attempts THEN 'lease released on shutdown' ELSE last_error END, "
+            "updated_at=now() "
             "WHERE lease_owner=:w AND status='running'"
         ),
         {"w": worker_id},

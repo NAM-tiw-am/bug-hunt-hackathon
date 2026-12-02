@@ -831,6 +831,19 @@ def test_wss_rejects_garbage_and_foreign_lease(client):
     assert exc2.value.code == 4403
 
 
+def test_wss_malformed_workspace_uuid_closes_4400(client):
+    """Malformed workspace_id on the WS handshake closes with 4400 instead of
+    crashing the handshake: the app-wide UUID validator runs in websocket
+    scope, where its ApiError cannot be rendered as a JSONResponse. Starlette's
+    WebSocketException path performs a clean protocol close."""
+    from starlette.websockets import WebSocketDisconnect
+
+    with pytest.raises(WebSocketDisconnect) as exc:
+        with client.websocket_connect("/v1/workspaces/not-a-uuid/notify?token=whatever-token"):
+            pass
+    assert exc.value.code == 4400
+
+
 def test_drill_endpoints_double_gated_and_contracts(client, monkeypatch):
     """Finding (harness endpoints): POST /v1/testing/lease,
     POST /v1/testing/revoke-membership, POST /v1/testing/compaction and
