@@ -294,6 +294,16 @@ _DEV_ONLY_SENTINELS = {
     "database_url_gt": "postgresql+psycopg://gt_admin:gt_admin_dev@127.0.0.1:5434/bughunt",
 }
 
+# The exact-URL sentinels above only catch the local-dev defaults. A container
+# deployment points the same dev credentials at a different host and port
+# (postgres:5432 in docker-compose.yml), so the dev role password itself is
+# matched as a URL credential substring; any deployment still using it fails
+# the production check.
+_DEV_DB_ROLE_PASSWORDS = {
+    "database_url_app": "app_api_dev",
+    "database_url_gt": "gt_admin_dev",
+}
+
 
 def validate_production_config() -> list[str]:
     """Return a list of fail-closed violations for a production environment.
@@ -308,10 +318,20 @@ def validate_production_config() -> list[str]:
     for key, sentinel in _DEV_ONLY_SENTINELS.items():
         if getattr(settings, key) == sentinel:
             violations.append(f"{key} is still the dev-only default; override it for production.")
+    for key, dev_password in _DEV_DB_ROLE_PASSWORDS.items():
+        if f":{dev_password}@" in getattr(settings, key):
+            violations.append(f"{key} still uses the dev-only database role password; override it for production.")
     if settings.profile == "d0-local":
         violations.append("profile is d0-local; production requires d1-free-vm or higher.")
     if not cors_origins():
         violations.append("frontend_origin CORS allow-list is empty; production needs an explicit origin.")
+    if any(
+        o.startswith(("http://localhost", "http://127.0.0.1", "https://localhost", "https://127.0.0.1"))
+        for o in cors_origins()
+    ):
+        violations.append(
+            "frontend_origin CORS allow-list contains a localhost origin; production needs the deployed origin."
+        )
     if settings.cookie_domain and not settings.cookie_domain.startswith("."):
         violations.append("cookie_domain should be a host-only ('') or a dot-prefixed domain.")
     if settings.access_token_ttl_s > 3600:
