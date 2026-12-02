@@ -125,9 +125,7 @@ def test_production_rejects_dev_database_role_password_on_any_host(monkeypatch, 
 
     violations = config.validate_production_config()
 
-    assert any(
-        f"{field} still uses the dev-only database role password" in v for v in violations
-    ), violations
+    assert any(f"{field} still uses the dev-only database role password" in v for v in violations), violations
 
 
 @pytest.mark.parametrize(
