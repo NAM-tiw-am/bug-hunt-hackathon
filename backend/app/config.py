@@ -82,6 +82,11 @@ class Settings(BaseSettings):
 
     # --- limits (server-side, authoritative) ---------------------------------
     max_body_bytes: int = 512 * 1024
+    # Admin challenge-file multipart route (audit review finding 1): the
+    # endpoint enforces 512 KiB per file; the streaming transport cap allows
+    # multipart encoding overhead (boundary, part headers) on top so a
+    # legitimate max-size file is not rejected before the exact check runs.
+    max_admin_file_body_bytes: int = 512 * 1024 + 128 * 1024
     submission_max_desc_chars: int = 2000
     max_concurrent_requests_per_user: int = 20
     # Per-team member cap enforced on every roster add/reassign. The separate
