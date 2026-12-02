@@ -44,7 +44,7 @@ _ph = PasswordHasher(
 # section without blocking the event loop. The bound is process-local on
 # purpose; capping aggregate concurrency across replicas stays the per-IP /
 # per-email rate limits' job.
-_ARGON2_BOUND = threading.BoundedSemaphore(max(1, int(settings.argon2_max_concurrent)))
+_argon2_slots = threading.BoundedSemaphore(max(1, int(settings.argon2_max_concurrent)))
 
 # REM-026: the refresh cookie MUST be set with Secure, HttpOnly, SameSite=Strict
 # and Path=/v1/auth (attributes live in routers/auth.py, where the cookie is issued);
@@ -53,7 +53,7 @@ _fernet = Fernet(base64.urlsafe_b64encode(hashlib.sha256(settings.jwt_secret.enc
 
 
 def hash_password(password: str) -> str:
-    with _ARGON2_BOUND:
+    with _argon2_slots:
         return _ph.hash(password)
 
 
@@ -67,7 +67,7 @@ _DUMMY_PASSWORD_HASH = _ph.hash("bughunt-dummy-credential-not-for-authentication
 def verify_password(password: str, password_hash: str | None) -> bool:
     dummy = password_hash is None
     encoded_hash = password_hash if password_hash is not None else _DUMMY_PASSWORD_HASH
-    with _ARGON2_BOUND:
+    with _argon2_slots:
         try:
             verified = _ph.verify(encoded_hash, password)
         except VerifyMismatchError:
