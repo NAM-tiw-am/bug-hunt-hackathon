@@ -17,8 +17,6 @@ interface LiveOps {
   }
   review_backlog: number
   stages: { id: string; name: string; kind: string; ordinal: number; status: string }[]
-  health: Record<string, string>
-  kill_switches: Record<string, boolean>
 }
 
 /** Audit trail row from GET /v1/admin/audit (tenant-scoped, cursor-paginated). */
@@ -63,7 +61,7 @@ export default function Overview() {
 
   const submissionCounts = liveQ.data?.submission_counts ?? {}
   const event = eventsQ.data?.events[0]
-  const serverHealthy = healthQ.data ? healthQ.data.databases.app === 'ok' || String(healthQ.data.databases.app) === 'up' : null
+  const serverHealthy = healthQ.data ? String(healthQ.data.databases.app) === 'up' : null
   const deadJobs = liveQ.data?.job_queue.dead_letters ?? 0
 
   return (

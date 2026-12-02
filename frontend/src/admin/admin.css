@@ -265,14 +265,6 @@
 .toast.critical .toast-title { color: var(--danger); }
 .toast.info .toast-title { color: var(--info); }
 .toast.success .toast-title { color: var(--ok); }
-.feed-meta {
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  color: var(--muted);
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-}
-
 .kv-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
