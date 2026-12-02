@@ -124,14 +124,8 @@ current tree before starting.
   (`backend/app/jobs.py`) honor `attempts`/`max_attempts` so a lease-expiry loop
   reaches `dead`; fix the participant "evaluating" vs organizer "blocked" mismatch
   for dead jobs.
-- [ ] **DB-4. Constraint and index hardening.** Tenant-scope `app.users.email`
-  uniqueness; add FK + `(challenge_version_id, revision_no)` unique to
-  `gt.gt_revisions`; add missing FKs on the 0019 execution plane
-  (`execution_jobs.team_id`/`worker_id`, `execution_leases.worker_id`,
-  `execution_results.lease_id`); add a status index on `review_items`; add
-  `event_id` to the migration-0003 uniqueness keys (level_drafts,
-  participant_progress, participant_pointers) via a forward migration (this
-  supersedes the standalone migration-0003 item in §3).
+- [ ] **DB-4. Constraint and index hardening.** **Assigned to: Devansh (remaining unassigned DB-4 scope and participant query integration).** Preserve Archit's in-progress migration-0003 `event_id` uniqueness subtask recorded in §6 / deferred remainders: Archit retains that migration work; Devansh owns the remaining constraints/indexes and end-to-end application query/event-context integration, coordinating against Archit's migration. Do not duplicate or remove his work.
+  Tenant-scope `app.users.email` uniqueness only after resolving the corresponding login/tenant identity contract; add the FK and `(challenge_version_id, revision_no)` unique constraint to `gt.gt_revisions`; add only genuinely missing FKs on the 0019 execution plane (`execution_jobs.team_id`/`worker_id`, `execution_leases.worker_id`, `execution_results.lease_id`) after checking the actual schema; add a useful `review_items.status` index; integrate the migration-0003 event-scoped uniqueness changes with all participant flow, draft and auto-submit queries. The `execution_jobs.team_id` FK may already exist and `worker_id` may not be a real column: verify before changing. DB-4 is one workstream; do not create a duplicate migration for Archit's subtask.
 - [x] **DB-5. Seed/reset and grant safety (F-D-06/07).** Add a production guard
   that refuses to run `seed.py` against a non-dev `DATABASE_URL`; guard
   `seed.py --reset` TRUNCATE behind an explicit flag; tighten the `app_api`
