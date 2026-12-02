@@ -20,17 +20,19 @@ import { useEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, ApiRequestError } from '../../lib/api'
 import { useAuth } from '../../lib/auth'
-import type {
-  AdminEvent,
-  AdminTeam,
-  IncidentDetail,
-  IncidentSeverity,
-  IncidentStatus,
-  IncidentStatusResponse,
-  IncidentsResponse,
-  MalpracticeEventTypesResponse,
-  PenaltyResponse,
-  Role,
+import {
+  SEVERITIES,
+  STATUSES,
+  type AdminEvent,
+  type AdminTeam,
+  type IncidentDetail,
+  type IncidentSeverity,
+  type IncidentStatus,
+  type IncidentStatusResponse,
+  type IncidentsResponse,
+  type MalpracticeEventTypesResponse,
+  type PenaltyResponse,
+  type Role,
 } from '../../lib/types'
 import { fmtDateTime } from '../../lib/format'
 import {
@@ -58,8 +60,8 @@ const STATUS_TRANSITIONS: Record<IncidentStatus, IncidentStatus[]> = {
   action_taken: [],
 }
 
-const STATUSES: IncidentStatus[] = ['new', 'under_review', 'confirmed', 'dismissed', 'action_taken']
-const SEVERITIES: IncidentSeverity[] = ['low', 'medium', 'high', 'critical']
+// Review fix (wave 4, cycle 1): single-sourced from lib/types.ts instead of
+// re-declaring the vocabulary here.
 
 /** Max points a penalty may carry (PenaltyIn: Decimal gt 0, le 99999999.99, 2dp). */
 const PENALTY_MAX = 99999999.99

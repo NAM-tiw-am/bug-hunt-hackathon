@@ -484,6 +484,7 @@ export interface MalpracticeEventTypesResponse {
 
 export type IncidentStatus = 'new' | 'under_review' | 'confirmed' | 'dismissed' | 'action_taken'
 export type IncidentSeverity = 'low' | 'medium' | 'high' | 'critical'
+export const STATUSES: IncidentStatus[] = ['new', 'under_review', 'confirmed', 'dismissed', 'action_taken']
 
 /** Summary row of GET /v1/admin/events/{id}/incidents (admin_malpractice.py _summary). */
 export interface IncidentSummary {

@@ -8,7 +8,7 @@ import { FlagIcon, ClockIcon } from '../../ui/icons'
 import { fmtDateTime } from '../../lib/format'
 import { useAdmin, teamTotal } from '../../admin/store'
 import { StatTile, StatusDot } from '../../admin/ui'
-import { PlusIcon, UploadIcon } from '../../admin/icons'
+import { PlusIcon, UsersIcon, IncidentIcon } from '../../admin/icons'
 
 const EVENT_STATUS_TONE: Record<string, 'ok' | 'warn' | 'signal' | 'info' | 'muted'> = {
   Upcoming: 'info',
@@ -117,12 +117,14 @@ export default function Overview() {
         <div className="stack">
           <Panel title="Quick actions">
             <div style={{ display: 'grid', gap: 8 }}>
-              <Button onClick={() => navigate('/admin/participants?csv=1')}><UploadIcon size={15} /> Import participants CSV</Button>
-              <Button onClick={() => navigate('/admin/participants?newTeam=1')}><PlusIcon size={15} /> Add a team</Button>
-              <Button onClick={() => navigate('/admin/evaluations?newEval=1')}><PlusIcon size={15} /> Create evaluation</Button>
-              <Button onClick={() => navigate('/admin/evaluations?newQuestion=1')}><PlusIcon size={15} /> Add question</Button>
-              <Button onClick={() => navigate('/admin/evaluations?assignRepo=1')}><PlusIcon size={15} /> Assign repository</Button>
+              {/* Review fix (wave 4, cycle 1): only actions whose target page
+                  really provides them. The CSV import / new-team / evaluation /
+                  question / repository-assign quick links were removed with
+                  their mock flows; team creation is an API-only operation
+                  until a later wave. */}
+              <Button onClick={() => navigate('/admin/participants')}><UsersIcon size={15} /> Manage participants</Button>
               <Button onClick={() => navigate('/admin/scoreboard?adjust=1')}><PlusIcon size={15} /> Adjust team score</Button>
+              <Button onClick={() => navigate('/admin/malpractice')}><IncidentIcon size={15} /> Review incidents</Button>
               <Button variant="primary" onClick={() => navigate('/admin/operations')}><FlagIcon size={15} /> Open live monitoring</Button>
             </div>
           </Panel>
