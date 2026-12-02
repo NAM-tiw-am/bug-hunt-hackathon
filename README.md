@@ -51,7 +51,7 @@ DB=bughunt scripts/dev_db.sh
 DB=bughunt PGUSER=pgadmin scripts/migrate.sh
 
 # 3. Python dependencies (a venv is recommended; system Python may be managed)
-cd backend && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+cd backend && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt -r requirements-dev.txt
 
 # 4. seed demo data (dev-only credentials, printed at the end)
 cd backend && .venv/bin/python seed.py --reset
