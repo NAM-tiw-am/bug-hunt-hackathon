@@ -1703,12 +1703,20 @@ def run_hidden_tests(level_no: int, request: Request, p: Principal = Depends(get
         _require_live_event(member)
         require_team_in_tenant(s, str(member["team_id"]), p.tenant_id)
         require_event_in_tenant(s, str(member["event_id"]), p.tenant_id)
-        # Review finding 2: the runner receives a client-supplied level number,
-        # so apply the same per-level gate the level-content and workspace routes
-        # use. Without it a forged level_no would run the runner for a level the
-        # team's pointer has not reached.
+        # Review finding 2 (codebase audit): the runner receives the
+        # client-supplied level number, so this route must enforce the same
+        # stage-window / team-progression / pointer gate as the level-content
+        # routes. Without it a team could invoke the runner for a level the
+        # gate has not opened yet, whatever the configured runner does with
+        # the level argument.
         flow.init_participant_flow(s, str(member["event_id"]), p.id)
         flow.require_gate(s, str(member["event_id"]), p.id, str(member["team_id"]), level_no, db_now(s))
+        ptr = flow.get_pointer(s, p.id)
+        if ptr is None or int(ptr["level_no"]) != level_no:
+            raise ApiError(
+                "LEVEL_ALREADY_SUBMITTED" if ptr is not None and int(ptr["level_no"]) > level_no else "LEVEL_NOT_OPEN",
+                message="Your current node is another level.",
+            )
         choice = _team_choice(s, str(member["team_id"]))
         if choice is None:
             raise ApiError("REPO_NOT_LOCKED")

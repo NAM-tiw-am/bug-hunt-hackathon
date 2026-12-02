@@ -1,0 +1,86 @@
+"""Streaming request-size enforcement (audit review finding 1).
+
+The early Content-Length check in the HTTP middleware only sees requests that
+declare a length. A chunked request without Content-Length used to bypass it
+and be buffered in full by the endpoint before its own size check. The pure
+ASGI BodyLimitMiddleware now counts streamed bytes against the route-aware
+cap and aborts with the 413 envelope, for chunked and non-chunked bodies
+alike.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+
+from conftest import STAFF_PW, login
+from fastapi.testclient import TestClient
+
+
+def _chunked_multipart(file_bytes: bytes, chunk_size: int = 64 * 1024):
+    """Build a multipart/form-data body generator without a Content-Length."""
+    boundary = "bhctf-boundary-test"
+    head = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="big.py"\r\n'
+        f"Content-Type: text/x-python\r\n\r\n"
+    ).encode()
+    tail = f"\r\n--{boundary}--\r\n".encode()
+    body = head + file_bytes + tail
+    for i in range(0, len(body), chunk_size):
+        yield body[i : i + chunk_size]
+
+
+def _post_chunked(client: TestClient, url: str, chunks, content_type: str):
+    """POST a generator body: httpx sends it chunked (no Content-Length)."""
+    return client.post(url, content=chunks, headers={"Content-Type": content_type})
+
+
+def test_chunked_body_over_global_cap_is_rejected_early(client):
+    """A chunked JSON body above the global cap gets the 413 envelope."""
+    big = json.dumps({"email": "x" * (600 * 1024) + "@example.com", "password": "nope"}).encode()
+    chunks = (big[i : i + 64 * 1024] for i in range(0, len(big), 64 * 1024))
+
+    r = _post_chunked(client, "/v1/auth/login", chunks, "application/json")
+
+    assert r.status_code == 413, r.text
+    body = r.json()["error"]
+    assert body["code"] == "SUBMISSION_INVALID"
+    assert body["request_id"]
+    assert r.headers["X-Request-Id"] == body["request_id"]
+
+
+def test_chunked_admin_upload_over_cap_is_rejected_before_buffering(client):
+    """The admin challenge-file route must not buffer an oversized chunked upload.
+
+    The old code read the whole file into memory and checked 512 KiB only
+    afterwards; a chunked request with no Content-Length bypassed the early
+    middleware check entirely. The streaming counter must answer 413 while
+    the body is still streaming - the endpoint's own 404 for a missing
+    challenge would prove the endpoint had been reached.
+    """
+    signed_in = login(client, "admin@example.com", STAFF_PW)
+    admin = TestClient(client.app)
+    admin.headers.update({"Authorization": f"Bearer {signed_in['access_token']}"})
+    admin.post("/v1/auth/step-up", json={"password": STAFF_PW}).raise_for_status()
+
+    r = _post_chunked(
+        admin,
+        f"/v1/admin/challenges/{uuid.uuid4()}/files",
+        _chunked_multipart(b"a" * (2 * 1024 * 1024)),
+        "multipart/form-data; boundary=bhctf-boundary-test",
+    )
+
+    assert r.status_code == 413, r.text
+    assert r.json()["error"]["code"] == "SUBMISSION_INVALID"
+
+
+def test_chunked_body_under_cap_is_processed_normally(client):
+    """Streaming requests within the cap must not be falsely rejected."""
+    payload = json.dumps({"email": "organizer@example.com", "password": STAFF_PW}).encode()
+    chunks = (payload[i : i + 1024] for i in range(0, len(payload), 1024))
+
+    r = _post_chunked(client, "/v1/auth/login", chunks, "application/json")
+
+    assert r.status_code == 200, r.text
+    assert "access_token" in r.json()
