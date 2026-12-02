@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import MutableMapping
 from contextlib import asynccontextmanager
-from typing import Any, MutableMapping
+from typing import Any
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -74,8 +75,14 @@ def _client_version_lt(candidate: str, minimum: str) -> bool:
         return False
 
 
-class _BodyTooLarge(Exception):
-    """Raised by the streaming body counter once a request body exceeds its cap."""
+class _BodyTooLarge(BaseException):
+    """Raised by the streaming body counter once a request body exceeds its cap.
+
+    Subclasses BaseException, not Exception: FastAPI's request handler wraps body
+    parsing in a broad ``except Exception`` that would otherwise convert this
+    short-circuit into a 400 "error parsing the body" before BodyLimitMiddleware
+    can answer 413. BaseException lets it propagate to the middleware's handler.
+    """
 
 
 def _route_body_limit(path: str, method: str) -> int:
@@ -285,7 +292,13 @@ def create_app() -> FastAPI:
             "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
             "font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'",
         )
-        if request.url.path.startswith("/v1/public") or request.url.path.startswith("/health"):
+        # Public, cacheable surfaces: the static public event/rules reads and the
+        # lightweight liveness probe. The staff-only ?detail=full health response
+        # carries job counts and lease owners, so it must stay private and
+        # uncached (audit Bug 8); the setdefault above already pins it to
+        # "private, no-store".
+        is_public_path = request.url.path.startswith("/v1/public") or request.url.path.startswith("/health")
+        if is_public_path and request.query_params.get("detail") != "full":
             response.headers["Cache-Control"] = "public, max-age=10"
         return response
 
@@ -425,12 +438,10 @@ def create_app() -> FastAPI:
 
         probe = health_probe()
         checks: dict[str, str] = {"database_app": probe.get("database_app", "down")}
-        # Pre-split profile (REM-002): this process still runs evaluation jobs,
-        # so readiness includes the GT connection: an API that is "up" but
-        # cannot evaluate is not ready to serve the event. Liveness on /health
-        # deliberately stays app-surface only so a GT outage does not pull
-        # the API out of load balancing for static flows.
-        checks["database_gt"] = probe.get("database_gt", "down")
+        # REM-002 (post-split): this process holds no gt credential and does
+        # not run evaluation, so readiness is the app surface only (app DB,
+        # schema, jobs). The evaluator/GT process reports its own readiness;
+        # a GT outage must not pull the participant API out of load balancing.
         if checks["database_app"] == "up":
             try:
                 with app_session() as s:
@@ -445,7 +456,7 @@ def create_app() -> FastAPI:
                 checks["schema"] = "down"
         else:
             checks["schema"] = "unknown"
-        ready = checks["database_app"] == "up" and checks["database_gt"] == "up" and checks.get("schema") == "up"
+        ready = checks["database_app"] == "up" and checks.get("schema") == "up"
         return JSONResponse(
             status_code=200 if ready else 503,
             content={"status": "ready" if ready else "not-ready", "checks": checks},
