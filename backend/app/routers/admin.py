@@ -3090,13 +3090,15 @@ class DisputeResolveIn(BaseModel):
         return value
 
 
-def _refresh_public_snapshot_if_published(s, stage_id: str) -> bool:
+def refresh_public_snapshot_if_published(s, stage_id: str) -> bool:
     """Queue a public leaderboard refresh after a post-publication ledger change.
 
-    Dispute adjustments and manual corrections legitimately append ledger rows
-    after the publication marker; without a fresh public snapshot the closing
-    standings would silently diverge from the corrected ledger. Deduplicated
-    against an already queued or running public refresh.
+    Dispute adjustments, manual corrections and malpractice penalties
+    legitimately append ledger rows after the publication marker; without a
+    fresh public snapshot the closing standings would silently diverge from
+    the corrected ledger. Shared by the admin and malpractice routers.
+    Deduplicated against an already queued or running public refresh, and a
+    no-op for unpublished stages (their snapshots are never touched).
     """
     published = s.execute(
         text("SELECT results_published_at FROM app.stages WHERE id = CAST(:s AS uuid)"),
@@ -3190,7 +3192,7 @@ def resolve_dispute(
                 actor_id=p.id,
                 note=f"Dispute {dispute_id[:8]} upheld: {body.resolution[:200]}",
             )
-            refresh_queued = _refresh_public_snapshot_if_published(s, stage_id)
+            refresh_queued = refresh_public_snapshot_if_published(s, stage_id)
         audit_write(
             s,
             actor_id=p.id,
@@ -3256,7 +3258,7 @@ def manual_adjustment(body: ManualAdjustmentIn, request: Request, p: Principal =
             actor_id=p.id,
             note=body.reason,
         )
-        refresh_queued = _refresh_public_snapshot_if_published(s, body.stage_id)
+        refresh_queued = refresh_public_snapshot_if_published(s, body.stage_id)
         audit_write(
             s,
             actor_id=p.id,

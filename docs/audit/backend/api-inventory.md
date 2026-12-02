@@ -165,7 +165,7 @@ Auth roles: **P** = any authenticated principal (`get_principal`); **PART** = pa
 | PATCH | `/v1/admin/incidents/{incident_id}/status` | ORG | Status transition | yes | `admin_malpractice.py:383-418` |
 | POST | `/v1/admin/incidents/{incident_id}/notes` | ORG | Investigation note | yes | `admin_malpractice.py:421-451` |
 | POST | `/v1/admin/incidents/{incident_id}/warning` | ORG | Issue warning | yes | `admin_malpractice.py:454-493` |
-| POST | `/v1/admin/incidents/{incident_id}/penalty` | ADMIN+SU(manual) | Apply penalty ledger row | partial | `admin_malpractice.py:496-572`; no post-publication snapshot refresh (unlike dispute/adjustment) |
+| POST | `/v1/admin/incidents/{incident_id}/penalty` | ADMIN+SU(manual) | Apply penalty ledger row | yes | `admin_malpractice.py:496-572`; post-publication snapshot refresh added (AUD-021, same `refresh_public_snapshot_if_published` as dispute/adjustment) |
 
 ## workspace.py (L3/4 editing)
 

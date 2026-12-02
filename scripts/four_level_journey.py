@@ -17,7 +17,7 @@ PASSWORD = "Dev-only!Passw0rd!"
 results = []
 
 
-def call(method, path, token=None, body=None, expect=200, label="", headers=None):
+def call(method, path, token=None, body=None, expect=200, label="", headers=None, record=True):
     req = urllib.request.Request(BASE + path, method=method)
     if token:
         req.add_header("Authorization", f"Bearer {token}")
@@ -32,28 +32,53 @@ def call(method, path, token=None, body=None, expect=200, label="", headers=None
     except urllib.error.HTTPError as e:
         code, text = e.code, e.read().decode()
     ok = code == expect
-    results.append((ok, label or path))
-    if not ok:
-        print(f"FAIL: {label or path} [{code} vs {expect}] {text[:160]}")
-    else:
-        print(f"PASS: {label or path}")
+    if record:
+        results.append((ok, label or path))
+        if not ok:
+            print(f"FAIL: {label or path} [{code} vs {expect}] {text[:160]}")
+        else:
+            print(f"PASS: {label or path}")
     try:
         return json.loads(text)
     except json.JSONDecodeError:
         return {}
 
 
-def jobs_drained(atok):
-    """Poll /health until quiet; job depth visible via admin system health."""
-    for _ in range(30):
-        call("GET", "/health", None, None, 200, "health poll")
-        sh = call("GET", "/v1/admin/system/health", atok, None, 200, "system health")
-        h = sh.get("health", sh)
-        jobs = h.get("jobs", {}) if isinstance(h, dict) else {}
-        if isinstance(jobs, dict) and jobs.get("pending", 0) == 0 and jobs.get("running", 0) == 0:
+def jobs_drained(atok, event_id, timeout_s: float = 120.0, label: str = "worker drain") -> bool:
+    """Poll admin system health until no jobs are queued or running.
+
+    Job statuses are queued|running|done|dead, so quiet means both counters
+    are zero (the old check for a nonexistent "pending" status only ever
+    waited for running). Polling is quiet (record=False: no results entry,
+    no PASS line per poll); a timeout fails loud with job counts and dead
+    letters, then exits nonzero.
+    """
+    deadline = time.monotonic() + timeout_s
+    while True:
+        sh = call("GET", "/v1/admin/system/health", atok, None, 200, "system health", record=False)
+        jobs = sh.get("jobs") if isinstance(sh, dict) else None
+        if isinstance(jobs, dict) and int(jobs.get("queued", 0)) == 0 and int(jobs.get("running", 0)) == 0:
             return True
-        time.sleep(1)
-    return False
+        if time.monotonic() >= deadline:
+            print(f"FAIL: drain {label} timed out after {timeout_s:.0f}s; jobs={jobs}")
+            _print_dead_letters(atok, event_id)
+            sys.exit(1)
+        time.sleep(1.0)
+
+
+def _print_dead_letters(atok, event_id):
+    """Best-effort dead-letter dump (id/kind/last_error) for a timed-out drain."""
+    try:
+        live = call("GET", f"/v1/admin/events/{event_id}/live", atok, None, 200, "event live ops", record=False)
+    except OSError as e:
+        print(f"dead-letter dump unavailable: {e}")
+        return
+    dead = (live.get("job_queue") or {}).get("dead_letter_jobs") or []
+    if not dead:
+        print("dead letters: none (worker log: run scripts/run_dev.sh and check the worker output)")
+        return
+    for j in dead:
+        print(f"dead letter: {j.get('kind')} {str(j.get('id'))[:8]} err={str(j.get('last_error'))[:120]}")
 
 
 def stage_control(atok, sid, action):
@@ -159,7 +184,7 @@ def main():
         headers={"Idempotency-Key": "journey-submit-0001"},
     )
 
-    jobs_drained(atok)
+    jobs_drained(atok, event_id, label="L1 submissions")
 
     # L2 may already be auto-submitted by the deadline barrier: both
     # 202 (first submission) and 409 LEVEL_ALREADY_SUBMITTED are correct.
@@ -214,7 +239,7 @@ def main():
             200,
             f"L{n} evaluate",
         )
-        jobs_drained(atok)
+        jobs_drained(atok, event_id, label=f"L{n} evaluate")
         # REM-006 barrier: evaluation creates new review items; drain them
         # before attempting the release (the barrier holds otherwise).
         for _ in range(6):
@@ -233,7 +258,7 @@ def main():
                     200,
                     f"decide {str(iid)[:8]}",
                 )
-        jobs_drained(atok)
+        jobs_drained(atok, event_id, label=f"L{n} post-review drain")
         # keep draining review items (incl. ones opened by evaluation of the
         # just-created submissions) until the REM-006 barrier clears
         for attempt in range(4):
@@ -250,7 +275,7 @@ def main():
                     200,
                     f"decide {str(iid)[:8]}",
                 )
-            jobs_drained(atok)
+            jobs_drained(atok, event_id, label=f"L{n} release attempt {attempt + 1}")
             call(
                 "POST",
                 f"/v1/admin/stages/{sid}/release",
