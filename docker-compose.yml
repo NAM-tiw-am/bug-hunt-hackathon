@@ -26,6 +26,9 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+    # Fast shutdown normally completes well inside this; explicit window to
+    # match the explicit stop windows on the api and worker services.
+    stop_grace_period: 30s
 
   # Bootstrap roles/schemas/grants (least privilege) then apply migrations.
   db-init:
@@ -51,6 +54,10 @@ services:
       postgres:
         condition: service_healthy
     restart: "no"
+    # Non-root one-shot with no capability needs; matches the systemd
+    # hardening (NoNewPrivileges, systemd's default capability set drop).
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
 
   api:
     build:
@@ -76,6 +83,10 @@ services:
     # defaults to no restart); the 60 s stop window mirrors the api unit.
     restart: unless-stopped
     stop_grace_period: 60s
+    # Non-root uvicorn on a high port needs no capabilities; matches the
+    # systemd unit hardening (NoNewPrivileges, ProtectSystem=strict).
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     ports:
       - "127.0.0.1:8100:8100"
     healthcheck:
@@ -114,6 +125,10 @@ services:
     # 300 s stop window so the SIGTERM drain (REM-070) finishes; mirrors
     # TimeoutStopSec in deploy/systemd/bughunt-worker.service.
     stop_grace_period: 300s
+    # Non-root worker with no capability needs; matches the systemd unit
+    # hardening (NoNewPrivileges, ProtectSystem=strict).
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
 
 volumes:
   pgdata:
