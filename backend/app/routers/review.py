@@ -268,8 +268,16 @@ def release_claim(item_id: str, body: ReleaseIn, request: Request, p: Principal 
         if updated.rowcount != 1:
             # Serialized by FOR UPDATE, but keep the guard as defense in depth.
             return {"ok": True}
+        # Review fix (wave 2, cycle 1): revert ONLY the in_review state the
+        # claim created. An unconditional SET needs_review would relabel a
+        # submission whose claim sat on a different current state (e.g. an
+        # auto_accept_confirm item on a matched_auto submission, or an
+        # artifact still in received) instead of restoring it.
         s.execute(
-            text("UPDATE app.submissions SET status='needs_review' WHERE id = CAST(:sid AS uuid)"),
+            text(
+                "UPDATE app.submissions SET status='needs_review' "
+                "WHERE id = CAST(:sid AS uuid) AND status = 'in_review'"
+            ),
             {"sid": str(row["submission_id"])},
         )
         audit_write(

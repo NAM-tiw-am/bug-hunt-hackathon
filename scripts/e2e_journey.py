@@ -58,6 +58,13 @@ def drain_jobs(staff: httpx.Client, event_id: str, *, label: str = "worker drain
         r.raise_for_status()
         jobs = r.json().get("jobs", {}) or {}
         if int(jobs.get("queued", 0)) == 0 and int(jobs.get("running", 0)) == 0:
+            if int(jobs.get("dead", 0)) > 0:
+                # Review fix (wave 2, cycle 1): quiet with dead letters means
+                # work that will never complete; fail HERE with the dead jobs
+                # instead of surfacing later as an unrelated check failure.
+                diagnostics = _drain_diagnostics(staff, event_id, jobs)
+                check(f"drain: {label} found dead-lettered jobs", False, diagnostics)
+                sys.exit(1)
             return
         if time.monotonic() >= deadline:
             break

@@ -103,9 +103,13 @@ test('Queue renders the Release control only on the claimer row', async () => {
             queueItem({ review_item_id: 'item-1', claimed_by_me: true }),
             queueItem({ review_item_id: 'item-2', claimed_by_me: false }),
             queueItem({ review_item_id: 'item-3', status: 'open', claimed_by_me: false }),
+            // review cycle 1: the status half of the gate must discriminate on
+            // its own - claimed_by_me WITHOUT a live 'claimed' status must not
+            // render the Release control (stale flag / draft state).
+            queueItem({ review_item_id: 'item-4', status: 'open', claimed_by_me: true }),
           ],
           next_cursor: null,
-          total: 3,
+          total: 4,
         },
       },
     ])
@@ -115,10 +119,10 @@ test('Queue renders the Release control only on the claimer row', async () => {
       queries: [{ key: ['review-queue', null], path: '/v1/review/queue' }],
       routerPath: '/review',
     })
-    assert.equal(releaseButtons(html), 1, 'exactly the claimer row renders a Release control')
+    assert.equal(releaseButtons(html), 1, 'exactly the live-claim row renders a Release control')
     assert.ok(html.includes('>Release</button>'), 'the claimer row offers the Release action')
     assert.ok(html.includes('yours'), 'the claimer row is tagged as the reviewer own claim')
-    assert.ok(html.includes('>Claim</button>'), 'the open row keeps the Claim action')
+    assert.ok(html.includes('>Claim</button>'), 'the open rows keep the Claim action')
     assert.ok(html.includes('>Open</a>'), 'claimed rows keep the Open link')
     assert.equal(calls.length, 1, 'only the prefetched queue GET was issued')
     assert.equal(calls[0].path, '/v1/review/queue')
@@ -187,6 +191,25 @@ test('Review item detail hides the release form from other reviewers', async () 
     assert.ok(!html.includes('Release this claim'), 'the release section must not render')
     assert.ok(!html.includes('yours'), 'the header must not tag another reviewer claim as the reviewer own')
     assert.ok(html.includes('Record decision'), 'the decision desk still renders for a claimed item')
+  } finally {
+    unmockFetch()
+    await stop()
+  }
+})
+
+test('Review item detail hides the release form when the item is not actively claimed', async () => {
+  // review cycle 1: the status half of the gate must discriminate on the
+  // detail surface too - claimed_by_me/claimed_by without a live 'claimed'
+  // status (open or decided item) must not offer the release control.
+  const { load, stop } = await startHarness()
+  try {
+    mockFetch([
+      { match: '/v1/review/items/item-1', body: detail({ status: 'open', claimed_by: 'rev-1', claimed_by_me: true }) },
+    ])
+    const html = await renderDetail(load)
+    assert.ok(!html.includes('rv-release-reason'), 'the release reason input must not render for an open item')
+    assert.ok(!html.includes('Release claim'), 'the release submit button must not render for an open item')
+    assert.ok(!html.includes('Release this claim'), 'the release section must not render for an open item')
   } finally {
     unmockFetch()
     await stop()

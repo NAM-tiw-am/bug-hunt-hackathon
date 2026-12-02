@@ -58,6 +58,12 @@ def jobs_drained(atok, event_id, timeout_s: float = 120.0, label: str = "worker 
         sh = call("GET", "/v1/admin/system/health", atok, None, 200, "system health", record=False)
         jobs = sh.get("jobs") if isinstance(sh, dict) else None
         if isinstance(jobs, dict) and int(jobs.get("queued", 0)) == 0 and int(jobs.get("running", 0)) == 0:
+            if int(jobs.get("dead", 0)) > 0:
+                # Review fix (wave 2, cycle 1): quiet with dead letters means
+                # work that will never complete; fail HERE with the dead jobs.
+                print(f"FAIL: drain {label} found dead-lettered jobs; jobs={jobs}")
+                _print_dead_letters(atok, event_id)
+                sys.exit(1)
             return True
         if time.monotonic() >= deadline:
             print(f"FAIL: drain {label} timed out after {timeout_s:.0f}s; jobs={jobs}")
