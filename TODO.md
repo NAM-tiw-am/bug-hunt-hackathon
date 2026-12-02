@@ -60,7 +60,7 @@ Re-verified against `d81d725` on 2026-12-01. Of the 75 claim groups verified fro
 - [x] F-C-03: submissions are still accepted while a stage is `armed` before its start time (mitigated only by the content gate).
 - [x] F-C-10: malformed UUIDs still return a clean 500 envelope instead of 404/400.
 - [x] F-B-03 (partial): auto-submit now re-checks status in-lock and honors early ends, but the scan still serves `paused` stages; confirm intended policy or fix.
-- [ ] F-B-05 (partial): matching now caps span, requires aliases for auto-full and sorts candidates, but substring aliases remain.
+- [x] F-B-05 (partial): matching now caps span, requires aliases for auto-full and sorts candidates, but substring aliases remain.
 
 **Review-added issues from the stale audit's review, still open:**
 
