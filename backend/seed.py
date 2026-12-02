@@ -526,6 +526,11 @@ def main(reset: bool) -> None:
                 "TRUNCATE app.score_ledger_entries RESTART IDENTITY CASCADE",
             ):
                 s.execute(text(stmt))
+        # The reset now spans three transactions (privileged TRUNCATEs above,
+        # app DELETEs here, gt DELETEs below) instead of one: the privileged
+        # statements must not run on the runtime roles, and the roles cannot
+        # share a transaction. A crash mid-reset leaves a partially cleared
+        # dev database; recovery is simply running --reset again.
         with app_session() as s:
             for stmt in (
                 "DELETE FROM app.execution_workers",
