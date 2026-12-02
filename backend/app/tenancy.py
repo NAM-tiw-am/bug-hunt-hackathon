@@ -20,6 +20,7 @@ them incrementally without a wider refactor.
 
 from __future__ import annotations
 
+import uuid as _uuid
 from typing import Any
 
 from sqlalchemy import text
@@ -31,6 +32,21 @@ from .errors import ApiError
 def _not_found() -> None:
     """Single non-enumerating failure for any missing / foreign-tenant object."""
     raise ApiError("NOT_FOUND")
+
+
+def _as_uuid(value: str | None) -> str:
+    """Validate a path UUID, mapping malformed input to a 404 (F-C-10).
+
+    A malformed id would otherwise reach ``CAST(:x AS uuid)`` and surface as a
+    500 INTERNAL_ERROR; a bad client-supplied id is a missing object, not a
+    server fault.
+    """
+    if not value:
+        _not_found()
+    try:
+        return str(_uuid.UUID(str(value)))
+    except (ValueError, AttributeError, TypeError):
+        _not_found()
 
 
 def require_tenant(session: Session, tenant_id: str | None) -> str:
@@ -49,8 +65,7 @@ def require_tenant(session: Session, tenant_id: str | None) -> str:
 def require_event_in_tenant(session: Session, event_id: str | None, tenant_id: str | None) -> dict[str, Any]:
     """Load an event row scoped to ``tenant_id``; 404 if missing/foreign."""
     tenant_id = require_tenant(session, tenant_id)
-    if not event_id:
-        _not_found()
+    event_id = _as_uuid(event_id)
     row = (
         session.execute(
             text(
@@ -72,8 +87,7 @@ def require_event_in_tenant(session: Session, event_id: str | None, tenant_id: s
 def require_stage_in_tenant(session: Session, stage_id: str | None, tenant_id: str | None) -> dict[str, Any]:
     """Load a stage row scoped via its parent event's tenant; 404 if missing/foreign."""
     tenant_id = require_tenant(session, tenant_id)
-    if not stage_id:
-        _not_found()
+    stage_id = _as_uuid(stage_id)
     row = (
         session.execute(
             text(
@@ -96,8 +110,7 @@ def require_stage_in_tenant(session: Session, stage_id: str | None, tenant_id: s
 def require_team_in_tenant(session: Session, team_id: str | None, tenant_id: str | None) -> dict[str, Any]:
     """Load a team row scoped via its parent event's tenant; 404 if missing/foreign."""
     tenant_id = require_tenant(session, tenant_id)
-    if not team_id:
-        _not_found()
+    team_id = _as_uuid(team_id)
     row = (
         session.execute(
             text(
@@ -118,8 +131,7 @@ def require_team_in_tenant(session: Session, team_id: str | None, tenant_id: str
 def require_challenge_in_tenant(session: Session, challenge_id: str | None, tenant_id: str | None) -> dict[str, Any]:
     """Load a challenge version scoped via its parent event's tenant; 404 if missing/foreign."""
     tenant_id = require_tenant(session, tenant_id)
-    if not challenge_id:
-        _not_found()
+    challenge_id = _as_uuid(challenge_id)
     row = (
         session.execute(
             text(
@@ -141,8 +153,7 @@ def require_challenge_in_tenant(session: Session, challenge_id: str | None, tena
 def require_submission_in_tenant(session: Session, submission_id: str | None, tenant_id: str | None) -> dict[str, Any]:
     """Load a submission row scoped to ``tenant_id``; 404 if missing/foreign."""
     tenant_id = require_tenant(session, tenant_id)
-    if not submission_id:
-        _not_found()
+    submission_id = _as_uuid(submission_id)
     row = (
         session.execute(
             text(
@@ -167,8 +178,7 @@ def require_submission_in_tenant(session: Session, submission_id: str | None, te
 def require_dispute_in_tenant(session: Session, dispute_id: str | None, tenant_id: str | None) -> dict[str, Any]:
     """Load a dispute row scoped via its submission's tenant; 404 if missing/foreign."""
     tenant_id = require_tenant(session, tenant_id)
-    if not dispute_id:
-        _not_found()
+    dispute_id = _as_uuid(dispute_id)
     row = (
         session.execute(
             text(

@@ -116,12 +116,19 @@ def location_score(report_range: tuple[int, int], loc: GtLocation, tolerance: in
     return max(0.0, 1.0 - (dist - tolerance) / window)
 
 
+def _alias_hit(alias_norm: str, text_n: str) -> bool:
+    """Whole-token match (F-B-05): an alias must not match inside a longer word."""
+    if not alias_norm:
+        return False
+    return re.search(rf"(?<![a-z0-9]){re.escape(alias_norm)}(?![a-z0-9])", text_n) is not None
+
+
 def alias_evidence(report_text: str, aliases: list[tuple[str, float]]) -> float:
     text_n = _normalize(report_text)
     if not aliases:
         return 0.0
     total_weight = sum(w for _, w in aliases) or 1.0
-    hit = sum(w for kw, w in aliases if _normalize(kw) in text_n)
+    hit = sum(w for kw, w in aliases if _alias_hit(_normalize(kw), text_n))
     return hit / total_weight
 
 

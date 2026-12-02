@@ -364,3 +364,27 @@ def test_sidequest_manifests_and_participant_trees_are_consistent():
             content = (tree_root / rel).read_text(encoding="utf-8")
             for token in banned_tokens:
                 assert token not in content, f"{tree_name}/{rel} leaked {token!r}"
+
+
+def test_flag_hash_supports_key_rotation_without_breaking_old_flags(monkeypatch):
+    """F-A-02: version 0 is legacy-compatible; rotated keys still verify old flags."""
+    from app import security
+
+    monkeypatch.setattr(security.settings, "security_key_version", 0)
+    monkeypatch.setattr(security.settings, "jwt_secret_rotated", "")
+    legacy = security.flag_code_hash("FLAG{rotate_me}")
+
+    # version 0 must equal the historical HMAC(jwt_secret, code)
+    import hashlib
+    import hmac
+
+    expected = hmac.new(security.settings.jwt_secret.encode(), b"FLAG{rotate_me}", hashlib.sha256).hexdigest()
+    assert legacy == expected
+    assert security.flag_code_hash_candidates("FLAG{rotate_me}") == [legacy]
+
+    # rotate: new version uses the retired secret, old flags still verify
+    monkeypatch.setattr(security.settings, "jwt_secret_rotated", "retired-secret")
+    monkeypatch.setattr(security.settings, "security_key_version", 1)
+    candidates = security.flag_code_hash_candidates("FLAG{rotate_me}")
+    assert legacy in candidates
+    assert security.flag_code_hash("FLAG{rotate_me}") != legacy

@@ -26,7 +26,7 @@ Key points from the grant script:
 
 - `app_api` is never granted anything on `gt`, including in `ALTER DEFAULT PRIVILEGES`, so future gt tables are equally unreachable.
 - `app_api`'s `search_path` is `app`; `gt_admin`'s is `app, gt`.
-- The application creates two SQLAlchemy engines (`backend/app/db.py`): `app_engine` (role `app_api`, used by every HTTP path) and `gt_engine` (role `gt_admin`, used only by evaluator handlers in `backend/app/evaluator.py`, the admin gt endpoints in `routers/admin.py`, and `seed.py`). The docstring at the top of `db.py` states the boundary; the import graph enforces it in practice: routers import `app_session`, never `gt_session`, except the three admin gt endpoints, which are step-up gated.
+- The application creates two SQLAlchemy engines (`backend/app/db.py`): `app_engine` (role `app_api`, used by every HTTP path) and `gt_engine` (role `gt_admin`). REM-002: `gt_engine` is built **lazily** by `_get_gt_engine()` on the first `gt_session()` call, so the participant API process does not construct it at import or startup; only the evaluator/GT process (`worker.py` / `evaluator_worker.py`) and `seed.py` materialize it. The remaining gt writers in the API process are the three step-up-gated organizer endpoints in `routers/admin.py`; moving those behind the evaluator process is the tracked remainder of the split.
 
 ## 3. Who can write gt, and when
 

@@ -311,7 +311,7 @@ def main() -> int:
     # --- 0. health -----------------------------------------------------------
     h = c.get(f"{BASE}/health").json()
     check("health: app db up", h.get("database_app") == "up", str(h))
-    check("health: gt db up", h.get("database_gt") == "up", str(h))
+    check("health: gt owned by evaluator", h.get("database_gt") == "owned-by-evaluator", str(h))
 
     # --- 1. organizer: stage lifecycle ---------------------------------------
     org_token = login(c, "organizer@example.com", STAFF_PW)

@@ -300,6 +300,9 @@ def register(
 @router.post("/auth/refresh")
 def refresh(request: Request, response: Response):
     check_csrf(request)
+    # F-A-12: refresh is unauthenticated but mutates token state, so bound it
+    # per client IP to blunt brute-force/replay probing.
+    rate_limit(f"refresh:{request.client.host if request.client else ''}", limit=30, window_s=60)
     raw = request.cookies.get(REFRESH_COOKIE)
     if not raw:
         raise ApiError("AUTH_SESSION_REVOKED")
@@ -316,7 +319,8 @@ def refresh(request: Request, response: Response):
                 text(
                     "SELECT rt.id, rt.session_id, rt.user_id, rt.status AS rt_status, rt.expires_at, rt.successor_encrypted, "
                     "rt.rotated_at, u.role, u.token_version "
-                    "FROM app.refresh_tokens rt JOIN app.users u ON u.id = rt.user_id WHERE rt.token_hash = :th"
+                    "FROM app.refresh_tokens rt JOIN app.users u ON u.id = rt.user_id WHERE rt.token_hash = :th "
+                    "FOR UPDATE OF rt"
                 ),
                 {"th": th},
             )
@@ -341,6 +345,18 @@ def refresh(request: Request, response: Response):
                 ),
                 {"sid": str(row["session_id"]), "u": str(row["user_id"])},
             )
+            # F-A-12: reuse-revocation is a security event and must be audited.
+            audit_write(
+                s,
+                actor_id=str(row["user_id"]),
+                actor_role="system",
+                action="auth.refresh_reuse_revoked",
+                entity_type="session",
+                entity_id=str(row["session_id"]),
+                request_id=request.state.request_id,
+                details={"reason": "session-owner-mismatch"},
+                event_scope="global",
+            )
             s.commit()  # persist the revocation before surfacing the failure
             raise ApiError("AUTH_SESSION_REVOKED")
         now = datetime.now(UTC)
@@ -362,6 +378,12 @@ def refresh(request: Request, response: Response):
                             .mappings()
                             .first()
                         )
+                    # F-A-11: the grace path must apply the same user gate as the
+                    # normal rotation below; a deleted/absent user is a revoked
+                    # session, never a 500 from dereferencing a missing row.
+                    if urow is None:
+                        s.commit()
+                        raise ApiError("AUTH_SESSION_REVOKED")
                     token, exp = security.create_access_token(
                         user_id=str(row["user_id"]),
                         session_id=str(row["session_id"]),
@@ -382,6 +404,18 @@ def refresh(request: Request, response: Response):
             s.execute(
                 text("UPDATE app.sessions SET revoked_at = :now WHERE id = CAST(:sid AS uuid)"),
                 {"now": now, "sid": str(row["session_id"])},
+            )
+            # F-A-12: reuse outside the grace window is a security event.
+            audit_write(
+                s,
+                actor_id=str(row["user_id"]),
+                actor_role="system",
+                action="auth.refresh_reuse_revoked",
+                entity_type="session",
+                entity_id=str(row["session_id"]),
+                request_id=request.state.request_id,
+                details={"reason": "reuse-outside-grace"},
+                event_scope="global",
             )
             # app_session() rolls back when an exception escapes its context.
             # Commit the security response before raising so replay revocation persists.
@@ -662,7 +696,15 @@ def accept_rules(body: AcceptIn, request: Request, p: Principal = Depends(get_pr
         ).first()
         if ev is None:
             raise ApiError("NOT_FOUND", message="No published event found.")
-        version = body.version or int(ev[1])
+        # F-A-14: the server owns the rules version. A client-supplied version
+        # is validated against the current one, never trusted verbatim.
+        current_version = int(ev[1])
+        version = current_version
+        if body.version is not None and int(body.version) != current_version:
+            raise ApiError(
+                "VALIDATION_ERROR",
+                details={"version": "Rules version is stale; reload and accept the current version."},
+            )
         s.execute(
             text(
                 "INSERT INTO app.acceptances (id, user_id, rules_version, ip_hash) VALUES "

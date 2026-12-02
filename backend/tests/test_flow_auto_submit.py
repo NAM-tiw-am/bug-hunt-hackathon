@@ -206,3 +206,106 @@ def test_admin_can_trigger_auto_submit_scan(client):
     r = oc.post("/v1/admin/jobs/auto-submit")
     assert r.status_code == 200, r.text
     assert r.json()["ok"] is True
+
+
+def test_auto_submit_releases_the_stage_lock_before_payload_io(client, monkeypatch):
+    """F-D-02: the stage row lock must not be held across the slow payload I/O."""
+    from app import auto_submit
+    from sqlalchemy import text
+
+    go_live(client)
+    pcs = {e: flow_client(client, e) for e in TEAM1}
+    lock_repo(pcs[TEAM1[0]]).raise_for_status()
+    for pc in pcs.values():
+        enter_workspace(pc, 1)
+    _expire_level(1)
+
+    stage_id = pcs[TEAM1[0]].get("/v1/state").json()["round"]["id"]
+    observed = {}
+    real = auto_submit._auto_payload_for
+
+    def spy(session, *args, **kwargs):
+        # If the stage row were locked by this transaction, NOWAIT would fail.
+        locked = (
+            session.execute(
+                text("SELECT 1 FROM app.stages WHERE id = CAST(:s AS uuid) FOR NO KEY UPDATE NOWAIT"),
+                {"s": stage_id},
+            ).first()
+            is None
+        )
+        observed["stage_locked_during_io"] = locked
+        return real(session, *args, **kwargs)
+
+    monkeypatch.setattr(auto_submit, "_auto_payload_for", spy)
+    auto_submit.scan_and_submit()
+
+    assert observed, "the payload builder was never called"
+    assert observed["stage_locked_during_io"] is False
+
+
+def test_over_cap_draft_flags_are_dropped_explicitly(client):
+    """F-B-09: an over-12 draft is truncated with an explicit note, not silently."""
+    go_live(client)
+    pcs = {e: flow_client(client, e) for e in TEAM1}
+    lock_repo(pcs[TEAM1[0]]).raise_for_status()
+    draft = {
+        "flags": [
+            {
+                "title": f"Flag {i}",
+                "category": "input_validation",
+                "description": "A plausible finding used to exercise the cap.",
+                "locations": [{"file_path": "config/env.js", "line_start": 1, "line_end": 2}],
+            }
+            for i in range(14)
+        ]
+    }
+    pcs[TEAM1[0]].put("/v1/levels/1/draft", json={"payload": draft}).raise_for_status()
+    for pc in pcs.values():
+        enter_workspace(pc, 1)
+    _expire_level(1)
+
+    from app import auto_submit
+
+    auto_submit.scan_and_submit()
+
+    from app.db import app_session
+    from sqlalchemy import text
+
+    with app_session() as s:
+        payload = s.execute(
+            text(
+                "SELECT payload FROM app.submissions WHERE author_id = CAST(:u AS uuid) "
+                "AND kind = 'level_report' ORDER BY received_at DESC LIMIT 1"
+            ),
+            {"u": pcs[TEAM1[0]].get("/v1/me").json()["id"]},
+        ).scalar_one()
+    assert "over the 12-flag cap were dropped" in payload["auto_note"]
+    assert len(payload["flags"]) == 12
+
+
+def test_paused_stage_is_not_auto_submitted(client):
+    """F-B-03: a paused stage's stopped clock must not trigger auto-submit."""
+    go_live(client)
+    pcs = {e: flow_client(client, e) for e in TEAM1}
+    lock_repo(pcs[TEAM1[0]]).raise_for_status()
+    for pc in pcs.values():
+        enter_workspace(pc, 1)
+    _expire_level(1)
+    from flow_helpers import db_exec
+
+    db_exec("UPDATE app.stages SET status = 'paused' WHERE kind = 'level' AND ordinal = 1", {})
+
+    from app import auto_submit
+    from app.db import app_session
+    from sqlalchemy import text
+
+    assert auto_submit.scan_and_submit() == 0
+    with app_session() as s:
+        count = s.execute(
+            text(
+                "SELECT count(*) FROM app.submissions s JOIN app.stages st ON st.id = s.stage_id "
+                "WHERE st.kind = 'level' AND st.ordinal = 1 AND s.author_id = CAST(:u AS uuid)"
+            ),
+            {"u": pcs[TEAM1[0]].get("/v1/me").json()["id"]},
+        ).scalar_one()
+    assert count == 0
