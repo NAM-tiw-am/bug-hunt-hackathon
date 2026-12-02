@@ -275,7 +275,7 @@ def create_review_item(payload: dict) -> None:
 @jobs.handler("verify_flag")
 def verify_flag(payload: dict) -> None:
     submission_id = payload["submission_id"]
-    from .security import flag_code_hash
+    from .security import flag_code_hash_candidates
 
     with app_session() as s:
         sub = _submission(s, submission_id)
@@ -287,9 +287,9 @@ def verify_flag(payload: dict) -> None:
             flag = (
                 gts.execute(
                     text(
-                        "SELECT id, flag_key, points, max_awards FROM gt.gt_flags WHERE challenge_version_id = CAST(:c AS uuid) AND code_hash = :h"
+                        "SELECT id, flag_key, points, max_awards FROM gt.gt_flags WHERE challenge_version_id = CAST(:c AS uuid) AND code_hash = ANY(:hs)"
                     ),
-                    {"c": str(sub["challenge_version_id"]), "h": flag_code_hash(sub["flag_code"])},
+                    {"c": str(sub["challenge_version_id"]), "hs": flag_code_hash_candidates(sub["flag_code"])},
                 )
                 .mappings()
                 .first()

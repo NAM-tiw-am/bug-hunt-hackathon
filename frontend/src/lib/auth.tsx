@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { api, onSessionRevoked, refreshSession, setAccessToken } from './api'
+import { api, onSessionRevoked, refreshSession, refreshSessionFromBroadcast, setAccessToken } from './api'
 import type { Me, LoginResponse, Role } from './types'
 
 export function homePathFor(role: Role): string {
@@ -30,12 +30,13 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null)
 
-// Cross-tab coordination channel written by lib/api.ts (REM-033).
-const AUTH_BROADCAST_KEY = 'auth:broadcast'
+// Cross-tab coordination channel written by lib/api.ts (REM-033). The signal is
+// tokenless: the access token is never persisted (audit Bug 2).
+const AUTH_CHANNEL_NAME = 'auth:broadcast'
 
 interface AuthBroadcastMessage {
   t?: number
-  revoked?: boolean
+  reason?: 'rotated' | 'revoked'
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
@@ -86,31 +87,49 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [loadMe])
 
-  // REM-033: adopt session state published by other tabs. The writing tab
-  // never receives its own `storage` event, so this only reacts to OTHER tabs:
-  // a revocation broadcast clears the authenticated state here as well.
-  // Audit Bug 2: refresh broadcasts carry no token - the rotated access token
-  // never touches storage; each tab refreshes lazily on its own 401.
+  // REM-033: adopt session state published by other tabs over BroadcastChannel
+  // (the sender never receives its own message, so this only reacts to OTHER
+  // tabs): a rotation signal makes this tab refresh its own token from the
+  // shared HttpOnly cookie, a revocation signal clears the authenticated state.
   useEffect(() => {
-    function onStorage(event: StorageEvent) {
-      if (event.key !== AUTH_BROADCAST_KEY) return
-      let message: AuthBroadcastMessage | null = null
-      try {
-        message = event.newValue === null ? null : (JSON.parse(event.newValue) as AuthBroadcastMessage)
-      } catch {
-        return
-      }
-      if (message === null || typeof message.t !== 'number' || message.t <= lastBroadcastT.current) return
+    if (typeof BroadcastChannel === 'undefined') return
+    let channel: BroadcastChannel
+    try {
+      channel = new BroadcastChannel(AUTH_CHANNEL_NAME)
+    } catch {
+      return
+    }
+    function onMessage(event: MessageEvent) {
+      const message = event.data as AuthBroadcastMessage | null
+      if (!message || typeof message.t !== 'number' || message.t <= lastBroadcastT.current) return
       lastBroadcastT.current = message.t
-      if (message.revoked === true) {
+      if (message.reason === 'revoked') {
         setAccessToken(null)
         setUser(null)
         setStatus('anon')
         setSessionRevoked(true)
+        return
+      }
+      if (message.reason === 'rotated') {
+        // Another tab rotated the family; adopt a fresh token via the cookie
+        // without re-broadcasting (refreshSessionFromBroadcast).
+        void refreshSessionFromBroadcast()
+          .then((ok) => {
+            if (!ok || !mounted.current) return
+            return loadMe().then((me) => {
+              if (!mounted.current || me === null) return
+              setUser(me)
+              setStatus('authed')
+            })
+          })
+          .catch(() => undefined)
       }
     }
-    window.addEventListener('storage', onStorage)
-    return () => window.removeEventListener('storage', onStorage)
+    channel.addEventListener('message', onMessage)
+    return () => {
+      channel.removeEventListener('message', onMessage)
+      channel.close()
+    }
   }, [loadMe])
 
   // REM-033: the fetch wrapper reports a 401 AUTH_SESSION_REVOKED (session
