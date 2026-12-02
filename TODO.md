@@ -82,7 +82,7 @@ The REM register in `docs/remediation/README.md` (with `scripts/findings/REM-*.j
 
 - [x] Team-points invalidation key: **closed (AUD-030)** — the workspace invalidates the live `['team-points']` query key after submit/outbox drain.
 - [x] Per-stage duration: **closed** — stage start now uses `stages.duration_minutes` with the event duration only as fallback (`backend/app/routers/admin.py`, `StageControlIn`/start handler).
-- [ ] Migration 0003 uniqueness keys still omit `event_id` (level_drafts, participant_progress, participant_pointers): collisions remain possible when a user/team is present in more than one event in the same database. Fix forward with a new migration and update all reads/writes to include event scope. **This is the same work as DB-4/AUD-040; implement it once, not as a second migration.**
+- [ ] Migration 0003 uniqueness keys still omit `event_id` (level_drafts, participant_progress, participant_pointers): collisions remain possible when a user/team is present in more than one event in the same database. Fix forward with a new migration and update all reads/writes to include event scope. **This is the same work as DB-4/AUD-040; implement it once, not as a second migration.** **Partially landed 2026-12-02 (DB-4 slice):** migration `0025_event_scoped_flow_uniqueness.sql` replaced the three keys with `UNIQUE (event_id, user_id)` / `UNIQUE (event_id, user_id, level_no)` / `UNIQUE (event_id, author_id, level_no)`, and the draft upsert's `ON CONFLICT` target in `app/routers/levels.py` follows the new key (regression tests in `tests/test_flow_uniqueness_event_scope.py`). Still open: the full event-scoping of the remaining reads/writes (`flow.py` pointer lookups and status writes resolve single rows by user only, `workspace_submissions.py`, `auto_submit.py`, `jobs.py` join pointer by `user_id`), safe while the app resolves one active event per user; see the deferred remainder in §6.
 - [x] Admin extend action: **closed** — extend now rejects stages outside active/paused and refuses a NULL deadline instead of silently returning success (`backend/app/routers/admin.py` extend branch).
 - [x] Lease requeue: **closed** — expired leases increment attempts and are dead-lettered at max attempts (`backend/app/jobs.py::requeue_expired_leases`).
 - [x] Dead-job participant state: **closed (AUD-020)** — dead jobs no longer leave the participant card stuck at “evaluating”; operator requeue remains step-up protected.
@@ -100,7 +100,7 @@ Noted while working the items above; not yet implemented.
 - [x] **No React-render test harness.** Frontend wiring (provider/component behavior behind F-F-01, F-F-08, F-F-07, F-G-01, F-G-04, F-G-17, and the deadline status/retry) is covered only by `npm test` + `npm run build`, not by dedicated render tests. Add a render-test setup (e.g., Testing Library) for the participant workspace.
 - [x] **`seed.py --reset` does not clear append-only `audit.entries`.** Fixed with DB-5: the reset clears `audit.entries` (and restarts `entries_seq`) on the privileged `DATABASE_URL_ADMIN` connection; `audit_verify` no longer sees stale pre-reset chains. Regression-tested in `tests/test_seed_reset_safety.py`.
 - [x] **Local venv missing declared `brotli`.** `test_architecture_harnesses.py` needs `brotli` (declared in `backend/requirements.txt`); it was absent from the local venv and had to be installed. CI installs requirements so it is unaffected, but local setup should install it.
-- [ ] **Deferred remainders (tracked above, repeated here for visibility):** TODO §1 item 7 (middleware streaming counter), F-A-02 full per-family re-key, and the migration-0003 `event_id` uniqueness refactor each shipped only a safe slice (or nothing) and remain open with a documented plan.
+- [ ] **Deferred remainders (tracked above, repeated here for visibility):** TODO §1 item 7 (middleware streaming counter), F-A-02 full per-family re-key, and the migration-0003 `event_id` uniqueness refactor each shipped only a safe slice (or nothing) and remain open with a documented plan. **Slice update 2026-12-02:** the migration and its tests landed (`0025_event_scoped_flow_uniqueness.sql`, `tests/test_flow_uniqueness_event_scope.py`) and the one hard consumer (`levels.py` draft upsert `ON CONFLICT` target) follows the new key. The remaining slice is the event-scoped read/write refactor: `flow.get_pointer`/`get_pointer_for_update`/`advance_pointer`/`set_level_status`/`get_level_status`/`get_all_progress`, the `teammate_view` and `compute_gate` progress joins, `workspace_submissions._submit_team_level` pointer locks, and the `auto_submit._pending_participants`/`jobs` pending-count pointer joins all still resolve rows by `user_id` alone. That is deterministic while the app resolves a single active event per user (team membership), so it is deferred, not broken; revisit before any feature lets one account hold flow state in two events.
 
 ## 7. DB robustness work (single task, whole scope)
 
@@ -132,6 +132,10 @@ current tree before starting.
   `event_id` to the migration-0003 uniqueness keys (level_drafts,
   participant_progress, participant_pointers) via a forward migration (this
   supersedes the standalone migration-0003 item in §3).
+  **Landed 2026-12-02, the migration-0003 slice only:**
+  `0025_event_scoped_flow_uniqueness.sql` (constraint/concurrency tests in
+  `tests/test_flow_uniqueness_event_scope.py`); the other DB-4 sub-items above
+  remain open.
 - [x] **DB-5. Seed/reset and grant safety (F-D-06/07).** Add a production guard
   that refuses to run `seed.py` against a non-dev `DATABASE_URL`; guard
   `seed.py --reset` TRUNCATE behind an explicit flag; tighten the `app_api`
