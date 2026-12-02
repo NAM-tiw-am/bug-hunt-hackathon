@@ -35,7 +35,7 @@ Re-verified against `d81d725` on 2026-12-01. Of the 75 claim groups verified fro
 
 **Frontend state and UX (Blocks F and G):**
 
-- [ ] F-F-01: refresh failure still collapses the session to logged-out with no retry state (`frontend/src/lib/auth.tsx`, `api.ts`).
+- [x] F-F-01: refresh failure still collapses the session to logged-out with no retry state (`frontend/src/lib/auth.tsx`, `api.ts`).
 - [ ] F-F-06: draft reconciliation still compares client clocks (`frontend/src/lib/persistence.ts`).
 - [ ] F-F-07/F-G-02: conflict dialog still wires both buttons to one state object (`LevelWorkspace.tsx`).
 - [x] F-F-08: `queryClient.clear` is still never called on logout; `clearAllForUser` has zero callers.
