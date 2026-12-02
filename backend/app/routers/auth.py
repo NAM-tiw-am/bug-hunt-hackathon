@@ -649,17 +649,25 @@ def revoke_session(session_id: str, request: Request, p: Principal = Depends(get
             # Non-enumerating: a foreign or missing session id looks identical
             # to the caller, so session existence is not leaked.
             raise ApiError("NOT_FOUND")
-        s.execute(
+        # Re-revoking an already-revoked session is a no-op that must NOT
+        # overwrite the original revoked_at (the forensic timestamp of when
+        # the session actually died): the WHERE ... AND revoked_at IS NULL
+        # guard makes the second attempt fail the rowcount check and return
+        # the same non-enumerating 404 as a foreign/missing session id. The
+        # refresh-token family was already revoked with the first call.
+        result = s.execute(
             text(
-                "UPDATE app.sessions SET revoked_at = now() WHERE id = CAST(:sid AS uuid) AND user_id = CAST(:u AS uuid)"
+                "UPDATE app.sessions SET revoked_at = now() "
+                "WHERE id = CAST(:sid AS uuid) AND user_id = CAST(:u AS uuid) AND revoked_at IS NULL"
             ),
             {"sid": session_id, "u": p.id},
         )
+        if result.rowcount == 0:
+            raise ApiError("NOT_FOUND")
         s.execute(
             text(
-                "UPDATE app.refresh_tokens SET status='revoked' "
-                "WHERE session_id = CAST(:sid AS uuid) "
-                "AND EXISTS (SELECT 1 FROM app.sessions s WHERE s.id = refresh_tokens.session_id AND s.user_id = CAST(:u AS uuid))"
+                "UPDATE app.refresh_tokens SET status='revoked' WHERE session_id = CAST(:sid AS uuid) "
+                "AND user_id = CAST(:u AS uuid)"
             ),
             {"sid": session_id, "u": p.id},
         )
@@ -685,26 +693,24 @@ def accept_rules(body: AcceptIn, request: Request, p: Principal = Depends(get_pr
         # REM-001: resolve the active event WITHIN the caller's tenant so a
         # participant accepts their own tenant's rules version, never another
         # tenant's.  ``p.tenant_id`` is server-derived identity.
-        ev = s.execute(
-            text(
-                "SELECT id, rules_version FROM app.events "
-                "WHERE tenant_id = CAST(:tid AS uuid) "
-                "AND status IN ('ready','live','closed','finalized') "
-                "ORDER BY created_at DESC LIMIT 1"
-            ),
-            {"tid": p.tenant_id},
-        ).first()
+        ev = (
+            s.execute(
+                text(
+                    "SELECT id, rules_version FROM app.events "
+                    "WHERE tenant_id = CAST(:tid AS uuid) "
+                    "AND status IN ('ready','live','closed','finalized') "
+                    "ORDER BY created_at DESC LIMIT 1 FOR UPDATE"
+                ),
+                {"tid": p.tenant_id},
+            )
+            .mappings()
+            .first()
+        )
         if ev is None:
             raise ApiError("NOT_FOUND", message="No published event found.")
-        # F-A-14: the server owns the rules version. A client-supplied version
-        # is validated against the current one, never trusted verbatim.
-        current_version = int(ev[1])
-        version = current_version
-        if body.version is not None and int(body.version) != current_version:
-            raise ApiError(
-                "VALIDATION_ERROR",
-                details={"version": "Rules version is stale; reload and accept the current version."},
-            )
+        version = int(ev["rules_version"])
+        if body.version is not None and int(body.version) != version:
+            raise ApiError("VALIDATION_ERROR", details={"version": "Must match the current rules version."})
         s.execute(
             text(
                 "INSERT INTO app.acceptances (id, user_id, rules_version, ip_hash) VALUES "
@@ -723,7 +729,7 @@ def accept_rules(body: AcceptIn, request: Request, p: Principal = Depends(get_pr
             actor_role=p.role,
             action="rules.accepted",
             entity_type="event",
-            entity_id=str(ev[0]),
+            entity_id=str(ev["id"]),
             request_id=request.state.request_id,
             details={"version": version},
         )

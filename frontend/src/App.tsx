@@ -10,7 +10,6 @@ import Terms from './pages/Terms'
 import Login from './pages/Login'
 import NotFound from './pages/NotFound'
 import EventDetails from './pages/EventDetails'
-import Dashboard from './pages/participant/Dashboard'
 import LevelExplain from './pages/participant/LevelExplain'
 import LevelRules from './pages/participant/LevelRules'
 import LevelGuide from './pages/participant/LevelGuide'
@@ -27,7 +26,6 @@ import ReviewItem from './pages/review/ItemDetail'
 import AdminDashboard from './pages/admin/Dashboard'
 import AdminChallenges from './pages/admin/Challenges'
 import { AdminShell } from './admin/AdminShell'
-import { AdminProvider } from './admin/store'
 import AdminOverview from './pages/admin/Overview'
 import AdminParticipantsTeams from './pages/admin/ParticipantsTeams'
 import AdminEvaluations from './pages/admin/Evaluations'
@@ -39,13 +37,12 @@ import AdminAccounts from './pages/admin/AdminAccounts'
 import AdminNotificationCentre from './pages/admin/NotificationCentre'
 import AdminLogin from './pages/admin/AdminLogin'
 import AdminPasswordReset from './pages/admin/AdminPasswordReset'
+import Dashboard from './pages/participant/Dashboard'
+import ArenaApp from './arena/ArenaApp'
+import { DEMO_MODE } from './arena/config'
 
 function AdminResetWrapper() {
-  return (
-    <AdminProvider>
-      <AdminPasswordReset />
-    </AdminProvider>
-  )
+  return <AdminPasswordReset />
 }
 
 export default function App() {
@@ -76,14 +73,25 @@ export default function App() {
 
       <Route path="/login" element={<Login />} />
 
+      {/* Participant arena prototype: demo builds only (VITE_ARENA_DEMO
+          explicitly true, e.g. via .env.development). The flag FAILS CLOSED -
+          unset means off - so no build path that misses the dotenv files can
+          ever ship sample data to real participants. It is a self-contained
+          UI on a swappable mock provider. */}
+      {DEMO_MODE && <Route path="/arena/*" element={<ArenaApp />} />}
+
       {/* Participant four-level experience */}
       <Route
         path="/dashboard"
         element={
           <RequireRole roles={['participant']}>
-            <ConsoleShell area="/app">
-              <Dashboard />
-            </ConsoleShell>
+            {DEMO_MODE ? (
+              <Navigate to="/arena/overview" replace />
+            ) : (
+              <ConsoleShell area="/app">
+                <Dashboard />
+              </ConsoleShell>
+            )}
           </RequireRole>
         }
       />
@@ -119,14 +127,14 @@ export default function App() {
 
       {/* Participant console: v1 compatibility routes. The Lobby and the v1
           single-round workspace are superseded by the four-level flow; their
-          URLs redirect to the dashboard. */}
+          URLs redirect to the dashboard (or the arena in demo builds). */}
       <Route
         path="/app"
         element={
           <RequireRole roles={['participant']}>
             <ConsoleShell area="/app">
               <Routes>
-                <Route index element={<Navigate to="/dashboard" replace />} />
+                <Route index element={<Navigate to={DEMO_MODE ? '/arena/overview' : '/dashboard'} replace />} />
                 <Route path="workspace" element={<WorkspaceRedirect />} />
                 <Route path="submissions" element={<Submissions />} />
                 <Route path="submissions/:submissionId" element={<SubmissionDetail />} />
@@ -164,7 +172,7 @@ export default function App() {
       <Route
         path="/admin"
         element={
-          <RequireRole roles={['organizer', 'admin']} devPreview>
+          <RequireRole roles={['organizer', 'admin']}>
             <AdminShell>
               <Outlet />
             </AdminShell>

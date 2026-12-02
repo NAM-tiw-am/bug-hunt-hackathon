@@ -12,6 +12,21 @@ from functools import lru_cache
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+JWT_SECRET_MIN_BYTES = 32
+_PLACEHOLDER_JWT_SECRETS = {
+    "changeme",
+    "change-me",
+    "change_me",
+    "placeholder",
+    "replace-me",
+    "replace_me",
+    "secret",
+    "test",
+    "your-jwt-secret",
+    "your_secret",
+    "your-secret",
+}
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
@@ -226,9 +241,40 @@ class Settings(BaseSettings):
     advisory_backoff_base_s: int = 10
 
 
+def _validate_production_jwt_secret(config: Settings) -> None:
+    if config.environment.strip().lower() != "production":
+        return
+    secret = config.jwt_secret
+    normalized = secret.strip().lower()
+    placeholder = (
+        not normalized
+        or normalized in _PLACEHOLDER_JWT_SECRETS
+        or "change_me" in normalized
+        or "changeme" in normalized
+        or "replace_me" in normalized
+        or "replace-me" in normalized
+        or normalized.startswith(("dev-only", "example-", "example_", "placeholder", "your-", "your_"))
+    )
+    if placeholder or len(secret.encode("utf-8")) < JWT_SECRET_MIN_BYTES:
+        # Name the failed rule without ever embedding the configured value
+        # (a secret must not be echoed back, even in a startup error): a
+        # bare "invalid" forces an operator to guess between the blocklist
+        # and the byte floor during an outage-window deployment.
+        reason = (
+            "it matches a known insecure default" if placeholder else f"it is shorter than {JWT_SECRET_MIN_BYTES} bytes"
+        )
+        raise ValueError(
+            f"JWT_SECRET configuration is invalid for production: {reason}. "
+            "Set a unique random secret of at least "
+            f"{JWT_SECRET_MIN_BYTES} bytes (e.g. `openssl rand -base64 48`)."
+        )
+
+
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    config = Settings()
+    _validate_production_jwt_secret(config)
+    return config
 
 
 settings = get_settings()

@@ -596,3 +596,63 @@ def test_foreign_participant_cannot_dispute_another_authors_submission(client):
         ).scalar_one()
     assert count == 0
     assert owner.get(f"/v1/submissions/{fixture['id']}").status_code == 200
+
+
+def test_ctf_flag_submission_binds_server_resolved_challenge(client):
+    """HTTP-level flag intake: the server-resolved assignment wins over the body.
+
+    The flag branch (REM-057) resolves the challenge from the team assignment
+    inside the stage-locked transaction; a forged challenge_id in the body must
+    be ignored and the stored row plus payload must both carry the resolved id.
+    """
+    pc = participant_client(client, "p1.team1@example.com")
+    assignment = pc.get("/v1/assignments").json()["assignments"][0]
+    context = _submission_context()
+    forged_challenge = str(uuid.uuid4())
+
+    body = {"kind": "ctf_flag", "challenge_id": forged_challenge, "flag_code": "FLAG{http_level_binding}"}
+    response = pc.post(
+        "/v1/submissions",
+        json=body,
+        headers={"Idempotency-Key": f"flag-http-{uuid.uuid4()}"},
+    )
+    assert response.status_code == 202, response.text
+    receipt = response.json()
+    assert receipt["status"] == "received"
+    assert receipt["replay"] is False
+    assert receipt["team_id"] == context["team_id"]
+
+    with app_session() as s:
+        stored = (
+            s.execute(
+                text(
+                    "SELECT kind, challenge_version_id, team_id, flag_code, payload, status "
+                    "FROM app.submissions WHERE id = CAST(:id AS uuid)"
+                ),
+                {"id": receipt["submission_id"]},
+            )
+            .mappings()
+            .one()
+        )
+    assert stored["kind"] == "ctf_flag"
+    assert str(stored["challenge_version_id"]) == assignment["challenge_id"]
+    assert str(stored["challenge_version_id"]) != forged_challenge
+    assert str(stored["team_id"]) == context["team_id"]
+    assert stored["flag_code"] == "FLAG{http_level_binding}"
+    assert stored["payload"]["challenge_id"] == assignment["challenge_id"]
+
+
+def test_ctf_flag_submission_without_assignment_is_rejected_before_caps(client):
+    """A team with no assignment gets SUBMISSION_INVALID, not a cap or cooldown error."""
+    pc = participant_client(client, "p1.team1@example.com")
+    context = _submission_context()
+    with app_session() as s:
+        s.execute(text("DELETE FROM app.assignments WHERE stage_id = CAST(:s AS uuid)"), {"s": context["stage_id"]})
+
+    response = pc.post(
+        "/v1/submissions",
+        json={"kind": "ctf_flag", "flag_code": "FLAG{no_assignment_here}"},
+        headers={"Idempotency-Key": f"flag-noassign-{uuid.uuid4()}"},
+    )
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["code"] == "SUBMISSION_INVALID"

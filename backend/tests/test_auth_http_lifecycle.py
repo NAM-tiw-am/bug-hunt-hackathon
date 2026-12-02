@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import threading
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from http.cookies import SimpleCookie
@@ -773,6 +775,26 @@ def test_owned_session_revocation_revokes_only_the_target_refresh_family(client)
     assert client.get("/v1/me", headers=_auth(other.json()["access_token"])).status_code == 200
 
 
+def test_revoking_foreign_session_returns_404_and_leaves_refresh_family_active(client):
+    mine = _login(client, "p4.team1@example.com")
+    other = _login(client, "p1.team2@example.com")
+    other_claims = security.decode_access_token(other.json()["access_token"])
+    assert [row["status"] for row in _refresh_rows(other_claims["sid"])] == ["active"]
+
+    response = client.delete(f"/v1/me/sessions/{other_claims['sid']}", headers=_auth(mine.json()["access_token"]))
+
+    _assert_error(response, 404, "NOT_FOUND")
+    assert [row["status"] for row in _refresh_rows(other_claims["sid"])] == ["active"]
+    with app_session() as session:
+        revoked_at = session.execute(
+            text("SELECT revoked_at FROM app.sessions WHERE id = CAST(:sid AS uuid)"),
+            {"sid": other_claims["sid"]},
+        ).scalar_one()
+    assert revoked_at is None
+    assert client.get("/v1/me", headers=_auth(other.json()["access_token"])).status_code == 200
+    assert client.get("/v1/me", headers=_auth(mine.json()["access_token"])).status_code == 200
+
+
 @pytest.mark.parametrize("body", [{}, {"version": 2}])
 def test_acceptance_records_the_current_version_once_and_opens_the_rules_gate(client, body):
     with app_session() as session:
@@ -893,19 +915,52 @@ def test_refresh_reuse_revocation_is_audited(client, monkeypatch):
     assert count == 1
 
 
-def test_accept_rules_rejects_a_stale_client_version(client):
-    """F-A-14: the server clamps the rules version; a stale value is rejected."""
+@pytest.mark.parametrize("version", [0, 1, 999])
+def test_acceptance_rejects_version_that_does_not_match_server(client, version):
     with app_session() as session:
         session.execute(text("UPDATE app.events SET status = 'ready', rules_version = 2"))
     token = _login(client, "p1.team1@example.com").json()["access_token"]
     user_id = security.decode_access_token(token)["sub"]
 
-    stale = client.post("/v1/me/acceptances", headers=_auth(token), json={"version": 1})
+    response = client.post("/v1/me/acceptances", headers=_auth(token), json={"version": version})
 
-    _assert_error(stale, 422, "VALIDATION_ERROR")
+    error = _assert_error(response, 422, "VALIDATION_ERROR")
+    assert error["details"] == {"version": "Must match the current rules version."}
     with app_session() as session:
         count = session.execute(
-            text("SELECT count(*) FROM app.acceptances WHERE user_id = CAST(:uid AS uuid)"),
-            {"uid": user_id},
+            text("SELECT count(*) FROM app.acceptances WHERE user_id = CAST(:u AS uuid)"), {"u": user_id}
         ).scalar_one()
-    assert count == 0
+    assert int(count) == 0
+
+
+def test_acceptance_rejects_stale_version_when_rules_change_concurrently(client):
+    with app_session() as session:
+        session.execute(text("UPDATE app.events SET status = 'ready', rules_version = 1"))
+        event_id = str(session.execute(text("SELECT id FROM app.events ORDER BY created_at DESC LIMIT 1")).scalar_one())
+    token = _login(client, "p1.team1@example.com").json()["access_token"]
+    user_id = security.decode_access_token(token)["sub"]
+    started = threading.Event()
+    result = {}
+
+    def worker():
+        started.set()
+        result["response"] = client.post("/v1/me/acceptances", headers=_auth(token), json={"version": 1})
+
+    with app_session() as session:
+        session.execute(
+            text("SELECT id FROM app.events WHERE id = CAST(:e AS uuid) FOR UPDATE"), {"e": event_id}
+        ).scalar_one()
+        thread = threading.Thread(target=worker)
+        thread.start()
+        assert started.wait(timeout=10)
+        time.sleep(0.3)
+        session.execute(text("UPDATE app.events SET rules_version = 2 WHERE id = CAST(:e AS uuid)"), {"e": event_id})
+
+    thread.join(timeout=30)
+    assert not thread.is_alive()
+    _assert_error(result["response"], 422, "VALIDATION_ERROR")
+    with app_session() as session:
+        rows = session.execute(
+            text("SELECT rules_version FROM app.acceptances WHERE user_id = CAST(:u AS uuid)"), {"u": user_id}
+        ).all()
+    assert rows == []
