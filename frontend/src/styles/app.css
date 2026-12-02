@@ -77,6 +77,7 @@ main[tabindex='-1']:focus {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
     scroll-behavior: auto !important;
   }
 }
@@ -101,9 +102,15 @@ main[tabindex='-1']:focus {
   margin: 0;
 }
 
+/* Vertical rhythm only, as longhands: the shorthand `padding: 28px 0 64px`
+   sat later in the cascade than `.wrap`'s `padding: 0 20px` and zeroed the
+   horizontal padding, so every `wrap page` container ran edge to edge on
+   viewports narrower than the page max-width. Longhands leave the wrap's
+   horizontal padding intact. */
 .page {
   min-height: calc(100vh - var(--header-h));
-  padding: 28px 0 64px;
+  padding-top: 28px;
+  padding-bottom: 64px;
 }
 
 /* ---------- not found (EX-404) ---------- */
@@ -456,7 +463,7 @@ a:hover {
 
 .input::placeholder,
 .textarea::placeholder {
-  color: #6d757e;
+  color: #756f64;
 }
 
 .field-error {
@@ -828,6 +835,49 @@ table.table {
   border-right: 0;
 }
 
+/* Tone steps for the score split: the accent marks the dominant segment,
+   the rest recede through neutral greys so the accent stays singular. */
+.scorebar-seg--volt {
+  background: var(--signal);
+  color: var(--ink);
+}
+
+.scorebar-seg--mid {
+  background: var(--line-strong);
+  color: var(--paper);
+}
+
+.scorebar-seg--low {
+  background: var(--panel-2);
+  color: var(--muted);
+}
+
+.score-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.score-legend-dot {
+  width: 8px;
+  height: 8px;
+  display: inline-block;
+  flex: none;
+}
+
+.score-legend-dot--volt {
+  background: var(--signal);
+}
+
+.score-legend-dot--mid {
+  background: var(--line-strong);
+}
+
+.score-legend-dot--low {
+  background: var(--panel-2);
+  border: 1px solid var(--line-strong);
+}
+
 /* ---------- header ---------- */
 
 .topbar {
@@ -1074,11 +1124,11 @@ table.table {
 }
 
 .codeline.hl {
-  background: rgba(232, 161, 61, 0.08);
+  background: rgba(200, 242, 49, 0.09);
 }
 
 .codeline.sel {
-  background: rgba(232, 161, 61, 0.16);
+  background: rgba(200, 242, 49, 0.18);
   border-left-color: var(--signal);
 }
 
@@ -1087,7 +1137,7 @@ table.table {
   width: 52px;
   text-align: right;
   padding-right: 12px;
-  color: #5d666f;
+  color: #5f594f;
   user-select: none;
   font-size: 0.86em;
   line-height: 1.9;
@@ -1198,16 +1248,77 @@ table.table {
 
 /* ---------- faq ---------- */
 
+/* Compact accessible accordion: one row per question, the answer collapses
+   via a 0fr -> 1fr grid track so the height animates without measuring.
+   Visibility flips after the collapse transition ends so collapsed answers
+   stay out of the tab and a11y tree. */
 .faq-item {
   border-top: 1px solid var(--line);
-  padding: 16px 0;
 }
 
-.faq-q {
+.faq-item:last-child {
+  border-bottom: 1px solid var(--line);
+}
+
+.faq-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  width: 100%;
+  padding: 14px 0;
+  background: none;
+  border: 0;
+  cursor: pointer;
+  text-align: left;
   font-family: var(--font-display);
-  font-size: 1.08rem;
+  font-size: 1.02rem;
   font-weight: 600;
-  margin: 0 0 6px;
+  color: var(--paper);
+  transition: color var(--speed) linear;
+}
+
+.faq-trigger:hover {
+  color: var(--signal);
+}
+
+.faq-item.is-open .faq-trigger {
+  color: var(--signal);
+}
+
+.faq-chevron {
+  flex: none;
+  color: var(--muted);
+  transition: transform 200ms cubic-bezier(0.16, 1, 0.3, 1), color var(--speed) linear;
+}
+
+.faq-item.is-open .faq-chevron {
+  transform: rotate(180deg);
+  color: var(--signal);
+}
+
+.faq-panel {
+  display: grid;
+  grid-template-rows: 0fr;
+  visibility: hidden;
+  transition: grid-template-rows 220ms cubic-bezier(0.16, 1, 0.3, 1), visibility 0s linear 220ms;
+}
+
+.faq-item.is-open .faq-panel {
+  grid-template-rows: 1fr;
+  visibility: visible;
+  transition: grid-template-rows 220ms cubic-bezier(0.16, 1, 0.3, 1), visibility 0s linear 0s;
+}
+
+.faq-panel-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+.faq-panel-inner p {
+  margin: 0;
+  padding: 0 0 14px;
+  max-width: 72ch;
 }
 
 /* ---------- misc ---------- */
@@ -1471,12 +1582,30 @@ html {
 
 /* ---------- hero ---------- */
 
+/* Two-column grid: the copy blocks stack in column one, the banner stand
+   spans both rows in column two. On narrow screens the grid collapses to
+   one column in source order: title block, banner, description and CTAs. */
 .landing-hero {
   display: grid;
   grid-template-columns: minmax(0, 1.15fr) minmax(200px, 0.65fr);
-  gap: 24px 48px;
+  grid-template-rows: auto auto;
+  gap: 12px 48px;
   align-items: start;
   padding-top: 32px;
+}
+
+.landing-hero-copy {
+  grid-column: 1;
+  min-width: 0;
+}
+
+.landing-hero-illustration {
+  grid-column: 2;
+  grid-row: 1 / 3;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 12px 0 0;
 }
 
 .landing-meta {
@@ -1510,7 +1639,7 @@ html {
   font-size: clamp(1.1rem, 2.2vw, 1.35rem);
   font-weight: 400;
   line-height: 1.45;
-  color: var(--signal);
+  color: var(--paper);
   margin: 0 0 12px;
 }
 
@@ -1543,13 +1672,6 @@ html {
 .landing-text-link:hover {
   color: var(--signal);
   text-decoration-color: var(--signal);
-}
-
-.landing-hero-illustration {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 12px 0 0;
 }
 
 /* ---------- event clock ---------- */
@@ -1619,17 +1741,6 @@ html {
 
 /* ---------- page transitions & scroll animations ---------- */
 
-.scroll-progress-bar {
-  position: fixed;
-  top: 0;
-  left: 0;
-  height: 2px;
-  background: var(--signal);
-  z-index: 1000;
-  pointer-events: none;
-  transition: width 0.08s ease-out;
-}
-
 @keyframes pageEnter {
   from {
     opacity: 0;
@@ -1660,30 +1771,13 @@ html {
   transform: translateY(0);
 }
 
-/* ---------- flag waving & wind animations ---------- */
+/* ---------- flag stand ---------- */
 
+/* The banner cloth sways through an SMIL path morph in the SVG itself; only
+   the glyph rides a CSS wave in sync. The mast and pedestal never move. */
 .flag-glyph-wave {
-  transform-origin: 117px 70px;
+  transform-origin: 180px 88px;
   animation: glyphWave 2.4s ease-in-out infinite;
-}
-
-.flag-wisp-1 {
-  transform-origin: 172px 50px;
-  animation: wispFlutter1 2.2s ease-in-out infinite;
-}
-
-.flag-wisp-2 {
-  transform-origin: 172px 65px;
-  animation: wispFlutter2 2.6s ease-in-out infinite 0.3s;
-}
-
-.flag-wisp-3 {
-  transform-origin: 172px 80px;
-  animation: wispFlutter3 2.4s ease-in-out infinite 0.6s;
-}
-
-.flag-sparkle {
-  animation: breezeFloat 3.2s ease-in-out infinite;
 }
 
 @keyframes glyphWave {
@@ -1701,48 +1795,6 @@ html {
   }
 }
 
-@keyframes wispFlutter1 {
-  0%, 100% {
-    opacity: 0.85;
-    transform: translateX(0px) scaleX(1);
-  }
-  50% {
-    opacity: 0.3;
-    transform: translateX(5px) scaleX(1.15);
-  }
-}
-
-@keyframes wispFlutter2 {
-  0%, 100% {
-    opacity: 0.4;
-    transform: translateX(4px) scaleX(1.1);
-  }
-  50% {
-    opacity: 0.9;
-    transform: translateX(-1px) scaleX(0.95);
-  }
-}
-
-@keyframes wispFlutter3 {
-  0%, 100% {
-    opacity: 0.75;
-    transform: translateX(-2px) scaleX(0.9);
-  }
-  50% {
-    opacity: 0.3;
-    transform: translateX(4px) scaleX(1.18);
-  }
-}
-
-@keyframes breezeFloat {
-  0%, 100% {
-    transform: translate(0, 0);
-  }
-  50% {
-    transform: translate(1.5px, -2px);
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .page-transition {
     animation: none !important;
@@ -1752,11 +1804,7 @@ html {
     transform: none !important;
     transition: none !important;
   }
-  .flag-glyph-wave,
-  .flag-wisp-1,
-  .flag-wisp-2,
-  .flag-wisp-3,
-  .flag-sparkle {
+  .flag-glyph-wave {
     animation: none !important;
   }
 }
@@ -1793,10 +1841,23 @@ html {
 @media (max-width: 900px) {
   .landing-hero {
     grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+    padding-top: 24px;
   }
 
+  .landing-hero-copy,
   .landing-hero-illustration {
-    display: none;
+    grid-column: 1;
+  }
+
+  /* One column in source order: title block, banner stand, then description
+     and CTAs. The stand is scaled so the full mast, banner and pedestal fit
+     the narrow viewport width without cropping. */
+  .landing-hero-illustration {
+    grid-row: auto;
+    max-width: 200px;
+    margin: 0 auto;
+    padding: 0;
   }
 }
 

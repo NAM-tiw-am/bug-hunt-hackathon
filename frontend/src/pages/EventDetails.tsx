@@ -102,9 +102,8 @@ export default function EventDetails() {
           Event details
         </h1>
         <p className="muted small" style={{ maxWidth: '72ch', margin: 0 }}>
-          This page is rendered from the platform public endpoints only. When the organizers publish the event
-          record, the overview, schedule and rules summary below fill in from the server; nothing here is
-          hard-coded.
+          Rendered from the platform public endpoints only. When the organizers publish the event
+          record, the overview, schedule and rules summary below fill in from the server.
         </p>
       </header>
 
@@ -157,23 +156,23 @@ export default function EventDetails() {
             <SectionHeading num="02" title="How the event works" note="four levels, server-owned timers" />
             <Panel exhibit="EX-02" ariaLabel="How the event works">
               <p>
-                The competition runs as four levels, and every level has the same shape: an explanation step that
-                briefs the team, followed by an execution workspace where the team does the work and submits. Teams
-                are 4 to 5 participants with exactly one team lead. The server owns all timers and progression: it
-                opens and closes each level, checks every gate, and advances your team pointer once a level is
-                submitted.
+                The competition runs as four levels. Every level has the same shape: an explanation
+                step that briefs the team, then an execution workspace where the team does the work
+                and submits. Teams are 4 to 5 participants with exactly one team lead. The server
+                owns all timers and progression: it opens and closes each level, checks every gate,
+                and advances your team once a level is submitted.
               </p>
               <p>
-                Level 1 starts with a repository lock that only the team lead can set: the lead chooses one of two
-                repository options, once, and the choice applies to everyone on the team for all four levels.
-                Levels 1 and 2 are read-only bug hunting: you read the codebase and file structured flags. A
-                Level 1 flag points at a single file and line location; a Level 2 flag can cover several ordered
-                locations.
+                Levels 1 and 2 are read-only bug hunting: you read the codebase and file structured
+                flags. A Level 1 flag points at a single file and line location; a Level 2 flag can
+                cover several ordered locations. At Level 1 the team lead also locks the repository
+                choice, once, for everyone.
               </p>
               <p>
-                Levels 3 and 4 move into editable workspaces: you change the code in place, then submit your work
-                as a zip, diff or patch upload, or submit the saved server draft. The platform computes the diff
-                against the frozen base itself, so what the reviewers evaluate is exactly what the server holds.
+                Levels 3 and 4 move into editable workspaces: you change the code in place, then
+                submit a zip, diff or patch upload, or the saved server draft. The platform computes
+                the diff against the frozen base itself, so the reviewers evaluate exactly what the
+                server holds.
               </p>
               <div className="overline ed-flow-label">Flow at a glance</div>
               <pre className="ed-flow">{FLOW_LINE}</pre>
@@ -188,14 +187,15 @@ export default function EventDetails() {
                 <div className="ed-step">
                   <span className="ed-step-num">1</span>
                   <span className="ed-step-body">
-                    Accounts are created by administrators, who assign each participant to a team. At first sign-in,
-                    participants set their initial password. Accounts are personal and sharing one is prohibited.
+                    Organizers create accounts and assign teams. At first sign-in you set your
+                    initial password. Accounts are personal and sharing one is prohibited.
                   </span>
                 </div>
                 <div className="ed-step">
                   <span className="ed-step-num">2</span>
                   <span className="ed-step-body">
-                    Sign in at the /login page and accept the published rules before the event window opens.
+                    Sign in at the /login page and accept the published rules before the event
+                    window opens.
                   </span>
                 </div>
                 <div className="ed-step">
@@ -205,8 +205,8 @@ export default function EventDetails() {
                 <div className="ed-step">
                   <span className="ed-step-num">4</span>
                   <span className="ed-step-body">
-                    At the start of Level 1 your team lead locks the repository option for everyone. Talk to your
-                    team before the lock: it is immutable for participants once set.
+                    At the start of Level 1 your team lead locks the repository option for
+                    everyone. Decide together before the lock: it is immutable once set.
                   </span>
                 </div>
               </div>
@@ -223,8 +223,8 @@ export default function EventDetails() {
             <SectionHeading num="04" title="Scoring" note="configured by the organizers" />
             <Panel exhibit="EX-04" ariaLabel="Scoring">
               <p>
-                Scoring weights, caps and the leaderboard mode are configured by the organizers before the event.
-                The dashboard shows your team score live once the event starts.
+                Scoring weights, caps and the leaderboard mode are configured by the organizers
+                before the event. The dashboard shows your team score live once the event starts.
               </p>
               {scoringEntries.length > 0 && (
                 <div style={{ marginTop: 14, borderTop: '1px solid var(--line)' }}>
@@ -267,9 +267,9 @@ export default function EventDetails() {
             <SectionHeading num="07" title="Rules" note="frozen before the event" />
             <div style={{ display: 'grid', gap: 14 }}>
               <p style={{ margin: 0 }}>
-                The rules page serves the frozen document the platform holds: submission formats, report caps,
-                conduct, disputes and how results are released. What that page renders is the server text, word
-                for word.
+                The rules page serves the frozen document the platform holds: submission formats,
+                report caps, conduct, disputes and results. It renders the server text, word for
+                word.
               </p>
               <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
                 <Link to="/rules" className="btn btn-ghost">
