@@ -97,6 +97,12 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
+    volumes:
+      # Shared with the worker: the API writes artifact bytes into the
+      # storage adapter path (<repo>/data/artifacts) and the worker reads and
+      # cleans them (artifact_lifecycle); separate container filesystems
+      # cannot see each other's bytes.
+      - artifacts:/app/data
 
   worker:
     build:
@@ -129,6 +135,11 @@ services:
     # hardening (NoNewPrivileges, ProtectSystem=strict).
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
+    volumes:
+      # Shared with the api: artifact cleanup and materialization scans touch
+      # the same storage adapter path the API writes to.
+      - artifacts:/app/data
 
 volumes:
   pgdata:
+  artifacts:
