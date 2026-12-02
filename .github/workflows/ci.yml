@@ -141,6 +141,7 @@ jobs:
               tests/test_architecture_harnesses.py tests/test_malpractice.py
               tests/test_submission_fence.py tests/test_virtual_paths.py
               tests/test_workspace_service.py tests/test_body_size_limits.py
+              tests/test_body_size_limit.py
     env:
       CI_DB: bughunt_test
       PGPORT: 5433
