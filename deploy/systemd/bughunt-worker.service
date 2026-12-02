@@ -1,0 +1,27 @@
+[Unit]
+Description=Bug Hunt CTF evaluator/GT worker
+Documentation=file:///opt/bughunt/docs/DEPLOYMENT_RUNBOOK.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bughunt
+Group=bughunt
+WorkingDirectory=/opt/bughunt/backend
+EnvironmentFile=/etc/bughunt/bughunt.env
+# SIGTERM triggers the graceful drain (REM-070); the stop timeout must exceed
+# the longest job.
+ExecStart=/opt/bughunt/backend/.venv/bin/python worker.py
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=300
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/bughunt/data
+
+[Install]
+WantedBy=multi-user.target

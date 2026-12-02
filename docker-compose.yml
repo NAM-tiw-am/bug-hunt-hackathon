@@ -1,0 +1,83 @@
+# Bug Hunt CTF stack (dev/D1 profile).
+#
+# Runtime verification: NOT built or started in this environment. Validate with
+# `docker compose config` (no daemon needed). Images are pinned by multi-arch
+# digest, never "latest". Secrets come from the environment; the defaults below
+# are dev-only placeholders, override them for any real deployment.
+#
+# Usage:
+#   POSTGRES_PASSWORD=... JWT_SECRET=... docker compose up --build
+
+services:
+  postgres:
+    image: postgres:17.6-bookworm@sha256:f3bd19c606e442c3d7bdfa8002e03fe260a1023351e0ea4598032022b68dd6e3
+    environment:
+      POSTGRES_USER: pgadmin
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dev-only-insecure-change-me}
+      POSTGRES_DB: bughunt
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pgadmin -d bughunt"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # Bootstrap roles/schemas/grants (least privilege) then apply migrations.
+  db-init:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: bughunt-backend:dev
+    command: ["bash", "-lc", "bash /app/scripts/ci_bootstrap_db.sh && DB=bughunt bash /app/scripts/migrate.sh"]
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: pgadmin
+      PGPASSWORD: ${POSTGRES_PASSWORD:-dev-only-insecure-change-me}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: bughunt-backend:dev
+    environment:
+      DATABASE_URL_APP: postgresql+psycopg://app_api:${POSTGRES_PASSWORD:-dev-only-insecure-change-me}@postgres:5432/bughunt
+      DATABASE_URL_GT: postgresql+psycopg://gt_admin:${POSTGRES_PASSWORD:-dev-only-insecure-change-me}@postgres:5432/bughunt
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET}
+      EVALUATOR_SPLIT: "1"
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:8100:8100"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/health')\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: bughunt-backend:dev
+    command: ["python", "worker.py"]
+    environment:
+      DATABASE_URL_APP: postgresql+psycopg://app_api:${POSTGRES_PASSWORD:-dev-only-insecure-change-me}@postgres:5432/bughunt
+      DATABASE_URL_GT: postgresql+psycopg://gt_admin:${POSTGRES_PASSWORD:-dev-only-insecure-change-me}@postgres:5432/bughunt
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET}
+      EVALUATOR_SPLIT: "1"
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+volumes:
+  pgdata:
