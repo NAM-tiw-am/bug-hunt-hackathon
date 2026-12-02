@@ -56,6 +56,39 @@ def test_no_committed_flag_plaintext_or_encoded_fragment():
     assert findings == []
 
 
+def test_lint_finds_tracked_generated_material(monkeypatch):
+    # Negative test for the wiring itself: a tracked manifest or pack file
+    # must produce a finding, so removing the tracking check cannot pass CI.
+    monkeypatch.setattr(
+        hygiene,
+        "tracked_paths",
+        lambda: ["backend/app/main.py", "organizer/sidequest-plaintext.json", "organizer/sidequest-pack/campus.png"],
+    )
+    findings = hygiene.collect_findings()
+    assert any("organizer/sidequest-plaintext.json is tracked" in finding for finding in findings)
+    assert any("organizer/sidequest-pack/campus.png is tracked" in finding for finding in findings)
+    assert not any("backend/app/main.py" in finding for finding in findings)
+
+
+def test_lint_finds_committed_plaintext_and_fragments(monkeypatch):
+    # Negative test for the blob scan: a committed blob carrying a live
+    # plaintext, verbatim or as a base64 fragment, must produce a finding.
+    plaintext = "FLAG{00112233445566778899aabbccddeeff}"
+    monkeypatch.setattr(hygiene, "load_flag_plaintexts", lambda: [plaintext])
+    monkeypatch.setattr(hygiene, "tracked_paths", lambda: ["docs/notes.md"])
+    monkeypatch.setattr(
+        hygiene,
+        "_head_blobs",
+        lambda _paths: [
+            ("docs/notes.md", f"the answer is {plaintext}".encode()),
+            ("docs/other.md", base64.b64encode(plaintext[:12].encode())),
+        ],
+    )
+    findings = hygiene.collect_findings()
+    assert any("docs/notes.md" in finding and "live flag plaintext" in finding for finding in findings)
+    assert any("docs/other.md" in finding and "base64 fragment" in finding for finding in findings)
+
+
 def test_fragment_detector_flags_full_value_and_fragments():
     plaintext = "FLAG{0123456789abcdef0123456789abcdef}"
     encoded_full = base64.b64encode(plaintext.encode()).decode()
