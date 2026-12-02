@@ -468,9 +468,11 @@ def generate_answer_key(manifest: dict, flags: list[dict]) -> None:
 
 
 def flag_code_hash(code: str) -> str:
-    """Mirrors app.security.flag_code_hash exactly: HMAC-SHA256 of the stripped
-    code under settings.jwt_secret (env override JWT_SECRET honored, same
-    pydantic-settings default). Keep the two in sync."""
+    """Mirrors app.security.flag_code_hash under the default (version 0)
+    settings, where the flag family's key material is the raw jwt_secret
+    (F-A-02 legacy compatibility). Ops verification only: seeding derives the
+    authoritative runtime HMAC through app.security itself. Keep in sync with
+    the version-0 semantics if the default changes."""
     secret = os.environ.get("JWT_SECRET", "dev-only-insecure-secret-replace-me")
     return hmac.new(secret.encode(), code.strip().encode(), hashlib.sha256).hexdigest()
 
