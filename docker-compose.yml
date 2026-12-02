@@ -29,6 +29,10 @@ services:
     # Fast shutdown normally completes well inside this; explicit window to
     # match the explicit stop windows on the api and worker services.
     stop_grace_period: 30s
+    # The official entrypoint chowns the data dir as root and then drops to
+    # the postgres user via gosu; no-new-privileges permits that drop and
+    # only blocks further privilege gains.
+    security_opt: ["no-new-privileges:true"]
 
   # Bootstrap roles/schemas/grants (least privilege) then apply migrations.
   db-init:
