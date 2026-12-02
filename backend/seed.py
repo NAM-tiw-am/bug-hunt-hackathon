@@ -521,8 +521,9 @@ def main(reset: bool) -> None:
             ("load_test_50", "Load test at the approved cap passes thresholds", "infrastructure lead"),
             ("gt_isolation", "app_api cannot read gt (tested with the real role)", "application lead"),
             (
-                "evaluator_split",
-                "Evaluator/GT runs in its own process; participant-facing paths hold no gt credential",
+                "gt_process_split",
+                "Evaluator split complete: the participant API deployment holds no GT credential "
+                "and boots without the EVALUATOR_SPLIT acknowledgment (REM-002)",
                 "application lead",
             ),
             ("backup_restore", "Backup/restore rehearsal completed and measured", "infrastructure lead"),
