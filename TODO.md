@@ -4,6 +4,8 @@
 
 The REM register in `docs/remediation/README.md` (with `scripts/findings/REM-*.json`) remains the register of record for REM-numbered items.
 
+**Devansh implementation package:** [Implementation specification](docs/DEVANSH_IMPLEMENTATION_SPEC.md) and [sub-agent execution prompt](docs/PROMPT_DEVANSH_IMPLEMENTATION.md). These documents cover the 15 tasks marked Assigned to: Devansh; they do not close or take ownership of any TODO item.
+
 ## 1. P0 — the admin console's second face
 
 - [ ] **AUD-003: route the real Participants page and quarantine the mock admin twin.** **Assigned to: Devansh.** `frontend/src/App.tsx:30-31,174` imports/routes `ParticipantsTeams.tsx` (local-store data), while the API-backed `pages/admin/Participants.tsx` has no importer. Route `/admin/participants` to the real page, then remove or move the local twin and its local-only CSV wizard to an explicit development preview. Gate all remaining localStorage/sample-store admin pages and seeded mock data behind `DEMO_MODE` or a dev-only route; a small “sample data” disclaimer is not enough for controls presented in the live organizer sidebar. Replace Overview quick actions that navigate to mock pages. Keep real Operations, Setup, Challenge Tools and roster flows as the production surfaces. Also decide page-by-page whether Scoreboard, Evaluations, Malpractice, Infrastructure demo charts, EventConfig, AdminAccounts and NotificationCentre will be wired to their real API counterparts or hidden from the live navigation. Audit refs: `docs/audit/frontend/frontend-audit.md` §§2-4, `route-and-page-inventory.md`, `cleanup/removal-and-cleanup-candidates.md`, `cleanup/mock-and-placeholder-inventory.md`, `integration/missing-integrations.md`.
