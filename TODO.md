@@ -55,7 +55,7 @@ Re-verified against `d81d725` on 2026-12-01. Of the 75 claim groups verified fro
 
 **Scoring and lifecycle residues (Blocks B and C):**
 
-- [ ] F-B-02: a `missed` stage still has no recovery endpoint (mark done, move pointer, reopen gate).
+- [x] F-B-02: a `missed` stage still has no recovery endpoint (mark done, move pointer, reopen gate).
 - [x] F-B-09: level drafts are still writable after the deadline and over-12 flag lists are still truncated silently.
 - [x] F-C-03: submissions are still accepted while a stage is `armed` before its start time (mitigated only by the content gate).
 - [x] F-C-10: malformed UUIDs still return a clean 500 envelope instead of 404/400.

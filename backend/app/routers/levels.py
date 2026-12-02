@@ -578,6 +578,58 @@ def put_level_draft(level_no: int, body: DraftIn, p: Principal = Depends(get_pri
         return {"version": int(row[0]) + 1}
 
 
+# --- missed-level recovery ------------------------------------------------------
+
+
+@router.post("/levels/{level_no}/recover")
+def recover_missed_level(level_no: int, request: Request, p: Principal = Depends(get_principal)):
+    """Reopen a level the deadline auto-submit recorded as ``missed`` (F-B-02).
+
+    Moves the pointer back to this level's explain node and resets its status to
+    ``available`` so the normal gate applies again. Only a ``missed`` level can be
+    recovered, and only while its window is still open.
+    """
+    require_rules_accepted(p)
+    if not 1 <= level_no <= flow.LEVEL_COUNT:
+        raise ApiError("NOT_FOUND")
+    with app_session() as s:
+        member = _member(s, p)
+        _require_live_event(member)
+        stage = _level_stage_for_event(s, str(member["event_id"]), level_no)
+        now = db_now(s)
+        eff_end = flow._effective_end(s, stage, p.id)
+        grace = int(stage["grace_seconds"] or 0)
+        if stage["status"] in ("ended", "evaluating", "released", "final") or (
+            eff_end is not None and now > eff_end + timedelta(seconds=grace)
+        ):
+            raise ApiError("ROUND_ENDED", message="The level window is closed.")
+        if flow.get_level_status(s, p.id, level_no) != "missed":
+            raise ApiError(
+                "VALIDATION_ERROR",
+                details={"status": "Only a level recorded as missed can be recovered."},
+            )
+        flow.set_level_status(s, p.id, level_no, "available")
+        s.execute(
+            text(
+                "UPDATE app.participant_pointers SET level_no = :l, node = 'explain' "
+                "WHERE user_id = CAST(:u AS uuid)"
+            ),
+            {"l": level_no, "u": p.id},
+        )
+        audit_write(
+            s,
+            actor_id=p.id,
+            actor_role=p.role,
+            action="level.recovered",
+            entity_type="participant_progress",
+            entity_id=p.id,
+            request_id=request.state.request_id,
+            details={"level": level_no},
+            event_scope=f"event:{member['event_id']}",
+        )
+    return {"ok": True, "level_no": level_no, "status": "available"}
+
+
 # --- repo lock -----------------------------------------------------------------
 
 
