@@ -98,6 +98,7 @@ jobs:
               tests/test_auth_security_primitives.py tests/test_root.py
               tests/test_auth_session_ownership.py tests/test_virtual_paths.py
               tests/test_argon2_bound.py tests/test_config.py
+              tests/test_flag_hygiene.py
           - group: evaluator
             tests: >-
               tests/test_security_dependencies.py tests/test_evaluator_handlers.py
@@ -188,6 +189,11 @@ jobs:
           backend/.venv/bin/pip install -r backend/requirements.txt -r backend/requirements-dev.txt
       - name: Activate backend virtualenv
         run: echo "$PWD/backend/.venv/bin" >> "$GITHUB_PATH"
+      # AUD-041: flag plaintexts are packaging output, not repo files. Every
+      # shard generates the untracked manifests (fresh random event flags per
+      # checkout) before seeding or submitting flag codes.
+      - name: Generate packaging-time flag manifests
+        run: python scripts/build_marina_challenge.py --flags-only
       # Create database, roles and schemas on the CI service via the shared
       # bootstrap script (single source of truth with the e2e job).
       - name: Create database, roles and schemas
@@ -318,6 +324,9 @@ jobs:
         env:
           DB: bughunt
           PGUSER: pgadmin
+      # AUD-041: the seed reads the untracked packaging-time flag manifests.
+      - name: Generate packaging-time flag manifests
+        run: python scripts/build_marina_challenge.py --flags-only
       - name: Seed demo data
         run: |
           cd backend
@@ -424,3 +433,5 @@ jobs:
       - name: No TODO/Lorem/XXX in platform code
         run: |
           ! grep -rnE "TODO|Lorem|XXX" frontend/src/ backend/app/ backend/tests/ backend/seed.py backend/worker.py backend/migrations/ scripts/
+      - name: No committed flag plaintext (AUD-041)
+        run: python scripts/flag_hygiene_lint.py
