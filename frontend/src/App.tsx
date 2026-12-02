@@ -16,6 +16,7 @@ import LevelRules from './pages/participant/LevelRules'
 import LevelGuide from './pages/participant/LevelGuide'
 import LevelKnowMore from './pages/participant/LevelKnowMore'
 import LevelWorkspace from './pages/participant/LevelWorkspace'
+import WorkspaceRedirect from './pages/participant/WorkspaceRedirect'
 import Submissions from './pages/participant/Submissions'
 import SubmissionDetail from './pages/participant/SubmissionDetail'
 import Results from './pages/participant/Results'
@@ -126,7 +127,7 @@ export default function App() {
             <ConsoleShell area="/app">
               <Routes>
                 <Route index element={<Navigate to="/dashboard" replace />} />
-                <Route path="workspace" element={<Navigate to="/dashboard" replace />} />
+                <Route path="workspace" element={<WorkspaceRedirect />} />
                 <Route path="submissions" element={<Submissions />} />
                 <Route path="submissions/:submissionId" element={<SubmissionDetail />} />
                 <Route path="results" element={<Results />} />

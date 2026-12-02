@@ -42,7 +42,7 @@ Re-verified against `d81d725` on 2026-12-01. Of the 75 claim groups verified fro
 - [ ] F-G-01: editor still accepts keystrokes while the file fetch is pending or failed.
 - [ ] F-G-04: submit still does not check the flush/save outcome before proceeding.
 - [ ] F-G-06/07: deadline modal still has no status/retry state on poll failure, and its copy still asserts auto-submission no code path confirms (modal itself is intended).
-- [ ] F-G-17: `/app/workspace` route still dead-ends at a dashboard redirect.
+- [x] F-G-17: `/app/workspace` route still dead-ends at a dashboard redirect.
 - [ ] F-F-03/F-G-03 (partial): workspace views use `ends_at_effective` now, but the levels list, warnings and progress bar still compare raw `ends_at`, so adjusted schedules warn early.
 
 **Auth residuals (Block A):**
