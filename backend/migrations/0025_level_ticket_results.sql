@@ -39,6 +39,10 @@ CREATE TABLE IF NOT EXISTS app.level_ticket_results (
 CREATE INDEX IF NOT EXISTS ix_app_level_ticket_results_submission_id ON app.level_ticket_results (submission_id);
 CREATE INDEX IF NOT EXISTS ix_app_level_ticket_results_stage_team ON app.level_ticket_results (stage_id, team_id);
 
+-- app_api holds DML only (F-D-06/07); 0024's schema-wide normalize predates this
+-- table, so this explicit quartet (with the bootstrap default privileges) is the
+-- grant of record. Do NOT widen to GRANT ALL: TRUNCATE/REFERENCES/TRIGGER on a
+-- runtime table would fail the app_api grant tests in tests/test_seed_reset_safety.py.
 GRANT SELECT, INSERT, UPDATE, DELETE ON app.level_ticket_results TO app_api;
 GRANT ALL ON app.level_ticket_results TO gt_admin;
 GRANT ALL ON app.level_ticket_results TO scheduler;
