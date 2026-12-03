@@ -13,7 +13,11 @@
 // stays; what had to converge is the client behavior around it:
 //
 //   - one save in flight at a time (the register flagged "no one-in-flight");
-//     a flush requested while a PUT is running coalesces onto that promise;
+//     a flush requested while a PUT is running coalesces onto that promise,
+//     and if content was edited while that PUT was on the wire (the page
+//     schedules the next server save on every edit), exactly one trailing
+//     save runs before the joined flush resolves, so the resolution reflects
+//     the newer content - a latched freeze still wins and never writes;
 //   - freeze is a LATCH: once the server-owned workspace status reports
 //     frozen, no draft write is attempted again - the timers stop, an
 //     in-flight PUT that resolves after the freeze cannot resurrect the
@@ -67,7 +71,10 @@ export interface DraftAutosaveController {
    * Flush immediately (tab close, hide, deadline, pre-submit): clears the
    * pending timers, saves locally, then PUTs the server draft. Resolves true
    * when the server state is current (accepted, or nothing to save, or
-   * frozen - a frozen level has nothing lawful left to write).
+   * frozen - a frozen level has nothing lawful left to write). When the
+   * flush joins a PUT that was already on the wire and content was edited
+   * during that flight, one trailing save runs first so the resolution
+   * reflects the newer content.
    */
   flushNow(): Promise<boolean>
   /** LATCHING freeze: stop every timer permanently and park the status. */
@@ -99,6 +106,13 @@ export function createDraftAutosave(options: DraftAutosaveOptions): DraftAutosav
   let serverTimer: unknown = null
   /** One-in-flight: the running server save promise, if any. */
   let inFlight: Promise<boolean> | null = null
+  /**
+   * Set when a server save is requested while a PUT is on the wire (the page
+   * schedules one on every edit): the joined save's result no longer reflects
+   * the newer content, so exactly one trailing save runs before the joined
+   * promise resolves.
+   */
+  let editedDuringFlight = false
   /** The freeze latch: once true, never resets for this controller's life. */
   let frozenLatched = false
 
@@ -130,7 +144,18 @@ export function createDraftAutosave(options: DraftAutosaveOptions): DraftAutosav
   /** The shared server-save body; enforces one-in-flight + the freeze latch. */
   const runServerSave = (): Promise<boolean> => {
     if (observeFreeze()) return Promise.resolve(true)
-    if (inFlight !== null) return inFlight
+    if (inFlight !== null) {
+      // A flush that joins a running PUT must not report "server state is
+      // current" while content edited during that flight was never PUT: after
+      // the joined PUT resolves, exactly one trailing save runs when the
+      // content changed mid-flight. A latched freeze still wins (no write).
+      return inFlight.then((ok) => {
+        if (!editedDuringFlight || observeFreeze()) return ok
+        editedDuringFlight = false
+        return runServerSave()
+      })
+    }
+    editedDuringFlight = false
     const run = (async () => {
       setStatus('saving-server')
       let ok = false
@@ -186,6 +211,8 @@ export function createDraftAutosave(options: DraftAutosaveOptions): DraftAutosav
     },
     scheduleServer(): void {
       if (observeFreeze()) return
+      // An edit while a PUT is on the wire makes the joined save stale.
+      if (inFlight !== null) editedDuringFlight = true
       if (serverTimer !== null) timers.clearTimeout(serverTimer)
       serverTimer = timers.setTimeout(() => {
         serverTimer = null

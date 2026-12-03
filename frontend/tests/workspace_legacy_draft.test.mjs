@@ -127,6 +127,88 @@ test('one server save in flight: a second flush coalesces onto the running PUT',
   })
 })
 
+test('an edit during the in-flight PUT: a joined flush runs one trailing save and resolves with the newer content', async () => {
+  await withLegacyDraftModule(async ({ createDraftAutosave }) => {
+    const clock = manualTimers()
+    const saved = []
+    const releases = []
+    let content = 'v1'
+    const ctl = createDraftAutosave({
+      timers: clock,
+      empty: () => false,
+      saveLocal: async () => {},
+      // Each PUT records the content it observed and parks until its release.
+      saveServer: () =>
+        new Promise((resolve) => {
+          saved.push(content)
+          releases.push(resolve)
+        }),
+    })
+    ctl.scheduleServer()
+    clock.tick()
+    await flushTasks(1)
+    assert.equal(saved.length, 1)
+    assert.equal(ctl.isSaving(), true)
+
+    // The participant edits while PUT #1 is on the wire (the page schedules
+    // the next server save on every edit), then flushes for tab close/submit.
+    content = 'v2'
+    ctl.scheduleServer()
+    const joined = ctl.flushNow()
+    await flushTasks(2)
+    assert.equal(saved.length, 1, 'the join must not stack a second concurrent PUT')
+    releases[0](true)
+    await flushTasks(3)
+    assert.equal(releases.length, 2, 'exactly one trailing save starts after the joined PUT resolved')
+    releases[1](true)
+    assert.equal(await joined, true, 'the resolution reflects the trailing save of the newer content')
+    await flushTasks()
+    assert.deepEqual(saved, ['v1', 'v2'], 'the trailing save PUTs the content edited during the first flight')
+    assert.equal(releases.length, 2, 'single trailing save - no third PUT')
+    assert.equal(ctl.getStatus(), 'saved-server')
+    assert.equal(ctl.isSaving(), false)
+  })
+})
+
+test('a latched freeze wins: no trailing save runs after a joined PUT', async () => {
+  await withLegacyDraftModule(async ({ createDraftAutosave }) => {
+    const clock = manualTimers()
+    let serverSaves = 0
+    let releaseServer
+    const ctl = createDraftAutosave({
+      timers: clock,
+      empty: () => false,
+      saveLocal: async () => {},
+      saveServer: () =>
+        new Promise((resolve) => {
+          serverSaves += 1
+          releaseServer = resolve
+        }),
+    })
+    ctl.scheduleServer()
+    clock.tick()
+    await flushTasks(1)
+    assert.equal(serverSaves, 1)
+
+    // Edit during the flight, then flush (which joins the running PUT).
+    ctl.scheduleServer()
+    const joined = ctl.flushNow()
+    await flushTasks(2)
+    assert.equal(serverSaves, 1)
+
+    // The freeze latches BEFORE the PUT resolves: the latch must win, so no
+    // trailing save runs and the frozen status cannot be resurrected.
+    ctl.freeze()
+    assert.equal(ctl.isFrozen(), true)
+    releaseServer(true)
+    assert.equal(await joined, true)
+    await flushTasks()
+    assert.equal(serverSaves, 1, 'no trailing server PUT under a latched freeze')
+    assert.equal(ctl.getStatus(), 'frozen', 'the frozen status wins over the joined save')
+    assert.equal(ctl.isSaving(), false)
+  })
+})
+
 test('freeze is a latch: nothing writes after freeze and a late PUT cannot resurrect the status', async () => {
   await withLegacyDraftModule(async ({ createDraftAutosave }) => {
     const clock = manualTimers()
