@@ -13,7 +13,10 @@
 // - occurred_at is never sent: participant clocks are untrusted and the
 //   server records its own time.
 // - repeated_suspicious_activity is never synthesized: the server escalates
-//   severity itself on the third telemetry event inside one incident.
+//   severity itself on the third telemetry event inside one incident. This is
+//   enforced at runtime by the MALPRACTICE_EVENT_TYPES allow-list in report(),
+//   not only by the compile-time union, so a JS caller cannot smuggle the
+//   type past TypeScript.
 // - paste telemetry carries metadata.length so the server can grade severity
 //   (pastes of 200+ characters arrive as medium).
 
@@ -26,6 +29,16 @@ export type MalpracticeEventType =
   | 'ctrl_v'
   | 'ctrl_shift_i'
   | 'other'
+
+/** The only event types the server knows; report() refuses anything else. */
+export const MALPRACTICE_EVENT_TYPES: readonly MalpracticeEventType[] = [
+  'clipboard_copy',
+  'clipboard_paste',
+  'ctrl_c',
+  'ctrl_v',
+  'ctrl_shift_i',
+  'other',
+]
 
 export const COALESCE_WINDOW_MS = 5000
 export const MAX_EVENTS_PER_MINUTE = 30
@@ -81,6 +94,10 @@ export class MalpracticeReporter {
   }
 
   report(type: MalpracticeEventType, options: ReportOptions = {}): void {
+    // Runtime allow-list: unknown types (e.g. repeated_suspicious_activity,
+    // which only the server may synthesize) are dropped before any state or
+    // network activity, even when a JS caller bypasses the TS union.
+    if (!MALPRACTICE_EVENT_TYPES.includes(type)) return
     const now = Date.now()
     if (!shouldSend(this.state, type, now)) return
     this.state = recordSend(this.state, type, now)

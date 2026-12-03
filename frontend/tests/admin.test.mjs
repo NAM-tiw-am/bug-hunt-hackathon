@@ -90,14 +90,58 @@ test('reporter backs off for 60 seconds after a 429 and recovers', async () => {
   })
 })
 
-test('reporter never carries occurred_at or synthesizes repeated_suspicious_activity', async () => {
-  await withModule('/src/lib/malpractice-reporter.ts', (m) => {
-    const reporter = new m.MalpracticeReporter()
-    // The public surface only accepts server-known types; there is no
-    // repeated_suspicious_activity constructor anywhere in the module.
-    assert.equal(typeof reporter.report, 'function')
-    assert.equal(typeof reporter.wouldSend, 'function')
-    const source = JSON.stringify(Object.keys(m))
-    assert.ok(!source.includes('occurred_at'), 'the reporter API never exposes occurred_at')
+// Stub the global fetch so the fire-and-forget POST issued through api()
+// (SSR: api() calls the global fetch with the path as-is and a JSON-stringified
+// body) lands in `calls` instead of the network. Returns the restore function.
+function stubFetch(calls) {
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), body: init && init.body ? JSON.parse(init.body) : null })
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+  }
+  return () => {
+    globalThis.fetch = realFetch
+  }
+}
+
+test('reporter posts the real body: type, sliced detail, metadata, never occurred_at', async () => {
+  await withModule('/src/lib/malpractice-reporter.ts', async (m) => {
+    const calls = []
+    const restoreFetch = stubFetch(calls)
+    try {
+      const reporter = new m.MalpracticeReporter()
+      reporter.report('clipboard_paste', { detail: 'x'.repeat(1500), metadata: { length: 250 } })
+      // report() is fire-and-forget: give the POST a tick to land
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      assert.equal(calls.length, 1, 'exactly one POST leaves the reporter')
+      assert.ok(calls[0].url.includes('/v1/malpractice/events'))
+      // detail is sliced to 1000 chars, metadata passes through unchanged,
+      // and occurred_at never rides along (the server records its own time)
+      assert.deepEqual(calls[0].body, { type: 'clipboard_paste', detail: 'x'.repeat(1000), metadata: { length: 250 } })
+      assert.ok(!('occurred_at' in calls[0].body), 'occurred_at must never be sent')
+    } finally {
+      restoreFetch()
+    }
+  })
+})
+
+test('repeated_suspicious_activity is never sent (runtime allow-list)', async () => {
+  await withModule('/src/lib/malpractice-reporter.ts', async (m) => {
+    assert.deepEqual(
+      [...m.MALPRACTICE_EVENT_TYPES],
+      ['clipboard_copy', 'clipboard_paste', 'ctrl_c', 'ctrl_v', 'ctrl_shift_i', 'other'],
+    )
+    const calls = []
+    const restoreFetch = stubFetch(calls)
+    try {
+      const reporter = new m.MalpracticeReporter()
+      // A JS call site bypasses the compile-time union, so only the runtime
+      // allow-list inside report() can stop the send.
+      reporter.report('repeated_suspicious_activity')
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      assert.equal(calls.length, 0, 'the allow-list guard must drop the unknown type before fetch')
+    } finally {
+      restoreFetch()
+    }
   })
 })
