@@ -2533,12 +2533,15 @@ def audit_log(
     for one of the caller's tenant's event scopes.
 
     ``action`` matches exactly; ``action_prefix`` matches the leading segment
-    ("incident." picks up every incident admin action). The compare is
-    ``left(action, char_length(:ap)) = :ap`` on bound parameters, so a prefix
-    containing SQL/LIKE metacharacters ("%", "_") matches literally instead of
-    widening the filter. This keeps high-frequency telemetry receipts
-    ("malpractice.event_received") out of a console feed that asks for
-    "incident." without the client having to download and discard them.
+    ("incident." picks up every incident admin action). The compare is an
+    escaped ``LIKE :ap ESCAPE '\'`` on a bound parameter: the prefix's LIKE
+    metacharacters ("%", "_", backslash) are escaped in Python, so a prefix
+    still matches literally, and the pattern can use the text_pattern_ops
+    index on audit.entries.action (migration 0026) -- the earlier
+    ``left(action, char_length(:ap)) = :ap`` form could not use any index on a
+    table that grows by one telemetry receipt per accepted POST. This keeps
+    high-frequency receipts ("malpractice.event_received") out of a console
+    feed that asks for "incident." without the client downloading them.
     """
     clauses: list[str] = []
     binds: dict = {"n": limit}
@@ -2558,11 +2561,12 @@ def audit_log(
         total_clauses.append("action = :action")
         total_binds["action"] = action
     if action_prefix:
-        prefix_clause = "left(action, char_length(:ap)) = :ap"
+        escaped_prefix = action_prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        prefix_clause = "action LIKE :ap ESCAPE '\\'"
         clauses.append(prefix_clause)
-        binds["ap"] = action_prefix
+        binds["ap"] = escaped_prefix + "%"
         total_clauses.append(prefix_clause)
-        total_binds["ap"] = action_prefix
+        total_binds["ap"] = escaped_prefix + "%"
     if actor_id:
         # a tampered non-UUID filter must fail as 422, not a 500 from the DB cast
         if not _is_uuid(actor_id):
@@ -3248,8 +3252,9 @@ def list_admin_users(
 
     Returns tenant-scoped accounts with role, creation time, the newest session
     creation time as the last-login proxy (``app.users`` records no login
-    timestamp) and the currently active sessions per account, so an admin can
-    revoke a lost or compromised staff session. ``role=staff`` is the shorthand
+    timestamp) and the currently active sessions per account (the 10 newest,
+    with ``active_sessions`` carrying the true total), so an admin can revoke a
+    lost or compromised staff session. ``role=staff`` is the shorthand
     for reviewer+organizer+admin; any exact role value is also accepted. A read
     endpoint: it writes no audit entry, matching every other admin list read.
     """
@@ -3290,12 +3295,21 @@ def list_admin_users(
             ids = [str(r["id"]) for r in rows]
             sess_binds = {f"u{i}": uid for i, uid in enumerate(ids)}
             placeholders = ", ".join(f"CAST(:u{i} AS uuid)" for i in range(len(ids)))
+            # One LATERAL per user instead of a shared LIMIT 500 across the
+            # whole page (merge review F6): a shared cap truncated the newest
+            # rows for accounts later in the list, so their active_sessions
+            # count could exceed the sessions actually returned. Each account
+            # now always gets its own 10 newest sessions, matching the [:10]
+            # slice below.
             sess_rows = (
                 s.execute(
                     text(
-                        "SELECT id, user_id, created_at, last_seen_at, user_agent FROM app.sessions "
-                        f"WHERE revoked_at IS NULL AND user_id IN ({placeholders}) "  # nosec B608  # placeholders built from enumerate; values bound below
-                        "ORDER BY last_seen_at DESC LIMIT 500"
+                        "SELECT se.id, se.user_id, se.created_at, se.last_seen_at, se.user_agent "
+                        f"FROM app.users u2 JOIN LATERAL ( "  # nosec B608  # placeholders built from enumerate; values bound below
+                        "SELECT s.id, s.user_id, s.created_at, s.last_seen_at, s.user_agent FROM app.sessions s "
+                        "WHERE s.revoked_at IS NULL AND s.user_id = u2.id "
+                        "ORDER BY s.last_seen_at DESC LIMIT 10 "
+                        f") se ON true WHERE u2.id IN ({placeholders})"
                     ),
                     sess_binds,
                 )
@@ -3388,6 +3402,11 @@ def event_score_ledger(
                 "submission_id": str(r["submission_id"]) if r["submission_id"] else None,
                 "component": r["component"],
                 "kind": r["kind"],
+                # NUMERIC(10,2) reaches Python as an exact 2dp Decimal, so this
+                # float() is the nearest double to that exact value -- no
+                # accumulation noise is introduced at serialization (merge
+                # review F8). The wire type stays a number; the console renders
+                # it through toFixed(2) and never sums raw floats.
                 "points": float(r["points"]),
                 "reason_code": r["reason_code"],
                 "category": r["category"],
@@ -3407,14 +3426,18 @@ def revoke_staff_session(
     request: Request,
     p: Principal = Depends(admin_step_up_verified),
 ):
-    """Admin-initiated revocation of a staff session.
+    """Admin-initiated session revocation for any tenant user.
 
     Until now a session could only be revoked by its owner
     (``DELETE /v1/me/sessions/{id}``); this endpoint lets an admin with a fresh
-    password confirmation kill a lost or compromised staff session, revoking
-    the session row and its refresh-token family. Foreign, missing and
-    already-revoked ids all return the same non-enumerating NOT_FOUND (the
-    ownership-verification behavior of REM-078, generalized to admins).
+    password confirmation kill a lost or compromised session, revoking
+    the session row and its refresh-token family. The target can be any user
+    of the tenant: staff (the Admin console only surfaces staff sessions) and,
+    deliberately, participants -- revoking a participant's session is part of
+    the live malpractice response playbook, which the console does not expose.
+    Foreign, missing and already-revoked ids all return the same
+    non-enumerating NOT_FOUND (the ownership-verification behavior of
+    REM-078, generalized to admins).
     """
     if not _is_uuid(session_id):
         raise ApiError("VALIDATION_ERROR", details={"session_id": "Must be a valid UUID."})

@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, ApiRequestError } from '../../lib/api'
-import type { AdminEvent, LeaderboardResponse, LeaderboardRow, LiveOps } from '../../lib/types'
+import type { LeaderboardResponse, LeaderboardRow, LiveOps } from '../../lib/types'
 import { fmtDateTime, fmtPoints } from '../../lib/format'
 import { Panel, Button, Field, Chip, EmptyState, ErrorBanner, LoadingShell } from '../../ui/components'
 import { Modal, ConfirmDialog, Pagination, useToast } from '../../admin/ui'
+import { useSelectedEvent } from '../../admin/SelectedEvent'
 import { useAuth } from '../../lib/auth'
 import { adminErrorText, needsStepUp, StepUpGateHint, StepUpPanel, useStepUpWindow } from '../../components/StepUp'
 
@@ -38,11 +39,9 @@ export default function Scoreboard() {
   const queryClient = useQueryClient()
   const isAdmin = user?.role === 'admin'
 
-  const eventsQ = useQuery({
-    queryKey: ['admin-events'],
-    queryFn: () => api<{ events: AdminEvent[] }>('/v1/admin/events'),
-  })
-  const [eventId, setEventId] = useState('')
+  // Shared selection (F2): the scoreboard picker reads and writes the
+  // console-wide event choice, so the shell follows the event being scored.
+  const { events, eventId, setEventId } = useSelectedEvent()
   const [stageId, setStageId] = useState('')
   const [tab, setTab] = useState<'board' | 'history'>('board')
   const [adjustOpen, setAdjustOpen] = useState(false)
@@ -64,10 +63,6 @@ export default function Scoreboard() {
     refetchInterval: 15_000,
   })
   const rows = boardQ.data?.snapshot?.rows ?? []
-
-  useEffect(() => {
-    if (!eventId && eventsQ.data?.events.length) setEventId(eventsQ.data.events[0].id)
-  }, [eventsQ.data, eventId])
 
   useEffect(() => {
     if (!stageId || !stages.some((s) => s.id === stageId)) setStageId(stages[0]?.id ?? '')
@@ -125,7 +120,7 @@ export default function Scoreboard() {
         <div className="select-wrap">
           <select id="sb-event" className="select" value={eventId} onChange={(e) => setEventId(e.target.value)}>
             <option value="">Select event</option>
-            {(eventsQ.data?.events ?? []).map((e) => <option key={e.id} value={e.id}>{e.name} ({e.status})</option>)}
+            {(events ?? []).map((e) => <option key={e.id} value={e.id}>{e.name} ({e.status})</option>)}
           </select>
         </div>
       </div>

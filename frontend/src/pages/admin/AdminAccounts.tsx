@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
 import { api, ApiRequestError } from '../../lib/api'
 import { fmtDateTime } from '../../lib/format'
 import { Panel, Button, Field, Chip, EmptyState, ErrorBanner, LoadingShell } from '../../ui/components'
@@ -53,12 +53,26 @@ export default function AdminAccounts() {
   const [resetPasswordValue, setResetPasswordValue] = useState('')
   const [revokeSession, setRevokeSession] = useState<StaffSession | null>(null)
 
-  const usersQ = useQuery({
+  // Directory pagination (F6 review): walk the offset pages with "load more"
+  // instead of a hardcoded limit=200, so a directory bigger than one page
+  // stays reachable. Polling refetches the loaded pages (console scale).
+  const usersQ = useInfiniteQuery({
     queryKey: ['admin-users', 'staff'],
-    queryFn: () => api<{ users: StaffUser[]; total: number }>(`/v1/admin/users?role=staff&limit=200`),
+    queryFn: ({ pageParam }) =>
+      api<{ users: StaffUser[]; total: number }>(`/v1/admin/users?role=staff&limit=50&offset=${pageParam}`),
+    initialPageParam: 0,
+    getNextPageParam: (last, allPages) => {
+      const loaded = allPages.reduce((n, p) => n + p.users.length, 0)
+      return loaded < last.total ? loaded : undefined
+    },
     refetchInterval: 30_000,
     retry: false,
   })
+  const staff = usersQ.data?.pages.flatMap((p) => p.users) ?? []
+  const staffTotal = usersQ.data?.pages[usersQ.data.pages.length - 1]?.total ?? 0
+  // The API returns each account's 10 newest sessions with the true
+  // active_sessions count; surface accounts whose older sessions are not listed.
+  const sessionTruncated = staff.filter((u) => u.active_sessions > u.sessions.length)
 
   function clearMessages() {
     setError(null)
@@ -190,14 +204,14 @@ export default function AdminAccounts() {
       <Panel exhibit="02" title="Directory">
         {usersQ.isLoading && <LoadingShell label="Loading staff directory" />}
         {usersQ.isError && <ErrorBanner error={usersQ.error} onRetry={() => void usersQ.refetch()} />}
-        {usersQ.data && usersQ.data.users.length === 0 && <EmptyState title="No staff accounts" note="Register the first reviewer or organizer above." />}
-        {usersQ.data && usersQ.data.users.length > 0 && (
+        {usersQ.data && staff.length === 0 && <EmptyState title="No staff accounts" note="Register the first reviewer or organizer above." />}
+        {usersQ.data && staff.length > 0 && (
           <div className="table-scroll">
             <table className="table">
-              <caption className="sr-only">Staff accounts, {usersQ.data.total} total</caption>
+              <caption className="sr-only">Staff accounts, {staffTotal} total</caption>
               <thead><tr><th scope="col">Name</th><th scope="col">Email</th><th scope="col">Role</th><th scope="col">Created</th><th scope="col">Last login</th><th scope="col">Actions</th></tr></thead>
               <tbody>
-                {usersQ.data.users.map((a) => (
+                {staff.map((a) => (
                   <tr key={a.id}>
                     <td style={{ fontWeight: 600 }}>{a.name}</td>
                     <td className="small">{a.email}</td>
@@ -218,17 +232,24 @@ export default function AdminAccounts() {
           </div>
         )}
         {usersQ.data && (
-          <p className="muted small" style={{ marginTop: 8 }}>
-            {usersQ.data.total} staff account{usersQ.data.total === 1 ? '' : 's'}. Participants are managed on the
-            Participants page, not here.
-          </p>
+          <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+            <p className="muted small" style={{ margin: 0 }}>
+              {staff.length} of {staffTotal} staff account{staffTotal === 1 ? '' : 's'}. Participants are managed on the
+              Participants page, not here.
+            </p>
+            {usersQ.hasNextPage && (
+              <Button size="sm" disabled={usersQ.isFetchingNextPage} onClick={() => void usersQ.fetchNextPage()}>
+                {usersQ.isFetchingNextPage ? 'Loading' : 'Load more staff accounts'}
+              </Button>
+            )}
+          </div>
         )}
       </Panel>
 
-      {usersQ.data && usersQ.data.users.some((u) => u.sessions.length > 0) && (
+      {staff.some((u) => u.sessions.length > 0) && (
         <Panel exhibit="03" title="Active staff sessions">
           <div className="ruled" style={{ maxHeight: 320, overflowY: 'auto' }}>
-            {usersQ.data.users.flatMap((u) =>
+            {staff.flatMap((u) =>
               u.sessions.map((s) => (
                 <div key={s.id} className="kv-row" style={{ alignItems: 'center' }}>
                   <span className="small">
@@ -250,7 +271,15 @@ export default function AdminAccounts() {
           </div>
           <p className="muted small" style={{ marginTop: 8 }}>
             Revoking a session kills its access token and refresh-token family; the account itself stays active. The
-            action is audited.
+            action is audited. Each account shows its 10 newest sessions.
+            {sessionTruncated.length > 0 && (
+              <>
+                {' '}
+                {sessionTruncated.map((u) => `${u.name} (+${u.active_sessions - u.sessions.length} older)`).join(', ')}{' '}
+                {sessionTruncated.length === 1 ? 'has' : 'have'} more active sessions than listed; a password reset
+                revokes every session at once.
+              </>
+            )}
           </p>
         </Panel>
       )}

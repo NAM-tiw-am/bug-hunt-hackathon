@@ -1201,6 +1201,12 @@ def test_audit_list_action_prefix_filter(client):
     assert metachar.status_code == 200, metachar.text
     assert metachar.json()["entries"] == []
 
+    # A backslash in the prefix must survive the LIKE escaping (it is the
+    # ESCAPE character itself) without erroring or widening the match.
+    backslash = organizer.get("/v1/admin/audit", params={"action_prefix": "event.\\%"})
+    assert backslash.status_code == 200, backslash.text
+    assert backslash.json()["entries"] == []
+
     unrelated_prefix = organizer.get("/v1/admin/audit", params={"action_prefix": "incident."})
     assert unrelated_prefix.status_code == 200, unrelated_prefix.text
     assert unrelated_prefix.json()["entries"] == []

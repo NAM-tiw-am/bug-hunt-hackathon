@@ -1,8 +1,10 @@
-// Incident status transition matrix mirroring the server-side enforcement in
-// backend/app/routers/admin_malpractice.py (STATUS_TRANSITIONS). The UI
-// disables buttons for illegal transitions; the API remains the enforcement
-// point, so a stale client can never complete a transition the server would
-// reject with VALIDATION_ERROR.
+// Incident status transition matrix, deliberately narrower than the
+// server-side enforcement in backend/app/routers/admin_malpractice.py
+// (STATUS_TRANSITIONS): the server also accepts identity/self transitions
+// (e.g. new -> new) that the UI never offers. The UI disables buttons for
+// illegal transitions; the API remains the enforcement point, so a stale
+// client can never complete a transition the server would reject with
+// VALIDATION_ERROR.
 
 export const INCIDENT_STATUSES = ['new', 'under_review', 'confirmed', 'dismissed', 'action_taken'] as const
 export type IncidentStatus = (typeof INCIDENT_STATUSES)[number]

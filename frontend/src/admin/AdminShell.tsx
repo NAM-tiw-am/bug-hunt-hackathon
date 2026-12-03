@@ -11,6 +11,7 @@ import { BellIcon, ClipboardCheckIcon, GridIcon, IncidentIcon, KeyIcon, LogoutIc
 import { SettingsIcon as GearIcon, ShieldIcon } from '../ui/icons'
 import { fmtDateTime } from '../lib/format'
 import { loadReadAnnouncementIds, markAllAnnouncementsRead, markAnnouncementRead, useStaffAnnouncements, type StaffAnnouncement } from './useStaffAnnouncements'
+import { SelectedEventProvider, useSelectedEvent } from './SelectedEvent'
 import './admin.css'
 
 interface NavItem {
@@ -130,26 +131,30 @@ function ShellInner({ children }: { children: ReactNode }) {
 
   useEffect(purgeLegacyWorkspace, [])
 
-  // Header context comes from the real API: the first (seeded) event's status
-  // plus the open malpractice incidents that need attention. Both degrade
+  // Header context comes from the shared selected event (F2): the chip, the
+  // name and the incident badge all follow the event the organizer picked on
+  // Malpractice/Scoreboard (or in the sidebar picker below), defaulting to
+  // the live event instead of "the first seeded event". The badge (F3) never
+  // counts a newest-100 window: the server counts each open status across the
+  // whole event and the shell sums the two totals. Everything degrades
   // silently so the shell stays usable while a query is loading or failing.
-  const eventsQ = useQuery({
-    queryKey: ['admin-events'],
-    queryFn: () => api<{ events: { id: string; name: string; slug: string; status: string }[] }>('/v1/admin/events'),
-    staleTime: 30_000,
-  })
-  const eventId = eventsQ.data?.events[0]?.id ?? null
-  const incidentsQ = useQuery({
-    queryKey: ['admin-shell-incidents', eventId],
-    queryFn: () =>
-      api<{ incidents: { status: string }[] }>(`/v1/admin/events/${eventId}/incidents?limit=100&offset=0`),
+  const { events, event, eventId, setEventId, isLoading: eventsLoading } = useSelectedEvent()
+  const newIncidentsQ = useQuery({
+    queryKey: ['admin-shell-open-incidents', eventId, 'new'],
+    queryFn: () => api<{ total: number }>(`/v1/admin/events/${eventId}/incidents?status=new&limit=1&offset=0`),
     enabled: !!eventId,
     refetchInterval: 30_000,
     retry: false,
   })
-  const openIncidents = (incidentsQ.data?.incidents ?? []).filter((i) => i.status === 'new' || i.status === 'under_review').length
+  const reviewIncidentsQ = useQuery({
+    queryKey: ['admin-shell-open-incidents', eventId, 'under_review'],
+    queryFn: () => api<{ total: number }>(`/v1/admin/events/${eventId}/incidents?status=under_review&limit=1&offset=0`),
+    enabled: !!eventId,
+    refetchInterval: 30_000,
+    retry: false,
+  })
+  const openIncidents = (newIncidentsQ.data?.total ?? 0) + (reviewIncidentsQ.data?.total ?? 0)
 
-  const event = eventsQ.data?.events[0] ?? null
   const eventTone = event ? EVENT_TONE[event.status] ?? 'muted' : 'muted'
 
   async function signOut() {
@@ -169,9 +174,16 @@ function ShellInner({ children }: { children: ReactNode }) {
             <>
               <span className={`chip chip-tone-${eventTone}`} title="Overall competition status">{event.status}</span>
               <div className="muted small" style={{ marginTop: 6 }}>{event.name} {'·'} {event.slug}</div>
+              {events.length > 1 && (
+                <div className="select-wrap" style={{ marginTop: 8 }}>
+                  <select className="select" aria-label="Select event for this console" value={eventId} onChange={(e) => setEventId(e.target.value)}>
+                    {events.map((e) => <option key={e.id} value={e.id}>{e.name} ({e.status})</option>)}
+                  </select>
+                </div>
+              )}
             </>
           ) : (
-            <span className="muted small">{eventsQ.isLoading ? 'Loading' : 'No event yet'}</span>
+            <span className="muted small">{eventsLoading ? 'Loading' : 'No event yet'}</span>
           )}
         </div>
         <nav className="admin-nav" aria-label="Sections">
@@ -228,7 +240,9 @@ function ShellInner({ children }: { children: ReactNode }) {
 export function AdminShell({ children }: { children: ReactNode }) {
   return (
     <ToastProvider>
-      <ShellInner>{children}</ShellInner>
+      <SelectedEventProvider>
+        <ShellInner>{children}</ShellInner>
+      </SelectedEventProvider>
     </ToastProvider>
   )
 }

@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, ApiRequestError } from '../../lib/api'
-import type { AdminEvent, AuditEntry } from '../../lib/types'
+import type { AuditEntry } from '../../lib/types'
 import { fmtDateTime } from '../../lib/format'
 import { Panel, Button, Field, Chip, EmptyState, StatusChip } from '../../ui/components'
 import { Modal, ConfirmDialog, useToast } from '../../admin/ui'
+import { useSelectedEvent } from '../../admin/SelectedEvent'
 import { useAuth } from '../../lib/auth'
 import { adminErrorText, needsStepUp, StepUpGateHint, StepUpPanel, useStepUpWindow } from '../../components/StepUp'
 import {
@@ -104,14 +105,9 @@ function IncidentsPanel() {
   const toast = useToast()
   const isAdmin = user?.role === 'admin'
 
-  const eventsQ = useQuery({
-    queryKey: ['admin-events'],
-    queryFn: () => api<{ events: AdminEvent[] }>('/v1/admin/events'),
-  })
-  const [eventId, setEventId] = useState('')
-  useEffect(() => {
-    if (!eventId && eventsQ.data?.events.length) setEventId(eventsQ.data.events[0].id)
-  }, [eventsQ.data, eventId])
+  // Shared selection (F2): this page reads and writes the console-wide event
+  // choice, so the shell badge follows the event under review here.
+  const { events, eventId, setEventId, isLoading: eventsLoading } = useSelectedEvent()
 
   const [typeFilter, setTypeFilter] = useState('')
   const [statusFilter, setStatusFilter] = useState('')
@@ -149,6 +145,10 @@ function IncidentsPanel() {
     initialPageParam: 0,
     getNextPageParam: (lastPage) =>
       lastPage.offset + lastPage.incidents.length < lastPage.total ? lastPage.offset + lastPage.incidents.length : undefined,
+    // Polling refetches every loaded page, and offset pages can duplicate or
+    // skip a row when incidents shift between pages mid-walk. Accepted at
+    // console scale (merge review F5); the audit streams below already use
+    // cursor pagination if this surface ever needs the same hardening.
     refetchInterval: 20_000,
   })
 
@@ -255,7 +255,8 @@ function IncidentsPanel() {
 
   return (
     <>
-      {!eventId && eventsQ.data && <EmptyState title="Select an event" note="Incidents are scoped to one event." />}
+      {!eventId && eventsLoading && <p className="muted small">Loading events.</p>}
+      {!eventId && !eventsLoading && <EmptyState title="Select an event" note="Incidents are scoped to one event." />}
       {eventId && (
         <Panel title="Incidents" actions={<Chip tone="signal" size="lg">auto-refresh 20s</Chip>}>
           {isAdmin && (
@@ -268,6 +269,7 @@ function IncidentsPanel() {
           )}
           {error && <div className="banner banner-tone-danger" role="alert">{error}</div>}
           <div className="admin-toolbar">
+            <div className="select-wrap"><select className="select" aria-label="Select event" value={eventId} onChange={(e) => setEventId(e.target.value)}><option value="" disabled>Select event</option>{events.map((e) => <option key={e.id} value={e.id}>{e.name} ({e.status})</option>)}</select></div>
             <div className="select-wrap"><select className="select" aria-label="Filter by type" value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)}><option value="">All event types</option>{typesQ.options.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}</select></div>
             <div className="select-wrap"><select className="select" aria-label="Filter by status" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}><option value="">All statuses</option>{INCIDENT_STATUSES.map((s) => <option key={s} value={s}>{s.replaceAll('_', ' ')}</option>)}</select></div>
             <div className="select-wrap"><select className="select" aria-label="Filter by severity" value={sevFilter} onChange={(e) => setSevFilter(e.target.value)}><option value="">All severities</option>{INCIDENT_SEVERITIES.map((s) => <option key={s} value={s}>{s}</option>)}</select></div>

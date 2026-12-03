@@ -25,14 +25,19 @@ const POLICY_ACTION: Record<string, ClipboardAction> = {
 /**
  * Best-effort telemetry for a blocked clipboard interaction. Copy and cut map
  * to clipboard_copy, paste and drop to clipboard_paste with the payload length
- * (metadata.length drives the server's severity grading). Never throws and
- * never logs; the reporter coalesces, buckets and backs off internally.
+ * (metadata.length drives the server's severity grading). Paste carries its
+ * payload on clipboardData; a drop carries it on dataTransfer, so both are
+ * read. Never throws and never logs; the reporter coalesces, buckets and
+ * backs off internally.
+ *
+ * Exported for tests (workspace_clipboard_dom_report.test.mjs) which stub
+ * fetch to observe the reported body.
  */
-function reportBlockedEvent(action: ClipboardAction, event: Event): void {
+export function reportBlockedEvent(action: ClipboardAction, event: Event): void {
   if (action === 'paste' || action === 'drop') {
     let length: number | undefined
     try {
-      const data = (event as ClipboardEvent).clipboardData
+      const data = (event as ClipboardEvent).clipboardData ?? (event as DragEvent).dataTransfer
       const text = typeof data?.getData === 'function' ? data.getData('text') : ''
       if (text) length = text.length
     } catch {
