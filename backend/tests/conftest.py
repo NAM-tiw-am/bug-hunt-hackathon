@@ -37,30 +37,68 @@ os.environ["ENVIRONMENT"] = "development"
 os.environ["JWT_SECRET"] = "test-secret-not-for-production-0123456789abcdef32bytes"
 
 
-def _ensure_packaging_flag_manifests() -> None:
-    """AUD-041: flag plaintexts are untracked packaging output, not repo files.
+def _flag_manifest_in_sync(plaintext_path: pathlib.Path, manifest_path: pathlib.Path) -> bool:
+    """True when the hash manifest exists and its hashes match the plaintexts
+    under the current JWT_SECRET (version-0 semantics: the raw jwt_secret is the
+    HMAC key). A missing or stale manifest, for example one generated under a
+    different JWT_SECRET or an older packaging run, returns False so the
+    bootstrap regenerates it instead of leaving a leftover artifact behind.
+    """
+    import hashlib
+    import hmac
+    import json
 
-    The side quest plaintexts and FLAG-1 live in untracked organizer-only
-    manifests that scripts/build_marina_challenge.py produces. Seeding (and
-    the tests that submit flag codes) need them to exist, so a fresh checkout
-    bootstraps them here exactly like the database bootstrap below keeps bare
-    `pytest` working. Values generated this way are fresh random event flags;
-    they never print and never get committed.
+    if not plaintext_path.exists() or not manifest_path.exists():
+        return False
+    secret = os.environ.get("JWT_SECRET", "dev-only-insecure-secret-replace-me")
+    fingerprint = hashlib.sha256(secret.encode()).hexdigest()[:16]
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        plaintext = json.loads(plaintext_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if manifest.get("secret_fingerprint") != fingerprint:
+        return False
+    hashes = {row.get("flag_key"): row.get("code_hash") for row in manifest.get("flags", [])}
+    for row in plaintext.get("flags", []):
+        expected = hmac.new(secret.encode(), row["plaintext"].strip().encode(), hashlib.sha256).hexdigest()
+        if hashes.get(row["flag_key"]) != expected:
+            return False
+    return True
+
+
+def _ensure_packaging_flag_manifests() -> None:
+    """AUD-041: flag material is untracked packaging output, not repo files.
+
+    The side quest plaintexts, FLAG-1 and the build-time hash manifest live in
+    untracked organizer-only files that scripts/build_marina_challenge.py
+    produces. Seeding (and the tests that submit flag codes) need them to exist
+    and to agree with each other, so a fresh checkout bootstraps them here
+    exactly like the database bootstrap below keeps bare `pytest` working. A
+    missing or stale hash manifest (for example one left over from a different
+    JWT_SECRET or an older packaging run) is regenerated so the consistency test
+    does not fail on a leftover artifact. Values generated this way are fresh
+    random event flags; they never print and never get committed.
     """
     needed = [
         REPO_ROOT / "organizer" / "sidequest-plaintext.json",
         REPO_ROOT / "organizer" / "flag-1-plaintext.json",
+        REPO_ROOT / "organizer" / "sidequest-flags.json",
     ]
-    if all(path.exists() for path in needed):
+    if all(path.exists() for path in needed) and _flag_manifest_in_sync(needed[0], needed[2]):
         return
     proc = subprocess.run(
         [sys.executable, str(REPO_ROOT / "scripts" / "build_marina_challenge.py"), "--flags-only"],
         capture_output=True,
         text=True,
     )
-    if proc.returncode != 0 or not all(path.exists() for path in needed):
+    if (
+        proc.returncode != 0
+        or not all(path.exists() for path in needed)
+        or not _flag_manifest_in_sync(needed[0], needed[2])
+    ):
         raise RuntimeError(
-            "packaging bootstrap failed: could not generate the untracked flag manifests "
+            "packaging bootstrap failed: could not generate consistent untracked flag manifests "
             "(python scripts/build_marina_challenge.py --flags-only).\n" + (proc.stderr or proc.stdout)[-1500:]
         )
 
