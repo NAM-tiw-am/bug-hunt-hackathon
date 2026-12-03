@@ -17,30 +17,46 @@ the §20.1 predicates:
 
 CLI (§20.1): --api-url --workspace-id --clients --inject-at {post-commit,
 before-commit,replay-conflict,revision-conflict,compaction-boundary} --out
+[--token <workspace principal JWT>] [--organizer-token <organizer JWT>] [--operator <id>]
+
+Authentication (shipped backend contract): every workspace and testing route
+requires a signed bearer session (``Authorization: Bearer <token>``). ``--token``
+is the workspace principal (participant/editor identity) used for the change,
+state, revisions and resolve-conflict routes; ``--organizer-token`` is required
+by the organizer-only drill surfaces (``POST /v1/testing/faults``,
+``POST /v1/testing/revoke-membership``, ``POST/GET /v1/testing/compaction*``).
+Tokens travel only in headers and are never printed or written to the result.
 
 Backend contract this harness drives (see README):
-- POST /v1/testing/faults            {"point", "workspace_id"}   -> 200 {"armed": ...} (one-shot kill)
-- GET  /v1/testing/health                                        (probe/reconnect)
-- GET  /v1/testing/append-counts     ?workspace_id=...           (dev-only audit)
+- POST /v1/testing/faults            {"point", "workspace_id"}   -> 200 {"armed": ...} (one-shot kill; organizer)
+- GET  /v1/testing/health                                        (probe/reconnect; any signed principal)
+- GET  /v1/testing/append-counts     ?workspace_id=...           (dev-only audit; any signed principal)
 - PATCH /v1/workspaces/{id}/changes  header X-Workspace-Lease: <lease token>;
        {"client_change_id", "base_revision", "change_bytes", "change_hash", "recovery"}
-       where change_bytes is the canonical full-document string
-       json.dumps({"files": {path: {"content", "mode"}}}, sort_keys=True,
-       separators=(",", ":"), ensure_ascii=False) and change_hash its SHA-256 hex
-- GET  /v1/workspaces/{id}/state     -> {"revision", "state_hash", ...}
-- POST /v1/workspaces/{id}/resolve-conflict {"client_change_id", "resolution"}
-- POST /v1/testing/compaction        {"workspace_id", "boundary_revision"}
-- GET  /v1/testing/compaction/status -> {"open_level": bool}
-- POST /v1/testing/lease             {"ttl_s"} / POST /v1/testing/revoke-membership
+       where client_change_id is a 32-64 char UUID string, change_bytes is the
+       canonical full-document string json.dumps({"files": {path: {"content", "mode"}}},
+       sort_keys=True, separators=(",", ":"), ensure_ascii=False) and change_hash its
+       SHA-256 hex over exactly those bytes (the server re-hashes the submitted bytes
+       and rejects a mismatch)
+- GET  /v1/workspaces/{id}/state     -> {"workspace_id", "revision", "state_hash", "locked", "status"}
+- POST /v1/workspaces/{id}/resolve-conflict {"client_change_id", "resolution": "take-server"}
+       -> {"workspace_id", "client_change_id", "resolution", "revision", "state_hash", "resolved"};
+       only take-server is supported (overwrite -> VALIDATION_ERROR): take-server discards
+       the pending client change, so nothing is re-uploaded and no change_hash travels
+       here; any bytes the harness re-asserts go through PATCH /changes with a hash
+       computed over the exact bytes submitted
+- GET  /v1/workspaces/{id}/revisions -> {"revisions": [...]} (compaction drill)
+- POST /v1/testing/compaction        {"workspace_id", "boundary_revision"} (organizer)
+- GET  /v1/testing/compaction/status -> {"open_level": bool} (organizer)
+- POST /v1/testing/lease             {"ttl_s"} / POST /v1/testing/revoke-membership (organizer)
 """
 
 from __future__ import annotations
 
 import argparse
-import hashlib
-import json
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -75,10 +91,23 @@ OUTCOME_BACKEND_UNAVAILABLE = "backend_unavailable"
 OUTCOME_ERROR = "error"
 
 
-def change_record(client_change_id: str, phase: str, **kw: Any) -> dict[str, Any]:
+def new_change_id() -> str:
+    """A shipped-contract client_change_id: UUID hex (32 chars, uuid-column safe).
+
+    The backend ``ChangeIn`` model bounds client_change_id at 32-64 characters
+    and the workspace_revisions/receipts tables store it as uuid, so the
+    short human labels from earlier revisions (e.g. ``burst-c1-n1``) were
+    rejected 422 before any durability scenario could run. The label travels
+    in the per-change record instead.
+    """
+    return uuid.uuid4().hex
+
+
+def change_record(client_change_id: str, phase: str, label: str | None = None, **kw: Any) -> dict[str, Any]:
     rec: dict[str, Any] = {
         "client_change_id": client_change_id,
         "phase": phase,
+        "label": label,
         "revision": None,
         "receipt_hash": None,
         "outcome": OUTCOME_ERROR,
@@ -89,19 +118,53 @@ def change_record(client_change_id: str, phase: str, **kw: Any) -> dict[str, Any
     return rec
 
 
-class WorkspaceClient:
-    """Thin HTTP driver for the workspace change API + dev-only fault hook."""
+#: Paths served by organizer-only drill routes (require_organizer in
+#: backend/app/routers/workspace.py); every other route takes the workspace
+#: principal. Both principals are accepted wherever the weaker one is.
+ORGANIZER_ONLY_PATH_PREFIXES = (
+    "/v1/testing/faults",
+    "/v1/testing/revoke-membership",
+    "/v1/testing/compaction",
+)
 
-    def __init__(self, api_url: str, workspace_id: str, lease_token: str | None = None):
+
+class WorkspaceClient:
+    """Thin HTTP driver for the workspace change API + dev-only fault hook.
+
+    Every request carries the signed bearer session the backend requires
+    (``Authorization: Bearer <token>``): the workspace principal token for the
+    participant routes and the organizer token for the organizer-only drill
+    surfaces. Tokens are never logged or written to results.
+    """
+
+    def __init__(
+        self,
+        api_url: str,
+        workspace_id: str,
+        lease_token: str | None = None,
+        bearer_token: str | None = None,
+        organizer_token: str | None = None,
+    ):
         self.api_url = api_url.rstrip("/")
         self.workspace_id = workspace_id
         self.lease_token = lease_token or ""
+        self.bearer_token = bearer_token
+        self.organizer_token = organizer_token
         self.http = httpx.Client(timeout=REQUEST_TIMEOUT_S)
 
     def close(self) -> None:
         self.http.close()
 
     # -- low level ---------------------------------------------------------
+    def _auth_header(self, path: str) -> dict[str, str]:
+        """Bearer header for one request path (F1a: the backend rejects every
+        unauthenticated call with 401 - GET /state, PATCH /changes and the
+        /v1/testing/* drill surfaces all require a signed principal)."""
+        token = self.bearer_token or self.organizer_token
+        if path.startswith(ORGANIZER_ONLY_PATH_PREFIXES):
+            token = self.organizer_token or self.bearer_token
+        return {"Authorization": f"Bearer {token}"} if token else {}
+
     def request(
         self,
         method: str,
@@ -110,7 +173,9 @@ class WorkspaceClient:
         params: dict | None = None,
         headers: dict | None = None,
     ) -> httpx.Response:
-        return self.http.request(method, self.api_url + path, json=json_body, params=params, headers=headers)
+        merged = dict(self._auth_header(path))
+        merged.update(headers or {})
+        return self.http.request(method, self.api_url + path, json=json_body, params=params, headers=merged)
 
     def arm_fault(self, point: str) -> dict[str, Any]:
         resp = self.request("POST", "/v1/testing/faults", {"point": point, "workspace_id": self.workspace_id})
@@ -149,21 +214,12 @@ class WorkspaceClient:
     ) -> httpx.Response:
         """PATCH /v1/workspaces/{id}/changes with the shipped §6.3 contract.
 
-        change_bytes is the canonical full-document string (mirrors
-        app.workspace.encode_document exactly) and change_hash its SHA-256
-        hex over exactly those bytes; the workspace lease travels in the
-        X-Workspace-Lease header.
+        The body comes from evidence.workspace_change_payload: change_bytes is
+        the canonical full-document string (mirrors app.workspace.encode_document
+        exactly) and change_hash its SHA-256 hex over exactly those bytes; the
+        workspace lease travels in the X-Workspace-Lease header.
         """
-        files = {"note.txt": {"content": content, "mode": "100644"}}
-        change_bytes = json.dumps({"files": files}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-        change_hash = hashlib.sha256(change_bytes.encode("utf-8")).hexdigest()
-        body = {
-            "client_change_id": client_change_id,
-            "base_revision": base_revision,
-            "change_bytes": change_bytes,
-            "change_hash": change_hash,
-            "recovery": recovery,
-        }
+        body = evidence.workspace_change_payload(client_change_id, base_revision, content, recovery=recovery)
         return self.request(
             "PATCH",
             f"/v1/workspaces/{self.workspace_id}/changes",
@@ -172,6 +228,15 @@ class WorkspaceClient:
         )
 
     def resolve_conflict(self, client_change_id: str, resolution: str) -> httpx.Response:
+        """POST /v1/workspaces/{id}/resolve-conflict (explicit resolution).
+
+        The shipped endpoint supports ONLY take-server (overwrite ->
+        VALIDATION_ERROR). take-server discards the pending client change, so
+        the resolution carries no change payload and no change_hash: re-asserting
+        bytes happens through send_change, whose change_hash is computed over
+        the exact bytes submitted (F1c - a hash of any earlier/original change
+        would be a stale hash the server rejects).
+        """
         body = {"client_change_id": client_change_id, "resolution": resolution}
         return self.request("POST", f"/v1/workspaces/{self.workspace_id}/resolve-conflict", body)
 
@@ -348,17 +413,18 @@ def phase_receipt_burst(client: WorkspaceClient, clients: int, run: EvidenceRun)
     records: list[dict[str, Any]] = []
     for c in range(1, clients + 1):
         for n in range(1, BURST_CHANGES_PER_CLIENT + 1):
-            cid = f"burst-c{c}-n{n}"
-            rec = change_record(cid, "receipt_burst")
+            label = f"burst-c{c}-n{n}"
+            cid = new_change_id()
+            rec = change_record(cid, "receipt_burst", label=label)
             try:
-                resp = client.send_change(cid, current_revision(client), f"{cid}:{RECV_WINDOW_BODY}")
+                resp = client.send_change(cid, current_revision(client), f"{label}:{RECV_WINDOW_BODY}")
                 rec["attempts"] = 1
                 parsed = parse_response(resp)
                 if parsed["status"] == 200 and parsed["receipt_hash"]:
                     rec.update(outcome=OUTCOME_ACK, revision=parsed["revision"], receipt_hash=parsed["receipt_hash"])
                 elif parsed["error_code"] == "REVISION_CONFLICT":
                     # concurrent teammate committed first: rebase and retry the SAME id
-                    resp2 = client.send_change(cid, current_revision(client), f"{cid}:{RECV_WINDOW_BODY}")
+                    resp2 = client.send_change(cid, current_revision(client), f"{label}:{RECV_WINDOW_BODY}")
                     rec["attempts"] = 2
                     parsed2 = parse_response(resp2)
                     if parsed2["status"] == 200 and parsed2["receipt_hash"]:
@@ -385,8 +451,9 @@ def phase_receipt_burst(client: WorkspaceClient, clients: int, run: EvidenceRun)
 def phase_kill(client: WorkspaceClient, inject_at: str, run: EvidenceRun) -> tuple[dict[str, Any], dict[str, Any]]:
     """Arm the one-shot fault, send one change, survive the kill, retry the SAME id."""
     fault_point = FAULT_HOOK_POINTS[inject_at]
-    cid = f"kill-{inject_at}"
-    rec = change_record(cid, f"kill_{inject_at}")
+    label = f"kill-{inject_at}"
+    cid = new_change_id()
+    rec = change_record(cid, f"kill_{inject_at}", label=label)
     kill_info: dict[str, Any] = {"point": fault_point, "armed": False, "api_died": False, "reconnect_s": None}
     revision_before: int | None = None
     try:
@@ -397,7 +464,7 @@ def phase_kill(client: WorkspaceClient, inject_at: str, run: EvidenceRun) -> tup
         rec["sent_base_revision"] = base
         if inject_at == "before-commit":
             revision_before = base
-        client.send_change(cid, base, f"{cid}:{RECV_WINDOW_BODY}")
+        client.send_change(cid, base, f"{label}:{RECV_WINDOW_BODY}")
         rec["attempts"] = 1
         # a one-shot fault at a commit boundary terminates the API: any response
         # here means the fault did not fire
@@ -434,7 +501,7 @@ def phase_kill(client: WorkspaceClient, inject_at: str, run: EvidenceRun) -> tup
     # must answer with the original receipt for the one append it already made
     try:
         base_retry = rec.get("sent_base_revision", current_revision(client))
-        resp = client.send_change(cid, base_retry, f"{cid}:{RECV_WINDOW_BODY}")
+        resp = client.send_change(cid, base_retry, f"{label}:{RECV_WINDOW_BODY}")
         rec["attempts"] += 1
         parsed = parse_response(resp)
         if parsed["status"] == 200 and parsed["receipt_hash"]:
@@ -448,10 +515,11 @@ def phase_kill(client: WorkspaceClient, inject_at: str, run: EvidenceRun) -> tup
 
 def phase_replay_conflict(client: WorkspaceClient, run: EvidenceRun) -> dict[str, Any]:
     """§20.1: replay a client_change_id with different bytes -> IDEMPOTENCY_CONFLICT, no append."""
-    cid = "replay-conflict-1"
+    label = "replay-conflict-1"
+    cid = new_change_id()
     doc_a = "original-document-bytes-A"
     doc_b = "conflicting-different-bytes-B"
-    rec = change_record(cid, "replay_conflict")
+    rec = change_record(cid, "replay_conflict", label=label)
     counts_before = client.append_counts()
     try:
         resp = client.send_change(cid, current_revision(client), doc_a)
@@ -481,16 +549,26 @@ def phase_replay_conflict(client: WorkspaceClient, run: EvidenceRun) -> dict[str
 
 
 def phase_revision_race(client: WorkspaceClient, run: EvidenceRun) -> dict[str, Any]:
-    """§20.1: race two clients on the same base_revision -> REVISION_CONFLICT + server document."""
-    ids = ("race-client-a", "race-client-b")
+    """§20.1: race two clients on the same base_revision -> REVISION_CONFLICT + server document.
+
+    auto_merge_applied is decided on the fields GET /state actually returns
+    ({workspace_id, revision, state_hash, locked, status} - there is no
+    ``document`` field, F1b): the server applied a merge only if the durable
+    state hash changed between the winner's accepted revision and the post-
+    conflict read. The resolution receipt is taken from the fields
+    POST /resolve-conflict actually returns ({resolved, revision, state_hash} -
+    no change_hash receipt, F1c).
+    """
+    label_a, label_b = "race-client-a", "race-client-b"
+    ids = (new_change_id(), new_change_id())
     base = current_revision(client)
     loser: dict[str, Any] = {}
-    info: dict[str, Any] = {"ids": list(ids), "base_revision": base}
+    info: dict[str, Any] = {"ids": list(ids), "labels": [label_a, label_b], "base_revision": base}
     try:
         counts_before = client.append_counts()
         responses = []
-        for cid in ids:
-            doc = f"{cid} concurrent bytes on base {base}"
+        for cid, label in zip(ids, (label_a, label_b), strict=True):
+            doc = f"{label} concurrent bytes on base {base}"
             responses.append((cid, client.send_change(cid, base, doc)))
         parsed = [(cid, parse_response(r)) for cid, r in responses]
         accepted = [(cid, p) for cid, p in parsed if p["status"] == 200 and p["receipt_hash"]]
@@ -498,6 +576,8 @@ def phase_revision_race(client: WorkspaceClient, run: EvidenceRun) -> dict[str, 
         if len(accepted) == 1 and len(conflicted) == 1:
             (win_id, _win_p), (lose_id, lose_p) = accepted[0], conflicted[0]
             state_after_accept = client.state()
+            # F1b: hash the harness stores right after the winner's accept; GET /state
+            # returns state_hash (not a document), so stability is checked on state_hash.
             info.update(
                 winner_id=win_id,
                 winner_append_count=client.append_counts().get(win_id, 0) - counts_before.get(win_id, 0),
@@ -511,16 +591,31 @@ def phase_revision_race(client: WorkspaceClient, run: EvidenceRun) -> dict[str, 
                 "server_document": lose_p["server_document"],
                 "append_count": client.append_counts().get(lose_id, 0),
             }
-            # prior durable state intact: server document must equal the accepted state
+            state_after_conflict = client.state()
+            info["state_hash_after_conflict"] = state_after_conflict.get("state_hash")
+            # no automatic merge: the loser's bytes were never merged into the
+            # durable state, i.e. the post-conflict state hash is unchanged
             info["auto_merge_applied"] = bool(
-                lose_p["server_document"] and lose_p["server_document"] != state_after_accept.get("document")
+                lose_p["server_document"] is not None
+                and info["state_hash_after_conflict"] not in (None, info["state_hash_after_accept"])
             )
-            info["state_hash_after_conflict"] = client.state().get("state_hash")
-            # explicit resolution  -  no automatic merge
+            # explicit resolution  -  no automatic merge. take-server discards the
+            # pending change server-side; the resolution receipt is the resolved
+            # flag plus the server revision/state_hash the endpoint returns.
             resp = client.resolve_conflict(lose_id, "take-server")
             info["resolution"] = "take-server"
             rp = parse_response(resp)
-            info["resolution_receipt"] = bool(rp["status"] == 200 and rp["receipt_hash"])
+            try:
+                resolved_body = resp.json() if rp["status"] == 200 else {}
+            except ValueError:
+                resolved_body = {}
+            info["resolution_receipt"] = bool(
+                rp["status"] == 200
+                and resolved_body.get("resolved") is True
+                and rp["revision"] is not None
+                and resolved_body.get("state_hash")
+            )
+            info["resolution_state_hash"] = resolved_body.get("state_hash")
             if info["resolution_receipt"]:
                 info["resolution_revision"] = rp["revision"]
         else:
@@ -592,7 +687,7 @@ def phase_stale_authorization(client: WorkspaceClient, run: EvidenceRun) -> dict
         rec: dict[str, Any] = {"scenario": scenario, "outcome": OUTCOME_ERROR, "rejected": False}
         try:
             setup()
-            resp = client.send_change(f"stale-auth-{scenario}", current_revision(client), "after-expiry")
+            resp = client.send_change(new_change_id(), current_revision(client), "after-expiry")
             parsed = parse_response(resp)
             rec["status"] = parsed["status"]
             rec["error_code"] = parsed["error_code"]
@@ -714,8 +809,32 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="workspace lease token; when omitted the harness mints one via POST /v1/testing/lease",
     )
+    parser.add_argument(
+        "--token",
+        default=None,
+        help="workspace principal bearer token (Authorization: Bearer ...) for the participant routes; "
+        "never printed or written to results",
+    )
+    parser.add_argument(
+        "--organizer-token",
+        default=None,
+        help="organizer bearer token for the organizer-only drill routes "
+        "(POST /v1/testing/faults, revoke-membership, compaction); never printed or written to results",
+    )
     parser.add_argument("--clients", required=True, type=int, help="concurrent editing clients (§17.2: 2-5)")
-    parser.add_argument("--inject-at", required=True, choices=INJECTION_POINTS, help="fault injection boundary")
+    parser.add_argument(
+        "--inject-at",
+        "--inject_at",
+        dest="inject_at",
+        required=True,
+        choices=INJECTION_POINTS,
+        help="fault injection boundary (the --inject_at spelling is an accepted alias)",
+    )
+    parser.add_argument(
+        "--operator",
+        default="unrecorded",
+        help="operator identity recorded on the §17.1 evidence run (default: unrecorded)",
+    )
     parser.add_argument(
         "--out",
         required=True,
@@ -743,8 +862,7 @@ def validate_args(args: argparse.Namespace, run: EvidenceRun) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    run = EvidenceRun(script="durability_kill", run_id=evidence.new_run_id("durability"))
-    run.operator = "unrecorded"
+    run = EvidenceRun(script="durability_kill", run_id=evidence.new_run_id("durability"), operator=args.operator)
     run.thresholds = {
         k: v for k, v in evidence.THRESHOLDS.items() if k.startswith(("durable", "reconnect")) or "receipt" in k
     }
@@ -762,7 +880,13 @@ def main(argv: list[str] | None = None) -> int:
     ]
     run.set_digests(evidence.default_repo_digests(evidence.resolve_repo_root()))
     validate_args(args, run)
-    client = WorkspaceClient(args.api_url, args.workspace_id, lease_token=args.lease_token)
+    client = WorkspaceClient(
+        args.api_url,
+        args.workspace_id,
+        lease_token=args.lease_token,
+        bearer_token=args.token,
+        organizer_token=args.organizer_token,
+    )
     changes: list[dict[str, Any]] = []
     replay_rec: dict[str, Any] = {}
     race_info: dict[str, Any] = {}
@@ -838,9 +962,10 @@ def main(argv: list[str] | None = None) -> int:
         "required_endpoints": run.required_endpoints,
     }
     out_path = Path(args.out)
+    # write_run finalizes the status and injects it into the result envelope
+    # BEFORE hashing result.json (F3b: the artifact hash never covers a stale
+    # status) - no post-finish rewrite here.
     exit_code, paths = finish(run, result, out_path)
-    result["status"] = run.status
-    evidence.write_json(paths["result"], result)
     print(f"[durability_kill] status={run.status} evidence={paths['evidence']}")
     return exit_code
 
