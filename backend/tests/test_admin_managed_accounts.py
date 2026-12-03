@@ -240,10 +240,12 @@ def test_staff_directory_ledger_read_and_admin_session_revocation(client):
     admin = _staff(client, "admin@example.com")
     org = _staff(client, "organizer@example.com")
 
-    # --- staff directory: admin-only read ---
-    denied = org.get("/v1/admin/users?role=staff")
-    assert denied.status_code == 403
-    assert denied.json()["error"]["code"] == "AUTH_FORBIDDEN"
+    # --- staff directory: organizer+admin read (organizers read-only) ---
+    org_listing = org.get("/v1/admin/users?role=staff")
+    assert org_listing.status_code == 200, org_listing.text
+    org_body = org_listing.json()
+    assert org_body["users"]
+    assert all(u["role"] in ("reviewer", "organizer", "admin") for u in org_body["users"])
 
     bad_role = admin.get("/v1/admin/users?role=root")
     assert bad_role.status_code == 422
@@ -314,6 +316,11 @@ def test_staff_directory_ledger_read_and_admin_session_revocation(client):
     participant = participant_client(client, "p1.team1@example.com")
     forbidden_ledger = participant.get(f"/v1/admin/events/{event_id}/ledger")
     assert forbidden_ledger.status_code == 403
+
+    # the directory stays closed to participants: organizer-only opening
+    forbidden_directory = participant.get("/v1/admin/users?role=staff")
+    assert forbidden_directory.status_code == 403
+    assert forbidden_directory.json()["error"]["code"] == "AUTH_FORBIDDEN"
 
     adjustment = admin.post(
         "/v1/admin/adjustments",

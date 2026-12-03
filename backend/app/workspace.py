@@ -181,9 +181,13 @@ class _TokenBucket:
         self.updated = time.monotonic() if now is None else now
         self.idle_refill = bool(idle_refill)
 
-    def take(self, cost: float = 1.0) -> float:
-        """Take ``cost`` tokens; return the retry delay in seconds, or 0.0."""
-        now = time.monotonic()
+    def take(self, cost: float = 1.0, *, now: float | None = None) -> float:
+        """Take ``cost`` tokens; return the retry delay in seconds, or 0.0.
+
+        ``now`` is an injectable ``time.monotonic()``-style clock for tests;
+        production callers omit it.
+        """
+        now = time.monotonic() if now is None else now
         if self.idle_refill:
             if self.refill_per_s > 0 and self.tokens < self.capacity:
                 interval = 1.0 / self.refill_per_s
@@ -191,10 +195,12 @@ class _TokenBucket:
                     self.tokens = min(self.capacity, self.tokens + 1.0)
         else:
             self.tokens = min(self.capacity, self.tokens + (now - self.updated) * self.refill_per_s)
-        # the idle clock restarts on every take, earned or not: a client that
-        # keeps firing faster than the cadence never re-earns burst credits
-        self.updated = now
+        # the refill clock restarts only on an earned take: a denied take
+        # preserves the refill it has already accrued, while a client that keeps
+        # firing faster than the cadence still never re-earns burst credits
+        # ahead of cadence
         if self.tokens >= cost:
+            self.updated = now
             self.tokens -= cost
             return 0.0
         deficit = cost - self.tokens
@@ -216,11 +222,11 @@ def admit_change(client_key: str, team_id: str, byte_length: int) -> None:
     """§6.6 network admission BEFORE the database is touched.
 
     Per-client burst (10 changes, re-earned one change per full autosave idle
-    interval, so a rapid burst is bounded by capacity regardless of how slow
-    request processing is), sustained team rate (100 changes/s) and global
-    byte ingress (8 MiB/s sustained, 16 MiB burst). A workspace/identity limit
-    raises the stable quota error; a global byte exhaustion raises retryable
-    backpressure with Retry-After.
+    interval, so a rapid burst is bounded by capacity for inter-request gaps
+    below the idle interval and by cadence rate above it), sustained team
+    rate (100 changes/s) and global byte ingress (8 MiB/s sustained, 16 MiB
+    burst). A workspace/identity limit raises the stable quota error; a global
+    byte exhaustion raises retryable backpressure with Retry-After.
     """
     global _global_byte_bucket
     bucket = _client_buckets.get(client_key)

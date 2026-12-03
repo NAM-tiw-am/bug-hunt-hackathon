@@ -1215,3 +1215,49 @@ def test_audit_list_action_prefix_filter(client):
     combined = organizer.get("/v1/admin/audit", params={"action_prefix": "event.", "action": "event.created"})
     assert combined.status_code == 200, combined.text
     assert {entry["action"] for entry in combined.json()["entries"]} == {"event.created"}
+
+
+def test_audit_list_blank_action_prefix_is_422(client):
+    organizer = _staff(client)
+    response = organizer.get("/v1/admin/audit", params={"action_prefix": ""})
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["code"] == "VALIDATION_ERROR"
+    assert response.json()["error"]["details"]["action_prefix"] == "Must not be blank."
+
+
+def test_roster_cursor_emitted_on_first_page(client):
+    admin = _staff(client, "admin@example.com", step_up=True)
+    event_id = _create_event(admin, max_participants=8)
+    team_id = admin.post(f"/v1/admin/events/{event_id}/teams", json={"name": "Cursor Team"}).json()["team_id"]
+    for index in range(2):
+        response = admin.post(
+            f"/v1/admin/events/{event_id}/participants",
+            json={
+                "email": f"cursor-{index}@example.com",
+                "name": f"Cursor Person {index}",
+                "team_id": team_id,
+            },
+        )
+        assert response.status_code == 201, response.text
+
+    organizer = _staff(client)
+    first = organizer.get(f"/v1/admin/events/{event_id}/participants", params={"limit": 1})
+    assert first.status_code == 200, first.text
+    first_body = first.json()
+    assert len(first_body["participants"]) == 1
+    assert first_body["total"] == 2
+    # Regression: a full first page must already carry the "Load more" cursor.
+    assert first_body["next_cursor"] is not None
+
+    second = organizer.get(
+        f"/v1/admin/events/{event_id}/participants",
+        params={"limit": 1, "cursor": first_body["next_cursor"]},
+    )
+    assert second.status_code == 200, second.text
+    second_body = second.json()
+    assert len(second_body["participants"]) == 1
+    assert second_body["total"] == 2
+    first_email = first_body["participants"][0]["email"]
+    second_email = second_body["participants"][0]["email"]
+    assert second_email != first_email
+    assert {first_email, second_email} == {"cursor-0@example.com", "cursor-1@example.com"}

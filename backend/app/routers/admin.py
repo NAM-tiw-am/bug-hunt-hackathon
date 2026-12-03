@@ -30,7 +30,7 @@ from .. import security
 from ..audit import audit_verify, audit_write
 from ..config import settings
 from ..db import app_engine, app_session, gt_session, health_probe, uuid7
-from ..deps import Principal, require_admin, require_organizer, step_up_verified
+from ..deps import Principal, require_organizer, step_up_verified
 from ..errors import ApiError
 from ..jobs import enqueue, stage_release_blockers
 from ..paths import normalize_virtual_path
@@ -1466,7 +1466,10 @@ def list_participants(
         ).scalar_one()
     items = [dict(r) for r in rows]
     next_cursor = None
-    if use_cursor and len(items) >= limit:
+    # Emitted whenever the page is full, page 1 included: page 1 arrives without
+    # a cursor, so gating on use_cursor here would never surface "Load more"
+    # and silently truncate rosters larger than one page.
+    if len(items) >= limit:
         last = items[-1]
         next_cursor = f"{last['email']}\t{last['id']}"
     return {
@@ -2636,6 +2639,8 @@ def audit_log(
         binds["action"] = action
         total_clauses.append("action = :action")
         total_binds["action"] = action
+    if action_prefix is not None and not action_prefix.strip():
+        raise ApiError("VALIDATION_ERROR", details={"action_prefix": "Must not be blank."})
     if action_prefix:
         escaped_prefix = action_prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         prefix_clause = "action LIKE :ap ESCAPE '\\'"
@@ -2882,7 +2887,9 @@ def list_disputes(
         ).scalar_one()
     items = [dict(r) for r in rows]
     next_cursor = None
-    if use_cursor and len(items) >= limit:
+    # Same page-1 rule as the roster: a full page must always advertise its
+    # next cursor, including the first (cursor-less) page.
+    if len(items) >= limit:
         last = items[-1]
         next_cursor = f"{last['created_at'].isoformat()} {last['id']}"
     return {
@@ -3303,9 +3310,14 @@ def list_admin_users(
     role: str | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
-    p: Principal = Depends(require_admin),
+    p: Principal = Depends(require_organizer),
 ):
-    """Staff directory read for the admin console.
+    """Staff directory read for the admin console (organizer + admin).
+
+    Readable by organizers and admins; read-only for organizers, matching the
+    admin-console page copy that promises them a read-only directory.
+    Mutations against these accounts (staff registration, password reset,
+    session revocation) remain admin-only and step-up gated.
 
     Returns tenant-scoped accounts with role, creation time, the newest session
     creation time as the last-login proxy (``app.users`` records no login
