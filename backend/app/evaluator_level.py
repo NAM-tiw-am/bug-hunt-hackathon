@@ -120,6 +120,19 @@ def evaluate_level_submission(payload: dict) -> None:
             # serializes on the stage row. A legacy released stage with a NULL
             # marker stays workable so its release blockers can clear.
             return
+        # Review round 3 (M1 lock parity, R3-REVIEW question): serialize
+        # per-team claim loops like _apply_level_artifact_accept does. Two
+        # same-team report submissions whose flag lists name overlapping GT
+        # bug codes in different orders can otherwise interleave their
+        # per-unit claims and deadlock (REM-053's savepoint catches
+        # IntegrityError, not DeadlockDetected; the job retries to
+        # convergence, so ledger integrity holds - this lock removes the
+        # churn and makes first-come deterministic). Lock order matches
+        # every other team locker: stage FOR SHARE first, then teams.
+        session.execute(
+            text("SELECT id FROM app.teams WHERE id = CAST(:tid AS uuid) FOR UPDATE"),
+            {"tid": str(sub["team_id"])},
+        )
         session.execute(
             text("UPDATE app.submissions SET evaluation_state = 'EVALUATING' WHERE id = CAST(:sid AS uuid)"),
             {"sid": submission_id},

@@ -81,6 +81,13 @@ def review_queue(
         filter_clauses: list[str] = [tenant_clause]
         binds: dict = {"_tfilter": tenant_bind}
         if status:
+            # Review fix (round 3, nit 7): a typo in the status filter used to
+            # yield a silent empty page; validate the vocabulary and 422.
+            if status not in ("open", "claimed", "decided"):
+                raise ApiError(
+                    "VALIDATION_ERROR",
+                    details={"status": "Queue status filter must be one of: open, claimed, decided."},
+                )
             filter_clauses.append("ri.status = :status")
             binds["status"] = status
         else:
@@ -173,7 +180,7 @@ def _submission_has_open_second_review(s, submission_id: str) -> bool:
 
 
 @router.post("/review/items/{item_id}/claim")
-def claim_item(item_id: str, p: Principal = _claim_guard):
+def claim_item(item_id: str, request: Request, p: Principal = _claim_guard):
     """Claim a queue item for review (REM-001 tenant scope, REM-012 idempotency).
 
     DEC-6: reviewer-only; organizers/admins are monitor-only on the queue.
@@ -184,7 +191,7 @@ def claim_item(item_id: str, p: Principal = _claim_guard):
             s.execute(
                 text(
                     "SELECT ri.id, ri.status, ri.claimed_by, ri.claimed_at, ri.submission_id, ri.reason, "
-                    "st.status AS stage_status, st.results_published_at "
+                    "st.results_published_at "
                     "FROM app.review_items ri JOIN app.submissions sub ON sub.id = ri.submission_id "
                     "JOIN app.stages st ON st.id = sub.stage_id "
                     "WHERE ri.id = CAST(:i AS uuid) AND sub.tenant_id = CAST(:tid AS uuid) FOR UPDATE OF ri, st"
@@ -238,8 +245,44 @@ def claim_item(item_id: str, p: Principal = _claim_guard):
             {"u": p.id, "i": item_id},
         )
         s.execute(
-            text("UPDATE app.submissions SET status='in_review' WHERE id = CAST(:sid AS uuid)"),
+            text(
+                # Review fix (round 3, m1): flip ONLY needs_review -> in_review.
+                # The unconditional write destroyed the pre-claim status of
+                # submissions in any other state - e.g. a matched_auto CTF
+                # submission whose auto_accept_confirm item was claimed, or a
+                # fresh artifact still in 'received' - so claim+release always
+                # landed them in needs_review: release's guarded revert
+                # (in_review -> needs_review) cannot restore a state the claim
+                # overwrote. matched_auto submissions stay matched_auto, which
+                # also keeps them out of the stage_release_blockers unresolved
+                # count, matching the barrier's deliberate exclusion of
+                # auto_accept_confirm work.
+                "UPDATE app.submissions SET status='in_review' "
+                "WHERE id = CAST(:sid AS uuid) AND status = 'needs_review'"
+            ),
             {"sid": str(row["submission_id"])},
+        )
+        # Review fix (round 3, m2): the claim->release->reclaim lifecycle is
+        # auditable end to end - release and decide already write audit rows;
+        # a FRESH claim and the silent >10-minute stale-claim takeover now
+        # write one too (the reviewer's own re-claim no-op above stays
+        # un-audited, mirroring the release idempotent no-op).
+        took_over_stale = bool(
+            row["status"] == "claimed" and row["claimed_by"] is not None and str(row["claimed_by"]) != p.id
+        )
+        audit_write(
+            s,
+            actor_id=p.id,
+            actor_role=p.role,
+            action="review.claimed",
+            entity_type="review_item",
+            entity_id=item_id,
+            request_id=request.state.request_id,
+            details={
+                "submission_id": str(row["submission_id"]),
+                "took_over_stale": took_over_stale,
+            },
+            event_scope="review",
         )
     return {"ok": True}
 
@@ -265,7 +308,7 @@ def release_claim(item_id: str, body: ReleaseIn, request: Request, p: Principal 
             s.execute(
                 text(
                     "SELECT ri.id, ri.status, ri.claimed_by, ri.claimed_at, ri.submission_id, "
-                    "st.status AS stage_status, st.results_published_at "
+                    "st.results_published_at "
                     "FROM app.review_items ri JOIN app.submissions sub ON sub.id = ri.submission_id "
                     "JOIN app.stages st ON st.id = sub.stage_id "
                     "WHERE ri.id = CAST(:i AS uuid) AND sub.tenant_id = CAST(:tid AS uuid) FOR UPDATE OF ri, st"
@@ -307,7 +350,9 @@ def release_claim(item_id: str, body: ReleaseIn, request: Request, p: Principal 
         if row["status"] != "claimed" or row["claimed_by"] is None:
             # Idempotent convergence (REM-012 claim-replay precedent): an open
             # item is already in the target state; retry-safe, no audit row.
-            return {"ok": True}
+            # Review fix (round 3, nit 5): released=false makes the no-op
+            # observable instead of indistinguishable from a real release.
+            return {"ok": True, "released": False}
         updated = s.execute(
             text(
                 "UPDATE app.review_items SET status='open', claimed_by=NULL, claimed_at=NULL "
@@ -317,7 +362,7 @@ def release_claim(item_id: str, body: ReleaseIn, request: Request, p: Principal 
         )
         if updated.rowcount != 1:
             # Serialized by FOR UPDATE, but keep the guard as defense in depth.
-            return {"ok": True}
+            return {"ok": True, "released": False}
         # Review fix (wave 2, cycle 1): revert ONLY the in_review state the
         # claim created. An unconditional SET needs_review would relabel a
         # submission whose claim sat on a different current state (e.g. an
@@ -341,7 +386,7 @@ def release_claim(item_id: str, body: ReleaseIn, request: Request, p: Principal 
             details={"submission_id": str(row["submission_id"]), "reason": reason},
             event_scope="review",
         )
-    return {"ok": True}
+    return {"ok": True, "released": True}
 
 
 @router.get("/review/items/{item_id}")
@@ -441,7 +486,7 @@ def record_decision(item_id: str, body: DecisionIn, request: Request, p: Princip
                 text(
                     "SELECT ri.id, ri.status, ri.submission_id, ri.claimed_by, ri.reason, "
                     "sub.team_id, sub.kind, sub.challenge_version_id, "
-                    "st.status AS stage_status, st.results_published_at "
+                    "st.results_published_at "
                     "FROM app.review_items ri JOIN app.submissions sub ON sub.id = ri.submission_id "
                     "JOIN app.stages st ON st.id = sub.stage_id "
                     "WHERE ri.id = CAST(:i AS uuid) AND sub.tenant_id = CAST(:tid AS uuid) FOR UPDATE OF ri, st"

@@ -197,10 +197,16 @@ test('an anonymous visitor is navigated to /login and no console content renders
     // from the guarded area renders at all. The redirect target is pinned on
     // the guard source the same way admin_reset_removal pins removed routes.
     assert.equal(html.trim(), '', 'the anonymous branch must emit no markup at all')
+    // Round 3 (m10): intent regex instead of an exact source string - an
+    // innocent reformat (attribute order, quotes) must not break the check.
     const chromeSrc = await readFile(CHROME_SRC, 'utf8')
     assert.ok(
-      chromeSrc.includes('<Navigate to="/login" replace state={{ from: location.pathname }} />'),
-      'the guard source must send anonymous visitors to /login preserving the location',
+      /<Navigate\b[^>]*to=["']\/login["']/.test(chromeSrc),
+      'the guard source must send anonymous visitors to /login',
+    )
+    assert.ok(
+      /<Navigate\b[^>]*state=\{\{\s*from:\s*location\.pathname\s*\}\}/.test(chromeSrc),
+      'the redirect must preserve the location for a post-login return',
     )
     assert.equal(calls.length, 0, 'an anonymous principal must fire zero admin requests')
   } finally {

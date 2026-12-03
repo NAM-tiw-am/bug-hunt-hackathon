@@ -26,7 +26,13 @@ _AUDIENCE_PARTICIPANT = "('all','participants')"
 _AUDIENCE_STAFF = "('all','participants','staff')"
 
 
-def _audience_filter(p: Principal) -> str:
+def audience_filter(p: Principal) -> str:
+    """Role-derived audience IN-list for the announcements read side.
+
+    Review fix (round 3, nit 8): public (renamed from _audience_filter) -
+    routers/state.py imports it for the announcements_version side channel,
+    and importing another router's private helper broke the module boundary.
+    """
     if p.role == "participant":
         return _AUDIENCE_PARTICIPANT
     return _AUDIENCE_STAFF
@@ -67,7 +73,7 @@ def list_announcements(
 ):
     with app_session() as s:
         eid = _caller_event(s, p, event_id)
-        clauses = ["a.event_id = CAST(:eid AS uuid)", f"a.audience IN {_audience_filter(p)}"]
+        clauses = ["a.event_id = CAST(:eid AS uuid)", f"a.audience IN {audience_filter(p)}"]
         binds: dict = {"eid": eid, "n": limit}
         if cursor:
             # cursor is "<created_at_iso> <uuid>"; older rows only.  Fragments
@@ -86,7 +92,7 @@ def list_announcements(
         rows = (
             s.execute(
                 text(
-                    "SELECT a.id, a.event_id, a.severity, a.audience, a.body, a.created_at, "  # nosec B608  # clauses are static literals; the audience f-string interpolates _audience_filter(p), which returns one of two module-level constants by p.role (auth-derived, not request input); user values bound via :eid/:cts/:cid/:n
+                    "SELECT a.id, a.event_id, a.severity, a.audience, a.body, a.created_at, "  # nosec B608  # clauses are static literals; the audience f-string interpolates audience_filter(p), which returns one of two module-level constants by p.role (auth-derived, not request input); user values bound via :eid/:cts/:cid/:n
                     "u.name AS author, a.id AS _cursor_id "
                     "FROM app.announcements a JOIN app.users u ON u.id = a.created_by "
                     "WHERE " + " AND ".join(clauses) + " ORDER BY a.created_at DESC, a.id DESC LIMIT :n"

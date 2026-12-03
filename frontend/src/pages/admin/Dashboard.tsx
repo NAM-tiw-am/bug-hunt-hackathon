@@ -13,9 +13,7 @@ import type {
   Dispute,
   ExportFile,
   FeatureFlag,
-  LiveOps,
   LiveStage,
-  LiveStageRow,
   ReadinessItem,
   Role,
   SystemHealth,
@@ -41,6 +39,7 @@ import {
   StepUpPanel,
   useStepUpWindow,
 } from '../../components/StepUp'
+import { useAdminLive } from '../../admin/useAdminLive'
 
 /* event lifecycle transitions as implemented by the backend */
 const EVENT_TRANSITIONS: Record<string, string[]> = {
@@ -263,27 +262,28 @@ function EventsSection({
 
 /* ---------------- live ops + stages ---------------- */
 
-/* Release is offered for ended/evaluating stages, and for released/final
+/* Release is offered for ended/evaluating stages, for released/final
    stages whose publication marker is still missing (the legacy retry path
-   the backend accepts; the API remains the enforcement point). */
+   the backend accepts), and for published released/final stages, where a
+   re-click is the documented event-day recovery: the backend re-arms the
+   public snapshot refresh when the publication transaction committed but
+   its snapshot job died (participants stuck on "No results published yet").
+   The API remains the enforcement point. */
 function releasable(st: LiveStage): boolean {
   if (st.status === 'ended' || st.status === 'evaluating') return true
-  return (st.status === 'released' || st.status === 'final') && st.results_published_at == null
+  return st.status === 'released' || st.status === 'final'
 }
 
 function LiveOpsSection({ eventId }: { eventId: string }) {
   const queryClient = useQueryClient()
-  const q = useQuery({
-    queryKey: ['admin-live', eventId],
-    queryFn: () => api<LiveOps>(`/v1/admin/events/${eventId}/live`),
-    refetchInterval: 5_000,
-  })
+  const q = useAdminLive(eventId, 5_000)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [reasons, setReasons] = useState<Record<string, string>>({})
   const [extendSeconds, setExtendSeconds] = useState<Record<string, string>>({})
   const [announce, setAnnounce] = useState({ severity: 'info', audience: 'all', body: '' })
   const [announceDone, setAnnounceDone] = useState<string | null>(null)
+  const [releaseNotice, setReleaseNotice] = useState<string | null>(null)
   const [stepUpUntil, setStepUpUntil] = useState<number | null>(null)
   const { nowMs, elevated } = useStepUpWindow(stepUpUntil)
 
@@ -326,11 +326,23 @@ function LiveOpsSection({ eventId }: { eventId: string }) {
     }
     setBusy(true)
     setError(null)
+    setReleaseNotice(null)
     try {
-      await api<{ ok: boolean }>(`/v1/admin/stages/${stageId}/release`, {
+      const res = await api<{
+        ok: boolean
+        already_published?: boolean
+        snapshot_refresh_queued?: boolean
+      }>(`/v1/admin/stages/${stageId}/release`, {
         method: 'POST',
         body: { action, reason: reasons[stageId] || 'results release' },
       })
+      // Event-day recovery path (m7): the backend re-armed the public
+      // snapshot refresh after the original publication's snapshot job died.
+      if (res.snapshot_refresh_queued) {
+        setReleaseNotice('Publication snapshot was stale - public refresh re-queued. Participants should see results within seconds.')
+      } else if (res.already_published && action === 'release') {
+        setReleaseNotice('Results were already published and the public snapshot is fresh - no action taken.')
+      }
       await queryClient.invalidateQueries({ queryKey: ['admin-live', eventId] })
     } catch (err) {
       if (needsStepUp(err)) setStepUpUntil(null)
@@ -376,6 +388,7 @@ function LiveOpsSection({ eventId }: { eventId: string }) {
   return (
     <div className="stack">
       {error && <ErrorBanner error={new ApiRequestError({ code: 'OPERATION', serverMessage: error })} />}
+      {releaseNotice && <div className="banner banner-tone-ok" role="status">{releaseNotice}</div>}
       <StepUpPanel
         stepUpUntil={stepUpUntil}
         onStepUp={setStepUpUntil}
@@ -442,7 +455,11 @@ function LiveOpsSection({ eventId }: { eventId: string }) {
         <div className="stack" style={{ gap: 14 }}>
           {live.stages.map((st) => {
             const actions = STAGE_ACTIONS[st.status] ?? []
-            const reasonOk = (reasons[st.id] ?? '').trim().length > 0
+            // Mirror the backend StageControlIn reason contract (3..500) so
+            // the UI gate cannot pass a payload the server rejects (m5):
+            // a 1-2 char reason used to pass here and 422 server-side.
+            const reasonText = (reasons[st.id] ?? '').trim()
+            const reasonOk = reasonText.length >= 3 && reasonText.length <= 500
             return (
               <div key={st.id} className="panel-2" style={{ padding: 14, display: 'grid', gap: 10 }}>
                 <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -455,7 +472,7 @@ function LiveOpsSection({ eventId }: { eventId: string }) {
                 </div>
                 <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end' }}>
                   <div className="field" style={{ flex: '1 1 240px' }}>
-                    <label className="field-label" htmlFor={`reason-${st.id}`}>Reason code (required)</label>
+                    <label className="field-label" htmlFor={`reason-${st.id}`}>Reason code (3-500 chars, required)</label>
                     <input
                       id={`reason-${st.id}`}
                       className="input mono-input"
@@ -496,10 +513,10 @@ function LiveOpsSection({ eventId }: { eventId: string }) {
                 </div>
                 <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                   <span className="overline">Release</span>
-                  <Button size="sm" disabled={busy || !elevated || st.status !== 'ended'} onClick={() => void release(st.id, 'evaluate')} title={!elevated ? 'Requires recent password confirmation' : st.status !== 'ended' ? 'Requires stage status ended' : undefined}>
+                  <Button size="sm" disabled={busy || !elevated || (st.status !== 'ended' && st.status !== 'evaluating')} onClick={() => void release(st.id, 'evaluate')} title={!elevated ? 'Requires recent password confirmation' : st.status !== 'ended' && st.status !== 'evaluating' ? 'Requires stage status ended (or evaluating to re-trigger)' : undefined}>
                     Evaluate
                   </Button>
-                  <Button size="sm" variant="primary" disabled={busy || !elevated || !releasable(st)} onClick={() => void release(st.id, 'release')} title={!elevated ? 'Requires recent password confirmation' : 'Requires stage ended or evaluating, or an unpublished released stage'}>
+                  <Button size="sm" variant="primary" disabled={busy || !elevated || !releasable(st)} onClick={() => void release(st.id, 'release')} title={!elevated ? 'Requires recent password confirmation' : 'Available for ended/evaluating stages, unreleased retries, and published stages (re-click re-arms a dead public snapshot job)'}>
                     Release results
                   </Button>
                   {st.results_published_at ? (
@@ -1121,14 +1138,10 @@ export function LevelOperationsSection({ eventId, role }: { eventId: string; rol
   const [optionForm, setOptionForm] = useState<RepoOptionForm>(EMPTY_OPTION_FORM)
   const [overrideForms, setOverrideForms] = useState<Record<string, OverrideForm>>({})
 
-  // Same query key as LiveOpsSection (one shared fetch); the stage rows
-  // here additionally read kind and ordinal from the same payload.
-  const liveQ = useQuery({
-    queryKey: ['admin-live', eventId],
-    queryFn: () => api<{ stages: LiveStageRow[] }>(`/v1/admin/events/${eventId}/live`),
-    refetchInterval: 15_000,
-    enabled: canOperate,
-  })
+  // Shared observer (see useAdminLive): one queryFn, one polling contract.
+  // The component body still returns null when !canOperate, and the fetch
+  // itself is driven by the always-mounted LiveOpsSection observer.
+  const liveQ = useAdminLive(eventId, 5_000)
   const progressQ = useQuery({
     queryKey: ['admin-level-progress', eventId],
     queryFn: () => api<AdminProgressResponse>(`/v1/admin/events/${eventId}/progress`),
@@ -1455,7 +1468,7 @@ export function LevelOperationsSection({ eventId, role }: { eventId: string; rol
                         </thead>
                         <tbody>
                           {t.members.map((m) => (
-                            <tr key={m.name}>
+                            <tr key={m.user_id ?? m.name}>
                               <td>{m.name}</td>
                               <td className="mono small">{m.pointer ? `L${m.pointer.level_no} ${m.pointer.node}` : 'not started'}</td>
                               {levelNos.map((n) => (

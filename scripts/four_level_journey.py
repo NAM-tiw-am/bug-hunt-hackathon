@@ -136,6 +136,20 @@ def check(ok, label, detail=""):
     return bool(ok)
 
 
+def _is_barrier_conflict(resp) -> bool:
+    """True only for the deadline-barrier conflict the fallback branch exists for.
+
+    Review fix (round 3, m9): the barrier fallbacks below used to replace ANY
+    failed call with a PASS line ("already auto-submitted by barrier"), so a
+    500/403 was indistinguishable from the expected barrier 409. The branch
+    is taken ONLY when the response body is the LEVEL_ALREADY_SUBMITTED
+    conflict (HTTP 409) that the barrier actually produces; every other
+    failure stays a FAIL with its status printed by call().
+    """
+    err = (resp or {}).get("error") or {}
+    return err.get("code") == "LEVEL_ALREADY_SUBMITTED"
+
+
 def raw_request(method, path, token=None, body=None, content_type=None, headers=None):
     """One HTTP round trip returning (status, text) without recording.
 
@@ -256,6 +270,39 @@ def teammate_artifact_submit(level_no, email):
     )
 
 
+# Review fix (round 3, nit 16): the health endpoint's dead-letter count is
+# GLOBAL, not event-scoped. On a long-lived dev DB, stale dead rows from an
+# earlier session hard-failed the first drain before this journey had done
+# anything. main() snapshots the pre-existing count once, right after the
+# event is resolved and before any journey work; drains fail only on NEW
+# dead letters (the count growing during THIS run).
+_dead_baseline: int | None = None
+
+
+def _global_dead_count(atok) -> int:
+    """Current GLOBAL dead-letter count (system health jobs.dead).
+
+    Fails loud on a non-200 or unparseable health response: a silent 0
+    here would zero the baseline and re-introduce the stale-dead-letter
+    first-drain failure this snapshot exists to prevent (review round 3
+    follow-up to nit 16)."""
+    code, text = raw_request("GET", "/v1/admin/system/health", atok)
+    if code != 200:
+        raise RuntimeError(f"system health unavailable for dead-letter baseline: [{code}] {text[:160]}")
+    try:
+        jobs = (json.loads(text) or {}).get("jobs")
+    except json.JSONDecodeError as err:
+        raise RuntimeError(f"system health returned non-JSON body: {text[:160]}") from err
+    if not isinstance(jobs, dict):
+        raise RuntimeError(f"system health body has no jobs object: {text[:160]}")
+    return int(jobs.get("dead", 0))
+
+
+def _dead_allowed() -> int:
+    """Dead letters that may pre-exist without failing a drain (see above)."""
+    return _dead_baseline if _dead_baseline is not None else 0
+
+
 def jobs_drained(atok, event_id, timeout_s: float = 120.0, label: str = "worker drain") -> bool:
     """Poll admin system health until no jobs are queued or running.
 
@@ -270,8 +317,8 @@ def jobs_drained(atok, event_id, timeout_s: float = 120.0, label: str = "worker 
         sh = call("GET", "/v1/admin/system/health", atok, None, 200, "system health", record=False)
         jobs = sh.get("jobs") if isinstance(sh, dict) else None
         if isinstance(jobs, dict) and int(jobs.get("queued", 0)) == 0 and int(jobs.get("running", 0)) == 0:
-            if int(jobs.get("dead", 0)) > 0:
-                # Review fix (wave 2, cycle 1): quiet with dead letters means
+            if int(jobs.get("dead", 0)) > _dead_allowed():
+                # Review fix (wave 2, cycle 1): quiet with NEW dead letters means
                 # work that will never complete; fail HERE with the dead jobs.
                 print(f"FAIL: drain {label} found dead-lettered jobs; jobs={jobs}")
                 _print_dead_letters(atok, event_id)
@@ -752,6 +799,11 @@ def main():
     # event lifecycle: configured -> ready -> live (tick readiness items)
     ev = call("GET", "/v1/admin/events", atok, None, 200, "admin events list")
     event_id = ev["events"][0]["id"]
+    # Snapshot any pre-existing (stale, other-session) dead letters BEFORE
+    # journey work starts, so drains fail only on dead letters THIS run
+    # creates (nit 16: the count is global, the DB may be long-lived).
+    global _dead_baseline
+    _dead_baseline = _global_dead_count(atok)
     call(
         "POST",
         f"/v1/admin/events/{event_id}/status",
@@ -868,28 +920,41 @@ def main():
     # journey in scripts/e2e_journey.py (enter_workspace then submit 202).
     # On the barrier path (deadline already passed) the entry itself 409s;
     # both outcomes are acceptable.
-    call("GET", "/v1/levels/2/workspace", tok, None, 200, "L2 workspace entry (unlock)")
-    if not results[-1][0]:
-        results.pop()
-        results.append((True, "L2 already auto-submitted by barrier (workspace entry 409)"))
-        print("PASS: L2 already auto-submitted by barrier (workspace entry 409)")
+    # Round 3 follow-up (m9 polish): raw_request + check() record exactly one
+    # PASS/FAIL line each - call() + results surgery printed a misleading
+    # "FAIL: [409 vs 200]" line before rewriting it to PASS.
+    code, text = raw_request("GET", "/v1/levels/2/workspace", tok)
+    try:
+        ws_resp = json.loads(text) or {}
+    except json.JSONDecodeError:
+        ws_resp = {}
+    if code == 200:
+        check(True, "L2 workspace entry (unlock)")
+    elif _is_barrier_conflict(ws_resp):
+        check(True, "L2 already auto-submitted by barrier (workspace entry 409 LEVEL_ALREADY_SUBMITTED)")
+    else:
+        check(False, "L2 workspace entry (unlock)", f"[{code} vs 200] {text[:160]}")
 
     # Fresh seed: the workspace entry unlocked L2, so the first submit is
     # accepted (202). Barrier path: the level was already submitted, the
     # submit 409s with LEVEL_ALREADY_SUBMITTED; both are correct.
-    call(
+    code, text = raw_request(
         "POST",
         "/v1/levels/2/submit",
         tok,
-        {"flags": [], "confirm_empty": True},
-        202,
-        "L2 submit first-time (202)",
+        body=json.dumps({"flags": [], "confirm_empty": True}).encode(),
         headers={"Idempotency-Key": "journey-submit-0002"},
     )
-    if not results[-1][0]:
-        results.pop()
-        results.append((True, "L2 already auto-submitted by barrier (409)"))
-        print("PASS: L2 already auto-submitted by barrier (409)")
+    try:
+        submit_resp = json.loads(text) or {}
+    except json.JSONDecodeError:
+        submit_resp = {}
+    if code == 202:
+        check(True, "L2 submit first-time (202)")
+    elif _is_barrier_conflict(submit_resp):
+        check(True, "L2 already auto-submitted by barrier (409 LEVEL_ALREADY_SUBMITTED)")
+    else:
+        check(False, "L2 submit first-time (202)", f"[{code} vs 202] {text[:160]}")
 
     # TEAM1 teammates must also finish L2 before the lead can enter the L3
     # workspace: the L3 team gate waits for every teammate's L2 status to be

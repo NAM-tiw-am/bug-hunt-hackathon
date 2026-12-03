@@ -23,7 +23,7 @@ from ..db import app_session, db_now
 from ..deps import Principal, get_principal, require_role
 from ..errors import ApiError
 from ..feature_flags import is_enabled as _flag_enabled
-from .announcements import _audience_filter
+from .announcements import audience_filter
 
 router = APIRouter(tags=["state"])
 
@@ -156,12 +156,12 @@ def round_state(
         # the existence of staff-only notices to participants as a version
         # bump with no visible row (metadata side channel, meaningful since
         # AUD-008 made audience persistable). Review fix (cycle 2): import the
-        # read side's own _audience_filter so the vocabulary can never drift
+        # read side's own audience_filter so the vocabulary can never drift
         # between the visible rows and the version count.
-        ann_audience = _audience_filter(p)
+        ann_audience = audience_filter(p)
         ann_v = s.execute(
             text(
-                "SELECT count(*) FROM app.announcements WHERE event_id = CAST(:e AS uuid) "  # nosec B608  # the f-string interpolates _audience_filter(p), the same role-derived constant list the announcements read side interpolates; event id bound via :e
+                "SELECT count(*) FROM app.announcements WHERE event_id = CAST(:e AS uuid) "  # nosec B608  # the f-string interpolates audience_filter(p), the same role-derived constant list the announcements read side interpolates; event id bound via :e
                 f"AND audience IN {ann_audience}"
             ),
             {"e": str(stage["event_id"])},

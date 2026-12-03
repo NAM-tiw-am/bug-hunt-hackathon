@@ -1023,6 +1023,26 @@ def test_audit_list_filters_and_verify_reports_an_intact_chain(client):
     assert verified.json()["scope"] == "all"
     assert verified.json()["intact"] is True
     assert verified.json()["broken_at"] is None
+
+
+def test_audit_list_limit_bound_matches_admin_viewer_clamp(client):
+    """Review round 3 (M2): the admin audit viewer (Dashboard AuditSection)
+    pages in +100 steps up to a 500 clamp, so the endpoint must accept
+    limit=500 - the previous le=200 returned 422 on the second Load-more
+    click, breaking a visible control. limit=501 must stay 422 (fail loud,
+    not silently clamped)."""
+    organizer = _staff(client)
+    ok = organizer.get("/v1/admin/audit", params={"limit": 500})
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["entries"] is not None
+    over = organizer.get("/v1/admin/audit", params={"limit": 501})
+    assert over.status_code == 422, over.text
+
+
+def test_audit_verify_recomputes_the_full_log(client):
+    organizer = _staff(client)
+    verified = organizer.get("/v1/admin/audit/verify")
+    assert verified.status_code == 200, verified.text
     assert verified.json()["scopes_checked"] >= 1
     assert verified.json()["entries"] == verified.json()["verified"]
 

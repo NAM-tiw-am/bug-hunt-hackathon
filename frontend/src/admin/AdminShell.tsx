@@ -55,12 +55,18 @@ function ShellInner({ children }: { children: ReactNode }) {
   const navigate = useNavigate()
   const [navOpen, setNavOpen] = useState(false)
   // Real event + incident state for the shell chrome (see REAL_EVENT_TONE note).
+  // Review fix (round 3, m8): reuse the shared 'admin-events' cache key (a
+  // private 'admin-shell-events' key duplicated the same fetch) and prefer
+  // the LIVE event for the chrome - the list is created_at DESC, so events[0]
+  // is just the NEWEST event; with more than one event the chip and the
+  // malpractice badge could reflect a stale draft instead of the live one.
   const eventsQ = useQuery({
-    queryKey: ['admin-shell-events'],
+    queryKey: ['admin-events'],
     queryFn: () => api<{ events: AdminEvent[] }>('/v1/admin/events'),
     refetchInterval: 30_000,
   })
-  const currentEvent = eventsQ.data?.events[0]
+  const events = eventsQ.data?.events ?? []
+  const currentEvent = events.find((e) => e.status === 'live') ?? events[0]
   const incidentsQ = useQuery({
     queryKey: ['admin-shell-incidents', currentEvent?.id],
     queryFn: () => api<IncidentsResponse>(`/v1/admin/events/${currentEvent!.id}/incidents?limit=100`),

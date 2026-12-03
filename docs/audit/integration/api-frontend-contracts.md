@@ -40,7 +40,7 @@ Round: 2026-12-01, `origin/main` @ `2d0da04`. Every frontend-referenced endpoint
 | events/stages CRUD | `Setup.tsx:155` | `admin.py:552`+ | match |
 | stage seal/arm/start/end/release | `Dashboard.tsx:242–278` | `admin.py:650,781` | match |
 | challenge upload/freeze/publish | `Challenges.tsx:95–156` | `admin.py:1480–1634` | match |
-| GT bugs/flags | `GroundTruthFlags.tsx:97–162` | `admin.py:1845–1954` | match |
+| GT bugs/flags | `GroundTruthFlags.tsx` (page deleted 2026-12-03, round 3 nit 10 - was unrouted) | `admin.py:1845–1954` | removed (page; backend contract unchanged) |
 | participants create/move/reset | `Participants.tsx:196`+ | `admin.py:1040`+ | match |
 | announcements create | `Dashboard.tsx:300` | `admin.py:2226` | **mismatch — `audience` dropped** |
 | disputes list/resolve | `Dashboard.tsx:689,709` | `admin.py` | match |

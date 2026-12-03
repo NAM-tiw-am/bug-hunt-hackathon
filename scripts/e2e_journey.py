@@ -59,6 +59,27 @@ def login(client: httpx.Client, email: str, password: str) -> str:
         time.sleep(3)
 
 
+# Review fix (round 3, nit 16): the health endpoint's dead-letter count is
+# GLOBAL, not event-scoped; on a long-lived dev DB, stale dead rows from an
+# earlier session hard-failed the first drain. main() snapshots the
+# pre-existing count right after the event is resolved, before any journey
+# work; drains fail only on NEW dead letters (count growing during THIS run).
+_DEAD_BASELINE: int | None = None
+
+
+def _global_dead_count(staff: httpx.Client) -> int:
+    """Current GLOBAL dead-letter count (system health jobs.dead)."""
+    r = staff.get(f"{BASE}/v1/admin/system/health")
+    r.raise_for_status()
+    jobs = r.json().get("jobs", {}) or {}
+    return int(jobs.get("dead", 0))
+
+
+def _dead_allowed() -> int:
+    """Dead letters that may pre-exist without failing a drain (see above)."""
+    return _DEAD_BASELINE if _DEAD_BASELINE is not None else 0
+
+
 def drain_jobs(staff: httpx.Client, event_id: str, *, label: str = "worker drain", timeout_s: float = 120.0) -> None:
     """Poll the job queue until the worker is quiet (condition, not sleep).
 
@@ -74,8 +95,8 @@ def drain_jobs(staff: httpx.Client, event_id: str, *, label: str = "worker drain
         r.raise_for_status()
         jobs = r.json().get("jobs", {}) or {}
         if int(jobs.get("queued", 0)) == 0 and int(jobs.get("running", 0)) == 0:
-            if int(jobs.get("dead", 0)) > 0:
-                # Review fix (wave 2, cycle 1): quiet with dead letters means
+            if int(jobs.get("dead", 0)) > _dead_allowed():
+                # Review fix (wave 2, cycle 1): quiet with NEW dead letters means
                 # work that will never complete; fail HERE with the dead jobs
                 # instead of surfacing later as an unrelated check failure.
                 diagnostics = _drain_diagnostics(staff, event_id, jobs)
@@ -386,6 +407,10 @@ def main() -> int:
     r.raise_for_status()
     events = oc.get(f"{BASE}/v1/admin/events").json()["events"]
     event_id = events[0]["id"]
+    # Snapshot pre-existing (stale, other-session) dead letters BEFORE journey
+    # work starts, so drains fail only on dead letters THIS run creates (nit 16).
+    global _DEAD_BASELINE
+    _DEAD_BASELINE = _global_dead_count(oc)
     # event lifecycle: configured -> ready (readiness gate) -> live
     r = oc.post(
         f"{BASE}/v1/admin/events/{event_id}/status", json={"status": "ready", "reason": "e2e rehearsal: event to ready"}

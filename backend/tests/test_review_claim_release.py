@@ -172,7 +172,7 @@ def test_release_by_current_claimer_returns_item_to_open(client):
         headers={"X-Request-Id": request_id},
     )
     assert response.status_code == 200, response.text
-    assert response.json() == {"ok": True}
+    assert response.json() == {"ok": True, "released": True}
 
     with app_session() as s:
         item = (
@@ -262,7 +262,7 @@ def test_release_without_active_claim_is_idempotent(client):
         headers={"X-Request-Id": "release-idempotent-noop"},
     )
     assert response.status_code == 200, response.text
-    assert response.json() == {"ok": True}
+    assert response.json() == {"ok": True, "released": False}
 
     state = _item_state(fixture["item_id"])
     assert state["status"] == "open"
@@ -297,7 +297,7 @@ def test_repeat_release_after_success_is_safe(client):
         json={"reason": "Second release reason."},
     )
     assert second.status_code == 200, second.text
-    assert second.json() == {"ok": True}
+    assert second.json() == {"ok": True, "released": False}
 
     state = _item_state(fixture["item_id"])
     assert state["status"] == "open"
@@ -480,3 +480,98 @@ def test_release_after_takeover_is_forbidden_for_original_claimer(client):
     state = _item_state(fixture["item_id"])
     assert state["status"] == "open" and state["claimed_by"] is None
     assert _release_audit_count(fixture["item_id"]) == 1
+
+
+def test_claim_and_release_preserve_matched_auto_submission_status(client):
+    """Review round 3 (m1): claim must flip ONLY needs_review -> in_review.
+
+    A matched_auto submission (CTF flag matched, auto_accept_confirm item
+    pending) used to be relabeled in_review by ANY claim and then landed in
+    needs_review after the release - the release revert cannot restore a
+    state the claim overwrote. The claim is now conditional, so the whole
+    claim -> release cycle leaves the submission exactly where it was."""
+    context = _review_context()
+    fixture = _insert_review_item(context)
+    submission_id = fixture["submission_id"]
+    with app_session() as s:
+        s.execute(
+            text("UPDATE app.submissions SET status='matched_auto' WHERE id = CAST(:s AS uuid)"),
+            {"s": submission_id},
+        )
+    reviewer = _authenticated_client(client, "reviewer1@example.com")
+    assert _claim(reviewer, fixture["item_id"]).status_code == 200
+    state = _item_state(fixture["item_id"])
+    assert state["status"] == "claimed"
+    assert state["submission_status"] == "matched_auto", "claim must not relabel a matched_auto submission"
+    release = reviewer.post(
+        f"/v1/review/items/{fixture['item_id']}/release",
+        json={"reason": "Done inspecting, returning to the pool."},
+    )
+    assert release.status_code == 200, release.text
+    assert release.json() == {"ok": True, "released": True}
+    state = _item_state(fixture["item_id"])
+    assert state["status"] == "open"
+    assert state["claimed_by"] is None
+    assert state["submission_status"] == "matched_auto", "release must restore the pre-claim status"
+
+
+def test_claim_writes_audit_row_with_stale_takeover_flag(client):
+    """Review round 3 (m2): claim (fresh and stale takeover) is audited like
+    release and decide, so the claim -> release -> reclaim lifecycle has a
+    complete audit trail. The silent >10-minute takeover is flagged."""
+    context = _review_context()
+    reviewer = _authenticated_client(client, "reviewer1@example.com")
+
+    fresh = _insert_review_item(context)
+    assert _claim(reviewer, fresh["item_id"]).status_code == 200
+    with app_session() as s:
+        row = (
+            s.execute(
+                text("SELECT action, details FROM audit.entries WHERE action = 'review.claimed' AND entity_id = :i"),
+                {"i": fresh["item_id"]},
+            )
+            .mappings()
+            .one()
+        )
+    assert row["details"]["took_over_stale"] is False
+    assert row["details"]["submission_id"] == fresh["submission_id"]
+
+    # a claim older than CLAIM_TIMEOUT_MIN may be taken over silently; the
+    # takeover must leave the same audit row with the flag set. The stale
+    # claimer must be a DIFFERENT reviewer, or the claim takes the
+    # idempotent re-claim path and writes no audit row.
+    from datetime import timedelta
+
+    with app_session() as s:
+        stale_claimer = str(
+            s.execute(text("SELECT id FROM app.users WHERE email = 'reviewer2@example.com'")).scalar_one()
+        )
+    stale = _insert_review_item(
+        context,
+        status="claimed",
+        claimed_by=stale_claimer,
+        claimed_at=datetime.now(UTC) - timedelta(minutes=30),
+    )
+    assert _claim(reviewer, stale["item_id"]).status_code == 200
+    with app_session() as s:
+        row = (
+            s.execute(
+                text("SELECT details FROM audit.entries WHERE action = 'review.claimed' AND entity_id = :i"),
+                {"i": stale["item_id"]},
+            )
+            .mappings()
+            .one()
+        )
+    assert row["details"]["took_over_stale"] is True
+
+
+def test_queue_status_filter_rejects_unknown_values(client):
+    """Review round 3 (nit 7): a typo in the queue status filter must 422,
+    not return a silent empty page."""
+    reviewer = _authenticated_client(client, "reviewer1@example.com")
+    bad = reviewer.get("/v1/review/queue", params={"status": "claimed_by_me"})
+    assert bad.status_code == 422, bad.text
+    assert "status" in bad.json()["error"]["details"]
+    ok = reviewer.get("/v1/review/queue", params={"status": "decided"})
+    assert ok.status_code == 200, ok.text
+    assert "items" in ok.json()

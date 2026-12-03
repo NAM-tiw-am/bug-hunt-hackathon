@@ -144,10 +144,13 @@ jobs:
               tests/test_execution_judging.py tests/test_execution_practice.py
               tests/test_execution_queue.py tests/test_artifacts_pipeline.py
               tests/test_advisory_governance.py tests/test_v36_fixes.py
+          # Round 3, nit 15: test_malpractice.py (participant shard) and
+          # test_virtual_paths.py (auth shard) previously ran here too -
+          # duplicated shards, wasted CI minutes.
           - group: v3.6-workspace
             tests: >-
-              tests/test_architecture_harnesses.py tests/test_malpractice.py
-              tests/test_submission_fence.py tests/test_virtual_paths.py
+              tests/test_architecture_harnesses.py
+              tests/test_submission_fence.py
               tests/test_workspace_service.py tests/test_body_size_limits.py
               tests/test_body_size_limit.py
     env:
@@ -267,7 +270,7 @@ jobs:
           pattern: coverage.*
           path: coverage-data
           merge-multiple: true
-      - name: Combine coverage and enforce the 65% gate
+      - name: Combine coverage and enforce the 80% gate
         run: |
           python -m coverage combine coverage-data
           python -m coverage report --fail-under=80

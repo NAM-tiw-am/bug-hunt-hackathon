@@ -47,6 +47,7 @@ import {
   StatusChip,
 } from '../../ui/components'
 import { Modal } from '../../admin/ui'
+import { hasAtMostTwoDecimals } from '../../admin/helpers'
 import { adminErrorText, needsStepUp, StepUpGateHint, StepUpPanel, useStepUpWindow } from '../../components/StepUp'
 
 /* Incident status machine exactly as admin_malpractice.py enforces it
@@ -437,10 +438,9 @@ export function IncidentDetailModal({
   const amountNum = Number(penaltyAmount)
   const amountOk =
     penaltyAmount.trim() !== '' &&
-    !Number.isNaN(amountNum) &&
+    hasAtMostTwoDecimals(penaltyAmount) &&
     amountNum > 0 &&
-    amountNum <= PENALTY_MAX &&
-    Math.round(amountNum * 100) === amountNum * 100
+    amountNum <= PENALTY_MAX
   const reasonOk = penaltyReason.trim().length >= 1 && penaltyReason.trim().length <= 2000
   const incident = q.data
 

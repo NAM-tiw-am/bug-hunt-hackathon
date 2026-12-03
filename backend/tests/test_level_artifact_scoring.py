@@ -830,3 +830,199 @@ def test_mixed_tickets_and_aggregates_rejected(client):
         ).scalar_one()
     assert rows == 0
     assert jobs == 0
+
+
+def test_concurrent_same_team_artifact_accepts_serialize_without_point_loss(client):
+    """Review round 3 (M1) regression: concurrent same-team artifact accepts
+    must stay deterministic - one claim holder, no deadlock churn.
+
+    Without the team-row lock at the top of _apply_level_artifact_accept the
+    claim loop relied on ON CONFLICT row-lock arbitration: with the same
+    sorted unit order the second worker stalls on the winner's first
+    uncommitted claim and converges to a no-op, but with DIVERGENT iteration
+    order (e.g. a future non-deterministic resolver refactor) the two
+    transactions deadlock, PostgreSQL aborts one, and the job retries to
+    convergence - ledger integrity holds, but which submission holds the
+    pool depends on the deadlock victim and the retry is operator noise.
+    This test simulates the divergent-order world (one worker walks the
+    units in reverse) and proves the lock keeps the serialized outcome: the
+    loser claims nothing, scores 0 and is not reversed, so the team keeps
+    ONE full pool regardless of which reviewer decided first.
+    """
+    import threading
+    import time
+
+    import app.award_units as award_units_mod
+    import app.evaluator as evaluator_mod
+    from app.evaluator import _submission
+
+    pc_a = _team_at_level(client, 3)
+    pc_b = flow_client(client, TEAM1[1])
+    r = enter_workspace(pc_b, 3)
+    assert r.status_code == 200, r.text
+    sub_a = _submit_artifact(client, pc_a, 3)
+    sub_b = _submit_artifact(client, pc_b, 3)
+    assert sub_a != sub_b
+
+    # Simulate iteration-order divergence between the two concurrent accept
+    # workers: worker B walks the units in reverse while worker A keeps the
+    # sorted order. Without the team lock this is the deadlock recipe (each
+    # transaction ends up holding uncommitted claims the other waits on);
+    # with the lock, worker B never reaches the claim loop before A
+    # commits.
+    real_resolve = award_units_mod.resolve_stage_tickets
+    real_claim = evaluator_mod.claim_award_unit
+    reverse_thread: list[int] = []
+    claim_log: list[tuple[int, str, bool]] = []
+
+    def diverging_resolve(session, stage_id):
+        units = real_resolve(session, stage_id)
+        if threading.get_ident() in reverse_thread:
+            units = list(reversed(units))
+        return units
+
+    def slow_claim(session, **kwargs):
+        time.sleep(0.05)
+        ok = real_claim(session, **kwargs)
+        claim_log.append((threading.get_ident(), kwargs["award_unit_id"], ok))
+        return ok
+
+    award_units_mod.resolve_stage_tickets = diverging_resolve
+    evaluator_mod.claim_award_unit = slow_claim
+    errors: list[Exception] = []
+
+    def worker(sid: str, reverse: bool) -> None:
+        if reverse:
+            reverse_thread.append(threading.get_ident())
+        try:
+            with app_session() as session:
+                sub = _submission(session, sid)
+                evaluator_mod._apply_level_artifact_accept(session, sub, "accept_full", RUBRIC_ACCEPT)
+        except Exception as exc:  # noqa: BLE001 - deliberately broad: any worker failure is collected and asserted below
+            errors.append(exc)
+        finally:
+            if reverse:
+                reverse_thread.remove(threading.get_ident())
+
+    try:
+        threads = [
+            threading.Thread(target=worker, args=(sub_a, False)),
+            threading.Thread(target=worker, args=(sub_b, True)),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+        assert not any(t.is_alive() for t in threads), "accept workers deadlocked"
+    finally:
+        award_units_mod.resolve_stage_tickets = real_resolve
+        evaluator_mod.claim_award_unit = real_claim
+    assert not errors, errors
+    worker_drain()
+
+    stage_id = _level_stage_id(3)
+    team_id = _team_id_for(TEAM1[0])
+    with app_session() as s:
+        claim_rows = s.execute(
+            text(
+                "SELECT submission_id FROM app.award_claims "
+                "WHERE stage_id = CAST(:s As uuid) AND team_id = CAST(:t As uuid)"
+            ),
+            {"s": stage_id, "t": team_id},
+        ).all()
+        totals = {
+            str(row["submission_id"]): float(row["total_points"] or 0)
+            for row in s.execute(
+                text(
+                    "SELECT submission_id, total_points FROM app.submission_scores "
+                    "WHERE stage_id = CAST(:s As uuid) AND team_id = CAST(:t As uuid)"
+                ),
+                {"s": stage_id, "t": team_id},
+            ).mappings()
+        }
+        reversals = int(
+            s.execute(
+                text(
+                    "SELECT count(*) FROM app.score_ledger_entries "
+                    "WHERE stage_id = CAST(:s As uuid) AND team_id = CAST(:t As uuid) "
+                    "AND reason_code = 'BEST_MEMBER_REPLACED'"
+                ),
+                {"s": stage_id, "t": team_id},
+            ).scalar_one()
+        )
+        team_total = float(
+            s.execute(
+                text(
+                    "SELECT COALESCE(SUM(points), 0) FROM app.score_ledger_entries "
+                    "WHERE stage_id = CAST(:s As uuid) AND team_id = CAST(:t As uuid)"
+                ),
+                {"s": stage_id, "t": team_id},
+            ).scalar_one()
+        )
+    # exactly the ten frozen units, ALL held by ONE submission (no split)
+    assert len(claim_rows) == 10
+    holders = {str(row[0]) for row in claim_rows}
+    assert holders == {sub_a} or holders == {sub_b}, f"claims split between same-team submissions: {holders}"
+    holder = next(iter(holders))
+    loser = sub_b if holder == sub_a else sub_a
+    # the loser claimed nothing, so it scored nothing and was never reversed
+    assert set(totals) == {sub_a, sub_b}
+    assert totals[loser] == 0.0
+    assert reversals == 0, "the accept path must never trigger best-member reversal"
+    # the team keeps the holder's FULL pool: total equals the holder's ledger
+    assert totals[holder] > 0
+    assert round(team_total, 2) == round(totals[holder], 2), "team total must equal one holder's pool"
+
+
+def test_convergence_job_fails_closed_on_unresolvable_zero_pass_ticket(client):
+    """Review round 3 (m4): the resolvability fail-closed check must cover
+    zero-pass tickets too. The payment loop only walks tests_passed >= 1
+    rows, and the old in-loop check inherited that filter: a zero-pass
+    ticket whose id left the frozen stage config was silently skipped - the
+    exact silent-skip behaviour the adjacent comment forbids."""
+    pc = _team_at_level(client, 3)
+    submission_id = _submit_artifact(client, pc, 3)
+    _decide_open_item(client, submission_id, "accept_full", RUBRIC_ACCEPT)
+    oc = _stepped_up_organizer(client)
+    r = _record_tickets(oc, submission_id, [{"ticket_id": "P2-01", "tests_passed": 0, "tests_total": 5}])
+    assert r.status_code == 200, r.text
+
+    stage_id = _level_stage_id(3)
+    with app_session() as s:
+        cfg = s.execute(text("SELECT config FROM app.stages WHERE id = CAST(:s As uuid)"), {"s": stage_id}).scalar_one()
+        stripped = {k: v for k, v in (cfg.get("repair_tickets") or {}).items() if k != "P2-01"}
+        s.execute(
+            text(
+                "UPDATE app.stages SET config = jsonb_set(config, '{repair_tickets}', CAST(:rt AS jsonb)) "
+                "WHERE id = CAST(:s As uuid)"
+            ),
+            {"s": stage_id, "rt": json.dumps(stripped)},
+        )
+        s.commit()
+    try:
+        worker_drain()
+        with app_session() as s:
+            job = (
+                s.execute(
+                    text(
+                        "SELECT status, attempts, last_error FROM app.jobs WHERE kind = 'apply_level_test_results' "
+                        "AND payload ->> 'submission_id' = :s ORDER BY created_at DESC"
+                    ),
+                    {"s": submission_id},
+                )
+                .mappings()
+                .first()
+            )
+        assert job is not None, "the convergence job must exist"
+        assert job["status"] != "done", "a zero-pass unresolvable ticket must not silently succeed"
+        assert "P2-01" in (job["last_error"] or ""), "the diagnostic must name the offending ticket id"
+    finally:
+        with app_session() as s:
+            s.execute(
+                text(
+                    "UPDATE app.stages SET config = jsonb_set(config, '{repair_tickets}', CAST(:rt AS jsonb)) "
+                    "WHERE id = CAST(:s As uuid)"
+                ),
+                {"s": stage_id, "rt": json.dumps(cfg["repair_tickets"])},
+            )
+            s.commit()

@@ -202,6 +202,10 @@ def admin_progress(event_id: str, p: Principal = Depends(require_organizer)):
                     "lock_source": t["lock_source"],
                     "members": [
                         {
+                            # Round 3, nit 13: stable React key - display names
+                            # can repeat within one team; the matrix rows were
+                            # previously keyed by name (duplicate keys).
+                            "user_id": str(m["id"]),
                             "name": m["name"],
                             "pointer": {"level_no": m["pointer_level"], "node": m["pointer_node"]}
                             if m["pointer_level"]

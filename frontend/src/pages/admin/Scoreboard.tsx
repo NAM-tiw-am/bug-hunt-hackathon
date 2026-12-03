@@ -25,7 +25,6 @@ import type {
   LeaderboardResponse,
   LiveStage,
   LiveStageRow,
-  LiveOps,
   RescoreResponse,
   Role,
 } from '../../lib/types'
@@ -41,6 +40,8 @@ import {
   StatusChip,
 } from '../../ui/components'
 import { adminErrorText, needsStepUp, StepUpGateHint, StepUpPanel, useStepUpWindow } from '../../components/StepUp'
+import { hasAtMostTwoDecimals } from '../../admin/helpers'
+import { useAdminLive } from '../../admin/useAdminLive'
 
 const LIVE_STAGES: LiveStageRow[] = []
 
@@ -120,11 +121,10 @@ export default function AdminScoreboard() {
 /* ---------- published standings ---------- */
 
 export function SnapshotSection({ eventId }: { eventId: string }) {
-  const liveQ = useQuery({
-    queryKey: ['admin-live', eventId],
-    queryFn: () => api<LiveOps>(`/v1/admin/events/${eventId}/live`),
-    refetchInterval: 15_000,
-  })
+  // Round 3 follow-up (nit 9 class): shared observer hook - this page's two
+  // sections previously declared the same cache key with different queryFn
+  // casts and polling contracts.
+  const liveQ = useAdminLive(eventId)
   const stages = liveQ.data?.stages ?? LIVE_STAGES
   const [stageId, setStageId] = useState('')
   // Derived default (no effect): the first stage stays selected until the
@@ -249,10 +249,7 @@ export function AdjustmentSection({ eventId, role }: { eventId: string; role: Ro
   const [stepUpUntil, setStepUpUntil] = useState<number | null>(null)
   const { nowMs, elevated } = useStepUpWindow(stepUpUntil)
 
-  const liveQ = useQuery({
-    queryKey: ['admin-live', eventId],
-    queryFn: () => api<{ stages: LiveStageRow[] }>(`/v1/admin/events/${eventId}/live`),
-  })
+  const liveQ = useAdminLive(eventId)
   const teamsQ = useQuery({
     queryKey: ['admin-teams', eventId],
     queryFn: () => api<{ teams: AdminTeam[] }>(`/v1/admin/events/${eventId}/teams`),
@@ -270,10 +267,9 @@ export function AdjustmentSection({ eventId, role }: { eventId: string; role: Ro
   const pointsNum = Number(form.points)
   const pointsOk =
     form.points.trim() !== '' &&
-    !Number.isNaN(pointsNum) &&
+    hasAtMostTwoDecimals(form.points) &&
     pointsNum !== 0 &&
-    Math.abs(pointsNum) <= 10000 &&
-    Math.round(pointsNum * 100) === pointsNum * 100
+    Math.abs(pointsNum) <= 10000
   const reasonOk = form.reason.trim().length >= 3 && form.reason.trim().length <= 1000
 
   async function apply() {

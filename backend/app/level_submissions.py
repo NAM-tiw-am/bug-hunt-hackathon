@@ -60,6 +60,14 @@ def _file_exists(s: Session, challenge_version_id: str, path: str, max_line: int
 
 def _validate_flag(s: Session, flag: FlagIn, level_no: int, challenge_version_id: str, cfg: dict) -> dict:
     """Validate one flag against the frozen repo version. Returns canonical dict."""
+    # Review fix (round 3, nit 3): check the kind contract FIRST. The field
+    # checks used to run before this guard, so a flags payload on Level 3/4
+    # with a short title reported "title required" instead of the actual
+    # error - flags cannot be submitted at L3/L4 at all. Unreachable via
+    # today's callers (the router gates kind per level); keeps the error
+    # honest for future callers.
+    if level_no >= 3:
+        raise ApiError("SUBMISSION_INVALID", details={"flags": "Levels 3 and 4 submit artifacts, not flags."})
     if not flag.title or len(flag.title.strip()) < 5:
         raise ApiError("SUBMISSION_INVALID", details={"title": "Required, 5-120 characters."})
     if len(flag.title) > 120:
@@ -75,8 +83,6 @@ def _validate_flag(s: Session, flag: FlagIn, level_no: int, challenge_version_id
         raise ApiError(
             "LOCATION_INVALID", details={"locations": f"Level 2 flags carry 1 to {MAX_LOCATIONS} ordered locations."}
         )
-    if level_no >= 3:
-        raise ApiError("SUBMISSION_INVALID", details={"flags": "Levels 3 and 4 submit artifacts, not flags."})
     canon_locations = []
     for loc in flag.locations:
         line_count = _file_exists(s, challenge_version_id, loc.file_path)

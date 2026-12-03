@@ -109,12 +109,14 @@ test('the routed participants page is the API-backed roster, not the sample stor
 
 test('no route mounts the sample data twin; /admin/participants routes to the real page', async () => {
   const appSrc = await readFile(APP_SRC, 'utf8')
+  // Round 3 (m10): intent regexes instead of exact source strings - an
+  // innocent reformat (quote style, attribute order) must not break them.
   assert.ok(
-    appSrc.includes("import AdminParticipants from './pages/admin/Participants'"),
+    /import\s+AdminParticipants\s+from\s+["']\.\/pages\/admin\/Participants["']/.test(appSrc),
     'App.tsx must import the API-backed participants page',
   )
   assert.ok(
-    appSrc.includes('<Route path="participants" element={<AdminParticipants />} />'),
+    /<Route\b[^>]*path=["']participants["'][^>]*element=\{[^}]*<AdminParticipants\s*\/>[^}]*\}/.test(appSrc),
     'the participants route must mount the real page',
   )
   // The twin and its local-only CSV wizard are deleted, and no source file

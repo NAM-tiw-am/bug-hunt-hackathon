@@ -427,6 +427,25 @@ def _apply_level_artifact_accept(session, sub, decision: str, rubric: dict) -> N
     from .award_units import resolve_stage_tickets
     from .scoring import finalize_submission_score
 
+    # Race hardening (review round 3, M1): serialize per-team artifact
+    # accepts END-TO-END, not just the finalize step. Without this lock,
+    # two concurrent apply_review_outcome workers for the same team relied
+    # on ON CONFLICT row-lock arbitration: the loser's INSERT stalls on the
+    # winner's uncommitted claim until the winner commits (convergent no-op
+    # for the loser), and divergent unit iteration order produced
+    # DeadlockDetected aborts - the job then retries and converges, so
+    # ledger integrity held, but the outcome was nondeterministic (which
+    # submission holds the pool depended on the deadlock victim) and the
+    # retry churn is operator noise. Taking the team row here, BEFORE the
+    # claim loop, makes the outcome deterministic first-come: worker A's
+    # claim+pay+finalize commits first; worker B then claims nothing, pays
+    # nothing, and finalizes a 0-point submission without reversing - no
+    # deadlock, no retry. The lock is re-taken inside
+    # finalize_submission_score by the SAME transaction - a no-op.
+    session.execute(
+        text("SELECT id FROM app.teams WHERE id = CAST(:tid AS uuid) FOR UPDATE"),
+        {"tid": str(sub["team_id"])},
+    )
     stage_id = str(sub["stage_id"])
     units = resolve_stage_tickets(session, stage_id)
     weights = (sub["event_config"] or {}).get("scoring", {}).get("weights", DEFAULT_COMPONENT_WEIGHTS)
@@ -592,8 +611,17 @@ def apply_review_outcome(payload: dict) -> None:
                 # nothing left to converge here (the non-artifact accept
                 # branch below behaves identically for decided items).
                 _apply_level_artifact_accept(session, sub, decision, rubric)
+                # Review fix (round 3, nit 2): an accepted artifact's
+                # evaluation is terminal (claims paid, submission score
+                # finalized), so evaluation_state must leave NEEDS_REVIEW -
+                # the artifact evaluator parked it there while the review
+                # was pending. No consumer today, but admin filters keyed on
+                # evaluation_state would otherwise show accepted artifacts as
+                # unfinished forever.
                 session.execute(
-                    text("UPDATE app.submissions SET status=:st WHERE id = CAST(:sid AS uuid)"),
+                    text(
+                        "UPDATE app.submissions SET status=:st, evaluation_state='SCORED' WHERE id = CAST(:sid AS uuid)"
+                    ),
                     {"st": submission_status_for(decision), "sid": submission_id},
                 )
                 return
@@ -907,18 +935,40 @@ def apply_level_test_results(payload: dict) -> None:
             return
         units = resolve_stage_tickets(session, str(sub["stage_id"]))
         unit_by_ticket = {u.ticket_id: u for u in units}
-        results = (
+        all_results = (
             session.execute(
                 text(
                     "SELECT ticket_id, tests_passed, tests_total FROM app.level_ticket_results "
-                    "WHERE stage_id = CAST(:s AS uuid) AND team_id = CAST(:t AS uuid) AND level_no = :lvl "
-                    "AND tests_passed >= 1"
+                    "WHERE stage_id = CAST(:s AS uuid) AND team_id = CAST(:t AS uuid) AND level_no = :lvl"
                 ),
                 {"s": str(sub["stage_id"]), "t": str(sub["team_id"]), "lvl": int(sub["stage_ordinal"])},
             )
             .mappings()
             .all()
         )
+        # Review fix (round 3, m4): the fail-closed resolvability check must
+        # cover EVERY recorded ticket id, not only the tests_passed >= 1
+        # rows the payment loop walks: a zero-pass ticket whose id left the
+        # frozen stage config used to be silently skipped (the exact
+        # silent-skip behaviour the adjacent comment forbids). Score impact
+        # is zero (0 passes pays nothing), but the operator diagnostic -
+        # stage config changed after recording - must fire for those too.
+        unknown_ids = sorted({str(r["ticket_id"]) for r in all_results if str(r["ticket_id"]) not in unit_by_ticket})
+        if unknown_ids:
+            raise ApiError(
+                "VALIDATION_ERROR",
+                message=f"Unresolvable ticket ids: {', '.join(unknown_ids)}",
+                details={
+                    "tickets": {
+                        "unresolvable": unknown_ids,
+                        "message": (
+                            "Recorded ticket ids are no longer in the stage's frozen "
+                            "repair-ticket set; the stage config changed after recording."
+                        ),
+                    }
+                },
+            )
+        results = [r for r in all_results if int(r["tests_passed"]) >= 1]
         weights = (sub["event_config"] or {}).get("scoring", {}).get("weights", DEFAULT_COMPONENT_WEIGHTS)
         unresolvable: list[str] = []
         paid_submissions: set[str] = set()
@@ -933,6 +983,8 @@ def apply_level_test_results(payload: dict) -> None:
                 # counts apply_level_test_results) surfaces the anomaly to
                 # the operator. A silent continue would look like success
                 # while the team silently loses the component.
+                # (Unreachable after the pre-validation above; kept as
+                # defense in depth.)
                 unresolvable.append(row["ticket_id"])
                 continue
             # Review fix (wave 1, cycle 2): award payments attach to the

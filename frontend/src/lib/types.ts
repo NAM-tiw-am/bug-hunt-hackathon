@@ -312,7 +312,9 @@ export interface LiveOps {
   submission_counts: Record<string, number>
   job_queue: { oldest_queued_age_s: number; dead_letters: number }
   review_backlog: number
-  stages: LiveStage[]
+  // The /live stage rows carry kind and ordinal (see the admin query), so
+  // the four-level operations section reads them from the same payload.
+  stages: LiveStageRow[]
   health: { database_app: string; database_gt: string; clock: string | null }
   kill_switches: Record<string, boolean>
 }
@@ -413,6 +415,8 @@ export interface AdminProgressPointer {
 
 /** GET /v1/admin/events/{id}/progress: one member with per-level statuses. */
 export interface AdminProgressMember {
+  /** Stable key: display names can repeat within one team (round 3, nit 13). */
+  user_id: string
   name: string
   pointer: AdminProgressPointer | null
   /** Level number as a string key ("1".."4") to a participant_progress status. */

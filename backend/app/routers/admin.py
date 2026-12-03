@@ -284,7 +284,10 @@ def create_event(body: EventIn, request: Request, p: Principal = Depends(require
                             "max_team_members": settings.max_team_members,
                         },
                         "scoring": {
-                            "weights": DEFAULT_COMPONENT_WEIGHTS,
+                            # dict() copy: MappingProxyType is not JSON
+                            # serializable, and the stored config must be a
+                            # plain object anyway.
+                            "weights": dict(DEFAULT_COMPONENT_WEIGHTS),
                             "ctf_bonus_cap_points": 100,
                         },
                         "public_summary": {},
@@ -2141,6 +2144,14 @@ def update_ground_truth_flag(
         return {"ok": True, "flag_id": flag_id}
 
 
+class TicketResultIn(BaseModel):
+    """One ticket's functional-test outcome for an L3/L4 artifact (AUD-002)."""
+
+    ticket_id: str = Field(min_length=1, max_length=64)
+    tests_passed: int = Field(ge=0)
+    tests_total: int = Field(gt=0)
+
+
 class TestResultsIn(BaseModel):
     submission_id: str
     # AUD-002: the aggregate counts stay required-by-default for the v1
@@ -2150,15 +2161,11 @@ class TestResultsIn(BaseModel):
     # an aggregate request without counts is still a 422).
     tests_passed: int | None = Field(default=None, ge=0)
     tests_total: int | None = Field(default=None, gt=0)
+    # Review fix (round 3, nit 6): TicketResultIn is defined above, so this
+    # resolves at class-creation time instead of relying on pydantic's
+    # deferred model-rebuild (fragile under refactors that import only one
+    # of the two models).
     tickets: list[TicketResultIn] | None = None
-
-
-class TicketResultIn(BaseModel):
-    """One ticket's functional-test outcome for an L3/L4 artifact (AUD-002)."""
-
-    ticket_id: str = Field(min_length=1, max_length=64)
-    tests_passed: int = Field(ge=0)
-    tests_total: int = Field(gt=0)
 
 
 @router.post("/admin/challenges/{challenge_id}/ground-truth/test-results")
@@ -2806,10 +2813,17 @@ def audit_chain_verify(p: Principal = Depends(require_organizer)):
     return result
 
 
+# F-C-23 pattern: listings document their page bound as a named constant.
+# The admin audit viewer pages in +100 steps up to 500 (Dashboard.tsx
+# "Load more"); 1..500 keeps the API and the UI clamp aligned (review
+# round 3, M2 - the previous le=200 made the second Load-more click 422).
+MAX_AUDIT_PAGE_SIZE = 500
+
+
 @router.get("/admin/audit")
 def audit_log(
     p: Principal = Depends(require_organizer),
-    limit: int = Query(default=100, ge=1, le=200),
+    limit: int = Query(default=100, ge=1, le=MAX_AUDIT_PAGE_SIZE),
     cursor: str | None = None,
     action: str | None = None,
     actor_id: str | None = None,
@@ -3002,7 +3016,7 @@ def export_csv(event_id: str, kind: str, request: Request, p: Principal = Depend
 
 
 # F-C-23: the organizer disputes list is bounded like every other listing
-# (announcements use 1..100; the audit viewer 1..500).
+# (announcements use 1..100; the audit viewer 1..MAX_AUDIT_PAGE_SIZE).
 MAX_DISPUTES_PAGE_SIZE = 100
 
 

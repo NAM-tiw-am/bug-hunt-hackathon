@@ -115,7 +115,9 @@ export function ReviewQueueSection({ role }: { role: Role | null }) {
     <Panel
       title="Review queue"
       actions={
-        <span style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
+        // Round 3, nit 11: a <div> wrapper - the previous <span> illegally
+        // nested the block-level .select-wrap div inside an inline element.
+        <div style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
           <div className="select-wrap">
             <select className="select" aria-label="Filter queue by status" value={statusFilter} onChange={(e) => { setStatusFilter(e.target.value); setCursor(null) }}>
               <option value="">Open and claimed</option>
@@ -125,7 +127,7 @@ export function ReviewQueueSection({ role }: { role: Role | null }) {
             </select>
           </div>
           <Chip tone="signal">auto-refresh 15s</Chip>
-        </span>
+        </div>
       }
     >
       <p className="muted small" style={{ marginTop: 0 }}>
