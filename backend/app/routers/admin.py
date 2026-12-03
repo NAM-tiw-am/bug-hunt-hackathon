@@ -2616,7 +2616,7 @@ def audit_log(
     escaped ``LIKE :ap ESCAPE '\'`` on a bound parameter: the prefix's LIKE
     metacharacters ("%", "_", backslash) are escaped in Python, so a prefix
     still matches literally, and the pattern can use the text_pattern_ops
-    index on audit.entries.action (migration 0026) -- the earlier
+    index on audit.entries.action (migration 0028) -- the earlier
     ``left(action, char_length(:ap)) = :ap`` form could not use any index on a
     table that grows by one telemetry receipt per accepted POST. This keeps
     high-frequency receipts ("malpractice.event_received") out of a console

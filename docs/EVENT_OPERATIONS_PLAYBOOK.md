@@ -314,7 +314,11 @@ and pause only if the fallback also fails.
 ### 7.5 Cheating or scope-violation report
 
 Response order: preserve, then decide. 1) Note the time and the reporting
-team; the audit log and request ids are your friends. 2) Preserve evidence:
+team; the audit log and request ids are your friends. The audit listing
+narrows with `action_prefix=` (a leading action-segment match), so `GET
+/v1/admin/audit?action_prefix=incident.` pulls the incident feed without also
+downloading the high-frequency `malpractice.event_received` telemetry
+receipts. 2) Preserve evidence:
 exports (submissions, ledger) and the audit chain verify result. 3) Do not
 announce anything naming a team. 4) The organizers decide per the published
 rules. An administrator removes the participant from the event team through
@@ -434,7 +438,7 @@ through the admin roster.
 | Readiness | GET/POST /v1/admin/events/{id}/readiness[/{key}] |
 | Live ops | GET /v1/admin/events/{id}/live |
 | Health | GET /v1/admin/system/health (public probe: GET /health) |
-| Audit | GET /v1/admin/audit, GET /v1/admin/audit/verify |
+| Audit | GET /v1/admin/audit (action_prefix= narrows the feed to a leading action segment, e.g. incident.), GET /v1/admin/audit/verify |
 | Exports | GET /v1/admin/events/{id}/export/{results,submissions,ledger} |
 | Disputes | GET /v1/admin/disputes, POST /v1/admin/disputes/{id}/resolve |
 | Manual adjustment | POST /v1/admin/adjustments (admin role) |

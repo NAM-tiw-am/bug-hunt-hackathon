@@ -1,4 +1,4 @@
--- 0026_audit_action_prefix_index.sql: make the audit log's action-prefix
+-- 0028_audit_action_prefix_index.sql: make the audit log's action-prefix
 -- filter sargable (merge review F4, follow-up to the action_prefix param on
 -- GET /v1/admin/audit).
 --
