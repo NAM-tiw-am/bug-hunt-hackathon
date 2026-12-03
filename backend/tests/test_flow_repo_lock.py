@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import threading
 
-from conftest import worker_drain  # noqa: F401  (evaluation runs in tests via drain)
-from flow_helpers import TEAM1, enter_workspace, flow_client, gt_bug_report_b, go_live, lock_repo, submit_flags
+from conftest import worker_drain
+from flow_helpers import TEAM1, enter_workspace, flow_client, go_live, gt_bug_report_b, lock_repo, submit_flags
 
 
 def test_non_lead_cannot_lock(client):
