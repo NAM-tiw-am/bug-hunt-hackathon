@@ -299,6 +299,110 @@ def _print_dead_letters(atok, event_id):
         print(f"dead letter: {j.get('kind')} {str(j.get('id'))[:8]} err={str(j.get('last_error'))[:120]}")
 
 
+def auto_submit_backlog(atok, event_id, level_no):
+    """Count the participants the deadline scanner still owes at one level.
+
+    Client-side mirror of the ``pending_auto_submit_participants`` predicate in
+    jobs.stage_release_blockers (backend/app/jobs.py), read from the organizer
+    progress matrix (GET /v1/admin/events/{id}/progress, which serializes the
+    same tables: flow.teammate_view): per-level status locked/available/
+    in_progress while the pointer is parked on that level's explain or exec
+    node, i.e. still inside the level with a submission owed. Returns None
+    when the matrix is unreadable so the caller can degrade to the previous
+    release-helper-only behavior instead of acting on a blind probe.
+    """
+    matrix = call(
+        "GET",
+        f"/v1/admin/events/{event_id}/progress",
+        atok,
+        None,
+        200,
+        f"L{level_no} auto-submit backlog read",
+        record=False,
+    )
+    teams = matrix.get("teams") if isinstance(matrix, dict) else None
+    if not isinstance(teams, list):
+        return None
+    pending = 0
+    for team in teams:
+        for member in team.get("members") or []:
+            status = (member.get("levels") or {}).get(str(level_no))
+            ptr = member.get("pointer") or {}
+            inside = int(ptr.get("level_no") or 0) == level_no and ptr.get("node") in ("explain", "exec")
+            if status in ("locked", "available", "in_progress") and inside:
+                pending += 1
+    return pending
+
+
+def drain_auto_submissions(atok, levels, event_id, level_no, label):
+    """Zero pending_auto_submit_participants before a stage release attempt.
+
+    jobs.stage_release_blockers counts every participant still inside a level
+    stage from the moment the stage exists, while the deadline scanner
+    (backend/app/auto_submit.py) only submits them after the stage's effective
+    close (ends_at or ended_at plus adjustments plus grace_seconds, see
+    _expired_levels) and the worker leader runs that scan only every 10 s. The
+    journey ends each stage seconds before its first release attempt, so the
+    roster participants the team gates advanced into the level (Team Vector's
+    members, the TEAM1 teammates) are counted as unfinished publication work
+    and the early release attempts 422.
+
+    Closing that gap API-only: enqueue the manual scan trigger
+    (POST /v1/admin/jobs/auto-submit, organizer principal, no step-up), wait
+    for the scan and its evaluate_level_submission jobs to finish, and re-read
+    the backlog until it hits zero or the bounded budget runs out. The stage
+    is already ended when this runs (control end sets ended_at=now), so the
+    scan considers it expired once the 3 s seeded grace elapses; no deadline
+    manipulation is needed. The review items an artifact-level scan opens
+    (one reason=level_artifact item per empty artifact submission; report
+    level scans open none) are left to the release helper, which drains the
+    whole reviewer queue before every release attempt.
+
+    A level stage without a deadline is exempt from the server predicate's
+    ``ends_at IS NOT NULL`` gate, so nothing can ever be owed there: skip the
+    drain instead of burning the bounded budget on an unreachable zero. The
+    caller's already-fetched levels catalog (the participant-scoped GET
+    /v1/levels response) carries each stage's ends_at.
+    """
+    entry = next(
+        (e for e in (levels.get("levels") or []) if int(e.get("level_no") or 0) == int(level_no)),
+        None,
+    )
+    if entry is not None and not entry.get("ends_at"):
+        return
+    deadline = time.monotonic() + 90.0
+    rounds = 0
+    readable = False
+    last_backlog = None
+    while True:
+        backlog = auto_submit_backlog(atok, event_id, level_no)
+        if backlog == 0:
+            check(True, f"{label} auto-submit backlog drained")
+            return
+        if backlog is not None:
+            readable = True
+            last_backlog = backlog
+        rounds += 1
+        if rounds > 20 or time.monotonic() > deadline:
+            if readable:
+                check(
+                    False,
+                    f"{label} auto-submit backlog drained",
+                    f"{last_backlog} participant(s) still pending after {rounds} backlog read(s)",
+                )
+            return
+        call(
+            "POST",
+            "/v1/admin/jobs/auto-submit",
+            atok,
+            None,
+            200,
+            f"{label} auto-submit scan trigger (round {rounds})",
+            record=False,
+        )
+        jobs_drained(atok, event_id, label=f"{label} auto-submit scan drain (round {rounds})")
+
+
 def stage_control(atok, sid, action):
     return call(
         "POST",
@@ -871,6 +975,12 @@ def main():
             200,
             f"L{n} evaluate",
         )
+        # REM-006 barrier: the roster participants the team gates advanced
+        # into this level (Team Vector, TEAM1 teammates) still owe the
+        # deadline scanner an auto-submission; trigger the scan and wait for
+        # it to drain them BEFORE the first release attempt, so no attempt
+        # records a 422 pending_auto_submit_participants fail line.
+        drain_auto_submissions(atok, levels, event_id, n, f"L{n} release")
         # REM-006 barrier: evaluation (and, for stages with a deadline, the
         # deadline scanner's auto-submissions) create review items; the
         # release helper drains and accepts them before every attempt.
