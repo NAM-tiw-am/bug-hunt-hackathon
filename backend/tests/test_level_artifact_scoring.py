@@ -555,7 +555,7 @@ def test_organizer_without_step_up_gets_403_and_audit_row_written(client):
 
 
 def test_live_transition_fails_closed_when_level_content_package_is_missing(client):
-    """TODO.md §3 side-quest item: an event whose Level 3/4 stages exist but
+    """Backlog §3 side-quest item: an event whose Level 3/4 stages exist but
     carry no frozen content package (brief / ticket mapping / side-quest
     material) must not go live; the operator sees exactly which material is
     missing. An event WITHOUT level stages is not gated."""

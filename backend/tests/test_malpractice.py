@@ -443,7 +443,7 @@ def test_published_stage_penalty_refreshes_public_leaderboard_snapshot(client: T
     snapshot_row = next(r for r in snap["payload"]["rows"] if r["team_id"] == team_id)
     assert snapshot_row["score"] == ledger_sum
 
-    # TODO acceptance: ledger, results endpoint and participant leaderboard agree.
+    # Acceptance check: ledger, results endpoint and participant leaderboard agree.
     results = participant.get(f"/v1/results/{stage_id}")
     assert results.status_code == 200, results.text
     assert results.json()["total"] == ledger_sum

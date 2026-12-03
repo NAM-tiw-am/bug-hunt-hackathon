@@ -160,8 +160,8 @@ def round_state(
         # between the visible rows and the version count.
         ann_audience = _audience_filter(p)
         ann_v = s.execute(
-            text(  # nosec B608  # the audience f-string interpolates _audience_filter(p), the same role-derived constant list the announcements read side interpolates; event id bound via :e
-                "SELECT count(*) FROM app.announcements WHERE event_id = CAST(:e AS uuid) "
+            text(
+                "SELECT count(*) FROM app.announcements WHERE event_id = CAST(:e AS uuid) "  # nosec B608  # the f-string interpolates _audience_filter(p), the same role-derived constant list the announcements read side interpolates; event id bound via :e
                 f"AND audience IN {ann_audience}"
             ),
             {"e": str(stage["event_id"])},

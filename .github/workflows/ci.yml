@@ -352,6 +352,17 @@ jobs:
       - name: Run e2e journey (exits nonzero on any failure, see docstring in scripts/e2e_journey.py)
         run: python scripts/e2e_journey.py
         # the journey script itself exits nonzero on failure
+      # The four-level journey (scripts/four_level_journey.py) is contracted to
+      # run against a freshly seeded database: it drives event -> ready -> live
+      # and performs first-time repo-lock / L1 submit transitions, all of which
+      # 422/409 against the state the first journey leaves behind. Re-seed on
+      # the privileged admin connection (API and worker stay up; both are
+      # stateless across a truncate apart from short-TTL caches) so each
+      # journey gets the clean slate its docstring promises.
+      - name: Re-seed fresh state for the four-level journey
+        run: |
+          cd backend
+          python seed.py --reset
       - name: Run four-level journey with per-ticket L3/L4 scoring assertions
         run: python scripts/four_level_journey.py
       - name: Drain-logic regression test (stubbed HTTP, no stack needed)

@@ -158,7 +158,7 @@ def _load_sidequest_flags() -> list[dict]:
 def _sidequest_material_fingerprint() -> str:
     """Version fingerprint over the frozen side-quest content package (AUD-002 side task).
 
-    TODO.md §3 (Level 3 side-quest content) requires the side-quest rubric /
+    Backlog §3 (Level 3 side-quest content) requires the side-quest rubric /
     answer material to be present, versioned and organizer-only in the frozen
     package. The material already exists in RESTRICTED organizer storage
     (SIDEQUESTS_ROUND3.md = the SQ-1..SQ-8 rubric/answer reference;
@@ -180,7 +180,7 @@ def _sidequest_material_fingerprint() -> str:
     return f"sha256:{digest}"
 
 
-# Side-quest material fingerprint for the event config (TODO.md §3 Level 3
+# Side-quest material fingerprint for the event config (Backlog §3 Level 3
 # side-quest content item); see _sidequest_material_fingerprint.
 SIDEQUEST_MATERIAL_FINGERPRINT = _sidequest_material_fingerprint()
 # Award mapping for SQ-1..SQ-8 (organizer/sidequest-plaintext.json), kept
@@ -196,7 +196,7 @@ EVENT_CONFIG = {
         "default_review_quality": 0.8,
     },
     # Side-quest award mapping + cap, versioned with the frozen material
-    # (TODO.md §3 side-quest content item; SCORING_MODEL.md §4 documents the
+    # (Backlog §3 side-quest content item; SCORING_MODEL.md §4 documents the
     # 100-pt per-team per-stage cap enforced at verify_flag). The
     # fingerprint records which revision of the organizer-only rubric/answer
     # pack the event ran with; keys/points mirror what seed writes to

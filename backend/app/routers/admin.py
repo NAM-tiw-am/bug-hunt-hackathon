@@ -112,7 +112,7 @@ def _finalize_preflight(session, event_id: str) -> tuple[bool, list[str]]:
 def _level_content_readiness_blockers(session, event_id: str) -> list[str]:
     """Fail-closed L3/L4 content gate for the event -> live transition.
 
-    TODO.md §3 (Level 3 side-quest content item + ADM-GAP-06 content
+    Backlog §3 (Level 3 side-quest content item + ADM-GAP-06 content
     readiness): an event whose level stages exist but carry no frozen
     content package must NOT go live. For every Level 3/4 stage of the event
     this checks, inside one query, the three materials the scoring flow
@@ -354,7 +354,7 @@ def set_event_status(
             ).scalar_one()
             if int(pending) > 0:
                 raise ApiError("VALIDATION_ERROR", details={"readiness": f"{pending} readiness items are unchecked."})
-            # Content readiness gate (TODO.md §3 side-quest item / ADM-GAP-06):
+            # Content readiness gate (Backlog §3 side-quest item / ADM-GAP-06):
             # level stages without their frozen content package (brief, ticket
             # mapping, side-quest material) must fail closed with operator
             # diagnostics, never go live silently unscorable.
