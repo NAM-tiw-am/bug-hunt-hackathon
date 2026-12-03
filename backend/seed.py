@@ -12,13 +12,16 @@ Creates deterministic demo data that exercises every role and state:
 - a second challenge version "marina" ingested from ../challenge-app-option-b
   (the clean nginx + FastAPI + SQLite tree; its file list comes from
   challenge-app-option-b/PARTICIPANT_FILES.json through the same validation)
-- ground truth for option A seeded from organizer/gt-manifest.json (level
-  scoped, pattern-resolved locations, DAT-06 anchor hashes) plus the FLAG-1
+- ground truth for both options seeded from the generated manifests
+  (organizer/gt-manifest.json and organizer/gt-manifest-option-b.json: level
+  scoped, resolved 3-line locations, DAT-06 anchor hashes) plus the FLAG-1
   and side quest hashes from the packaging-time generated, untracked
   organizer manifests (organizer/flag-1-plaintext.json and
   organizer/sidequest-plaintext.json; flag plaintexts are never committed);
-  option B (Marina) has no planted defects yet (GT_BUGS_B = []) and shares
-  the 8 side quest flags
+  option B (Marina) mirrors option A's 22-unit catalog and shares the 8 side
+  quest flags (AUD-006 / DEC-2: both repository options are scoreable).
+  Participant trees: MARINA_CHALLENGE_DIR / MARINA_CHALLENGE_DIR_B override
+  the clean sources (e.g. with the generated injected trees)
 - rules document, announcements, admin-managed participants (no invitation tokens)
 
 Never run against a live deployment: known credentials are dev-only, and the
@@ -56,14 +59,27 @@ def _resolve_challenge_dir() -> Path:
     override = os.environ.get("MARINA_CHALLENGE_DIR", "").strip()
     if not override:
         return REPO_ROOT / "challenge-app"
+    return _resolve_tree_override(override, "MARINA_CHALLENGE_DIR")
+
+
+def _resolve_challenge_dir_b() -> Path:
+    """Option B participant tree: the clean FastAPI source, or the generated
+    injected tree via MARINA_CHALLENGE_DIR_B (mirrors MARINA_CHALLENGE_DIR)."""
+    override = os.environ.get("MARINA_CHALLENGE_DIR_B", "").strip()
+    if not override:
+        return REPO_ROOT / "challenge-app-option-b"
+    return _resolve_tree_override(override, "MARINA_CHALLENGE_DIR_B")
+
+
+def _resolve_tree_override(override: str, env_name: str) -> Path:
     candidate = (REPO_ROOT / override).resolve() if not Path(override).is_absolute() else Path(override).resolve()
     if not candidate.is_relative_to(REPO_ROOT.resolve()) or not candidate.is_dir():
-        raise SystemExit(f"invalid MARINA_CHALLENGE_DIR: {override!r}")
+        raise SystemExit(f"invalid {env_name}: {override!r}")
     return candidate
 
 
 CHALLENGE_DIR = _resolve_challenge_dir()
-CHALLENGE_DIR_B = REPO_ROOT / "challenge-app-option-b"
+CHALLENGE_DIR_B = _resolve_challenge_dir_b()
 ORGANIZER_DIR = REPO_ROOT / "organizer"
 sys.path.insert(0, str(BACKEND))
 
@@ -163,16 +179,18 @@ STAGE_CONFIG = {
 
 
 # (code, file, line pattern, title, severity, category, points, root_cause_group, explanation, aliases, locations+)
-def _load_manifest_bugs() -> list[dict]:
-    """Option A ground truth from the generated manifest (RESTRICTED storage).
+def _load_manifest_bugs(manifest_path: Path | None = None) -> list[dict]:
+    """Ground truth from a generated manifest (RESTRICTED storage).
 
     Each entry carries level, resolved 3-line locations with DAT-06 anchor
     hashes, aliases and points; produced by scripts/build_marina_challenge.py
-    so the seeded truth cannot drift from the shipped challenge-app tree."""
-    manifest = ORGANIZER_DIR / "gt-manifest.json"
-    if not manifest.exists():
-        raise SystemExit("organizer/gt-manifest.json is missing; run python scripts/build_marina_challenge.py first")
-    data = json.loads(manifest.read_text())
+    so the seeded truth cannot drift from the shipped participant tree."""
+    path = manifest_path if manifest_path is not None else ORGANIZER_DIR / "gt-manifest.json"
+    if not path.exists():
+        raise SystemExit(
+            f"{path.relative_to(REPO_ROOT)} is missing; run python scripts/build_marina_challenge.py first"
+        )
+    data = json.loads(path.read_text())
     bugs = []
     for b in data["bugs"]:
         bugs.append(
@@ -282,9 +300,16 @@ GT_BUGS = _load_manifest_bugs()
 # flags. The old FLAG-2 artifact (a base64 token inside a participant file) is
 # banned by the leakage rules for the generated tree, so it does not ship.
 GT_FLAGS = [_load_flag1()]
+
+# Option B flags: the eight side quest flags (SQ-1..SQ-5 pack plus SQ-6..SQ-8
+# audit routes) are shared with Option A so both variants verify side quest
+# submissions. FLAG-1 stays an Option A unit: its position label names the
+# Option A admin overview surface, and the flag catalog is unchanged.
 SIDEQUEST_FLAGS = _load_sidequest_flags()
 
 # Repair set R (expansion spec 6.1): the tickets Level 3 and Level 4 score.
+# Both options plant the same 22 units under the same ticket ids, so one
+# repair set serves both challenge versions.
 REPAIR_SET_TICKETS = (
     "P1-01",
     "P1-04",
@@ -299,24 +324,40 @@ REPAIR_SET_TICKETS = (
 )
 
 
-def _level_max_points(level_no: int) -> int:
+def _catalog_level_points(bugs: list[dict], level_no: int) -> int:
     if level_no in (1, 2):
-        return sum(b["points"] for b in GT_BUGS if b["level"] == level_no)
-    ticket_points = {b["ticket"]: b["points"] for b in GT_BUGS}
+        return sum(b["points"] for b in bugs if b["level"] == level_no)
+    ticket_points = {b["ticket"]: b["points"] for b in bugs}
     return sum(ticket_points[t] for t in REPAIR_SET_TICKETS)
 
 
-# Option B (Marina) ground truth. This tree has no planted defects yet
-# (GT_BUGS_B = []), while sharing the eight side quest flags (SQ-1..SQ-5 pack
-# plus SQ-6..SQ-8 audit routes) so both variants verify side quest submissions.
-# Keep the legacy tuple shapes documented here so a future bug-planting pass
-# can populate GT_BUGS_B without changing _bug_to_dict or _seed_ground_truth:
-#   bug tuple  = (code, filename, pattern, title, severity, category, points,
-#                 root_cause_group, explanation, aliases, extra_locations)
-#   flag tuple = (flag_key, plaintext, points, max_awards, note)
-# Pattern anchors are resolved against this tree at seed time; a miss is a
-# hard failure, never a silent skip (see _seed_ground_truth).
-GT_BUGS_B = []
+def _level_max_points(level_no: int) -> int:
+    """Stage ceiling for the shared level stages.
+
+    Both options carry the same award-unit catalog (22 units, identical
+    points, levels and repair tickets), so one ceiling serves both; the seed
+    asserts that rather than assuming it (AUD-006 / DEC-2)."""
+    option_b = _catalog_level_points(GT_BUGS_B, level_no)
+    option_a = _catalog_level_points(GT_BUGS, level_no)
+    if option_b != option_a:
+        raise SystemExit(
+            "option A and option B level ceilings disagree "
+            f"(level {level_no}: A={option_a}, B={option_b}); "
+            "regenerate organizer/gt-manifest-option-b.json from scripts/challenge_content_option_b.py"
+        )
+    return option_a
+
+
+# Option B (Marina) ground truth: the planted FastAPI catalog, generated by
+# scripts/challenge_content_option_b.py into organizer/gt-manifest-option-b.json
+# with the same bugs[] shape Option A uses (AUD-006 / DEC-2: both repository
+# options are scoreable). Each unit mirrors Option A's code, ticket, level,
+# points, category, aliases and anchor locations, translated to the Option B
+# tree; pattern anchors were resolved against the generated
+# challenge-app-option-b-injected tree at build time, so seeding never takes
+# the legacy tuple path. GT_FLAGS_B shares the eight side quest flags with
+# Option A (see SIDEQUEST_FLAGS above).
+GT_BUGS_B = _load_manifest_bugs(ORGANIZER_DIR / "gt-manifest-option-b.json")
 
 GT_FLAGS_B = list(SIDEQUEST_FLAGS)
 
@@ -736,7 +777,8 @@ def main(reset: bool) -> None:
         )
 
         # --- four-level flow: repo options and level stages -----------------------
-        # Option B challenge version (Marina clean source), development-only.
+        # Option B challenge version (Marina FastAPI tree; clean source by
+        # default, or the generated injected tree via MARINA_CHALLENGE_DIR_B).
         challenge_b_id = str(uuid7())
         instructions_b = Path(CHALLENGE_DIR_B / "README.md").read_text()
         s.execute(
@@ -925,15 +967,16 @@ def main(reset: bool) -> None:
         )
         g.execute(
             text(
-                "INSERT INTO gt.gt_revisions (id, challenge_version_id, revision_no, reason, payload) VALUES (CAST(:i AS uuid), CAST(:c AS uuid), 1, 'initial seed (clean option B)', CAST(:p AS jsonb))"
+                "INSERT INTO gt.gt_revisions (id, challenge_version_id, revision_no, reason, payload) VALUES (CAST(:i AS uuid), CAST(:c AS uuid), 1, 'initial seed (option B)', CAST(:p AS jsonb))"
             ),
             {
                 "i": str(uuid7()),
                 "c": challenge_b_id,
                 "p": json.dumps(
                     {
-                        "bugs": [b[0] for b in GT_BUGS_B],
+                        "bugs": [b["code"] if isinstance(b, dict) else b[0] for b in GT_BUGS_B],
                         "flags": [f["flag_key"] if isinstance(f, dict) else f[0] for f in GT_FLAGS_B],
+                        "levels": sorted({int(b["level"]) for b in GT_BUGS_B}),
                     }
                 ),
             },
@@ -941,12 +984,14 @@ def main(reset: bool) -> None:
 
     print("seed complete:")
     print(f"  event fall-back-2026, stage {stage_id[:8]}, challenge marina ({len(PARTICIPANT_FILES)} files)")
-    print(f"  option B clean source marina ({len(PARTICIPANT_FILES_B)} files), four level stages (synthetic windows)")
+    print(
+        f"  option B marina ({len(PARTICIPANT_FILES_B)} files from {CHALLENGE_DIR_B.name}), four level stages (synthetic windows)"
+    )
     option_a_points = sum(b["points"] for b in GT_BUGS)
     print(
         f"  ground truth: option A {len(GT_BUGS)} level-scoped bugs ({option_a_points} pts, "
         f"max_points L1={_level_max_points(1)} L2={_level_max_points(2)} L3={_level_max_points(3)} L4={_level_max_points(4)}), "
-        f"option B clean source: {len(GT_BUGS_B)} planted bugs ({sum(b[6] for b in GT_BUGS_B)} pts), "
+        f"option B: {len(GT_BUGS_B)} planted bugs ({sum(b['points'] for b in GT_BUGS_B)} pts), "
         f"{len(GT_FLAGS) + len(SIDEQUEST_FLAGS)} flags for option A (incl. {len(SIDEQUEST_FLAGS)} side quests), "
         f"{len(GT_FLAGS_B)} flags for option B"
     )
