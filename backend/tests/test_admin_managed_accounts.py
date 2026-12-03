@@ -232,3 +232,109 @@ def test_unregistered_participant_cannot_be_created_without_admin(client):
         },
     )
     assert response.status_code == 403
+
+
+def test_staff_directory_ledger_read_and_admin_session_revocation(client):
+    from conftest import participant_client
+
+    admin = _staff(client, "admin@example.com")
+    org = _staff(client, "organizer@example.com")
+
+    # --- staff directory: admin-only read ---
+    denied = org.get("/v1/admin/users?role=staff")
+    assert denied.status_code == 403
+    assert denied.json()["error"]["code"] == "AUTH_FORBIDDEN"
+
+    bad_role = admin.get("/v1/admin/users?role=root")
+    assert bad_role.status_code == 422
+
+    listing = admin.get("/v1/admin/users?role=staff")
+    assert listing.status_code == 200, listing.text
+    body = listing.json()
+    emails = {u["email"] for u in body["users"]}
+    assert "admin@example.com" in emails
+    assert "organizer@example.com" in emails
+    assert all(u["role"] in ("reviewer", "organizer", "admin") for u in body["users"])
+    me = next(u for u in body["users"] if u["email"] == "admin@example.com")
+    assert me["active_sessions"] >= 1
+    assert me["sessions"]
+
+    participant_listing = admin.get("/v1/admin/users?role=participant")
+    assert participant_listing.status_code == 200, participant_listing.text
+    assert participant_listing.json()["users"]
+    assert all(u["role"] == "participant" for u in participant_listing.json()["users"])
+
+    # --- register a fresh staff account and see it listed with its session ---
+    admin.post("/v1/auth/step-up", json={"password": STAFF_PW}).raise_for_status()
+    email = f"staff-dir-{uuid.uuid4().hex[:8]}@example.com"
+    created = admin.post(
+        "/v1/auth/register",
+        json={"email": email, "name": "Staff Directory", "role": "reviewer", "password": STAFF_PW},
+    )
+    assert created.status_code == 201, created.text
+
+    reviewer_token = login(client, email)["access_token"]
+    listed = admin.get("/v1/admin/users?role=staff")
+    reviewer_row = next(u for u in listed.json()["users"] if u["email"] == email)
+    assert reviewer_row["active_sessions"] == 1
+    assert reviewer_row["sessions"][0]["id"]
+    assert reviewer_row["last_login_at"] is not None
+
+    # --- admin session revocation ---
+    victim = TestClient(client.app)
+    victim.headers.update({"Authorization": f"Bearer {reviewer_token}"})
+    assert victim.get("/v1/me").status_code == 200
+    session_id = victim.get("/v1/me/sessions").json()[0]["id"]
+
+    no_step_up = _staff(client, "admin@example.com")
+    refused = no_step_up.post(f"/v1/admin/sessions/{session_id}/revoke")
+    assert refused.status_code == 403
+    assert refused.json()["error"]["code"] == "ADMIN_STEP_UP_REQUIRED"
+
+    revoked = admin.post(f"/v1/admin/sessions/{session_id}/revoke")
+    assert revoked.status_code == 200, revoked.text
+    assert revoked.json()["ok"] is True
+    # The revoked session's access token dies on the next request.
+    assert victim.get("/v1/me").status_code == 401
+    # Repeat / missing / malformed ids: uniform NOT_FOUND or 422.
+    again = admin.post(f"/v1/admin/sessions/{session_id}/revoke")
+    assert again.status_code == 404
+    garbage = admin.post("/v1/admin/sessions/not-a-uuid/revoke")
+    assert garbage.status_code == 422
+
+    # --- event score-ledger read ---
+    event_id = admin.get("/v1/admin/events").json()["events"][0]["id"]
+    stages = admin.get(f"/v1/admin/events/{event_id}/live").json()["stages"]
+    assert stages
+    stage_id = stages[0]["id"]
+    teams = admin.get(f"/v1/admin/events/{event_id}/teams").json()["teams"]
+    assert teams
+    team_id = teams[0]["id"]
+
+    participant = participant_client(client, "p1.team1@example.com")
+    forbidden_ledger = participant.get(f"/v1/admin/events/{event_id}/ledger")
+    assert forbidden_ledger.status_code == 403
+
+    adjustment = admin.post(
+        "/v1/admin/adjustments",
+        json={"stage_id": stage_id, "team_id": team_id, "points": 2.5, "reason": "ledger read test"},
+    )
+    assert adjustment.status_code == 200, adjustment.text
+
+    ledger = admin.get(f"/v1/admin/events/{event_id}/ledger?team_id={team_id}&kind=adjustment")
+    assert ledger.status_code == 200, ledger.text
+    payload = ledger.json()
+    assert payload["total"] >= 1
+    assert payload["limit"] == 50 and payload["offset"] == 0
+    entry = payload["entries"][0]
+    assert entry["team_id"] == team_id
+    assert entry["team_name"] == teams[0]["name"]
+    assert entry["kind"] == "adjustment"
+    assert entry["points"] == 2.5
+    assert entry["reason_code"] == "MANUAL"
+    assert entry["stage_id"] == stage_id
+
+    bad_team = admin.get(f"/v1/admin/events/{event_id}/ledger?team_id=zzz")
+    assert bad_team.status_code == 422
+    bad_kind = admin.get(f"/v1/admin/events/{event_id}/ledger?kind=awardx")
+    assert bad_kind.status_code == 422

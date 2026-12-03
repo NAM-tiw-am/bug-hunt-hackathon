@@ -27,7 +27,7 @@ import {
   StatusChip,
   KVRow,
 } from '../../ui/components'
-import { adminErrorText, downloadCsv, needsStepUp, StepUpPanel, useStepUpWindow } from '../../components/StepUp'
+import { adminErrorText, downloadCsv, needsStepUp, StepUpGateHint, StepUpPanel, useStepUpWindow } from '../../components/StepUp'
 
 /* event lifecycle transitions as implemented by the backend */
 const EVENT_TRANSITIONS: Record<string, string[]> = {
@@ -786,6 +786,71 @@ function DisputesSection() {
   )
 }
 
+/* ---------------- rescore (REM-007) ---------------- */
+
+function RescoreSection() {
+  const [submissionId, setSubmissionId] = useState('')
+  const [reason, setReason] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [done, setDone] = useState<string | null>(null)
+  const [stepUpUntil, setStepUpUntil] = useState<number | null>(null)
+  const { nowMs, elevated } = useStepUpWindow(stepUpUntil)
+
+  async function rescore() {
+    setBusy(true)
+    setError(null)
+    setDone(null)
+    try {
+      await api<{ ok: boolean; submission_id: string }>(`/v1/admin/submissions/${submissionId.trim()}/rescore`, {
+        method: 'POST',
+        body: { reason: reason.trim() },
+      })
+      setDone(`Rescore accepted (202). The submission resets to received and the evaluator re-runs it. Check live ops for the queued job.`)
+      setSubmissionId('')
+      setReason('')
+    } catch (err) {
+      if (needsStepUp(err)) setStepUpUntil(null)
+      setError(adminErrorText(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Panel exhibit="EX-12" title="Rescore a terminal submission" actions={!elevated ? <StepUpGateHint /> : undefined}>
+      <StepUpPanel
+        stepUpUntil={stepUpUntil}
+        onStepUp={setStepUpUntil}
+        nowMs={nowMs}
+        note="Rescoring requires a fresh password confirmation. Only terminal bug_report submissions on unpublished stages qualify."
+      />
+      {done && <div className="banner banner-tone-ok" role="status">{done}</div>}
+      {error && <ErrorBanner error={new ApiRequestError({ code: 'RESCORE', serverMessage: error })} />}
+      <form
+        onSubmit={(e) => { e.preventDefault(); if (elevated && submissionId.trim() && reason.trim().length >= 3) void rescore() }}
+        className="stack"
+        style={{ gap: 12 }}
+      >
+        <Field label="Submission id" htmlFor="rescore-sub" required hint="The receipt or submission UUID; a terminal bug_report on an unpublished stage.">
+          <input id="rescore-sub" className="input mono-input" value={submissionId} onChange={(e) => setSubmissionId(e.target.value)} required />
+        </Field>
+        <Field label="Reason (audited)" htmlFor="rescore-reason" required hint={`${reason.trim().length}/500 (3 to 500 characters)`}>
+          <input id="rescore-reason" className="input" minLength={3} maxLength={500} value={reason} onChange={(e) => setReason(e.target.value)} required />
+        </Field>
+        <div>
+          <Button type="submit" variant="primary" disabled={busy || !elevated || !submissionId.trim() || reason.trim().length < 3}>
+            {busy ? 'Requesting' : 'Request rescore'}
+          </Button>
+          <span className="muted small" style={{ marginLeft: 10 }}>
+            Audited as scoring.rescore_requested; the ledger stays append-only.
+          </span>
+        </div>
+      </form>
+    </Panel>
+  )
+}
+
 /* ---------------- system health ---------------- */
 
 function SystemHealthSection() {
@@ -1005,6 +1070,7 @@ export default function AdminDashboard() {
 
       <AuditSection />
       <DisputesSection />
+      <RescoreSection />
       <SystemHealthSection />
       <ReviewerWorkloadSection />
       <OperatorKillSwitchesSection />

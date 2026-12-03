@@ -24,26 +24,20 @@ import Account from './pages/participant/Account'
 import ReviewQueue from './pages/review/Queue'
 import ReviewItem from './pages/review/ItemDetail'
 import AdminDashboard from './pages/admin/Dashboard'
-import AdminChallenges from './pages/admin/Challenges'
 import { AdminShell } from './admin/AdminShell'
 import AdminOverview from './pages/admin/Overview'
-import AdminParticipantsTeams from './pages/admin/ParticipantsTeams'
-import AdminEvaluations from './pages/admin/Evaluations'
+import AdminParticipants from './pages/admin/Participants'
 import AdminScoreboard from './pages/admin/Scoreboard'
 import AdminMalpractice from './pages/admin/Malpractice'
 import AdminInfrastructure from './pages/admin/Infrastructure'
-import AdminEventConfig from './pages/admin/EventConfig'
+import AdminSetup from './pages/admin/Setup'
 import AdminAccounts from './pages/admin/AdminAccounts'
 import AdminNotificationCentre from './pages/admin/NotificationCentre'
+import AdminChallengeTools from './pages/admin/ChallengesTabs'
 import AdminLogin from './pages/admin/AdminLogin'
-import AdminPasswordReset from './pages/admin/AdminPasswordReset'
 import Dashboard from './pages/participant/Dashboard'
 import ArenaApp from './arena/ArenaApp'
 import { DEMO_MODE } from './arena/config'
-
-function AdminResetWrapper() {
-  return <AdminPasswordReset />
-}
 
 export default function App() {
   // REM-030: drain the offline submission outbox when the connection returns
@@ -165,9 +159,6 @@ export default function App() {
       {/* Admin authentication: single shared admin login entry point */}
       <Route path="/admin/login" element={<AdminLogin />} />
 
-      {/* Password reset works without email and without an existing session */}
-      <Route path="/admin/admins/reset" element={<AdminResetWrapper />} />
-
       {/* Organizer / admin console with persistent sidebar */}
       <Route
         path="/admin"
@@ -180,16 +171,18 @@ export default function App() {
         }
       >
         <Route index element={<AdminOverview />} />
-        <Route path="participants" element={<AdminParticipantsTeams />} />
-        <Route path="evaluations" element={<AdminEvaluations />} />
+        {/* Route paths are stable so notification deep-links keep working:
+            /admin/participants serves the real roster page and /admin/event-config
+            the real setup page. */}
+        <Route path="participants" element={<AdminParticipants />} />
         <Route path="scoreboard" element={<AdminScoreboard />} />
         <Route path="malpractice" element={<AdminMalpractice />} />
         <Route path="infrastructure" element={<AdminInfrastructure />} />
-        <Route path="event-config" element={<AdminEventConfig />} />
+        <Route path="event-config" element={<AdminSetup />} />
         <Route path="admins" element={<AdminAccounts />} />
         <Route path="notifications" element={<AdminNotificationCentre />} />
         <Route path="operations" element={<AdminDashboard />} />
-        <Route path="challenges" element={<AdminChallenges />} />
+        <Route path="challenges" element={<AdminChallengeTools />} />
       </Route>
 
       <Route path="*" element={<NotFound />} />

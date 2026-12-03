@@ -1,28 +1,58 @@
-import { useMemo, useState } from 'react'
-import { Panel, Button, Field, Chip, EmptyState, StatusChip } from '../../ui/components'
+import { useEffect, useMemo, useState } from 'react'
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
+import { api, ApiRequestError } from '../../lib/api'
+import type { AdminEvent, AuditEntry } from '../../lib/types'
 import { fmtDateTime } from '../../lib/format'
-import { useAdmin } from '../../admin/store'
+import { Panel, Button, Field, Chip, EmptyState, StatusChip } from '../../ui/components'
 import { Modal, ConfirmDialog, useToast } from '../../admin/ui'
-import type { Incident, IncidentSeverity, IncidentStatus, IncidentType } from '../../admin/types'
 import { useAuth } from '../../lib/auth'
+import { adminErrorText, needsStepUp, StepUpGateHint, StepUpPanel, useStepUpWindow } from '../../components/StepUp'
+import {
+  INCIDENT_SEVERITIES,
+  INCIDENT_STATUSES,
+  STATUS_TRANSITIONS,
+  type IncidentSeverity,
+  type IncidentStatus,
+} from '../../admin/incident-status'
 
-const TYPES: { value: IncidentType; label: string }[] = [
-  { value: 'clipboard_copy', label: 'Clipboard copy' },
-  { value: 'clipboard_paste', label: 'Clipboard paste' },
-  { value: 'ctrl_c', label: 'Ctrl+C' },
-  { value: 'ctrl_v', label: 'Ctrl+V' },
-  { value: 'ctrl_shift_i', label: 'Ctrl+Shift+I' },
-  { value: 'repeated_suspicious_activity', label: 'Repeated suspicious activity' },
-  { value: 'admin_warning', label: 'Admin-issued warning' },
-  { value: 'other', label: 'Other configured interaction' },
-]
+/* ------------ API payload shapes (verified against admin_malpractice.py) ------------ */
 
-const STATUSES: IncidentStatus[] = ['new', 'under_review', 'confirmed', 'dismissed', 'action_taken']
-const SEVERITIES: IncidentSeverity[] = ['low', 'medium', 'high', 'critical']
-
-function typeLabel(t: IncidentType): string {
-  return TYPES.find((x) => x.value === t)?.label ?? t
+interface IncidentSummary {
+  id: string
+  eventId: string
+  teamId: string
+  teamName: string
+  participantId: string | null
+  participantName: string | null
+  type: string
+  timestamp: string
+  roundId: string | null
+  roundName: string | null
+  severity: IncidentSeverity
+  status: IncidentStatus
+  warningIssued: boolean
+  penaltyApplied: boolean
 }
+
+interface IncidentDetail extends IncidentSummary {
+  events: { id: string; timestamp: string; kind: string; detail: string; actorId: string | null }[]
+  notes: { id: string; timestamp: string; admin: string; body: string }[]
+}
+
+interface IncidentListResponse {
+  incidents: IncidentSummary[]
+  total: number
+  limit: number
+  offset: number
+}
+
+interface AdminTeam {
+  id: string
+  name: string
+  member_count: number
+}
+
+const PAGE_SIZE = 50
 
 function sevTone(s: IncidentSeverity): 'ok' | 'warn' | 'danger' | 'muted' {
   if (s === 'critical' || s === 'high') return 'danger'
@@ -31,23 +61,23 @@ function sevTone(s: IncidentSeverity): 'ok' | 'warn' | 'danger' | 'muted' {
 }
 
 export default function Malpractice() {
-  const { state } = useAdmin()
   const [tab, setTab] = useState<'incidents' | 'activity'>('incidents')
   return (
     <div className="stack-lg">
       <div className="admin-page-head">
         <div>
           <span className="exhibit-num">INTEGRITY</span>
-          <h1 className="display admin-page-title">Malpractice & Activity</h1>
+          <h1 className="display admin-page-title">Malpractice &amp; Activity</h1>
           <p className="muted small" style={{ marginTop: 6, maxWidth: '72ch' }}>
-            Detections are alerts requiring human review, not proof of cheating. A penalty requires an explicit confirmation
-            step. Sample local store.
+            Detections are alerts requiring human review, not proof of cheating. Status transitions follow the
+            server-enforced matrix, warnings are one per incident, and a penalty requires an admin with a fresh
+            password confirmation on a confirmed incident.
           </p>
         </div>
       </div>
       <div className="tabs" role="tablist">
-        <button role="tab" aria-selected={tab === 'incidents'} className={`tab ${tab === 'incidents' ? 'active' : ''}`} onClick={() => setTab('incidents')}>Incidents ({state.incidents.length})</button>
-        <button role="tab" aria-selected={tab === 'activity'} className={`tab ${tab === 'activity' ? 'active' : ''}`} onClick={() => setTab('activity')}>Admin activity log ({state.activity.length})</button>
+        <button role="tab" aria-selected={tab === 'incidents'} className={`tab ${tab === 'incidents' ? 'active' : ''}`} onClick={() => setTab('incidents')}>Incidents</button>
+        <button role="tab" aria-selected={tab === 'activity'} className={`tab ${tab === 'activity' ? 'active' : ''}`} onClick={() => setTab('activity')}>Admin activity log</button>
       </div>
       {tab === 'incidents' && <IncidentsPanel />}
       {tab === 'activity' && <ActivityPanel />}
@@ -55,167 +85,402 @@ export default function Malpractice() {
   )
 }
 
+function useEventTypeOptions() {
+  const q = useQuery({
+    queryKey: ['malpractice-event-types'],
+    queryFn: () => api<{ types: { value: string; label: string }[] }>('/v1/admin/malpractice/event-types'),
+    staleTime: 300_000,
+  })
+  const options = q.data?.types ?? []
+  function label(value: string): string {
+    return options.find((t) => t.value === value)?.label ?? value.replaceAll('_', ' ')
+  }
+  return { q, options, label }
+}
+
 function IncidentsPanel() {
-  const { state, setIncidentStatus, addIncidentNote, issueWarning, applyMalpracticePenalty } = useAdmin()
   const { user } = useAuth()
+  const queryClient = useQueryClient()
   const toast = useToast()
-  const admin = user?.name || user?.email || 'admin'
+  const isAdmin = user?.role === 'admin'
+
+  const eventsQ = useQuery({
+    queryKey: ['admin-events'],
+    queryFn: () => api<{ events: AdminEvent[] }>('/v1/admin/events'),
+  })
+  const [eventId, setEventId] = useState('')
+  useEffect(() => {
+    if (!eventId && eventsQ.data?.events.length) setEventId(eventsQ.data.events[0].id)
+  }, [eventsQ.data, eventId])
 
   const [typeFilter, setTypeFilter] = useState('')
   const [statusFilter, setStatusFilter] = useState('')
   const [sevFilter, setSevFilter] = useState('')
   const [teamFilter, setTeamFilter] = useState('')
-  const [open, setOpen] = useState<Incident | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [openId, setOpenId] = useState<string | null>(null)
   const [note, setNote] = useState('')
-  const [penalty, setPenalty] = useState<Incident | null>(null)
+  const [penaltyFor, setPenaltyFor] = useState<IncidentDetail | null>(null)
   const [penaltyAmount, setPenaltyAmount] = useState('5')
   const [penaltyReason, setPenaltyReason] = useState('')
   const [confirmPenalty, setConfirmPenalty] = useState(false)
+  const [stepUpUntil, setStepUpUntil] = useState<number | null>(null)
+  const { nowMs, elevated } = useStepUpWindow(stepUpUntil)
 
-  const incidents = useMemo(() => {
-    let r = [...state.incidents].sort((a, b) => b.timestamp.localeCompare(a.timestamp))
-    if (typeFilter) r = r.filter((i) => i.type === typeFilter)
-    if (statusFilter) r = r.filter((i) => i.status === statusFilter)
-    if (sevFilter) r = r.filter((i) => i.severity === sevFilter)
-    if (teamFilter) r = r.filter((i) => i.teamId === teamFilter)
-    return r
-  }, [state.incidents, typeFilter, statusFilter, sevFilter, teamFilter])
+  const typesQ = useEventTypeOptions()
+  const teamsQ = useQuery({
+    queryKey: ['admin-teams', eventId],
+    queryFn: () => api<{ teams: AdminTeam[] }>(`/v1/admin/events/${eventId}/teams`),
+    enabled: !!eventId,
+  })
 
-  const current = open ? state.incidents.find((i) => i.id === open.id) ?? open : null
+  const incidentsQ = useInfiniteQuery({
+    queryKey: ['admin-incidents', eventId, typeFilter, statusFilter, sevFilter, teamFilter],
+    queryFn: ({ pageParam }) =>
+      api<IncidentListResponse>(
+        `/v1/admin/events/${eventId}/incidents?limit=${PAGE_SIZE}&offset=${pageParam}` +
+          (typeFilter ? `&type=${encodeURIComponent(typeFilter)}` : '') +
+          (statusFilter ? `&status=${encodeURIComponent(statusFilter)}` : '') +
+          (sevFilter ? `&severity=${encodeURIComponent(sevFilter)}` : '') +
+          (teamFilter ? `&team_id=${encodeURIComponent(teamFilter)}` : ''),
+      ),
+    enabled: !!eventId,
+    initialPageParam: 0,
+    getNextPageParam: (lastPage) =>
+      lastPage.offset + lastPage.incidents.length < lastPage.total ? lastPage.offset + lastPage.incidents.length : undefined,
+    refetchInterval: 20_000,
+  })
+
+  useEffect(() => {
+    setTypeFilter('')
+    setStatusFilter('')
+    setSevFilter('')
+    setTeamFilter('')
+    setOpenId(null)
+    setError(null)
+  }, [eventId])
+
+  const incidents = useMemo(
+    () => incidentsQ.data?.pages.flatMap((p) => p.incidents) ?? [],
+    [incidentsQ.data],
+  )
+  const total = incidentsQ.data?.pages[0]?.total ?? 0
+
+  const detailQ = useQuery({
+    queryKey: ['admin-incident', openId],
+    queryFn: () => api<IncidentDetail>(`/v1/admin/incidents/${openId}`),
+    enabled: !!openId,
+  })
+  const current: IncidentDetail | null = openId ? (detailQ.data ?? null) : null
+
+  function showError(err: unknown) {
+    if (needsStepUp(err)) setStepUpUntil(null)
+    setError(err instanceof ApiRequestError ? adminErrorText(err) : 'The operation failed.')
+  }
+
+  async function run(fn: () => Promise<void>) {
+    setBusy(true)
+    setError(null)
+    try {
+      await fn()
+    } catch (err) {
+      showError(err)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function refreshAll() {
+    await queryClient.invalidateQueries({ queryKey: ['admin-incidents', eventId] })
+    if (openId) await queryClient.invalidateQueries({ queryKey: ['admin-incident', openId] })
+    await queryClient.invalidateQueries({ queryKey: ['admin-audit'] })
+  }
+
+  async function changeStatus(incident: IncidentDetail, next: IncidentStatus) {
+    await run(async () => {
+      await api(`/v1/admin/incidents/${incident.id}/status`, {
+        method: 'PATCH',
+        body: { status: next },
+      })
+      toast.push({ kind: 'info', title: `Marked ${next.replaceAll('_', ' ')}` })
+      await refreshAll()
+    })
+  }
+
+  async function addNote(incident: IncidentDetail) {
+    await run(async () => {
+      await api(`/v1/admin/incidents/${incident.id}/notes`, { method: 'POST', body: { body: note.trim() } })
+      setNote('')
+      toast.push({ kind: 'success', title: 'Note added' })
+      await refreshAll()
+    })
+  }
+
+  async function issueWarning(incident: IncidentDetail) {
+    await run(async () => {
+      await api(`/v1/admin/incidents/${incident.id}/warning`, {
+        method: 'POST',
+        body: { body: `Warning issued to ${incident.teamName}.` },
+      })
+      toast.push({ kind: 'warning', title: 'Warning issued' })
+      await refreshAll()
+    })
+  }
+
+  const amt = Number(penaltyAmount)
+  const penaltyValid =
+    !!penaltyFor &&
+    penaltyAmount.trim() !== '' &&
+    !Number.isNaN(amt) &&
+    amt > 0 &&
+    /^\d+(\.\d{1,2})?$/.test(penaltyAmount.trim()) &&
+    penaltyReason.trim().length >= 3 &&
+    penaltyReason.trim().length <= 2000
+
+  async function applyPenalty() {
+    if (!penaltyFor || !penaltyValid) return
+    await run(async () => {
+      await api<{ ok: boolean; penalty_points: number; status: string }>(`/v1/admin/incidents/${penaltyFor.id}/penalty`, {
+        method: 'POST',
+        body: { amount: amt, reason: penaltyReason.trim(), confirm: true },
+      })
+      toast.push({ kind: 'critical', title: 'Penalty applied', body: penaltyFor.teamName })
+      setConfirmPenalty(false)
+      setPenaltyFor(null)
+      setPenaltyReason('')
+      await refreshAll()
+    })
+  }
 
   return (
-    <Panel title="Incidents">
-      <div className="admin-toolbar">
-        <div className="select-wrap"><select className="select" aria-label="Filter by type" value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)}><option value="">All event types</option>{TYPES.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}</select></div>
-        <div className="select-wrap"><select className="select" aria-label="Filter by status" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}><option value="">All statuses</option>{STATUSES.map((s) => <option key={s} value={s}>{s.replaceAll('_', ' ')}</option>)}</select></div>
-        <div className="select-wrap"><select className="select" aria-label="Filter by severity" value={sevFilter} onChange={(e) => setSevFilter(e.target.value)}><option value="">All severities</option>{SEVERITIES.map((s) => <option key={s} value={s}>{s}</option>)}</select></div>
-        <div className="select-wrap"><select className="select" aria-label="Filter by team" value={teamFilter} onChange={(e) => setTeamFilter(e.target.value)}><option value="">All teams</option>{state.teams.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}</select></div>
-      </div>
+    <>
+      {!eventId && eventsQ.data && <EmptyState title="Select an event" note="Incidents are scoped to one event." />}
+      {eventId && (
+        <Panel title="Incidents" actions={<Chip tone="signal" size="lg">auto-refresh 20s</Chip>}>
+          {isAdmin && (
+            <StepUpPanel
+              stepUpUntil={stepUpUntil}
+              onStepUp={setStepUpUntil}
+              nowMs={nowMs}
+              note="Applying a malpractice penalty requires admin access and a fresh password confirmation, valid for five minutes."
+            />
+          )}
+          {error && <div className="banner banner-tone-danger" role="alert">{error}</div>}
+          <div className="admin-toolbar">
+            <div className="select-wrap"><select className="select" aria-label="Filter by type" value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)}><option value="">All event types</option>{typesQ.options.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}</select></div>
+            <div className="select-wrap"><select className="select" aria-label="Filter by status" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}><option value="">All statuses</option>{INCIDENT_STATUSES.map((s) => <option key={s} value={s}>{s.replaceAll('_', ' ')}</option>)}</select></div>
+            <div className="select-wrap"><select className="select" aria-label="Filter by severity" value={sevFilter} onChange={(e) => setSevFilter(e.target.value)}><option value="">All severities</option>{INCIDENT_SEVERITIES.map((s) => <option key={s} value={s}>{s}</option>)}</select></div>
+            <div className="select-wrap"><select className="select" aria-label="Filter by team" value={teamFilter} onChange={(e) => setTeamFilter(e.target.value)}><option value="">All teams</option>{(teamsQ.data?.teams ?? []).map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}</select></div>
+          </div>
 
-      {incidents.length === 0 ? <EmptyState title="No incidents" note="No suspicious activity matches these filters." /> : (
+          {incidentsQ.isLoading && <p className="muted small">Loading incidents.</p>}
+          {incidentsQ.isError && <ErrorInline error={incidentsQ.error} onRetry={() => void incidentsQ.refetch()} />}
+          {incidentsQ.data && incidents.length === 0 && (
+            <EmptyState title="No incidents" note="No suspicious activity matches these filters. Participant telemetry arrives here automatically." />
+          )}
+          {incidents.length > 0 && (
+            <div className="table-scroll">
+              <table className="table">
+                <caption className="sr-only">Malpractice incidents, showing {incidents.length} of {total}</caption>
+                <thead><tr><th scope="col">Team</th><th scope="col">Participant</th><th scope="col">Event</th><th scope="col">Timestamp</th><th scope="col">Round</th><th scope="col">Severity</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead>
+                <tbody>
+                  {incidents.map((i) => (
+                    <tr key={i.id}>
+                      <td className="small">{i.teamName}</td>
+                      <td className="small">{i.participantName ?? '-'}</td>
+                      <td className="small">{typesQ.label(i.type)}</td>
+                      <td className="mono small">{fmtDateTime(i.timestamp)}</td>
+                      <td className="small">{i.roundName ?? '-'}</td>
+                      <td><Chip tone={sevTone(i.severity)}>{i.severity}</Chip></td>
+                      <td><StatusChip value={i.status} /></td>
+                      <td><Button size="sm" onClick={() => setOpenId(i.id)}>Open</Button></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {incidentsQ.hasNextPage && (
+            <div style={{ marginTop: 10 }}>
+              <Button size="sm" disabled={incidentsQ.isFetchingNextPage} onClick={() => void incidentsQ.fetchNextPage()}>
+                {incidentsQ.isFetchingNextPage ? 'Loading' : `Load more (${incidents.length} of ${total})`}
+              </Button>
+            </div>
+          )}
+        </Panel>
+      )}
+
+      {current && (
+        <Modal title={`Incident: ${current.teamName}`} onClose={() => setOpenId(null)} wide actions={<Button onClick={() => setOpenId(null)}>Close</Button>}>
+          {detailQ.isLoading && <p className="muted small">Loading incident detail.</p>}
+          {detailQ.isError && <ErrorInline error={detailQ.error} onRetry={() => void detailQ.refetch()} />}
+          {detailQ.data && (
+            <>
+              <div className="kv-grid" style={{ marginBottom: 12 }}>
+                <div className="panel-2" style={{ padding: 10 }}><span className="overline">Participant</span><div className="small">{current.participantName ?? '-'}</div></div>
+                <div className="panel-2" style={{ padding: 10 }}><span className="overline">Event</span><div className="small">{typesQ.label(current.type)}</div></div>
+                <div className="panel-2" style={{ padding: 10 }}><span className="overline">Timestamp</span><div className="small mono">{fmtDateTime(current.timestamp)}</div></div>
+                <div className="panel-2" style={{ padding: 10 }}><span className="overline">Round</span><div className="small">{current.roundName ?? '-'}</div></div>
+                <div className="panel-2" style={{ padding: 10 }}><span className="overline">Warning</span><div className="small">{current.warningIssued ? 'issued' : 'none'}</div></div>
+                <div className="panel-2" style={{ padding: 10 }}><span className="overline">Penalty</span><div className="small">{current.penaltyApplied ? 'applied' : 'none'}</div></div>
+              </div>
+
+              <span className="overline" style={{ display: 'block', marginBottom: 6 }}>Status</span>
+              <div style={{ display: 'inline-flex', gap: 6, flexWrap: 'wrap', marginBottom: 12 }}>
+                {STATUS_TRANSITIONS[current.status].map((s) => (
+                  <Button key={s} size="sm" disabled={busy} onClick={() => void changeStatus(current, s)}>{s.replaceAll('_', ' ')}</Button>
+                ))}
+                {STATUS_TRANSITIONS[current.status].length === 0 && <span className="muted small">Terminal status: no further transitions.</span>}
+              </div>
+
+              <span className="overline" style={{ display: 'block', marginBottom: 6 }}>Event history</span>
+              <div className="ruled" style={{ maxHeight: 200, overflowY: 'auto', marginBottom: 12 }}>
+                {current.events.length === 0 ? <p className="muted small" style={{ padding: '8px 0' }}>No recorded events.</p> : current.events.map((e) => <div key={e.id} className="kv-row"><span className="mono small muted">{fmtDateTime(e.timestamp)}</span><span className="small"><span className="mono" style={{ color: 'var(--signal)' }}>{e.kind}</span> {e.detail}</span></div>)}
+              </div>
+
+              <span className="overline" style={{ display: 'block', marginBottom: 6 }}>Notes</span>
+              <div className="ruled" style={{ maxHeight: 160, overflowY: 'auto', marginBottom: 8 }}>
+                {current.notes.length === 0 ? <p className="muted small" style={{ padding: '8px 0' }}>No notes.</p> : current.notes.map((n) => <div key={n.id} className="kv-row"><span className="mono small muted">{fmtDateTime(n.timestamp)} {'·'} {n.admin}</span><span className="small">{n.body}</span></div>)}
+              </div>
+              <div style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
+                <input
+                  className="input"
+                  style={{ flex: '1 1 200px' }}
+                  placeholder="Add a note (1 to 2000 characters)"
+                  aria-label="Add note"
+                  maxLength={2000}
+                  value={note}
+                  onChange={(e) => setNote(e.target.value)}
+                />
+                <Button size="sm" disabled={busy || note.trim().length === 0} onClick={() => void addNote(current)}>Add note</Button>
+              </div>
+
+              <div style={{ display: 'inline-flex', gap: 8, flexWrap: 'wrap' }}>
+                <Button size="sm" disabled={busy || current.warningIssued} onClick={() => void issueWarning(current)}>
+                  {current.warningIssued ? 'Warning issued' : 'Issue warning'}
+                </Button>
+                {isAdmin ? (
+                  current.penaltyApplied ? (
+                    <Button size="sm" variant="danger" disabled>Penalty applied</Button>
+                  ) : (
+                    <span style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
+                      <Button size="sm" variant="danger" disabled={busy} onClick={() => { setPenaltyFor(current); setPenaltyAmount('5'); setPenaltyReason(''); setConfirmPenalty(false) }}>Apply penalty</Button>
+                      {!elevated && <StepUpGateHint />}
+                    </span>
+                  )
+                ) : (
+                  <span className="muted small">Penalties are admin-only; organizers confirm and dismiss.</span>
+                )}
+              </div>
+              {current.status !== 'confirmed' && !current.penaltyApplied && (
+                <p className="muted small" style={{ marginTop: 8 }}>The server accepts a penalty only after the incident status is confirmed and a stage is linked.</p>
+              )}
+            </>
+          )}
+        </Modal>
+      )}
+
+      {penaltyFor && (
+        <Modal title="Apply malpractice penalty" onClose={() => setPenaltyFor(null)} wide actions={<><Button onClick={() => setPenaltyFor(null)}>Cancel</Button><Button variant="primary" disabled={!penaltyValid || !elevated || penaltyFor.status !== 'confirmed'} onClick={() => setConfirmPenalty(true)}>Review</Button></>}>
+          <p className="muted small" style={{ marginTop: 0 }}>Penalty is applied only after this confirmation. It appends a score-ledger penalty entry, marks the incident action taken, and is audited.</p>
+          <div className="stack" style={{ gap: 12 }}>
+            {penaltyFor.status !== 'confirmed' && (
+              <div className="banner banner-tone-warn" role="status">
+                <span className="banner-title">Confirm the incident first</span>
+                <div className="small">Move the status to confirmed (button above) before applying a penalty.</div>
+              </div>
+            )}
+            {!elevated && <div className="banner banner-tone-warn"><div className="small">Confirm your identity in the step-up panel above to enable the penalty.</div></div>}
+            <Field label="Penalty amount" htmlFor="pen-amt" required hint="Positive number, up to two decimal places.">
+              <input id="pen-amt" className="input mono" type="number" min={0} step="0.01" value={penaltyAmount} onChange={(e) => setPenaltyAmount(e.target.value)} />
+            </Field>
+            <Field label="Reason" htmlFor="pen-reason" required hint={`${penaltyReason.trim().length}/2000 (3 to 2000 characters)`}>
+              <textarea id="pen-reason" className="textarea" maxLength={2000} value={penaltyReason} onChange={(e) => setPenaltyReason(e.target.value)} />
+            </Field>
+            <div className="panel-2" style={{ padding: 10 }}><span className="overline">Team</span><div className="small">{penaltyFor.teamName}</div></div>
+          </div>
+          {confirmPenalty && penaltyValid && (
+            <ConfirmDialog
+              title="Confirm penalty"
+              danger
+              confirmLabel="Apply penalty"
+              message={`Apply -${amt.toFixed(2)} to ${penaltyFor.teamName}? This appends a permanent score-ledger entry and an audit record, and cannot be undone.`}
+              onCancel={() => setConfirmPenalty(false)}
+              onConfirm={() => void applyPenalty()}
+            />
+          )}
+        </Modal>
+      )}
+    </>
+  )
+}
+
+function ErrorInline({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
+  return (
+    <div className="banner banner-tone-danger" role="alert">
+      <span className="banner-title">{error instanceof ApiRequestError ? error.serverMessage : 'Request failed.'}</span>
+      {onRetry && (
+        <div style={{ marginTop: 6 }}>
+          <Button size="sm" onClick={onRetry}>Retry</Button>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function ActivityPanel() {
+  const [actionFilter, setActionFilter] = useState('')
+  const [limit, setLimit] = useState(50)
+  const q = useQuery({
+    queryKey: ['admin-audit', 'malpractice-feed', limit],
+    queryFn: () => api<{ entries: AuditEntry[]; next_cursor: string | null; total: number }>('/v1/admin/audit?limit=200'),
+    refetchInterval: 30_000,
+  })
+
+  // The audit API filters by exact action string, so the incident feed takes
+  // the unfiltered tenant log (one fetch) and narrows it client-side to the
+  // six incident actions the server writes.
+  const rows = useMemo(() => {
+    const base = (q.data?.entries ?? []).filter((a) => a.action.startsWith('incident.') || a.action.startsWith('malpractice.'))
+    if (!actionFilter.trim()) return base
+    const needle = actionFilter.trim().toLowerCase()
+    return base.filter((a) => a.action.toLowerCase().includes(needle))
+  }, [q.data, actionFilter])
+
+  return (
+    <Panel title="Admin activity log" actions={<Chip tone="muted">incident actions only</Chip>}>
+      <div className="admin-toolbar">
+        <input className="input" style={{ width: 220 }} placeholder="Filter by action substring" aria-label="Filter activity by action" value={actionFilter} onChange={(e) => setActionFilter(e.target.value)} />
+      </div>
+      {q.isLoading && <p className="muted small">Loading audit log.</p>}
+      {q.isError && <ErrorInline error={q.error} onRetry={() => void q.refetch()} />}
+      {q.data && rows.length === 0 && (
+        <EmptyState title="No incident activity" note="Status changes, notes, warnings, penalties and received telemetry appear here as they are audited server-side." />
+      )}
+      {rows.length > 0 && (
         <div className="table-scroll">
           <table className="table">
-            <caption className="sr-only">Malpractice incidents</caption>
-            <thead><tr><th scope="col">Team</th><th scope="col">Participant</th><th scope="col">Event</th><th scope="col">Timestamp</th><th scope="col">Round</th><th scope="col">Severity</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead>
+            <caption className="sr-only">Incident audit entries, newest first</caption>
+            <thead><tr><th scope="col">Seq</th><th scope="col">Time</th><th scope="col">Actor</th><th scope="col">Action</th><th scope="col">Entity</th><th scope="col">Details</th></tr></thead>
             <tbody>
-              {incidents.map((i) => (
-                <tr key={i.id}>
-                  <td className="small">{i.teamName}</td>
-                  <td className="small">{i.participantName ?? '-'}</td>
-                  <td className="small">{typeLabel(i.type)}</td>
-                  <td className="mono small">{fmtDateTime(i.timestamp)}</td>
-                  <td className="small">{i.roundName ?? '-'}</td>
-                  <td><Chip tone={sevTone(i.severity)}>{i.severity}</Chip></td>
-                  <td><StatusChip value={i.status} /></td>
-                  <td><Button size="sm" onClick={() => setOpen(i)}>Open</Button></td>
+              {rows.slice(0, limit).map((a) => (
+                <tr key={a.seq}>
+                  <td className="mono small">{a.seq}</td>
+                  <td className="mono small">{fmtDateTime(a.ts)}</td>
+                  <td className="mono small">{a.actor_role}</td>
+                  <td className="mono small" style={{ color: 'var(--signal)' }}>{a.action}</td>
+                  <td className="mono small" style={{ maxWidth: 200, wordBreak: 'break-all' }}>{a.entity_type}:{a.entity_id.slice(0, 13)}</td>
+                  <td className="small" style={{ maxWidth: 320, wordBreak: 'break-all' }}>{typeof a.details === 'string' ? a.details : a.details ? JSON.stringify(a.details) : '-'}</td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
       )}
-
-      {current && (
-        <Modal title={`Incident: ${current.teamName}`} onClose={() => setOpen(null)} wide actions={<Button onClick={() => setOpen(null)}>Close</Button>}>
-          <div className="kv-grid" style={{ marginBottom: 12 }}>
-            <div className="panel-2" style={{ padding: 10 }}><span className="overline">Participant</span><div className="small">{current.participantName ?? '-'}</div></div>
-            <div className="panel-2" style={{ padding: 10 }}><span className="overline">Event</span><div className="small">{typeLabel(current.type)}</div></div>
-            <div className="panel-2" style={{ padding: 10 }}><span className="overline">Timestamp</span><div className="small mono">{fmtDateTime(current.timestamp)}</div></div>
-            <div className="panel-2" style={{ padding: 10 }}><span className="overline">Round</span><div className="small">{current.roundName ?? '-'}</div></div>
-          </div>
-
-          <span className="overline" style={{ display: 'block', marginBottom: 6 }}>Status</span>
-          <div style={{ display: 'inline-flex', gap: 6, flexWrap: 'wrap', marginBottom: 12 }}>
-            {STATUSES.map((s) => <Button key={s} size="sm" disabled={current.status === s} onClick={() => { setIncidentStatus(current.id, s, admin); toast.push({ kind: 'info', title: `Marked ${s.replaceAll('_', ' ')}` }) }}>{s.replaceAll('_', ' ')}</Button>)}
-          </div>
-
-          <span className="overline" style={{ display: 'block', marginBottom: 6 }}>Event history</span>
-          <div className="ruled" style={{ maxHeight: 200, overflowY: 'auto', marginBottom: 12 }}>
-            {current.events.map((e) => <div key={e.id} className="kv-row"><span className="mono small muted">{fmtDateTime(e.timestamp)}</span><span className="small"><span className="mono" style={{ color: 'var(--signal)' }}>{e.kind}</span> {e.detail}</span></div>)}
-          </div>
-
-          <span className="overline" style={{ display: 'block', marginBottom: 6 }}>Notes</span>
-          <div className="ruled" style={{ maxHeight: 160, overflowY: 'auto', marginBottom: 8 }}>
-            {current.notes.length === 0 ? <p className="muted small" style={{ padding: '8px 0' }}>No notes.</p> : current.notes.map((n) => <div key={n.id} className="kv-row"><span className="mono small muted">{fmtDateTime(n.timestamp)} {'·'} {n.admin}</span><span className="small">{n.body}</span></div>)}
-          </div>
-          <div style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
-            <input className="input" style={{ flex: '1 1 200px' }} placeholder="Add a note" aria-label="Add note" value={note} onChange={(e) => setNote(e.target.value)} />
-            <Button size="sm" disabled={!note.trim()} onClick={() => { addIncidentNote(current.id, note.trim(), admin); setNote(''); toast.push({ kind: 'success', title: 'Note added' }) }}>Add note</Button>
-          </div>
-
-          <div style={{ display: 'inline-flex', gap: 8, flexWrap: 'wrap' }}>
-            <Button size="sm" disabled={current.status === 'under_review'} onClick={() => setIncidentStatus(current.id, 'under_review', admin)}>Mark for investigation</Button>
-            <Button size="sm" disabled={current.warningIssued} onClick={() => { issueWarning(current.id, admin, `Warning issued to ${current.teamName}.`); toast.push({ kind: 'warning', title: 'Warning issued' }) }}>{current.warningIssued ? 'Warning issued' : 'Issue warning'}</Button>
-            <Button size="sm" variant="danger" disabled={current.penaltyApplied} onClick={() => setPenalty(current)}>{current.penaltyApplied ? 'Penalty applied' : 'Apply penalty'}</Button>
-          </div>
-        </Modal>
-      )}
-
-      {penalty && (
-        <Modal title="Apply malpractice penalty" onClose={() => setPenalty(null)} actions={<><Button onClick={() => setPenalty(null)}>Cancel</Button><Button variant="primary" disabled={!penaltyReason.trim()} onClick={() => setConfirmPenalty(true)}>Review</Button></>}>
-          <p className="muted small" style={{ marginTop: 0 }}>Penalty is applied only after this confirmation. It appends a score adjustment and records the incident.</p>
-          <div className="stack" style={{ gap: 12 }}>
-            <Field label="Penalty amount" htmlFor="pen-amt"><input id="pen-amt" className="input mono" type="number" min={0} step="0.5" value={penaltyAmount} onChange={(e) => setPenaltyAmount(e.target.value)} /></Field>
-            <Field label="Reason" htmlFor="pen-reason" required><textarea id="pen-reason" className="textarea" value={penaltyReason} onChange={(e) => setPenaltyReason(e.target.value)} required /></Field>
-            <div className="panel-2" style={{ padding: 10 }}><span className="overline">Team</span><div className="small">{penalty.teamName}</div></div>
-          </div>
-          {confirmPenalty && (
-            <ConfirmDialog
-              title="Confirm penalty"
-              danger
-              confirmLabel="Apply penalty"
-              message={`Apply -${Math.abs(Number(penaltyAmount) || 0)} to ${penalty.teamName}? This appends a permanent audit record.`}
-              onCancel={() => setConfirmPenalty(false)}
-              onConfirm={() => { applyMalpracticePenalty(penalty.id, Number(penaltyAmount) || 0, penaltyReason.trim(), admin); toast.push({ kind: 'critical', title: 'Penalty applied', body: penalty.teamName }); setConfirmPenalty(false); setPenalty(null); setPenaltyReason('') }}
-            />
-          )}
-        </Modal>
-      )}
-    </Panel>
-  )
-}
-
-function ActivityPanel() {
-  const { state } = useAdmin()
-  const [actionFilter, setActionFilter] = useState('')
-  const [adminFilter, setAdminFilter] = useState('')
-  const [targetFilter, setTargetFilter] = useState('')
-
-  const rows = useMemo(() => {
-    let r = [...state.activity]
-    if (actionFilter) r = r.filter((a) => a.action.toLowerCase().includes(actionFilter.toLowerCase()))
-    if (adminFilter) r = r.filter((a) => a.admin.toLowerCase().includes(adminFilter.toLowerCase()))
-    if (targetFilter) r = r.filter((a) => a.targetType === targetFilter)
-    return r
-  }, [state.activity, actionFilter, adminFilter, targetFilter])
-
-  const targetTypes = [...new Set(state.activity.map((a) => a.targetType))].sort()
-
-  return (
-    <Panel title="Admin activity log">
-      <div className="admin-toolbar">
-        <input className="input" style={{ width: 200 }} placeholder="Filter by action" aria-label="Filter by action" value={actionFilter} onChange={(e) => setActionFilter(e.target.value)} />
-        <input className="input" style={{ width: 180 }} placeholder="Filter by admin" aria-label="Filter by admin" value={adminFilter} onChange={(e) => setAdminFilter(e.target.value)} />
-        <div className="select-wrap"><select className="select" aria-label="Filter by target" value={targetFilter} onChange={(e) => setTargetFilter(e.target.value)}><option value="">All targets</option>{targetTypes.map((t) => <option key={t} value={t}>{t}</option>)}</select></div>
-      </div>
-      {rows.length === 0 ? <EmptyState title="No activity" note="Administrative actions are recorded here with previous and new values." /> : (
-        <div className="table-scroll">
-          <table className="table">
-            <caption className="sr-only">Admin activity</caption>
-            <thead><tr><th scope="col">Time</th><th scope="col">Admin</th><th scope="col">Action</th><th scope="col">Target</th><th scope="col">Previous</th><th scope="col">New</th></tr></thead>
-            <tbody>
-              {rows.map((a) => (
-                <tr key={a.id}>
-                  <td className="mono small">{fmtDateTime(a.timestamp)}</td>
-                  <td className="small">{a.admin}</td>
-                  <td className="mono small" style={{ color: 'var(--signal)' }}>{a.action}</td>
-                  <td className="small">{a.targetType}: {a.targetLabel}</td>
-                  <td className="small mono">{a.previousValue ?? '-'}</td>
-                  <td className="small mono">{a.newValue ?? '-'}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+      {rows.length > limit && (
+        <div style={{ marginTop: 10 }}>
+          <Button size="sm" onClick={() => setLimit((l) => Math.min(rows.length, l + 50))}>Show more</Button>
         </div>
       )}
     </Panel>

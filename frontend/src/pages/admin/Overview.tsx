@@ -1,27 +1,66 @@
-import { useMemo } from 'react'
+import { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { api } from '../../lib/api'
-import type { SystemHealth } from '../../lib/types'
-import { Panel, Chip, Button, StatusChip } from '../../ui/components'
+import type { AdminEvent, AuditEntry, LiveOps, ReadinessItem, SystemHealth } from '../../lib/types'
+import { Panel, Chip, Button, StatusChip, EmptyState } from '../../ui/components'
 import { FlagIcon, ClockIcon } from '../../ui/icons'
 import { fmtDateTime } from '../../lib/format'
-import { useAdmin, teamTotal } from '../../admin/store'
-import { StatTile, StatusDot } from '../../admin/ui'
-import { PlusIcon, UploadIcon } from '../../admin/icons'
+import { StatTile } from '../../admin/ui'
+import { PlusIcon } from '../../admin/icons'
 
-const EVENT_STATUS_TONE: Record<string, 'ok' | 'warn' | 'signal' | 'info' | 'muted'> = {
-  Upcoming: 'info',
-  'Registration Open': 'ok',
-  Live: 'signal',
-  Paused: 'warn',
-  Completed: 'muted',
+const EVENT_TONE: Record<string, 'ok' | 'warn' | 'signal' | 'info' | 'muted'> = {
+  draft: 'info',
+  configured: 'info',
+  ready: 'ok',
+  live: 'signal',
+  closed: 'warn',
+  finalized: 'muted',
+  archived: 'muted',
 }
 
+/**
+ * Overview reads only the platform API. The old local-store metrics
+ * (participants, rounds, evaluations, sample activity) moved to their real
+ * surfaces: the roster lives on Participants, stages on Setup, challenge
+ * content on Challenge Tools, and the audit trail below replaces the mock
+ * activity feed.
+ */
 export default function Overview() {
-  const { state } = useAdmin()
   const navigate = useNavigate()
+  const eventsQ = useQuery({
+    queryKey: ['admin-events'],
+    queryFn: () => api<{ events: AdminEvent[] }>('/v1/admin/events'),
+  })
+  const [eventId, setEventId] = useState('')
+  useEffect(() => {
+    if (!eventId && eventsQ.data?.events.length) setEventId(eventsQ.data.events[0].id)
+  }, [eventsQ.data, eventId])
 
+  const liveQ = useQuery({
+    queryKey: ['admin-live', eventId],
+    queryFn: () => api<LiveOps>(`/v1/admin/events/${eventId}/live`),
+    enabled: !!eventId,
+    refetchInterval: 15_000,
+    retry: false,
+  })
+  const readinessQ = useQuery({
+    queryKey: ['admin-readiness', eventId],
+    queryFn: () => api<{ items: ReadinessItem[] }>(`/v1/admin/events/${eventId}/readiness`),
+    enabled: !!eventId,
+  })
+  const incidentsQ = useQuery({
+    queryKey: ['admin-shell-incidents', eventId],
+    queryFn: () => api<{ incidents: { status: string }[] }>(`/v1/admin/events/${eventId}/incidents?limit=100&offset=0`),
+    enabled: !!eventId,
+    refetchInterval: 30_000,
+    retry: false,
+  })
+  const auditQ = useQuery({
+    queryKey: ['admin-audit', 'overview', 12],
+    queryFn: () => api<{ entries: AuditEntry[] }>('/v1/admin/audit?limit=12'),
+    refetchInterval: 20_000,
+  })
   const healthQ = useQuery({
     queryKey: ['admin-health'],
     queryFn: () => api<SystemHealth>('/v1/admin/system/health'),
@@ -29,62 +68,41 @@ export default function Overview() {
     retry: false,
   })
 
-  const metrics = useMemo(() => {
-    const participants = state.participants.filter((p) => p.participationStatus !== 'removed')
-    const activeParticipants = participants.filter((p) => p.participationStatus === 'active')
-    const activeTeamIds = new Set(activeParticipants.map((p) => p.teamId).filter((teamId): teamId is string => teamId !== null))
-    const activeTeams = state.teams.filter((team) => activeTeamIds.has(team.id))
-    const currentRound = state.rounds.find((r) => r.id === state.event.currentRoundId) ?? state.rounds.find((r) => r.status === 'active') ?? null
-    const evaluationsCompleted = state.evaluations.filter((e) => e.status === 'published').length
-    const questionsConfigured = state.questions.length
-    const flagsDiscovered = state.teams.reduce((s, t) => s + t.ctfBonus, 0)
-    const malpractice = state.incidents.filter((i) => i.status !== 'dismissed').length
-    const openMalpractice = state.incidents.filter((i) => i.status === 'new' || i.status === 'under_review').length
-    return { participants, activeTeams, activeParticipants, currentRound, evaluationsCompleted, questionsConfigured, flagsDiscovered, malpractice, openMalpractice }
-  }, [state])
-
-  const recentTeams = useMemo(() => {
-    return [...state.teams].sort((a, b) => teamTotal(b, state.adjustments) - teamTotal(a, state.adjustments)).slice(0, 5)
-  }, [state])
-
-  const serverHealthy = healthQ.data ? healthQ.data.databases.app === 'ok' || String(healthQ.data.databases.app) === 'up' : null
+  const event = eventsQ.data?.events.find((e) => e.id === eventId) ?? eventsQ.data?.events[0] ?? null
+  const live = liveQ.data
+  const stages = live?.stages ?? []
+  const activeStage = stages.find((s) => s.status === 'active' || s.status === 'paused') ?? null
+  const readinessItems = readinessQ.data?.items ?? []
+  const unchecked = readinessItems.filter((i) => i.state === 'unchecked').length
+  const incidents = incidentsQ.data?.incidents ?? []
+  const openIncidents = incidents.filter((i) => i.status === 'new' || i.status === 'under_review').length
+  const totalIncidents = incidentsQ.data ? incidents.length : 0
+  const serverHealthy = healthQ.data ? healthQ.data.databases.app === 'ok' || healthQ.data.databases.app === 'up' : null
+  const auditEntries = auditQ.data?.entries ?? []
 
   return (
     <div className="stack-lg">
       <div className="admin-page-head">
         <div>
           <span className="exhibit-num">OPERATIONS / OVERVIEW</span>
-          <h1 className="display admin-page-title">{state.event.eventName} control room</h1>
+          <h1 className="display admin-page-title">{event ? `${event.name} control room` : 'Admin control room'}</h1>
           <p className="muted small" style={{ marginTop: 6, maxWidth: '70ch' }}>
-            {state.event.organizer}. 6 December 2026. 180 minutes. Offline. Teams of 4-5.
+            {event
+              ? `${event.slug}. Caps ${event.max_participants} participants / ${event.max_teams} teams. Timezone ${event.timezone}. Rules v${event.rules_version}, config v${event.config_version}.`
+              : 'No event exists yet; create one under Live Operations.'}
           </p>
         </div>
-        <span className={`chip chip-lg chip-tone-${EVENT_STATUS_TONE[state.event.eventStatus]}`} style={{ fontSize: 13 }}>
-          {state.event.eventStatus}
-        </span>
+        {event && <span className={`chip chip-lg chip-tone-${EVENT_TONE[event.status] ?? 'muted'}`} style={{ fontSize: 13 }}>{event.status}</span>}
       </div>
 
-      <Panel title="Event status" actions={<Link to="/admin/event-config" className="btn btn-sm">Manage status</Link>}>
-        <div className="stat-grid">
-          {(['Upcoming', 'Registration Open', 'Live', 'Paused', 'Completed'] as const).map((s) => (
-            <div key={s} className="panel-2" style={{ padding: 12, borderColor: s === state.event.eventStatus ? 'var(--signal)' : undefined }}>
-              <span className="overline" style={{ display: 'block', marginBottom: 6 }}>{s}</span>
-              <StatusDot tone={s === state.event.eventStatus ? (EVENT_STATUS_TONE[s] ?? 'muted') : 'muted'} label={s === state.event.eventStatus ? 'current' : 'inactive'} />
-            </div>
-          ))}
-        </div>
-      </Panel>
-
       <div className="stat-grid">
-        <StatTile label="Total participants" value={metrics.participants.length} sub={`of ${state.event.maxParticipants} capacity`} />
-        <StatTile label="Total teams" value={state.teams.length} sub={`of ${state.event.maxTeams} capacity`} />
-        <StatTile label="Active teams" value={metrics.activeTeams.length} tone="signal" />
-        <StatTile label="Active participants" value={metrics.activeParticipants.length} tone="ok" />
-        <StatTile label="Current round" value={metrics.currentRound ? String(metrics.currentRound.order) : '-'} sub={metrics.currentRound?.name ?? 'none active'} />
-        <StatTile label="Questions configured" value={metrics.questionsConfigured} />
-        <StatTile label="Evaluations completed" value={metrics.evaluationsCompleted} sub={`${state.evaluations.length} total`} />
-        <StatTile label="Flags discovered" value={metrics.flagsDiscovered} tone="signal" />
-        <StatTile label="Malpractice incidents" value={metrics.malpractice} sub={metrics.openMalpractice > 0 ? `${metrics.openMalpractice} open` : 'none open'} tone={metrics.openMalpractice > 0 ? 'warn' : 'ok'} />
+        <StatTile label="Teams in event" value={live ? live.teams : '...'} sub={live ? 'registered teams' : 'from live ops'} />
+        <StatTile label="Participants online" value={live ? live.participants_online_estimate : '...'} tone="ok" sub="accounts in teams" />
+        <StatTile label="Stages" value={stages.length} sub={activeStage ? `active: ${activeStage.name}` : 'none active'} />
+        <StatTile label="Review backlog" value={live ? live.review_backlog : '...'} tone={live && live.review_backlog > 10 ? 'warn' : 'ok'} sub="open or claimed items" />
+        <StatTile label="Oldest queued job" value={live ? `${live.job_queue.oldest_queued_age_s}s` : '...'} sub={live ? `dead letters: ${live.job_queue.dead_letters}` : 'worker queue'} />
+        <StatTile label="Open incidents" value={openIncidents} tone={openIncidents > 0 ? 'warn' : 'ok'} sub={`${totalIncidents} total in latest window`} />
+        <StatTile label="Readiness" value={readinessItems.length === 0 ? '...' : unchecked === 0 ? 'all checked' : `${unchecked} unchecked`} tone={unchecked > 0 ? 'warn' : 'ok'} sub="go-live gate" />
         <StatTile
           label="Server health"
           value={healthQ.isLoading ? '...' : healthQ.isError ? 'unknown' : serverHealthy ? 'Operational' : 'Check'}
@@ -93,47 +111,57 @@ export default function Overview() {
         />
       </div>
 
+      {event && (
+        <Panel title="Event status" actions={<Link to="/admin/operations" className="btn btn-sm">Manage lifecycle</Link>}>
+          <div className="ruled">
+            <div className="kv-row"><span className="kv-key">Status</span><span className="kv-val"><StatusChip value={event.status} /></span></div>
+            <div className="kv-row"><span className="kv-key">Starts</span><span className="kv-val mono">{event.starts_at ? fmtDateTime(event.starts_at) : 'not set'}</span></div>
+            <div className="kv-row"><span className="kv-key">Ends</span><span className="kv-val mono">{event.ends_at ? fmtDateTime(event.ends_at) : 'not set'}</span></div>
+            <div className="kv-row"><span className="kv-key">Databases</span><span className="kv-val" style={{ display: 'inline-flex', gap: 6 }}>{live ? <><StatusChip value={live.health.database_app} /><StatusChip value={live.health.database_gt} /></> : '...'}</span></div>
+          </div>
+        </Panel>
+      )}
+
       <div className="two-col">
-        <Panel title="Live activity feed" actions={<Chip tone="signal" size="lg">chronological</Chip>}>
+        <Panel title="Recent staff activity" actions={<Chip tone="signal" size="lg">audit trail</Chip>}>
           <div className="ruled" style={{ maxHeight: 460, overflowY: 'auto' }}>
-            {state.activity.length === 0 && <p className="muted small">No activity recorded yet.</p>}
-            {state.activity.slice(0, 40).map((a) => (
-              <div key={a.id} className="activity-row">
-                <span className="mono small muted">{fmtDateTime(a.timestamp)}</span>
+            {auditQ.isLoading && <p className="muted small">Loading audit trail.</p>}
+            {auditQ.isError && <p className="muted small">The audit trail is unavailable right now.</p>}
+            {auditQ.data && auditEntries.length === 0 && <p className="muted small">No staff actions recorded yet.</p>}
+            {auditEntries.map((a) => (
+              <div key={a.seq} className="activity-row">
+                <span className="mono small muted">{fmtDateTime(a.ts)}</span>
                 <span>
                   <span className="mono small" style={{ color: 'var(--signal)' }}>{a.action}</span>{' '}
-                  <span>{a.targetLabel}</span>{' '}
-                  {a.previousValue != null && a.newValue != null && (
-                    <span className="muted small mono">{a.previousValue} {'->'} {a.newValue}</span>
-                  )}
-                  {a.newValue != null && a.previousValue == null && <span className="muted small mono">{a.newValue}</span>}
-                  <span className="muted small" style={{ display: 'block' }}>by {a.admin} {'·'} {a.targetType}</span>
+                  <span>{a.entity_type}:{a.entity_id.slice(0, 13)}</span>{' '}
+                  <span className="muted small" style={{ display: 'block' }}>by {a.actor_role} {'·'} seq {a.seq}</span>
                 </span>
               </div>
             ))}
           </div>
+          <p className="muted small" style={{ marginTop: 8 }}>
+            <Link to="/admin/notifications">Open the notification centre</Link> for the full audit view.
+          </p>
         </Panel>
 
         <div className="stack">
           <Panel title="Quick actions">
             <div style={{ display: 'grid', gap: 8 }}>
-              <Button onClick={() => navigate('/admin/participants?csv=1')}><UploadIcon size={15} /> Import participants CSV</Button>
-              <Button onClick={() => navigate('/admin/participants?newTeam=1')}><PlusIcon size={15} /> Add a team</Button>
-              <Button onClick={() => navigate('/admin/evaluations?newEval=1')}><PlusIcon size={15} /> Create evaluation</Button>
-              <Button onClick={() => navigate('/admin/evaluations?newQuestion=1')}><PlusIcon size={15} /> Add question</Button>
-              <Button onClick={() => navigate('/admin/evaluations?assignRepo=1')}><PlusIcon size={15} /> Assign repository</Button>
-              <Button onClick={() => navigate('/admin/scoreboard?adjust=1')}><PlusIcon size={15} /> Adjust team score</Button>
+              <Button onClick={() => navigate('/admin/participants')}><PlusIcon size={15} /> Register participants and staff</Button>
+              <Button onClick={() => navigate('/admin/event-config')}><PlusIcon size={15} /> Stages, teams and configuration</Button>
+              <Button onClick={() => navigate('/admin/challenges')}><PlusIcon size={15} /> Challenge tools</Button>
+              <Button onClick={() => navigate('/admin/scoreboard')}><PlusIcon size={15} /> Scoreboard and adjustments</Button>
               <Button variant="primary" onClick={() => navigate('/admin/operations')}><FlagIcon size={15} /> Open live monitoring</Button>
             </div>
           </Panel>
 
           <Panel title="Server status">
-            {healthQ.isLoading && <span className="loading-inline">Loading</span>}
-            {healthQ.isError && <p className="muted small">Monitoring API unreachable. See the Infrastructure page for demo service status.</p>}
+            {healthQ.isLoading && <p className="muted small">Loading</p>}
+            {healthQ.isError && <p className="muted small">Monitoring API unreachable. See the Infrastructure page.</p>}
             {healthQ.data && (
               <div className="ruled">
-                <div className="kv-row"><span className="kv-key">database app</span><span className="kv-val"><StatusChip value={String(healthQ.data.databases.app)} /></span></div>
-                <div className="kv-row"><span className="kv-key">database gt</span><span className="kv-val"><StatusChip value={String(healthQ.data.databases.gt)} /></span></div>
+                <div className="kv-row"><span className="kv-key">database app</span><span className="kv-val"><StatusChip value={healthQ.data.databases.app} /></span></div>
+                <div className="kv-row"><span className="kv-key">database gt</span><span className="kv-val"><StatusChip value={healthQ.data.databases.gt} /></span></div>
                 <div className="kv-row"><span className="kv-key">environment</span><span className="kv-val">{healthQ.data.environment}</span></div>
                 <div className="kv-row"><span className="kv-key">runner</span><span className="kv-val">{healthQ.data.runner_enabled ? 'enabled' : 'disabled'}</span></div>
               </div>
@@ -142,25 +170,12 @@ export default function Overview() {
               <Link to="/admin/infrastructure" className="btn btn-sm"><ClockIcon size={13} /> Infrastructure detail</Link>
             </div>
           </Panel>
-
-          <Panel title="Leading teams">
-            <div className="ruled">
-              {recentTeams.map((t, i) => (
-                <div key={t.id} className="kv-row">
-                  <span><span className="mono muted">{i + 1}</span> {t.name}</span>
-                  <span className="kv-val" style={{ color: 'var(--signal)' }}>{teamTotal(t, state.adjustments)}</span>
-                </div>
-              ))}
-            </div>
-            <p className="muted small" style={{ marginTop: 8 }}>Sample data. Functional repair primary; CTF bonus separate.</p>
-          </Panel>
         </div>
       </div>
 
-      <p className="muted small">
-        Sections marked sample data run on a local in-browser store for this preview; live operations, challenge tools and
-        system health read the real platform API.
-      </p>
+      {!event && eventsQ.data && (
+        <EmptyState title="No event yet" note="Create the event record under Live Operations; every other console section operates on one event." />
+      )}
     </div>
   )
 }

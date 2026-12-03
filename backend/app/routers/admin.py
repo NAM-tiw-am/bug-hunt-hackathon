@@ -30,7 +30,7 @@ from .. import security
 from ..audit import audit_verify, audit_write
 from ..config import settings
 from ..db import app_engine, app_session, gt_session, health_probe, uuid7
-from ..deps import Principal, require_organizer, step_up_verified
+from ..deps import Principal, require_admin, require_organizer, step_up_verified
 from ..errors import ApiError
 from ..jobs import enqueue, stage_release_blockers
 from ..paths import normalize_virtual_path
@@ -3217,3 +3217,224 @@ def integrity_scan(request: Request, p: Principal = Depends(admin_step_up_verifi
         },
         "note": "Same-IP check relies on app.sessions.ip_hash where recorded; see docs/PRIVACY_NOTICE.md.",
     }
+
+
+# --- staff directory, score-ledger read and staff session revocation -----------
+
+
+@router.get("/admin/users")
+def list_admin_users(
+    role: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    p: Principal = Depends(require_admin),
+):
+    """Staff directory read for the admin console.
+
+    Returns tenant-scoped accounts with role, creation time, the newest session
+    creation time as the last-login proxy (``app.users`` records no login
+    timestamp) and the currently active sessions per account, so an admin can
+    revoke a lost or compromised staff session. ``role=staff`` is the shorthand
+    for reviewer+organizer+admin; any exact role value is also accepted. A read
+    endpoint: it writes no audit entry, matching every other admin list read.
+    """
+    allowed = ("participant", "reviewer", "organizer", "admin", "staff")
+    if role is not None and role not in allowed:
+        raise ApiError("VALIDATION_ERROR", details={"role": "Must be one of: " + ", ".join(allowed) + "."})
+    with app_session() as s:
+        tid = require_tenant(s, p.tenant_id)
+        if role == "staff":
+            role_clause = "AND u.role IN ('reviewer', 'organizer', 'admin')"
+            role_binds: dict = {}
+        elif role:
+            role_clause = "AND u.role = :role"
+            role_binds = {"role": role}
+        else:
+            role_clause = ""
+            role_binds = {}
+        where_sql = f"u.tenant_id = CAST(:t AS uuid) {role_clause}"  # nosec B608  # static column predicates; values bound below
+        total = s.execute(
+            text(f"SELECT count(*) FROM app.users u WHERE {where_sql}"),  # nosec B608  # where_sql is a static predicate join; values bound via role_binds
+            {"t": tid, **role_binds},
+        ).scalar_one()
+        rows = (
+            s.execute(
+                text(
+                    "SELECT u.id, u.email, u.name, u.role, u.created_at, "
+                    "(SELECT max(se.created_at) FROM app.sessions se WHERE se.user_id = u.id) AS last_login_at, "
+                    "(SELECT count(*) FROM app.sessions se WHERE se.user_id = u.id AND se.revoked_at IS NULL) AS active_sessions "
+                    f"FROM app.users u WHERE {where_sql} ORDER BY u.created_at, u.email LIMIT :n OFFSET :o"  # nosec B608
+                ),
+                {"t": tid, "n": limit, "o": offset, **role_binds},
+            )
+            .mappings()
+            .all()
+        )
+        sessions_by_user: dict[str, list[dict]] = {}
+        if rows:
+            ids = [str(r["id"]) for r in rows]
+            sess_binds = {f"u{i}": uid for i, uid in enumerate(ids)}
+            placeholders = ", ".join(f"CAST(:u{i} AS uuid)" for i in range(len(ids)))
+            sess_rows = (
+                s.execute(
+                    text(
+                        "SELECT id, user_id, created_at, last_seen_at, user_agent FROM app.sessions "
+                        f"WHERE revoked_at IS NULL AND user_id IN ({placeholders}) "  # nosec B608  # placeholders built from enumerate; values bound below
+                        "ORDER BY last_seen_at DESC LIMIT 500"
+                    ),
+                    sess_binds,
+                )
+                .mappings()
+                .all()
+            )
+            for r in sess_rows:
+                sessions_by_user.setdefault(str(r["user_id"]), []).append(
+                    {
+                        "id": str(r["id"]),
+                        "created_at": r["created_at"],
+                        "last_seen_at": r["last_seen_at"],
+                        "device": (r["user_agent"] or "")[:80],
+                    }
+                )
+        users = [
+            {
+                "id": str(r["id"]),
+                "email": r["email"],
+                "name": r["name"],
+                "role": r["role"],
+                "created_at": r["created_at"],
+                "last_login_at": r["last_login_at"],
+                "active_sessions": int(r["active_sessions"]),
+                "sessions": sessions_by_user.get(str(r["id"]), [])[:10],
+            }
+            for r in rows
+        ]
+    return {"users": users, "total": int(total), "limit": limit, "offset": offset}
+
+
+@router.get("/admin/events/{event_id}/ledger")
+def event_score_ledger(
+    event_id: str,
+    team_id: str | None = Query(default=None),
+    kind: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    p: Principal = Depends(require_organizer),
+):
+    """Append-only score-ledger read for one event (admin Scoreboard history).
+
+    A read-only view over ``app.score_ledger_entries`` joined to team names so
+    the console can show the adjustment and penalty history without client-side
+    score math. Corrections travel as their own reversal/adjustment rows
+    (REM-051); this endpoint never aggregates them away.
+    """
+    if not _is_uuid(event_id):
+        raise ApiError("VALIDATION_ERROR", details={"event_id": "Must be a valid UUID."})
+    if team_id is not None and not _is_uuid(team_id):
+        raise ApiError("VALIDATION_ERROR", details={"team_id": "Must be a valid UUID."})
+    if kind is not None and kind not in ("award", "bonus", "penalty", "adjustment", "reversal"):
+        raise ApiError("VALIDATION_ERROR", details={"kind": "Must be award|bonus|penalty|adjustment|reversal."})
+    with app_session() as s:
+        tid = require_tenant(s, p.tenant_id)
+        event = require_event_in_tenant(s, event_id, tid)
+        clauses = ["l.event_id = CAST(:e AS uuid)"]
+        binds: dict = {"e": str(event["id"]), "n": limit, "o": offset}
+        if team_id is not None:
+            clauses.append("l.team_id = CAST(:team AS uuid)")
+            binds["team"] = team_id
+        if kind is not None:
+            clauses.append("l.kind = :kind")
+            binds["kind"] = kind
+        where_sql = " AND ".join(clauses)
+        total = s.execute(
+            text(f"SELECT count(*) FROM app.score_ledger_entries l WHERE {where_sql}"),  # nosec B608  # static column predicates; values bound below
+            binds,
+        ).scalar_one()
+        rows = (
+            s.execute(
+                text(
+                    "SELECT l.id, l.stage_id, l.team_id, t.name AS team_name, l.submission_id, "
+                    "l.component, l.kind, l.points, l.reason_code, l.category, l.note, "
+                    "l.incident_id, l.actor_id, l.created_at "
+                    f"FROM app.score_ledger_entries l JOIN app.teams t ON t.id = l.team_id WHERE {where_sql} "  # nosec B608
+                    "ORDER BY l.created_at DESC, l.id DESC LIMIT :n OFFSET :o"
+                ),
+                binds,
+            )
+            .mappings()
+            .all()
+        )
+        entries = [
+            {
+                "id": str(r["id"]),
+                "stage_id": str(r["stage_id"]),
+                "team_id": str(r["team_id"]),
+                "team_name": r["team_name"],
+                "submission_id": str(r["submission_id"]) if r["submission_id"] else None,
+                "component": r["component"],
+                "kind": r["kind"],
+                "points": float(r["points"]),
+                "reason_code": r["reason_code"],
+                "category": r["category"],
+                "note": r["note"],
+                "incident_id": str(r["incident_id"]) if r["incident_id"] else None,
+                "actor_id": str(r["actor_id"]) if r["actor_id"] else None,
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+    return {"entries": entries, "total": int(total), "limit": limit, "offset": offset}
+
+
+@router.post("/admin/sessions/{session_id}/revoke")
+def revoke_staff_session(
+    session_id: str,
+    request: Request,
+    p: Principal = Depends(admin_step_up_verified),
+):
+    """Admin-initiated revocation of a staff session.
+
+    Until now a session could only be revoked by its owner
+    (``DELETE /v1/me/sessions/{id}``); this endpoint lets an admin with a fresh
+    password confirmation kill a lost or compromised staff session, revoking
+    the session row and its refresh-token family. Foreign, missing and
+    already-revoked ids all return the same non-enumerating NOT_FOUND (the
+    ownership-verification behavior of REM-078, generalized to admins).
+    """
+    if not _is_uuid(session_id):
+        raise ApiError("VALIDATION_ERROR", details={"session_id": "Must be a valid UUID."})
+    with app_session() as s:
+        tid = require_tenant(s, p.tenant_id)
+        row = (
+            s.execute(
+                text(
+                    "SELECT se.id, u.email FROM app.sessions se JOIN app.users u ON u.id = se.user_id "
+                    "WHERE se.id = CAST(:sid AS uuid) AND se.revoked_at IS NULL "
+                    "AND u.tenant_id = CAST(:t AS uuid)"
+                ),
+                {"sid": session_id, "t": tid},
+            )
+            .mappings()
+            .first()
+        )
+        if row is None:
+            raise ApiError("NOT_FOUND")
+        s.execute(
+            text("UPDATE app.sessions SET revoked_at = now() WHERE id = CAST(:sid AS uuid) AND revoked_at IS NULL"),
+            {"sid": session_id},
+        )
+        s.execute(
+            text("UPDATE app.refresh_tokens SET status = 'revoked' WHERE session_id = CAST(:sid AS uuid)"),
+            {"sid": session_id},
+        )
+        audit_write(
+            s,
+            actor_id=p.id,
+            actor_role=p.role,
+            action="admin.session_revoked",
+            entity_type="session",
+            entity_id=session_id,
+            request_id=request.state.request_id,
+            details={"target_email": row["email"]},
+        )
+    return {"ok": True}

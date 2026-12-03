@@ -13,12 +13,35 @@ import { useEffect } from 'react'
 import type { RefObject } from 'react'
 import { CLIPBOARD_DOM_EVENTS } from './clipboard-policy'
 import type { ClipboardAction, ClipboardPolicy } from './clipboard-policy'
+import { reportMalpractice } from '../malpractice-reporter'
 
 const POLICY_ACTION: Record<string, ClipboardAction> = {
   copy: 'copy',
   cut: 'cut',
   paste: 'paste',
   drop: 'drop',
+}
+
+/**
+ * Best-effort telemetry for a blocked clipboard interaction. Copy and cut map
+ * to clipboard_copy, paste and drop to clipboard_paste with the payload length
+ * (metadata.length drives the server's severity grading). Never throws and
+ * never logs; the reporter coalesces, buckets and backs off internally.
+ */
+function reportBlockedEvent(action: ClipboardAction, event: Event): void {
+  if (action === 'paste' || action === 'drop') {
+    let length: number | undefined
+    try {
+      const data = (event as ClipboardEvent).clipboardData
+      const text = typeof data?.getData === 'function' ? data.getData('text') : ''
+      if (text) length = text.length
+    } catch {
+      // clipboard access refused: still report the block, without a length
+    }
+    reportMalpractice('clipboard_paste', length !== undefined ? { metadata: { length } } : {})
+    return
+  }
+  reportMalpractice('clipboard_copy')
 }
 
 export interface ClipboardPolicyDomOptions {
@@ -55,7 +78,10 @@ export function useClipboardPolicyDom(options: ClipboardPolicyDomOptions): void 
       event.preventDefault()
       if (type in POLICY_ACTION) {
         const action = POLICY_ACTION[type]
-        if (blocked.has(action)) onBlocked?.(action, event)
+        if (blocked.has(action)) {
+          onBlocked?.(action, event)
+          reportBlockedEvent(action, event)
+        }
       }
     }
 
