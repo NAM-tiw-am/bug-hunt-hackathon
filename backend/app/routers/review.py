@@ -291,6 +291,19 @@ def release_claim(item_id: str, body: ReleaseIn, request: Request, p: Principal 
             # existing policy grants one, and the documented remedy for a
             # stuck foreign claim is the 10-minute stale takeover in claim_item.
             raise ApiError("AUTH_FORBIDDEN", message="Only the current claimer can release this claim.")
+        if row["status"] == "claimed" and row["claimed_by"] is None:
+            # Cycle-2 review airtight: a claimed row without a claimer is
+            # impossible via normal writes (claim_item sets status and
+            # claimed_by in one transaction), but the idempotent-ok path
+            # below would otherwise leave such a row stuck forever - nobody
+            # passes the claimer check and claim_item refuses a claimed row.
+            # Fail closed with an operator-visible error instead.
+            raise ApiError(
+                "VALIDATION_ERROR",
+                details={
+                    "release": "Review item is claimed without a claimer (corrupted row); inspect out-of-band writes."
+                },
+            )
         if row["status"] != "claimed" or row["claimed_by"] is None:
             # Idempotent convergence (REM-012 claim-replay precedent): an open
             # item is already in the target state; retry-safe, no audit row.

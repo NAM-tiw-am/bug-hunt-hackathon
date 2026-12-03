@@ -206,6 +206,15 @@ def claim_award_unit(
     return claimed_id is not None
 
 
+# Frozen default component weights (docs/SCORING_MODEL.md §2): the split of
+# one award unit across functional_test / code_review / evidence_report when
+# the event config does not override scoring.weights. Provisional per the
+# decision packet (Q2, owner ratification pending); single source so a
+# ratification change is one edit. Read-only: callers must never mutate the
+# shared dict.
+DEFAULT_COMPONENT_WEIGHTS = {"functional_test": 0.5, "code_review": 0.3, "evidence_report": 0.2}
+
+
 def compute_award_points(
     bug_points: float, weights: dict, *, test_fraction: float, review_quality: float, evidence_quality: float
 ) -> dict:

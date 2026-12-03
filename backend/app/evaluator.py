@@ -23,7 +23,21 @@ from .db import app_session, gt_session
 from .errors import ApiError
 from .matching import GtBugView, GtLocation, decide
 from .review_decisions import REVIEW_ITEM_DECIDED_STATUS, requeues_second_review, submission_status_for
-from .scoring import add_ledger_entry, build_leaderboard, claim_award_unit, compute_award_points, save_snapshot
+from .scoring import (
+    DEFAULT_COMPONENT_WEIGHTS,
+    add_ledger_entry,
+    build_leaderboard,
+    claim_award_unit,
+    compute_award_points,
+    save_snapshot,
+)
+
+
+def _rubric_review_quality(rubric: dict) -> float:
+    """Raw rubric review quality (decision packet Q2, provisional): code_quality
+    x 0.4 + root_cause x 0.6. Callers apply their own floors/penalties on top;
+    hoisted so a ratification change to the two axes is one edit."""
+    return float(rubric.get("code_quality", 0)) * 0.4 + float(rubric.get("root_cause", 0)) * 0.6
 
 
 def _submission(session, submission_id: str):
@@ -126,11 +140,7 @@ def evaluate_submission(payload: dict) -> None:
         if sub["kind"] == "ctf_flag":
             jobs.enqueue(session, "verify_flag", {"submission_id": submission_id})
             return
-        weights = (
-            (sub["event_config"] or {})
-            .get("scoring", {})
-            .get("weights", {"functional_test": 0.5, "code_review": 0.3, "evidence_report": 0.2})
-        )
+        weights = (sub["event_config"] or {}).get("scoring", {}).get("weights", DEFAULT_COMPONENT_WEIGHTS)
         stage_cfg = sub["stage_config"] or {}
         rule_set = {
             "max_span": stage_cfg.get("max_span", 25),
@@ -419,12 +429,8 @@ def _apply_level_artifact_accept(session, sub, decision: str, rubric: dict) -> N
 
     stage_id = str(sub["stage_id"])
     units = resolve_stage_tickets(session, stage_id)
-    weights = (
-        (sub["event_config"] or {})
-        .get("scoring", {})
-        .get("weights", {"functional_test": 0.5, "code_review": 0.3, "evidence_report": 0.2})
-    )
-    review_quality = float(rubric.get("code_quality", 0)) * 0.4 + float(rubric.get("root_cause", 0)) * 0.6
+    weights = (sub["event_config"] or {}).get("scoring", {}).get("weights", DEFAULT_COMPONENT_WEIGHTS)
+    review_quality = _rubric_review_quality(rubric)
     if decision == "accept_full":
         review_quality = max(review_quality, 0.5)
     if decision == "accept_partial":
@@ -599,12 +605,8 @@ def apply_review_outcome(payload: dict) -> None:
                 .scalars()
                 .all()
             )
-            weights = (
-                (sub["event_config"] or {})
-                .get("scoring", {})
-                .get("weights", {"functional_test": 0.5, "code_review": 0.3, "evidence_report": 0.2})
-            )
-            review_quality = float(rubric.get("code_quality", 0)) * 0.4 + float(rubric.get("root_cause", 0)) * 0.6
+            weights = (sub["event_config"] or {}).get("scoring", {}).get("weights", DEFAULT_COMPONENT_WEIGHTS)
+            review_quality = _rubric_review_quality(rubric)
             if decision == "accept_full":
                 review_quality = max(review_quality, 0.5)
             if decision == "accept_partial":
@@ -715,17 +717,11 @@ def apply_review_outcome(payload: dict) -> None:
             # the spot (code_review + evidence_report from the reviewer rubric); the
             # submission and its review item land in terminal 'decided' states. The old
             # path re-enqueued create_review_item for the same submission forever.
-            weights = (
-                (sub["event_config"] or {})
-                .get("scoring", {})
-                .get("weights", {"functional_test": 0.5, "code_review": 0.3, "evidence_report": 0.2})
-            )
+            weights = (sub["event_config"] or {}).get("scoring", {}).get("weights", DEFAULT_COMPONENT_WEIGHTS)
             severity_points = {"low": 10, "medium": 20, "high": 30, "critical": 50}
             report = sub["payload"] or {}
             bug_points = float(severity_points.get(str(report.get("claimed_severity") or "medium"), 20))
-            review_quality = max(
-                float(rubric.get("code_quality", 0)) * 0.4 + float(rubric.get("root_cause", 0)) * 0.6, 0.5
-            )
+            review_quality = max(_rubric_review_quality(rubric), 0.5)
             evidence_quality = max(float(rubric.get("evidence", 0)), 0.6)
             pts = compute_award_points(
                 bug_points, weights, test_fraction=0.0, review_quality=review_quality, evidence_quality=evidence_quality
@@ -833,11 +829,7 @@ def apply_test_results(payload: dict) -> None:
             .scalars()
             .all()
         )
-        weights = (
-            (sub["event_config"] or {})
-            .get("scoring", {})
-            .get("weights", {"functional_test": 0.5, "code_review": 0.3, "evidence_report": 0.2})
-        )
+        weights = (sub["event_config"] or {}).get("scoring", {}).get("weights", DEFAULT_COMPONENT_WEIGHTS)
         for unit_id in claims:
             if _has_component(session, submission_id, "functional_test", unit_id):
                 continue
@@ -927,11 +919,7 @@ def apply_level_test_results(payload: dict) -> None:
             .mappings()
             .all()
         )
-        weights = (
-            (sub["event_config"] or {})
-            .get("scoring", {})
-            .get("weights", {"functional_test": 0.5, "code_review": 0.3, "evidence_report": 0.2})
-        )
+        weights = (sub["event_config"] or {}).get("scoring", {}).get("weights", DEFAULT_COMPONENT_WEIGHTS)
         unresolvable: list[str] = []
         paid_submissions: set[str] = set()
         for row in results:
@@ -1060,11 +1048,7 @@ def release_feedback(payload: dict) -> None:
             raise RuntimeError(f"stage release blocked by unfinished work: {blockers}")
 
         cfg = stage["config"] or {}
-        weights = (
-            (stage["event_config"] or {})
-            .get("scoring", {})
-            .get("weights", {"functional_test": 0.5, "code_review": 0.3, "evidence_report": 0.2})
-        )
+        weights = (stage["event_config"] or {}).get("scoring", {}).get("weights", DEFAULT_COMPONENT_WEIGHTS)
         default_review_quality = float(
             (stage["event_config"] or {}).get("scoring", {}).get("default_review_quality", 0.8)
         )

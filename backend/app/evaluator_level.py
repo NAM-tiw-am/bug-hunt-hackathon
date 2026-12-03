@@ -30,7 +30,7 @@ from sqlalchemy.exc import IntegrityError
 from . import jobs
 from .db import app_session, gt_session
 from .matching import decide, decide_multi
-from .scoring import add_ledger_entry, claim_award_unit, compute_award_points
+from .scoring import DEFAULT_COMPONENT_WEIGHTS, add_ledger_entry, claim_award_unit, compute_award_points
 
 
 def _submission(session, submission_id: str):
@@ -276,11 +276,7 @@ def evaluate_level_submission(payload: dict) -> None:
                     awarded.add(bug.code)
                     if first_matched_code is None:
                         first_matched_code = bug.code
-                    weights = (
-                        (sub["event_config"] or {})
-                        .get("scoring", {})
-                        .get("weights", {"functional_test": 0.5, "code_review": 0.3, "evidence_report": 0.2})
-                    )
+                    weights = (sub["event_config"] or {}).get("scoring", {}).get("weights", DEFAULT_COMPONENT_WEIGHTS)
                     points = compute_award_points(
                         float(bug.points),
                         weights,

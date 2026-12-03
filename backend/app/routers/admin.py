@@ -35,7 +35,7 @@ from ..deps import Principal, require_organizer, step_up_verified
 from ..errors import ApiError
 from ..jobs import enqueue, stage_release_blockers
 from ..paths import normalize_virtual_path
-from ..scoring import add_ledger_entry
+from ..scoring import DEFAULT_COMPONENT_WEIGHTS, add_ledger_entry
 from ..tenancy import (
     require_challenge_in_tenant,
     require_dispute_in_tenant,
@@ -284,7 +284,7 @@ def create_event(body: EventIn, request: Request, p: Principal = Depends(require
                             "max_team_members": settings.max_team_members,
                         },
                         "scoring": {
-                            "weights": {"functional_test": 0.5, "code_review": 0.3, "evidence_report": 0.2},
+                            "weights": DEFAULT_COMPONENT_WEIGHTS,
                             "ctf_bonus_cap_points": 100,
                         },
                         "public_summary": {},
