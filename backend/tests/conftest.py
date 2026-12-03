@@ -203,12 +203,9 @@ def participant_client(client, email: str) -> TestClient:
                 f"/v1/admin/events/{event_id}/readiness/{item['key']}",
                 json={"state": "checked", "reason": "test setup: readiness checked"},
             )
-        _r = oc.post(
+        oc.post(
             f"/v1/admin/events/{event_id}/status", json={"status": "live", "reason": "test setup: event live"}
-        )
-        if _r.status_code >= 400:
-            print("PROBE to-live response:", _r.status_code, _r.text[:1200])
-        _r.raise_for_status()
+        ).raise_for_status()
     stage = oc.get(f"/v1/admin/events/{event_id}/live").json()["stages"][0]
     stage_id = stage["id"]
     # advance the stage to active from wherever it currently is
