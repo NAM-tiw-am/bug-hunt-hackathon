@@ -80,49 +80,83 @@ def _dead_allowed() -> int:
     return _DEAD_BASELINE if _DEAD_BASELINE is not None else 0
 
 
-def drain_jobs(staff: httpx.Client, event_id: str, *, label: str = "worker drain", timeout_s: float = 120.0) -> None:
-    """Poll the job queue until the worker is quiet (condition, not sleep).
+def live_ops(oc: httpx.Client, event_id: str) -> dict:
+    """The admin control-room view: the organizer-observable state the drain
+    polls (submission counts, job queue with queue age and dead letters,
+    review backlog)."""
+    r = oc.get(f"{BASE}/v1/admin/events/{event_id}/live")
+    r.raise_for_status()
+    return r.json()
 
-    Polls GET /v1/admin/system/health (organizer auth) at 1s intervals until
-    no jobs are queued or running, bounded by timeout_s (monotonic clock).
-    On timeout, records a failed check with the job counts plus the
-    dead-letter jobs (id/kind/last_error) from the live ops endpoint and
-    exits nonzero: the journey cannot continue with a stuck worker.
+
+def drain_jobs(oc: httpx.Client, event_id: str, *, label: str = "worker drain", timeout_s: float = 120.0) -> None:
+    """Condition-based worker drain over the control-room job queue.
+
+    Waits until the queue reports NO queued work on two consecutive polls
+    (a claimed-but-running job is invisible to the queue age, so one drained
+    poll is not proof; the worker polls every 2s, so two consecutive drained
+    polls mean the queue settled), then FAILS when the queue still reports
+    dead letters at drain completion: a drained queue that produced dead
+    letters is not a clean drain. Dead letters are counted relative to the
+    pre-run baseline main() snapshots (nit 16: stale rows on a long-lived dev
+    DB must not fail the first drain); with no baseline set (offline harness
+    runs) the gate is absolute. Failures raise AssertionError with the same
+    expected-vs-observed diagnostics as the other wait helpers, so the
+    journey exits nonzero without masking the cause.
     """
+    streak = {"drained": 0}
     deadline = time.monotonic() + timeout_s
+    observation: dict = {}
     while True:
-        r = staff.get(f"{BASE}/v1/admin/system/health")
-        r.raise_for_status()
-        jobs = r.json().get("jobs", {}) or {}
-        if int(jobs.get("queued", 0)) == 0 and int(jobs.get("running", 0)) == 0:
-            if int(jobs.get("dead", 0)) > _dead_allowed():
-                # Review fix (wave 2, cycle 1): quiet with NEW dead letters means
-                # work that will never complete; fail HERE with the dead jobs
-                # instead of surfacing later as an unrelated check failure.
-                diagnostics = _drain_diagnostics(staff, event_id, jobs)
-                check(f"drain: {label} found dead-lettered jobs", False, diagnostics)
-                sys.exit(1)
-            return
-        if time.monotonic() >= deadline:
+        live = live_ops(oc, event_id)
+        queue = live.get("job_queue") or {}
+        observation = {
+            "oldest_queued_age_s": queue.get("oldest_queued_age_s"),
+            "dead_letters": queue.get("dead_letters"),
+            "review_backlog": live.get("review_backlog"),
+        }
+        streak["drained"] = streak["drained"] + 1 if observation["oldest_queued_age_s"] == 0 else 0
+        if streak["drained"] >= 2:
             break
+        if time.monotonic() >= deadline:
+            diagnostics = _drain_diagnostics(oc, event_id, observation)
+            raise AssertionError(
+                f"drain: {label} timed out after {timeout_s:.0f}s; "
+                "expected: two consecutive polls with oldest_queued_age_s == 0 (no queued jobs); "
+                f"observed: {json.dumps(observation, default=str)[:1500]}; {diagnostics}"
+            )
         time.sleep(1.0)
-    diagnostics = _drain_diagnostics(staff, event_id, jobs)
-    check(f"drain: {label} timed out after {timeout_s:.0f}s", False, diagnostics)
-    sys.exit(1)
+    if observation["dead_letters"] > _dead_allowed():
+        # Quiet with NEW dead letters means work that will never complete;
+        # fail HERE with the dead jobs instead of surfacing later as an
+        # unrelated check failure.
+        diagnostics = _drain_diagnostics(oc, event_id, observation)
+        raise AssertionError(
+            f"drain: {label} found dead letters; "
+            "expected: dead_letters == 0 at drain completion"
+            + (f" beyond the pre-run baseline of {_dead_allowed()}" if _DEAD_BASELINE is not None else "")
+            + f"; observed: {json.dumps(observation, default=str)[:1500]}; {diagnostics}"
+        )
 
 
-def _drain_diagnostics(staff: httpx.Client, event_id: str, jobs: dict) -> str:
-    """Operator hint for a timed-out drain: job counts + dead letters."""
+def _drain_diagnostics(oc: httpx.Client | None, event_id: str, jobs: dict) -> str:
+    """Operator hint for a failed drain: last queue state + dead letters.
+
+    Best-effort: an unavailable client (offline harness runs script live_ops
+    with a stubbed transport) or a failing control-room read degrades to the
+    last observed queue state instead of masking the drain failure.
+    """
     dead: list[dict] = []
-    try:
-        live = staff.get(f"{BASE}/v1/admin/events/{event_id}/live")
-        if live.status_code == 200:
-            dead = (live.json().get("job_queue") or {}).get("dead_letter_jobs") or []
-    except (httpx.HTTPError, ValueError):
-        pass
+    if oc is not None:
+        try:
+            live = oc.get(f"{BASE}/v1/admin/events/{event_id}/live")
+            if live.status_code == 200:
+                dead = (live.json().get("job_queue") or {}).get("dead_letter_jobs") or []
+        except (httpx.HTTPError, ValueError, AttributeError):
+            pass
     parts = (f"{j.get('kind')} {str(j.get('id'))[:8]} err={str(j.get('last_error'))[:120]}" for j in dead)
     dead_desc = "; ".join(parts) or "none"
-    return f"jobs={jobs} dead_letters={dead_desc} (worker log: run scripts/run_dev.sh and check the worker output)"
+    return f"jobs={jobs} dead_letter_jobs={dead_desc} (worker log: run scripts/run_dev.sh and check the worker output)"
 
 
 TEAM1 = ["p1.team1@example.com", "p2.team1@example.com", "p3.team1@example.com", "p4.team1@example.com"]
