@@ -1,16 +1,14 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import { DEMO_MODE } from '../arena/config'
 import { api, isSessionRevoked, onSessionRevoked, refreshSession, refreshSessionFromBroadcast, setAccessToken } from './api'
 import type { Me, LoginResponse, Role } from './types'
 
 export function homePathFor(role: Role): string {
-  // Demo builds (VITE_ARENA_DEMO explicitly true) land participants in the
-  // arena prototype; every other build - flag unset or false - must never
-  // route real participants into sample data, so they get the server-driven
-  // Dashboard.
-  if (role === 'participant') return DEMO_MODE ? '/arena/overview' : '/dashboard'
+  // Participants land on the server-driven Dashboard; the former demo arena
+  // prototype (VITE_ARENA_DEMO) was removed from the module graph entirely,
+  // so no build path can route real participants into sample data.
+  if (role === 'participant') return '/dashboard'
   if (role === 'reviewer') return '/review'
   return '/admin'
 }

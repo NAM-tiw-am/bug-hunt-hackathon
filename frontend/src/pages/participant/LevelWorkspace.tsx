@@ -8,6 +8,25 @@
 // server draft for durability and server-owned auto-submit. Local data is
 // cleared ONLY after the server acknowledges a submission with a 202 receipt;
 // an ambiguous submit retries with the same idempotency key.
+//
+// v3.6 convergence decision (remaining-work register, sections 4/7): the
+// server draft autosave (PUT /v1/levels/{n}/draft) is KEPT deliberately - it
+// is server-owned durability, not a parallel truth. The backend deadline
+// auto-submit builds its payload from app.level_drafts
+// (backend/app/auto_submit.py `_auto_payload_for` for the L1/2 flags;
+// backend/app/level_submission.py `_compute_diff_from_draft` for the L3/4
+// computed diff), and Levels 1-2 are submitted ONLY through
+// POST /v1/levels/{n}/submit (the workspace fence refuses level_no < 3,
+// backend/app/workspace_submissions.py). What DID converge: the draft
+// autosave now runs through one controller (lib/workspace-sync/legacy-draft)
+// with a one-in-flight discipline and a LATCHING freeze - once the
+// server-owned workspace status reports frozen, no draft write is attempted
+// again and the status chip cannot contradict the freeze banner. The
+// submission path is server-owned end to end: every graded submission is an
+// explicit, user-confirmed POST /v1/levels/{n}/submit with an Idempotency-Key
+// (the server locks the pointer + stage row, reads clock_timestamp() once and
+// validates in order), and the offline outbox replays those SAME bytes under
+// the SAME key so the server records each submission at most once (REM-030).
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Navigate, useNavigate, useParams } from 'react-router-dom'
@@ -49,12 +68,18 @@ import { WorkspaceEditor } from '../../components/workspace/editor/WorkspaceEdit
 import { resolveClipboardPolicy, restrictiveClipboardPolicy } from '../../lib/workspace-sync/clipboard-policy'
 import type { LeaseSnapshot } from '../../lib/workspace-sync/clipboard-policy'
 import { useWorkspaceLease, workspaceFrozenFromView } from '../../lib/workspace-sync/useWorkspaceLease'
+import {
+  convergeDraftSaveStatus,
+  createDraftAutosave,
+} from '../../lib/workspace-sync/legacy-draft'
+import type { DraftAutosaveStatus } from '../../lib/workspace-sync/legacy-draft'
 import { BuildPanel } from '../../components/workspace/BuildPanel'
 import { UploadDialog } from '../../components/workspace/UploadDialog'
 import type { StagedArtifact } from '../../components/workspace/UploadDialog'
 import { Button, Chip, ErrorBanner, EmptyState, LoadingShell, Panel, StatusChip } from '../../ui/components'
 
-type SaveStatus = 'idle' | 'saved-local' | 'saving-server' | 'saved-server' | 'submit-queued' | 'queued-offline' | 'accepted' | 'save-failed'
+/** Autosave statuses come from the draft controller; submission states from doSubmit. */
+type SaveStatus = DraftAutosaveStatus | 'submit-queued' | 'queued-offline' | 'accepted'
 
 const SAVE_CHIP: Record<SaveStatus, { label: string; tone: 'muted' | 'info' | 'ok' | 'warn' | 'signal' | 'danger' }> = {
   idle: { label: 'Draft empty', tone: 'muted' },
@@ -65,6 +90,7 @@ const SAVE_CHIP: Record<SaveStatus, { label: string; tone: 'muted' | 'info' | 'o
   'queued-offline': { label: 'Saved offline - will submit when connection returns', tone: 'warn' },
   accepted: { label: 'Submission accepted', tone: 'ok' },
   'save-failed': { label: 'Save failed - retry', tone: 'danger' },
+  frozen: { label: 'Level frozen', tone: 'info' },
 }
 
 export default function LevelWorkspace() {
@@ -126,8 +152,6 @@ export default function LevelWorkspace() {
   const draftVersionRef = useRef<number>(0)
   const restoredRef = useRef<number>(0)
   const idemKeyRef = useRef<string | null>(null)
-  const localTimerRef = useRef<number | null>(null)
-  const serverTimerRef = useRef<number | null>(null)
 
   const ws = workspaceQ.data ?? null
   const pointer = progressQ.data?.pointer ?? null
@@ -173,76 +197,72 @@ export default function LevelWorkspace() {
     [],
   )
 
-  const flushServerSave = useCallback(
-    async (state: WorkspacePersistedState): Promise<boolean> => {
-      if (!ws) return true
-      setSaveStatus('saving-server')
-      try {
-        const res = await putLevelDraft(n, { payload: draftPayload(state), version: draftVersionRef.current })
-        draftVersionRef.current = res.version
-        setSaveStatus('saved-server')
-        return true
-      } catch (err) {
-        if (err instanceof ApiRequestError && err.code === 'DRAFT_VERSION_CONFLICT') {
+  /* ---------- legacy draft autosave (server-owned durability) ---------- */
+
+  // The versioned server draft is what the backend auto-submit and the
+  // server-computed diff read (see the header note), so it stays. The writes
+  // run through one controller: one PUT in flight at a time and a LATCHING
+  // freeze - once the server-owned workspace status reports frozen, no draft
+  // write is attempted again and a PUT already on the wire cannot resurrect
+  // the saved-server status. Latest-state refs keep the one-time controller
+  // callbacks current without re-creating it.
+  const latestRef = useRef({ ws, n, toPersisted, draftPayload })
+  latestRef.current = { ws, n, toPersisted, draftPayload }
+  const statusHandlerRef = useRef<(status: DraftAutosaveStatus) => void>(() => undefined)
+  const frozenRef = useRef(false)
+
+  const draftCtl = useMemo(
+    () =>
+      createDraftAutosave({
+        frozen: () => frozenRef.current,
+        empty: () => {
+          const state = latestRef.current.toPersisted()
+          return !((state.flags !== null && state.flags.length > 0) || (state.files !== null && Object.keys(state.files).length > 0))
+        },
+        saveLocal: () => saveWorkspaceState(latestRef.current.toPersisted()),
+        // F-B-09/DRAFT_VERSION_CONFLICT: the server versions the draft; on a
+        // stale version, re-read the server version once and retry the SAME
+        // payload against it (never blind-overwrite server state).
+        saveServer: async () => {
+          const { ws: current, n: level, toPersisted: build, draftPayload: payload } = latestRef.current
+          if (!current) return true
           try {
-            const latest = await fetchLevelDraft(n)
-            draftVersionRef.current = latest.version
-            const res = await putLevelDraft(n, { payload: draftPayload(state), version: latest.version })
+            const res = await putLevelDraft(level, { payload: payload(build()), version: draftVersionRef.current })
             draftVersionRef.current = res.version
-            setSaveStatus('saved-server')
             return true
-          } catch {
-            setSaveStatus('save-failed')
-            return false
+          } catch (err) {
+            if (!(err instanceof ApiRequestError) || err.code !== 'DRAFT_VERSION_CONFLICT') return false
+            try {
+              const latest = await fetchLevelDraft(level)
+              draftVersionRef.current = latest.version
+              const res = await putLevelDraft(level, { payload: payload(build()), version: latest.version })
+              draftVersionRef.current = res.version
+              return true
+            } catch {
+              return false
+            }
           }
-        }
-        setSaveStatus('save-failed')
-        return false
-      }
-    },
-    [ws, n, draftPayload],
+        },
+        onStatus: (status) => statusHandlerRef.current(status),
+      }),
+    [],
   )
 
-  const flushNow = useCallback(async (): Promise<boolean> => {
-    if (localTimerRef.current !== null) window.clearTimeout(localTimerRef.current)
-    if (serverTimerRef.current !== null) window.clearTimeout(serverTimerRef.current)
-    localTimerRef.current = null
-    serverTimerRef.current = null
-    const state = toPersisted()
-    const hasContent = (state.flags !== null && state.flags.length > 0) || (state.files !== null && Object.keys(state.files).length > 0)
-    if (!hasContent) return true
-    try {
-      await saveWorkspaceState(state)
-      if (saveStatus === 'idle' || saveStatus === 'saved-local') setSaveStatus('saved-local')
-    } catch {
-      // Local quota or unavailability: the server draft remains the source.
-    }
-    return flushServerSave(state)
-  }, [toPersisted, flushServerSave, saveStatus])
+  useEffect(() => {
+    statusHandlerRef.current = setSaveStatus
+  }, [])
+
+  const flushNow = useCallback(async (): Promise<boolean> => draftCtl.flushNow(), [draftCtl])
 
   // Debounced local save.
   useEffect(() => {
-    if (localTimerRef.current !== null) window.clearTimeout(localTimerRef.current)
-    localTimerRef.current = window.setTimeout(() => {
-      void saveWorkspaceState(toPersisted()).then(() => {
-        if (saveStatus === 'idle') setSaveStatus('saved-local')
-      }).catch(() => undefined)
-    }, 800)
-    return () => {
-      if (localTimerRef.current !== null) window.clearTimeout(localTimerRef.current)
-    }
-  }, [flags, editedFiles, tabs, activePath, selection, toPersisted, saveStatus])
+    draftCtl.scheduleLocal()
+  }, [flags, editedFiles, tabs, activePath, selection, draftCtl])
 
   // Debounced server save.
   useEffect(() => {
-    if (serverTimerRef.current !== null) window.clearTimeout(serverTimerRef.current)
-    serverTimerRef.current = window.setTimeout(() => {
-      void flushServerSave(toPersisted())
-    }, 3000)
-    return () => {
-      if (serverTimerRef.current !== null) window.clearTimeout(serverTimerRef.current)
-    }
-  }, [flags, editedFiles, tabs, activePath, selection, toPersisted, flushServerSave])
+    draftCtl.scheduleServer()
+  }, [flags, editedFiles, tabs, activePath, selection, draftCtl])
 
   // Flush on hide.
   useEffect(() => {
@@ -402,6 +422,9 @@ export default function LevelWorkspace() {
   /* ---------- submission ---------- */
 
   function requestSubmit(confirmEmpty = false) {
+    // A frozen level is fenced server-side: the page must not offer or
+    // attempt a submission past the freeze (the fence already advanced).
+    if (wsFrozen) return
     setSubmitConfirmEmpty(confirmEmpty)
     idemKeyRef.current = newIdempotencyKey()
     if (editable) setSubmitMode(artifact ? 'artifact' : 'compute_diff')
@@ -409,6 +432,7 @@ export default function LevelWorkspace() {
   }
 
   async function doSubmit() {
+    if (wsFrozen) return
     if (!idemKeyRef.current) idemKeyRef.current = newIdempotencyKey()
     setSubmitting(true)
     setSubmitError(null)
@@ -421,6 +445,8 @@ export default function LevelWorkspace() {
     try {
       // F-G-04: do not submit until the current draft is safely flushed to the
       // server; otherwise the graded submission would omit the latest edits.
+      // The flush rides the draft controller (one-in-flight; a frozen level
+      // never reaches this line).
       const flushed = await flushNow()
       if (!flushed) {
         setSaveStatus('save-failed')
@@ -525,6 +551,17 @@ export default function LevelWorkspace() {
   // lease record (refreshed on every renewal) and on the /v1/workspaces
   // descriptor, and the freeze banner + markFrozen read from it.
   const wsFrozen = workspaceFrozenFromView(leaseCtl)
+  // Freeze is server-owned (MINOR 8). It feeds BOTH the workspace editor and
+  // the legacy draft autosave: the controller latches on it, so from this
+  // moment no further draft PUT can fire, even if a timer was already armed.
+  frozenRef.current = wsFrozen
+  useEffect(() => {
+    if (wsFrozen) draftCtl.freeze()
+  }, [wsFrozen, draftCtl])
+  // Save-chip convergence: frozen wins over every autosave and submission
+  // status, so the UI cannot show "Saved to server" (or "Submit queued")
+  // next to the workspace freeze banner.
+  const saveStatusFrozen = convergeDraftSaveStatus(saveStatus, wsFrozen)
   // Sync descriptor: the lease record first, the listed workspace descriptor
   // as fallback, then (only if both are absent) the optional levels fields.
   const syncWorkspaceId = activeLease?.workspace_id ?? leaseCtl.descriptor?.workspace_id ?? ws?.workspace_id ?? null
@@ -599,7 +636,7 @@ export default function LevelWorkspace() {
 
   const deadlineMs = ws?.ends_at_effective ? new Date(ws.ends_at_effective).getTime() : null
   const msLeft = deadlineMs !== null && nowMs !== null ? deadlineMs - nowMs : null
-  const chip = SAVE_CHIP[saveStatus]
+  const chip = SAVE_CHIP[saveStatusFrozen]
 
   return (
     <div style={{ minHeight: '100vh', display: 'flex', flexDirection: 'column' }}>
@@ -652,13 +689,14 @@ export default function LevelWorkspace() {
             )}
             {editable && (
               <>
-                <Button size="sm" onClick={() => setUploadOpen(true)}>Upload artifact</Button>
+                <Button size="sm" onClick={() => setUploadOpen(true)} disabled={wsFrozen}>Upload artifact</Button>
                 <Button
                   size="sm"
                   variant="primary"
                   onClick={() => requestSubmit(false)}
+                  disabled={wsFrozen}
                   aria-keyshortcuts="Control+Enter"
-                  title="Ctrl/Cmd+Enter also opens this from the editor area"
+                  title={wsFrozen ? 'The level is frozen; the server has fenced this workspace.' : 'Ctrl/Cmd+Enter also opens this from the editor area'}
                 >
                   Submit level
                 </Button>
@@ -862,7 +900,7 @@ export default function LevelWorkspace() {
                     ) : (
                       <span className="small muted">No artifact staged yet. Submitting uses the computed draft diff.</span>
                     )}
-                    <Button size="sm" onClick={() => requestSubmit(false)}>Submit level</Button>
+                    <Button size="sm" onClick={() => requestSubmit(false)} disabled={wsFrozen}>Submit level</Button>
                   </div>
                   <div className="notice-inline small">
                     Submitting locks this level: the server takes the latest saved draft or your staged artifact and you
