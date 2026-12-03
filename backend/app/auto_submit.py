@@ -154,8 +154,9 @@ def _auto_payload_for(
             None,
             note,
         )
-    # Levels 3-4: compute the diff of the saved workspace against the frozen base
-    diff = _compute_diff_from_draft(session, user_id, level_no, challenge_version_id)
+    # Levels 3-4: compute the diff of the saved workspace against the frozen base.
+    # Event-scoped like the router path: the draft lookup keys on (author, event, level).
+    diff = _compute_diff_from_draft(session, user_id, str(member["event_id"]), level_no, challenge_version_id)
     if diff.strip():
         meta = _stage_computed_diff(session, member, user_id, level_no, diff)
         payload = {

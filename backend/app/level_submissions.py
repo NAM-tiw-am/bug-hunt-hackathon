@@ -8,9 +8,11 @@ frozen repo version, the location cap, and the draft-to-diff artifact
 staging. Both import from here; neither imports the other's internals.
 
 The names keep their historical router spelling (leading underscores
-included) so existing importers keep working unchanged. Helper behavior,
-signatures and docstrings are byte-for-byte the ones the router defined
-before the extraction; this is a move, not a redesign.
+included) so existing importers keep working unchanged. Helper behavior
+and docstrings are behavior-identical to the router's last event-scoped
+definitions (the deadline and router paths share one event-scoped
+_compute_diff_from_draft since PR 99's follow-ups); this is a move, not a
+redesign.
 
 This module never touches the gt schema and never decides verdicts:
 validation is structural (taxonomy, spans, file existence), and evaluation
@@ -100,15 +102,18 @@ def _validate_flag(s: Session, flag: FlagIn, level_no: int, challenge_version_id
     }
 
 
-def _compute_diff_from_draft(s: Session, user_id: str, level_no: int, challenge_version_id: str) -> str:
+def _compute_diff_from_draft(s: Session, user_id: str, event_id: str, level_no: int, challenge_version_id: str) -> str:
     """Unified diff between the frozen base repo and the participant's server
     draft for this level. Computed on the server from authoritative copies."""
     import difflib
 
     draft_row = (
         s.execute(
-            text("SELECT payload FROM app.level_drafts WHERE author_id = CAST(:u AS uuid) AND level_no = :l"),
-            {"u": user_id, "l": level_no},
+            text(
+                "SELECT payload FROM app.level_drafts "
+                "WHERE author_id = CAST(:u AS uuid) AND event_id = CAST(:e AS uuid) AND level_no = :l"
+            ),
+            {"u": user_id, "e": event_id, "l": level_no},
         )
         .mappings()
         .first()
