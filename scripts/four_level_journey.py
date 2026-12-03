@@ -2,7 +2,8 @@
 """Four-level live-stack journey (the shipped event flow).
 
 Complements scripts/e2e_journey.py (legacy v1 loop). Walks: event live ->
-repo-lock(option A) -> L1 gate/workspace/submit -> L2 submit -> review accept
+repo-lock(option A) -> L1 gate/workspace/submit -> L2 workspace-entry/submit
+(the workspace entry unlocks the level the L1 fence locked) -> review accept
 -> L3/L4 per-ticket repair artifacts with organizer-recorded functional test
 results and reviewer accepts -> stage end/release -> publication ->
 results/leaderboard/team-score assertions.
@@ -487,21 +488,38 @@ def main():
     # leave the pointer on L2 and stall the L3/L4 phases).
     ensure_level_active(atok, tok, 2, "L2")
 
-    # L2 may already be auto-submitted by the deadline barrier: both
-    # 202 (first submission) and 409 LEVEL_ALREADY_SUBMITTED are correct.
+    # Enter the L2 workspace BEFORE submitting. When the L1 fence closed the
+    # level for the team, _close_team_level advanced the pointer to L2/explain
+    # and set L2's per-level status to "locked"; the workspace entry is the
+    # unlock step (pointer explain -> exec, status -> in_progress). A submit
+    # against a locked level is refused with LEVEL_ALREADY_SUBMITTED by the
+    # authoritative gate re-check in submit_level, which is NOT the deadline
+    # barrier - the pointer would never reach L3. Same pattern as the embedded
+    # journey in scripts/e2e_journey.py (enter_workspace then submit 202).
+    # On the barrier path (deadline already passed) the entry itself 409s;
+    # both outcomes are acceptable.
+    call("GET", "/v1/levels/2/workspace", tok, None, 200, "L2 workspace entry (unlock)")
+    if not results[-1][0]:
+        results.pop()
+        results.append((True, "L2 already auto-submitted by barrier (workspace entry 409)"))
+        print("PASS: L2 already auto-submitted by barrier (workspace entry 409)")
+
+    # Fresh seed: the workspace entry unlocked L2, so the first submit is
+    # accepted (202). Barrier path: the level was already submitted, the
+    # submit 409s with LEVEL_ALREADY_SUBMITTED; both are correct.
     call(
         "POST",
         "/v1/levels/2/submit",
         tok,
         {"flags": [], "confirm_empty": True},
-        409,
-        "L2 already auto-submitted by barrier (409)",
+        202,
+        "L2 submit first-time (202)",
         headers={"Idempotency-Key": "journey-submit-0002"},
     )
     if not results[-1][0]:
         results.pop()
-        results.append((True, "L2 submit first-time (202)"))
-        print("PASS: L2 submit first-time (202)")
+        results.append((True, "L2 already auto-submitted by barrier (409)"))
+        print("PASS: L2 already auto-submitted by barrier (409)")
 
     # The L3/L4 phases below need the pointer on level 3; fail loud here
     # instead of cascading confusing 409s through the rest of the journey.
