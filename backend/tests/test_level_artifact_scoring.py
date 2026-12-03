@@ -1,4 +1,4 @@
-"""Level 3/4 artifact scoring (reopened TODO P0 / AUD-002).
+"""Level 3/4 artifact scoring (register P0 AUD-002, docs/V3_6_REMAINING_WORK.md).
 
 Accepted ``kind='level_artifact'`` submissions must produce award claims for
 the stage's repair-ticket award units and non-zero score-ledger entries across
@@ -208,9 +208,7 @@ def _audit_count(action: str, submission_id: str) -> int:
     with app_session() as session:
         return int(
             session.execute(
-                text(
-                    "SELECT count(*) FROM audit.entries WHERE action = :a AND entity_id = :sid"
-                ),
+                text("SELECT count(*) FROM audit.entries WHERE action = :a AND entity_id = :sid"),
                 {"a": action, "sid": submission_id},
             ).scalar_one()
         )
@@ -394,7 +392,9 @@ def test_rejected_artifact_reverses_paid_components_and_releases_claims(artifact
     assert round(sum(float(e["points"]) for e in _ledger(submission_id)), 2) == 60.0
 
     review_id = _insert_review(case, submission_id, "reject_invalid", {})
-    evaluator.apply_review_outcome({"submission_id": submission_id, "review_id": review_id, "decision": "reject_invalid"})
+    evaluator.apply_review_outcome(
+        {"submission_id": submission_id, "review_id": review_id, "decision": "reject_invalid"}
+    )
 
     assert _submission_row(submission_id)["status"] == "rejected_auto"
     assert _claims(submission_id) == set()
@@ -515,8 +515,20 @@ def test_record_test_results_queues_per_ticket_payload_for_artifacts(client, art
             .all()
         )
     assert [dict(r) for r in rows] == [
-        {"ticket": "TK-A", "tests_passed": 2, "tests_total": 2, "recorded_by": uuid.UUID(actor_id), "source": "manual_recording"},
-        {"ticket": "TK-B", "tests_passed": 1, "tests_total": 2, "recorded_by": uuid.UUID(actor_id), "source": "manual_recording"},
+        {
+            "ticket": "TK-A",
+            "tests_passed": 2,
+            "tests_total": 2,
+            "recorded_by": uuid.UUID(actor_id),
+            "source": "manual_recording",
+        },
+        {
+            "ticket": "TK-B",
+            "tests_passed": 1,
+            "tests_total": 2,
+            "recorded_by": uuid.UUID(actor_id),
+            "source": "manual_recording",
+        },
     ]
 
 
@@ -564,7 +576,9 @@ def test_accept_partial_halves_artifact_review_quality(artifact_case):
     submission_id = _insert_artifact_submission(case)
     evaluator_level.evaluate_level_submission({"submission_id": submission_id})
     review_id = _insert_review(case, submission_id, "accept_partial", ACCEPT_RUBRIC)
-    evaluator.apply_review_outcome({"submission_id": submission_id, "review_id": review_id, "decision": "accept_partial"})
+    evaluator.apply_review_outcome(
+        {"submission_id": submission_id, "review_id": review_id, "decision": "accept_partial"}
+    )
 
     entries = _ledger(submission_id)
     by_pair = {(e["award_unit_id"], e["component"]): e for e in entries}

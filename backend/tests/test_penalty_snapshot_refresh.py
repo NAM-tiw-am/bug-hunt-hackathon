@@ -105,7 +105,9 @@ def _bind_incident_to_published_stage(client: TestClient, incident_id: str, even
         )
         if publish:
             s.execute(
-                text("UPDATE app.stages SET status='released', results_published_at = now() WHERE id = CAST(:st AS uuid)"),
+                text(
+                    "UPDATE app.stages SET status='released', results_published_at = now() WHERE id = CAST(:st AS uuid)"
+                ),
                 {"st": stage_id},
             )
     return stage_id

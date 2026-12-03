@@ -197,14 +197,12 @@ def test_team_member_identity_is_untouched(seeded_db):
     the seeded member set (keeps the AUD-022 tests honest if seed shapes
     drift)."""
     with app_session() as session:
-        members = (
-            session.execute(
-                text(
-                    "SELECT count(*) FROM app.team_members tm JOIN app.teams t ON t.id = tm.team_id "
-                    "JOIN app.users u ON u.id = tm.user_id WHERE t.name = 'Team Lambda' "
-                    "AND u.email = ANY(:emails)"
-                ),
-                {"emails": list(TEAM1)},
-            ).scalar_one()
-        )
+        members = session.execute(
+            text(
+                "SELECT count(*) FROM app.team_members tm JOIN app.teams t ON t.id = tm.team_id "
+                "JOIN app.users u ON u.id = tm.user_id WHERE t.name = 'Team Lambda' "
+                "AND u.email = ANY(:emails)"
+            ),
+            {"emails": list(TEAM1)},
+        ).scalar_one()
     assert members == len(TEAM1)

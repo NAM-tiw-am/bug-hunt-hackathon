@@ -1,5 +1,5 @@
 -- 0026_level_artifact_scoring.sql: score-ledger wiring for Level 3/4
--- artifact submissions (reopened TODO P0 / AUD-002).
+-- artifact submissions (register P0 AUD-002, docs/V3_6_REMAINING_WORK.md).
 --
 -- kind='level_artifact' submissions (Levels 3 and 4) previously produced no
 -- award claims and therefore no score-ledger entries: the level evaluator

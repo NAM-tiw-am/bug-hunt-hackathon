@@ -1,4 +1,4 @@
-"""Reviewer claim release (TODO 'Reviewer claim release', DEVANSH spec 6.7).
+"""Reviewer claim release (register item 'Reviewer claim release', DEVANSH spec 6.7).
 
 POST /v1/review/items/{id}/release returns the reviewer's OWN claimed item
 to the open queue: only the current claimer may release (no supervisor
@@ -81,10 +81,7 @@ def _audit_count(action: str, item_id: str) -> int:
     with app_session() as s:
         return int(
             s.execute(
-                text(
-                    "SELECT count(*) FROM audit.entries WHERE action = :a "
-                    "AND details->>'review_item_id' = :i"
-                ),
+                text("SELECT count(*) FROM audit.entries WHERE action = :a AND details->>'review_item_id' = :i"),
                 {"a": action, "i": item_id},
             ).scalar_one()
         )

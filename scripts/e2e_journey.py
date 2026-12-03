@@ -10,7 +10,7 @@ functional-test results, accepted reviews and non-zero ledger totals
 reconciled across the ledger, the results endpoint and the leaderboard
 snapshot.
 
-All background-work waits are CONDITION-BASED (TODO 'Make the E2E worker
+All background-work waits are CONDITION-BASED (register item 'Make the E2E worker
 drain condition-based'): every wait polls observable state through the admin
 endpoints with a bounded monotonic deadline and distinct per-condition
 helpers, and on timeout prints expected vs observed states + ids + elapsed.
@@ -181,7 +181,7 @@ def login(client: httpx.Client, email: str, password: str) -> str:
         time.sleep(3)
 
 
-# --- condition-based waiting (TODO: drain must be condition-based) --------------
+# --- condition-based waiting (register: drain must be condition-based) --------------
 
 
 def wait_until(observe, satisfied, expected, what: str, timeout_s: float = 45.0):
@@ -642,7 +642,9 @@ def four_level_journey(oc: httpx.Client, event_id: str, challenge_id: str | None
             f"{BASE}/v1/admin/challenges/{fid}/ground-truth/test-results",
             json={"submission_id": submission_id, "tickets": plan},
         )
-        check(f"four-level: {label} per-ticket results recorded ({submission_id[:8]})", r.status_code == 200, r.text[:150])
+        check(
+            f"four-level: {label} per-ticket results recorded ({submission_id[:8]})", r.status_code == 200, r.text[:150]
+        )
 
     # L3: every ticket passes (fractions alternate 2/2 and 1/1).
     l3_plan = [

@@ -207,7 +207,7 @@ def claim_item(item_id: str, p: Principal = Depends(require_staff())):
 
 @router.post("/review/items/{item_id}/release")
 def release_item(item_id: str, request: Request, p: Principal = Depends(require_staff())):
-    """Release the reviewer's OWN active claim (TODO 'Reviewer claim release').
+    """Release the reviewer's OWN active claim (register item 'Reviewer claim release').
 
     Only the current claimer may release - there is no supervisor override
     (DEVANSH spec 6.7: do not invent a new supervisor privilege). The item

@@ -91,7 +91,7 @@ jobs:
           - group: admin-followups
             tests: >-
               tests/test_admin_5_1_followups.py
-              tests/test_feature_flags.py
+              tests/test_feature_flags.py tests/test_penalty_snapshot_refresh.py
           - group: auth
             tests: >-
               tests/test_auth.py tests/test_auth_http_lifecycle.py
@@ -101,7 +101,7 @@ jobs:
               tests/test_flag_hygiene.py tests/test_per_family_rekey.py
           - group: evaluator
             tests: >-
-              tests/test_security_dependencies.py tests/test_evaluator_handlers.py
+              tests/test_security_dependencies.py tests/test_evaluator_handlers.py tests/test_evaluator_level_selection.py
               tests/test_results_release.py tests/test_evaluator_matching.py tests/test_matching.py
               tests/test_rate_limit_eviction.py tests/test_release_barrier_and_late_mutations.py
           - group: participant
@@ -138,12 +138,12 @@ jobs:
             tests: >-
               tests/test_execution_judging.py tests/test_execution_practice.py
               tests/test_execution_queue.py tests/test_artifacts_pipeline.py
-              tests/test_advisory_governance.py tests/test_v36_fixes.py
+              tests/test_advisory_governance.py tests/test_v36_fixes.py tests/test_level_artifact_scoring.py
           - group: v3.6-workspace
             tests: >-
               tests/test_architecture_harnesses.py tests/test_malpractice.py
-              tests/test_submission_fence.py tests/test_virtual_paths.py
-              tests/test_workspace_service.py tests/test_body_size_limits.py
+              tests/test_submission_fence.py tests/test_import_boundaries.py tests/test_virtual_paths.py
+              tests/test_workspace_service.py tests/test_review_claim_release.py tests/test_body_size_limits.py
               tests/test_body_size_limit.py
     env:
       CI_DB: bughunt_test

@@ -49,7 +49,11 @@ def _imports_from(tree: ast.Module, target_suffix: str) -> set[str]:
     suffix match on the resolved dotted path, e.g. app.review_decisions)."""
     names: set[str] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module and (node.module == target_suffix or node.module.endswith("." + target_suffix)):
+        if (
+            isinstance(node, ast.ImportFrom)
+            and node.module
+            and (node.module == target_suffix or node.module.endswith("." + target_suffix))
+        ):
             names.update(alias.name for alias in node.names)
     return names
 
@@ -68,11 +72,7 @@ def _defines(tree: ast.Module, name: str) -> bool:
     )
     assignments = (
         isinstance(node, (ast.Assign, ast.AnnAssign))
-        and (
-            _target_has_name(node.targets[0])
-            if isinstance(node, ast.Assign)
-            else _target_has_name(node.target)
-        )
+        and (_target_has_name(node.targets[0]) if isinstance(node, ast.Assign) else _target_has_name(node.target))
         for node in tree.body
     )
     return any(top_level_definitions) or any(assignments)
@@ -90,9 +90,9 @@ def test_domain_and_worker_modules_do_not_import_routers():
             resolved = module
             if level:
                 assert level == 1, f"{rel}: unexpected relative depth {level}"
-            assert not (resolved == "app.routers" or resolved.startswith("app.routers.") or resolved.endswith(".routers")), (
-                f"{rel} imports {module!r}: domain/worker code must not depend on app.routers (AUD-017)"
-            )
+            assert not (
+                resolved == "app.routers" or resolved.startswith("app.routers.") or resolved.endswith(".routers")
+            ), f"{rel} imports {module!r}: domain/worker code must not depend on app.routers (AUD-017)"
 
 
 def test_auto_submit_imports_flag_contract_from_domain_module():
@@ -146,11 +146,7 @@ def test_decision_pattern_is_built_from_the_legal_set():
     legal set cannot drift from the validation pattern."""
     source = (APP_DIR / "routers" / "review.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
-    decision_in = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "DecisionIn"
-    )
+    decision_in = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "DecisionIn")
     pattern_assign = None
     for node in decision_in.body:
         if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "decision":

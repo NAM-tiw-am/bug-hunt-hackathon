@@ -2199,7 +2199,9 @@ def record_test_results(
             seen_tickets: set[str] = set()
             for tr in body.tickets:
                 if tr.ticket not in repair:
-                    raise ApiError("VALIDATION_ERROR", details={"tickets": f"Unknown ticket {tr.ticket} for this stage."})
+                    raise ApiError(
+                        "VALIDATION_ERROR", details={"tickets": f"Unknown ticket {tr.ticket} for this stage."}
+                    )
                 if tr.ticket in seen_tickets:
                     raise ApiError("VALIDATION_ERROR", details={"tickets": f"Duplicate ticket {tr.ticket}."})
                 if tr.tests_passed > tr.tests_total:

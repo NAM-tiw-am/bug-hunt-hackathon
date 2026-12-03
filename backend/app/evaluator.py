@@ -501,7 +501,11 @@ def apply_review_outcome(payload: dict) -> None:
                         # zero-point award row (fail closed, spec 6.3)
                         continue
                     pts = compute_award_points(
-                        bug_points, weights, test_fraction=0.0, review_quality=review_quality, evidence_quality=evidence_quality
+                        bug_points,
+                        weights,
+                        test_fraction=0.0,
+                        review_quality=review_quality,
+                        evidence_quality=evidence_quality,
                     )
                     if not _has_component(session, submission_id, "code_review", unit_id):
                         add_ledger_entry(
@@ -806,14 +810,18 @@ def apply_test_results(payload: dict) -> None:
             .get("weights", {"functional_test": 0.5, "code_review": 0.3, "evidence_report": 0.2})
         )
         if sub["kind"] == "level_artifact":
-            _pay_artifact_test_results(session, sub, claims, weights, ticket_results, recorded_by=payload.get("actor_id"))
+            _pay_artifact_test_results(
+                session, sub, claims, weights, ticket_results, recorded_by=payload.get("actor_id")
+            )
         else:
             for unit_id in claims:
                 if _has_component(session, submission_id, "functional_test", unit_id):
                     continue
                 with gt_session() as gts:
                     bug = gts.execute(
-                        text("SELECT points FROM gt.gt_bugs WHERE code = :c AND challenge_version_id = CAST(:v AS uuid)"),
+                        text(
+                            "SELECT points FROM gt.gt_bugs WHERE code = :c AND challenge_version_id = CAST(:v AS uuid)"
+                        ),
                         {"c": unit_id, "v": str(sub["challenge_version_id"])},
                     ).first()
                 bug_points = float(bug[0]) if bug else 0.0
@@ -861,7 +869,9 @@ def _pay_artifact_test_results(session, sub, claims, weights, ticket_results, *,
         # fail closed: the recording endpoint validates and passes per-ticket
         # results, so a queue payload without them is a contract violation —
         # dead-letter it instead of silently scoring the artifact zero.
-        raise ValueError(f"apply_test_results for level_artifact submission {submission_id} requires per-ticket results")
+        raise ValueError(
+            f"apply_test_results for level_artifact submission {submission_id} requires per-ticket results"
+        )
     claimed = {str(u) for u in claims}
     fractions: dict[str, float] = {}
     recorded: dict[str, tuple[int, int]] = {}
