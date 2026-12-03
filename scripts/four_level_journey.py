@@ -538,6 +538,70 @@ def repair_level_phase(atok, rtok, tok, event_id, level_no, specs):
     return submission_id
 
 
+def release_stage(atok, rtok, event_id, sid, label):
+    """Clear the REM-006 release barrier for one stage, then release it.
+
+    One attempt is: drain every scoring job (evaluation can still be creating
+    review items), accept every actionable review item until the queue is
+    empty, drain again, and only then attempt the release. The prior order
+    (fetch queue -> accept -> drain -> release) raced its own drains: items
+    created by evaluations that finished during the final drain were never
+    fetched, so the attempt hit the barrier it had just cleared. Eight
+    attempts with the full blockers dict printed on failure keep a persistent
+    barrier diagnosable from the log alone.
+    """
+    for attempt in range(1, 9):
+        jobs_drained(atok, event_id, label=f"{label} pre-drain {attempt}")
+        for _ in range(8):
+            q = call("GET", "/v1/review/queue", rtok, None, 200, "review queue", record=False)
+            items = q.get("items") or q.get("queue") or []
+            if not items:
+                break
+            for it in items:
+                iid = it.get("review_item_id") or it.get("id") or it.get("item_id")
+                call("POST", f"/v1/review/items/{iid}/claim", rtok, {}, 200, f"claim {str(iid)[:8]}")
+                call(
+                    "POST",
+                    f"/v1/review/items/{iid}/decision",
+                    rtok,
+                    {
+                        "decision": "accept_full",
+                        "rubric": {
+                            "functionality": 1.0,
+                            "root_cause": 1.0,
+                            "code_quality": 1.0,
+                            "testing": 1.0,
+                            "evidence": 1.0,
+                        },
+                        "notes": "journey accept",
+                    },
+                    200,
+                    f"decide {str(iid)[:8]}",
+                )
+            jobs_drained(atok, event_id, label=f"{label} accept-round drain (round)")
+        jobs_drained(atok, event_id, label=f"{label} post-accept drain {attempt}")
+        code, text = raw_request(
+            "POST",
+            f"/v1/admin/stages/{sid}/release",
+            atok,
+            body=json.dumps({"action": "release", "reason": "journey"}).encode(),
+            content_type="application/json",
+        )
+        ok = code == 200
+        detail = f"[{code} vs 200] {text[:600]}"
+        if not ok:
+            try:
+                blockers = ((json.loads(text).get("error") or {}).get("details") or {}).get("release_blocked")
+                if blockers:
+                    detail += f" | blockers={blockers}"
+            except json.JSONDecodeError:
+                pass
+        check(ok, f"{label} (attempt {attempt})", detail)
+        if ok:
+            return
+        time.sleep(3)
+
+
 def main():
     # The lead/admin/reviewer logins go through login_participant too so they
     # share the token cache and the 429 retry (recorded as journey checks).
@@ -773,74 +837,10 @@ def main():
             200,
             f"L{n} evaluate",
         )
-        jobs_drained(atok, event_id, label=f"L{n} evaluate")
-        # REM-006 barrier: evaluation creates new review items; drain them
-        # before attempting the release (the barrier holds otherwise).
-        for _ in range(6):
-            q = call("GET", "/v1/review/queue", rtok, None, 200, "review queue")
-            items = q.get("items", q.get("queue", []))
-            if not items:
-                break
-            for it in items[:3]:
-                iid = it.get("review_item_id") or it.get("id") or it.get("item_id")
-                call("POST", f"/v1/review/items/{iid}/claim", rtok, {}, 200, f"claim {str(iid)[:8]}")
-                call(
-                    "POST",
-                    f"/v1/review/items/{iid}/decision",
-                    rtok,
-                    {
-                        "decision": "accept_full",
-                        "rubric": {
-                            "functionality": 1.0,
-                            "root_cause": 1.0,
-                            "code_quality": 1.0,
-                            "testing": 1.0,
-                            "evidence": 1.0,
-                        },
-                        "notes": "journey accept",
-                    },
-                    200,
-                    f"decide {str(iid)[:8]}",
-                )
-        jobs_drained(atok, event_id, label=f"L{n} post-review drain")
-        # keep draining review items (incl. ones opened by evaluation of the
-        # just-created submissions) until the REM-006 barrier clears
-        for attempt in range(4):
-            q = call("GET", "/v1/review/queue", rtok, None, 200, "review queue")
-            items = q.get("items") or q.get("queue") or []
-            for it in items:
-                iid = it.get("review_item_id") or it.get("id") or it.get("item_id")
-                call("POST", f"/v1/review/items/{iid}/claim", rtok, {}, 200, f"claim {str(iid)[:8]}")
-                call(
-                    "POST",
-                    f"/v1/review/items/{iid}/decision",
-                    rtok,
-                    {
-                        "decision": "accept_full",
-                        "rubric": {
-                            "functionality": 1.0,
-                            "root_cause": 1.0,
-                            "code_quality": 1.0,
-                            "testing": 1.0,
-                            "evidence": 1.0,
-                        },
-                        "notes": "journey accept",
-                    },
-                    200,
-                    f"decide {str(iid)[:8]}",
-                )
-            jobs_drained(atok, event_id, label=f"L{n} release attempt {attempt + 1}")
-            call(
-                "POST",
-                f"/v1/admin/stages/{sid}/release",
-                atok,
-                {"action": "release", "reason": "journey"},
-                200,
-                f"L{n} release (attempt {attempt + 1})",
-            )
-            if results[-1][0]:
-                break
-            time.sleep(2)
+        # REM-006 barrier: evaluation (and, for stages with a deadline, the
+        # deadline scanner's auto-submissions) create review items; the
+        # release helper drains and accepts them before every attempt.
+        release_stage(atok, rtok, event_id, sid, f"L{n} release")
     for n in (1, 2, 3, 4):
         lv = next((entry for entry in levels["levels"] if entry["level_no"] == n), None)
         if not lv:
