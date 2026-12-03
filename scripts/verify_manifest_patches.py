@@ -34,7 +34,7 @@ def main() -> int:
                 problems.append(f"{entry['ticket']}: find text matches {count}x in {patch['file']}")
             else:
                 applied += 1
-    print(f"checked {manifest_path.name} against {tree.relative_to(REPO)}: {applied} patches match exactly once")
+    print(f"checked {manifest_path.name} against {tree}: {applied} patches match exactly once")
     if problems:
         print(f"\n{len(problems)} PROBLEMS:")
         for p in problems:

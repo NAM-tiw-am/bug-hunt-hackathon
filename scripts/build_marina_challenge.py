@@ -47,9 +47,13 @@ REPO = Path(__file__).resolve().parent.parent
 REFERENCE = REPO / "challenge-app"
 OPTION_B = REPO / "challenge-app-option-b"
 OUTPUT = REPO / "challenge-app-injected"
+OPTION_B_INJECTED = REPO / "challenge-app-option-b-injected"
 ORGANIZER = REPO / "organizer"
 FRONTEND = REPO / "frontend"
 MANIFEST_PATH = ORGANIZER / "injection-manifest.json"
+MANIFEST_B_PATH = ORGANIZER / "injection-manifest-option-b.json"
+GT_MANIFEST_B_PATH = ORGANIZER / "gt-manifest-option-b.json"
+HIDDEN_DIR_B = ORGANIZER / "hidden_tests_option_b"
 BACKEND = REPO / "backend"
 PLAINTEXT_MANIFEST = ORGANIZER / "sidequest-plaintext.json"
 FLAG1_MANIFEST = ORGANIZER / "flag-1-plaintext.json"
@@ -102,11 +106,85 @@ test("{hidden_id}: {title}", async () => {{
 }});
 """
 
+PY_HTTP_TC_TEMPLATE = '''"""Generated Level 1 check {tc_id}: {title}
+
+Each check prints a symptom and an assertion; a failing check is a bug to
+report, not a broken test. Run all of them with: pytest test/cases/level1
+"""
+
+from test.helpers.http import cookie_max_age, register_user, start_app
+
+
+def test_{tc_id_lower}() -> None:
+    app = start_app()
+    try:
+{body}
+    finally:
+        app.close()
+'''
+
+PY_MODULE_TC_TEMPLATE = '''"""Generated Level 1 check {tc_id}: {title}
+
+Each check prints a symptom and an assertion; a failing check is a bug to
+report, not a broken test. Run all of them with: pytest test/cases/level1
+"""
+
+from pathlib import Path
+
+APP_ROOT = Path(__file__).resolve().parents[3]
+
+
+def test_{tc_id_lower}() -> None:
+{body}
+'''
+
+PY_HIDDEN_HEADER = '''"""Organizer-side hidden test for {ticket} ({gt_code}). Generated artifact.
+
+Gate: fails on the injected build, passes on the repaired reference build.
+"""
+
+import json
+import os
+import sys
+from datetime import datetime
+from pathlib import Path
+
+APP_ROOT = Path(os.environ["APP_ROOT"]).resolve()
+os.environ["MARINA_DB"] = ":memory:"
+if str(APP_ROOT) not in sys.path:
+    sys.path.insert(0, str(APP_ROOT))
+
+# Mirror the tree's test/conftest.py import-time setup, widened to the whole
+# stdlib http family: pytest has already imported http.client etc. from the
+# stdlib package, and the challenge's http package (which extends its path to
+# the stdlib one) must win every later `import http.*` with a clean parent.
+for _name in [k for k in sys.modules if k == "http" or k.startswith("http.")]:
+    del sys.modules[_name]
+import test.conftest  # noqa: F401  (import-time setup, no fixtures needed)
+
+from test.helpers.db import open_db
+from test.helpers.http import cookie_max_age, register_user, start_app
+
+
+def test_{hidden_id_lower}() -> None:
+    app = start_app()
+    try:
+{body}
+    finally:
+        app.close()
+'''
+
+PY_HINTS_HEADER = """# Level 1 hints
+
+One hint per check, phrased at concept level. Hints never name a file or a
+line. Match the hint number to the check number from `pytest test/cases/level1`.
+"""
+
 LINT_TOKENS = ["BUG-", "FLAG{", "answer key", "answer-key", "ground truth", "decoy patch", "root cause", "root-cause"]
 # Award-unit codes and flag markers are uppercase; check them case-sensitively
 # so dependency names like the `debug` package do not trip the lint.
 LINT_CASE_SENSITIVE = {"BUG-", "FLAG{"}
-LINT_SKIP_DIRS = {"node_modules", "data", ".git"}
+LINT_SKIP_DIRS = {"node_modules", "data", ".git", "__pycache__", ".pytest_cache"}
 HINTS_HEADER = """# Level 1 hints
 
 One hint per check, phrased at concept level. Hints never name a file or a
@@ -137,32 +215,44 @@ def run(cmd: list[str], cwd: Path, env: dict | None = None, check: bool = True) 
     return proc
 
 
-def copy_tree() -> None:
-    if OUTPUT.exists():
-        shutil.rmtree(OUTPUT)
+def copy_tree(reference: Path = REFERENCE, output: Path = OUTPUT, *, npm_install: bool = True) -> None:
+    if output.exists():
+        shutil.rmtree(output)
     shutil.copytree(
-        REFERENCE,
-        OUTPUT,
-        ignore=shutil.ignore_patterns("node_modules", "data", "*.log"),
+        reference,
+        output,
+        ignore=shutil.ignore_patterns("node_modules", "data", "*.log", "__pycache__", ".pytest_cache"),
     )
     # Level 3-only workspace materials. The repo routes gate by level number,
     # so anything shipped in the participant tree is readable from Level 1;
     # these are delivered through the level-gated Level 3 brief instead
     # (organizer/l3-workspace-brief.md -> seed LEVEL_EXPLAIN_MD[3]).
-    shutil.rmtree(OUTPUT / "agent", ignore_errors=True)
-    (OUTPUT / "REPAIR_SET.md").unlink(missing_ok=True)
+    shutil.rmtree(output / "agent", ignore_errors=True)
+    (output / "REPAIR_SET.md").unlink(missing_ok=True)
+    if not npm_install:
+        return
     # The generated tree gets its own dependency install so every gate (and
     # every hidden test run) exercises real code, never module-not-found.
-    proc = run([NPM_BIN, "ci", "--no-audit", "--no-fund"], cwd=OUTPUT, check=False)
+    proc = run([NPM_BIN, "ci", "--no-audit", "--no-fund"], cwd=output, check=False)
     if proc.returncode != 0:
-        run([NPM_BIN, "install", "--no-audit", "--no-fund"], cwd=OUTPUT)
+        run([NPM_BIN, "install", "--no-audit", "--no-fund"], cwd=output)
 
 
-def apply_patches(manifest: dict) -> list[dict]:
+def apply_patches(manifest: dict, output: Path = OUTPUT) -> list[dict]:
     applied = []
     for entry in manifest["entries"]:
         for patch in entry["patches"]:
-            target = OUTPUT / patch["file"]
+            target = output / patch["file"]
+            if not patch["find"]:
+                # Create-file patch (used once, for the Option B pytest.ini that
+                # narrows the shipped default command). Fail loudly if it exists:
+                # a silently overwritten file would hide manifest drift.
+                if target.exists():
+                    fail(f"{entry['ticket']}: create-file patch target already exists: {patch['file']}")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(patch["replace"], encoding="utf-8")
+                applied.append({"ticket": entry["ticket"], "file": patch["file"], "changed": True})
+                continue
             if not target.exists():
                 fail(f"{entry['ticket']}: patch target missing: {patch['file']}")
             text = target.read_text(encoding="utf-8")
@@ -177,23 +267,41 @@ def apply_patches(manifest: dict) -> list[dict]:
     return applied
 
 
-def generate_level1_files(manifest: dict) -> None:
-    cases = OUTPUT / "test" / "cases" / "level1"
+def _indent(body: str, prefix: str) -> str:
+    return "\n".join(f"{prefix}{line}" if line else line for line in body.strip("\n").splitlines())
+
+
+def generate_level1_files(manifest: dict, output: Path = OUTPUT, lang: str = "js", *, write_brief: bool = True) -> None:
+    cases = output / "test" / "cases" / "level1"
     cases.mkdir(parents=True, exist_ok=True)
-    (OUTPUT / "hints").mkdir(parents=True, exist_ok=True)
-    hints = [HINTS_HEADER]
+    (output / "hints").mkdir(parents=True, exist_ok=True)
+    hints_header = PY_HINTS_HEADER if lang == "py" else HINTS_HEADER
+    hints = [hints_header]
     for entry in manifest["entries"]:
         if entry["level"] != 1 or not entry.get("tc"):
             continue
         tc = entry["tc"]
-        body = tc["body"].strip("\n")
-        (cases / f"{tc['id']}.test.js").write_text(
-            TC_TEMPLATE.format(tc_id=tc["id"], title=tc["title"], body=body),
-            encoding="utf-8",
-        )
+        if lang == "py":
+            if tc["kind"] == "module":
+                text = PY_MODULE_TC_TEMPLATE.format(
+                    tc_id=tc["id"], tc_id_lower=tc["id"].lower().replace("-", "_"), title=tc["title"], body=_indent(tc["body"], "    ")
+                )
+            else:
+                text = PY_HTTP_TC_TEMPLATE.format(
+                    tc_id=tc["id"], tc_id_lower=tc["id"].lower().replace("-", "_"), title=tc["title"], body=_indent(tc["body"], "        ")
+                )
+            (cases / f"test_{tc['id'].lower().replace('-', '_')}.py").write_text(text, encoding="utf-8")
+        else:
+            body = tc["body"].strip("\n")
+            (cases / f"{tc['id']}.test.js").write_text(
+                TC_TEMPLATE.format(tc_id=tc["id"], title=tc["title"], body=body),
+                encoding="utf-8",
+            )
         hints.append(f"{tc['id']}. {tc['tc_hint']}")
-    (OUTPUT / "hints" / "L1_HINTS.md").write_text("\n".join(hints) + "\n", encoding="utf-8")
+    (output / "hints" / "L1_HINTS.md").write_text("\n".join(hints) + "\n", encoding="utf-8")
 
+    if not write_brief:
+        return
     repair = [entry for entry in manifest["entries"] if entry.get("repair_set")]
     rules = (REFERENCE / "agent" / "AGENT_RULES.md").read_text(encoding="utf-8")
     prompt = (REFERENCE / "agent" / "PROMPT_TEMPLATE.md").read_text(encoding="utf-8")
@@ -225,9 +333,9 @@ def generate_level1_files(manifest: dict) -> None:
     (ORGANIZER / "l3-workspace-brief.md").write_text("\n".join(brief) + "\n", encoding="utf-8")
 
 
-def leakage_lint() -> None:
+def leakage_lint(output: Path = OUTPUT, manifest_path: Path = MANIFEST_PATH) -> None:
     hits = []
-    for path in sorted(OUTPUT.rglob("*")):
+    for path in sorted(output.rglob("*")):
         if not path.is_file():
             continue
         if any(part in LINT_SKIP_DIRS for part in path.parts):
@@ -236,16 +344,16 @@ def leakage_lint() -> None:
         for token in LINT_TOKENS:
             leaked = token in text if token in LINT_CASE_SENSITIVE else token in text.lower()
             if leaked:
-                hits.append(f"{path.relative_to(OUTPUT)}: contains {token!r}")
+                hits.append(f"{path.relative_to(output)}: contains {token!r}")
     for banned in ["ORGANIZER_ANSWER_KEY.md", "answer-key.md", "REPAIR_SET.md", "agent"]:
-        if (OUTPUT / banned).exists():
+        if (output / banned).exists():
             hits.append(f"{banned} must not exist in the participant tree")
     # Structural prose scan: a 12-word window from the start of every
     # restricted prose field must not appear in any participant file.
-    manifest = json.loads(MANIFEST_PATH.read_text())
+    manifest = json.loads(manifest_path.read_text())
     participant_texts = [
         path.read_text(encoding="utf-8", errors="replace")
-        for path in OUTPUT.rglob("*")
+        for path in output.rglob("*")
         if path.is_file() and not any(part in LINT_SKIP_DIRS for part in path.parts)
     ]
     for entry in manifest["entries"]:
@@ -269,8 +377,8 @@ def sidequest_participant_leakage_lint() -> None:
         "answer-key.md",
         "gt-manifest.json",
     )
-    skip = LINT_SKIP_DIRS | {"dist", "__pycache__", ".venv"}
-    roots = (REFERENCE, OPTION_B, FRONTEND / "src", FRONTEND / "public")
+    skip = LINT_SKIP_DIRS | {"dist", ".venv"}
+    roots = (REFERENCE, OPTION_B, OUTPUT, OPTION_B_INJECTED, FRONTEND / "src", FRONTEND / "public")
     hits = []
     for root in roots:
         if not root.exists():
@@ -325,9 +433,9 @@ def write_source_participant_manifests() -> None:
         write_participant_manifest(OPTION_B, generated_by="scripts/build_marina_challenge.py")
 
 
-def participant_files() -> list[str]:
+def participant_files(output: Path = OUTPUT) -> list[str]:
     write_source_participant_manifests()
-    return write_participant_manifest(OUTPUT, generated_by="scripts/build_marina_challenge.py")
+    return write_participant_manifest(output, generated_by="scripts/build_marina_challenge.py")
 
 
 def anchor_hash(path: Path, lineno: int) -> str:
@@ -336,12 +444,12 @@ def anchor_hash(path: Path, lineno: int) -> str:
     return hashlib.sha256(window.encode()).hexdigest()
 
 
-def resolve_anchors(manifest: dict) -> dict:
+def resolve_anchors(manifest: dict, output: Path = OUTPUT, gt_path: Path = ORGANIZER / "gt-manifest.json") -> dict:
     bugs = []
     for entry in manifest["entries"]:
         locations = []
         for anchor in entry["anchors"]:
-            target = OUTPUT / anchor["file"]
+            target = output / anchor["file"]
             if not target.exists():
                 fail(f"{entry['ticket']}: anchor file missing in injected tree: {anchor['file']}")
             lines = target.read_text(encoding="utf-8").splitlines()
@@ -385,13 +493,12 @@ def resolve_anchors(manifest: dict) -> dict:
         "source": "generated by scripts/build_marina_challenge.py; do not edit by hand",
         "bugs": bugs,
     }
-    ORGANIZER.mkdir(parents=True, exist_ok=True)
-    (ORGANIZER / "gt-manifest.json").write_text(json.dumps(manifest_out, indent=2) + "\n", encoding="utf-8")
+    gt_path.parent.mkdir(parents=True, exist_ok=True)
+    gt_path.write_text(json.dumps(manifest_out, indent=2) + "\n", encoding="utf-8")
     return manifest_out
 
 
-def generate_hidden_tests(manifest: dict) -> None:
-    hidden_dir = ORGANIZER / "hidden_tests"
+def generate_hidden_tests(manifest: dict, hidden_dir: Path = ORGANIZER / "hidden_tests", lang: str = "js") -> None:
     if hidden_dir.exists():
         shutil.rmtree(hidden_dir)
     hidden_dir.mkdir(parents=True)
@@ -403,6 +510,18 @@ def generate_hidden_tests(manifest: dict) -> None:
             else:
                 body = entry["hidden_test_body"].strip("\n")
                 title = entry["participant_title"]
+            if lang == "py":
+                (hidden_dir / f"{hidden_id}.py").write_text(
+                    PY_HIDDEN_HEADER.format(
+                        ticket=entry["ticket"],
+                        gt_code=entry["gt_code"],
+                        hidden_id=hidden_id,
+                        hidden_id_lower=hidden_id.lower().replace("-", "_"),
+                        body=_indent(body, "        "),
+                    ),
+                    encoding="utf-8",
+                )
+                continue
             (hidden_dir / f"{hidden_id}.test.js").write_text(
                 HIDDEN_TEMPLATE.format(
                     ticket=entry["ticket"],
@@ -890,6 +1009,10 @@ def npm_test(tree: Path) -> subprocess.CompletedProcess:
     return run([NPM_BIN, "test"], cwd=tree, check=False)
 
 
+def run_pytest(args: list[str], tree: Path) -> subprocess.CompletedProcess:
+    return run([sys.executable, "-m", "pytest", "-q", *args], cwd=tree, check=False)
+
+
 def run_hidden(hidden_id: str, tree: Path) -> subprocess.CompletedProcess:
     env = {**os.environ, "APP_ROOT": str(tree.resolve())}
     return run(
@@ -898,6 +1021,52 @@ def run_hidden(hidden_id: str, tree: Path) -> subprocess.CompletedProcess:
         env=env,
         check=False,
     )
+
+
+def run_hidden_b(hidden_id: str, tree: Path) -> subprocess.CompletedProcess:
+    env = {**os.environ, "APP_ROOT": str(tree.resolve())}
+    return run(
+        [sys.executable, "-m", "pytest", "-q", str((HIDDEN_DIR_B / f"{hidden_id}.py").resolve())],
+        cwd=REPO,
+        env=env,
+        check=False,
+    )
+
+
+def run_gates_b(manifest: dict) -> None:
+    print("gate: option B reference pytest")
+    proc = run_pytest([], OPTION_B)
+    if proc.returncode != 0:
+        fail(f"option B reference suite must be green before injection:\n{proc.stdout[-3000:]}")
+
+    print("gate: injected option B shipped suite (pytest.ini narrows the default run to test/unit)")
+    proc = run_pytest([], OPTION_B_INJECTED)
+    if proc.returncode != 0:
+        fail(f"option B injected shipped suite must be green (the suite blesses shipped behaviour):\n{proc.stdout[-3000:]}")
+
+    print("gate: injected option B full run fails only at the strict search integration test")
+    proc = run_pytest(["test/unit", "test/integration"], OPTION_B_INJECTED)
+    failing = [line[len("FAILED ") :].strip() for line in proc.stdout.splitlines() if line.startswith("FAILED ")]
+    strict = "test/integration/api/test_search.py::test_search_by_prefix_returns_seeded_rows"
+    unexpected = [name for name in failing if name != strict]
+    if proc.returncode == 0 or unexpected or strict not in failing:
+        fail(f"the option B full run must fail exactly at the strict search integration test; got {failing}")
+
+    print("gate: option B hidden tests fail on injected, pass on reference")
+    failures = []
+    for entry in manifest["entries"]:
+        for hidden_id in entry["hidden_tests"]:
+            injected = run_hidden_b(hidden_id, OPTION_B_INJECTED)
+            reference = run_hidden_b(hidden_id, OPTION_B)
+            if injected.returncode == 0:
+                failures.append(f"{hidden_id}: expected FAIL on injected option B, passed")
+            if reference.returncode != 0:
+                failures.append(
+                    f"{hidden_id}: expected PASS on the option B reference build, failed:\n"
+                    f"{reference.stdout[-800:]}\n{reference.stderr[-400:]}"
+                )
+    if failures:
+        fail("option B hidden-test gate:\n" + "\n".join(failures))
 
 
 def run_gates(manifest: dict) -> None:
@@ -940,15 +1109,15 @@ def run_gates(manifest: dict) -> None:
         fail(f"test:all must fail exactly at the strict search integration test; got {failing}")
 
 
-def diff_summary(manifest: dict, files: list[str]) -> None:
+def diff_summary(manifest: dict, files: list[str], output: Path = OUTPUT) -> None:
     print("\n=== diff summary (two-reviewer audit) ===")
     for entry in manifest["entries"]:
         touched = sorted({p["file"] for p in entry["patches"] if p["find"] != p["replace"]})
         print(f"{entry['ticket']} ({entry['gt_code']}, L{entry['level']}, {entry['points']}pt): {', '.join(touched)}")
     total_lines = sum(
         len(p.read_text(errors="replace").splitlines())
-        for p in OUTPUT.rglob("*")
-        if p.is_file() and "node_modules" not in p.parts
+        for p in output.rglob("*")
+        if p.is_file() and "node_modules" not in p.parts and "__pycache__" not in p.parts
     )
     print(f"\nparticipant tree: {len(files)} files, ~{total_lines} lines")
     print(
@@ -960,6 +1129,9 @@ def diff_summary(manifest: dict, files: list[str]) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--skip-tests", action="store_true", help="skip npm and hidden-test gates")
+    parser.add_argument(
+        "--option-b", action="store_true", help="build the Option B (FastAPI) injected tree and its GT manifest"
+    )
     parser.add_argument("--sidequests-only", action="store_true", help="only rebuild the side quest pack")
     parser.add_argument(
         "--flags-only",
@@ -980,6 +1152,32 @@ def main() -> None:
         generate_answer_key(json.loads(MANIFEST_PATH.read_text()), flags)
         run_flag_hygiene_lint()
         print("flag material ready: plaintext manifests are untracked organizer-only files")
+        return
+
+    if args.option_b:
+        if not OPTION_B.exists() or not MANIFEST_B_PATH.exists():
+            fail("challenge-app-option-b/ and organizer/injection-manifest-option-b.json must exist")
+        manifest_b = json.loads(MANIFEST_B_PATH.read_text())
+        # Keep the audit-fragment fixtures in both clean trees in sync with the
+        # current packaging-time material, exactly like the Option A flow, so a
+        # same-material pair of builds yields observationally identical trees.
+        flags_b, _flag1_b = generate_flag_material(args.regenerate_flags)
+        sync_audit_fragments(flags_b)
+        copy_tree(OPTION_B, OPTION_B_INJECTED, npm_install=False)
+        apply_patches(manifest_b, OPTION_B_INJECTED)
+        generate_level1_files(manifest_b, OPTION_B_INJECTED, lang="py", write_brief=False)
+        leakage_lint(OPTION_B_INJECTED, MANIFEST_B_PATH)
+        sidequest_participant_leakage_lint()
+        files = participant_files(OPTION_B_INJECTED)
+        resolve_anchors(manifest_b, OPTION_B_INJECTED, GT_MANIFEST_B_PATH)
+        generate_hidden_tests(manifest_b, HIDDEN_DIR_B, lang="py")
+
+        if not args.skip_tests:
+            run_gates_b(manifest_b)
+
+        diff_summary(manifest_b, files, output=OPTION_B_INJECTED)
+        run_flag_hygiene_lint()
+        print("\nbuild complete: challenge-app-option-b-injected/ regenerated deterministically")
         return
 
     if args.sidequests_only:

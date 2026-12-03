@@ -34,13 +34,14 @@ frontend/dist/
 tools/
 pgdata/
 
-# Challenge app runtime data and generated injected tree
+# Challenge app runtime data and generated injected trees
 challenge-app/data/
 challenge-app/*.log
 challenge-app-injected/
 challenge-app-option-b/data/
 challenge-app-option-b/*.log
 challenge-app-option-b/.pytest_cache/
+challenge-app-option-b-injected/
 
 # Runtime logs (local only; never committed)
 logs/
