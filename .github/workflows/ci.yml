@@ -272,8 +272,12 @@ jobs:
           python -m coverage report --fail-under=80
 
   # ------------------------------------------------------------- backend e2e ---
+  # NOTE: this job's name is the branch-protection required check
+  # "Backend e2e journey (46 checks against the live stack)" on main, and
+  # required checks are matched by exact string. The name must stay stable;
+  # put dynamic check counts in step names or script summaries, never here.
   backend-e2e:
-    name: Backend e2e journeys (check counts come from the script summaries)
+    name: Backend e2e journey (46 checks against the live stack)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
