@@ -120,6 +120,20 @@ export function Pagination({ page, pageSize, total, onPage, onPageSize }: Pagina
   )
 }
 
+export function Sparkline({ data, width = 120, height = 32, tone = 'var(--signal)' }: { data: number[]; width?: number; height?: number; tone?: string }) {
+  if (data.length === 0) return null
+  const min = Math.min(...data)
+  const max = Math.max(...data)
+  const span = max - min || 1
+  const step = data.length > 1 ? width / (data.length - 1) : width
+  const points = data.map((v, i) => `${(i * step).toFixed(1)},${(height - ((v - min) / span) * (height - 4) - 2).toFixed(1)}`).join(' ')
+  return (
+    <svg className="sparkline" width={width} height={height} viewBox={`0 0 ${width} ${height}`} aria-hidden="true" focusable="false">
+      <polyline points={points} fill="none" stroke={tone} strokeWidth={1.25} strokeLinejoin="miter" strokeLinecap="square" />
+    </svg>
+  )
+}
+
 export interface Toast {
   id: number
   title: string
@@ -162,4 +176,30 @@ export function useToast(): ToastCtx {
   const ctx = useContext(ToastContext)
   if (!ctx) throw new Error('useToast must be used inside ToastProvider')
   return ctx
+}
+
+export function SortHeader({
+  label,
+  sortKey,
+  current,
+  dir,
+  onSort,
+  numeric,
+}: {
+  label: string
+  sortKey: string
+  current: string
+  dir: 'asc' | 'desc'
+  onSort: (key: string) => void
+  numeric?: boolean
+}) {
+  const active = current === sortKey
+  return (
+    <th scope="col" className={numeric ? 'num' : undefined} aria-sort={active ? (dir === 'asc' ? 'ascending' : 'descending') : 'none'}>
+      <button type="button" className="sort-btn" onClick={() => onSort(sortKey)}>
+        {label}
+        <span aria-hidden="true" className="muted">{active ? (dir === 'asc' ? '^' : 'v') : ''}</span>
+      </button>
+    </th>
+  )
 }
