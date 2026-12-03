@@ -2520,6 +2520,7 @@ def audit_log(
     limit: int = Query(default=100, ge=1, le=200),
     cursor: str | None = None,
     action: str | None = None,
+    action_prefix: str | None = Query(default=None, max_length=60),
     actor_id: str | None = None,
     entity_type: str | None = None,
     entity_id: str | None = None,
@@ -2530,6 +2531,14 @@ def audit_log(
     admin read (REM-001 residual fix from the merge review): an entry is
     visible when its actor belongs to the caller's tenant or it was written
     for one of the caller's tenant's event scopes.
+
+    ``action`` matches exactly; ``action_prefix`` matches the leading segment
+    ("incident." picks up every incident admin action). The compare is
+    ``left(action, char_length(:ap)) = :ap`` on bound parameters, so a prefix
+    containing SQL/LIKE metacharacters ("%", "_") matches literally instead of
+    widening the filter. This keeps high-frequency telemetry receipts
+    ("malpractice.event_received") out of a console feed that asks for
+    "incident." without the client having to download and discard them.
     """
     clauses: list[str] = []
     binds: dict = {"n": limit}
@@ -2548,6 +2557,12 @@ def audit_log(
         binds["action"] = action
         total_clauses.append("action = :action")
         total_binds["action"] = action
+    if action_prefix:
+        prefix_clause = "left(action, char_length(:ap)) = :ap"
+        clauses.append(prefix_clause)
+        binds["ap"] = action_prefix
+        total_clauses.append(prefix_clause)
+        total_binds["ap"] = action_prefix
     if actor_id:
         # a tampered non-UUID filter must fail as 422, not a 500 from the DB cast
         if not _is_uuid(actor_id):

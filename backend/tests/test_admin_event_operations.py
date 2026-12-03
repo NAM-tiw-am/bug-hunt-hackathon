@@ -1174,3 +1174,38 @@ def test_extend_requires_an_active_stage_and_a_deadline(client):
     )
     assert no_deadline.status_code == 422, no_deadline.text
     assert no_deadline.json()["error"]["details"]["ends_at"] == "This stage has no deadline to extend."
+
+
+def test_audit_list_action_prefix_filter(client):
+    organizer = _staff(client)
+    response = organizer.post(
+        "/v1/admin/events",
+        json={"name": "Audit Prefix Event", "slug": f"audit-prefix-{uuid.uuid4().hex[:8]}"},
+    )
+    assert response.status_code == 201, response.text
+    event_id = response.json()["event_id"]
+    organizer.post(
+        f"/v1/admin/events/{event_id}/announcements", json={"body": "prefix filter notice"}
+    ).raise_for_status()
+
+    prefixed = organizer.get("/v1/admin/audit", params={"action_prefix": "event.", "limit": 50})
+    assert prefixed.status_code == 200, prefixed.text
+    entries = prefixed.json()["entries"]
+    assert entries
+    assert {entry["action"] for entry in entries} == {"event.created"}
+    assert all(entry["action"].startswith("event.") for entry in entries)
+
+    # LIKE metacharacters inside the prefix must match literally, never as
+    # wildcards: no action starts with "event.%", so the result is empty.
+    metachar = organizer.get("/v1/admin/audit", params={"action_prefix": "event.%"})
+    assert metachar.status_code == 200, metachar.text
+    assert metachar.json()["entries"] == []
+
+    unrelated_prefix = organizer.get("/v1/admin/audit", params={"action_prefix": "incident."})
+    assert unrelated_prefix.status_code == 200, unrelated_prefix.text
+    assert unrelated_prefix.json()["entries"] == []
+    assert unrelated_prefix.json()["total"] == 0
+
+    combined = organizer.get("/v1/admin/audit", params={"action_prefix": "event.", "action": "event.created"})
+    assert combined.status_code == 200, combined.text
+    assert {entry["action"] for entry in combined.json()["entries"]} == {"event.created"}

@@ -10,7 +10,7 @@ import { ToastProvider } from './ui'
 import { BellIcon, ClipboardCheckIcon, GridIcon, IncidentIcon, KeyIcon, LogoutIcon, MenuIcon, ServerIcon, SlidersIcon, TrophyIcon, UsersIcon } from './icons'
 import { SettingsIcon as GearIcon, ShieldIcon } from '../ui/icons'
 import { fmtDateTime } from '../lib/format'
-import { markAllAnnouncementsRead, markAnnouncementRead, useStaffAnnouncements, type StaffAnnouncement } from './useStaffAnnouncements'
+import { loadReadAnnouncementIds, markAllAnnouncementsRead, markAnnouncementRead, useStaffAnnouncements, type StaffAnnouncement } from './useStaffAnnouncements'
 import './admin.css'
 
 interface NavItem {
@@ -62,7 +62,12 @@ function purgeLegacyWorkspace(): void {
 function NotificationsBell() {
   const announcementsQ = useStaffAnnouncements(30)
   const [open, setOpen] = useState(false)
-  const [readIds, setReadIds] = useState<Set<string>>(new Set())
+  // Initialize from the persisted read-state so the badge agrees with the
+  // Notification Centre across mounts; re-sync when the feed loads.
+  const [readIds, setReadIds] = useState<Set<string>>(() => loadReadAnnouncementIds())
+  useEffect(() => {
+    setReadIds(loadReadAnnouncementIds())
+  }, [announcementsQ.data])
   const announcements = announcementsQ.data?.announcements ?? []
   const unread = announcements.filter((a) => !readIds.has(a.id)).length
 

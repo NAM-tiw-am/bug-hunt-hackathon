@@ -429,34 +429,76 @@ function ErrorInline({ error, onRetry }: { error: unknown; onRetry?: () => void 
   )
 }
 
+interface AuditPage {
+  entries: AuditEntry[]
+  next_cursor: string | null
+  total: number
+}
+
+const AUDIT_PAGE_SIZE = 50
+
 function ActivityPanel() {
   const [actionFilter, setActionFilter] = useState('')
-  const [limit, setLimit] = useState(50)
-  const q = useQuery({
-    queryKey: ['admin-audit', 'malpractice-feed', limit],
-    queryFn: () => api<{ entries: AuditEntry[]; next_cursor: string | null; total: number }>('/v1/admin/audit?limit=200'),
+
+  // Admin actions live in two families: every incident.* action (status
+  // changes, notes, warnings) and the malpractice penalty. Telemetry receipts
+  // (malpractice.event_received) are never fetched at all: one receipt per
+  // accepted telemetry POST would drown this feed within minutes of a live
+  // event. The server narrows by action prefix / exact action (bind-safe
+  // action_prefix param) and the client merges the two cursor-paginated
+  // streams newest-first; walking the cursor keeps older actions reachable.
+  const incidentsQ = useInfiniteQuery({
+    queryKey: ['admin-audit', 'incident-actions'],
+    queryFn: ({ pageParam }) =>
+      api<AuditPage>(
+        `/v1/admin/audit?limit=${AUDIT_PAGE_SIZE}&action_prefix=incident.` +
+          (pageParam ? `&cursor=${encodeURIComponent(pageParam)}` : ''),
+      ),
+    initialPageParam: null as string | null,
+    getNextPageParam: (last) => last.next_cursor ?? undefined,
+    refetchInterval: 30_000,
+  })
+  const penaltiesQ = useInfiniteQuery({
+    queryKey: ['admin-audit', 'penalty-actions'],
+    queryFn: ({ pageParam }) =>
+      api<AuditPage>(
+        `/v1/admin/audit?limit=${AUDIT_PAGE_SIZE}&action=malpractice.penalty_applied` +
+          (pageParam ? `&cursor=${encodeURIComponent(pageParam)}` : ''),
+      ),
+    initialPageParam: null as string | null,
+    getNextPageParam: (last) => last.next_cursor ?? undefined,
     refetchInterval: 30_000,
   })
 
-  // The audit API filters by exact action string, so the incident feed takes
-  // the unfiltered tenant log (one fetch) and narrows it client-side to the
-  // six incident actions the server writes.
   const rows = useMemo(() => {
-    const base = (q.data?.entries ?? []).filter((a) => a.action.startsWith('incident.') || a.action.startsWith('malpractice.'))
-    if (!actionFilter.trim()) return base
+    const merged = [
+      ...(incidentsQ.data?.pages.flatMap((p) => p.entries) ?? []),
+      ...(penaltiesQ.data?.pages.flatMap((p) => p.entries) ?? []),
+    ].sort((a, b) => b.seq - a.seq)
+    if (!actionFilter.trim()) return merged
     const needle = actionFilter.trim().toLowerCase()
-    return base.filter((a) => a.action.toLowerCase().includes(needle))
-  }, [q.data, actionFilter])
+    return merged.filter((a) => a.action.toLowerCase().includes(needle))
+  }, [incidentsQ.data, penaltiesQ.data, actionFilter])
+
+  const hasMore = Boolean(incidentsQ.hasNextPage || penaltiesQ.hasNextPage)
+  const loadingMore = Boolean(incidentsQ.isFetchingNextPage || penaltiesQ.isFetchingNextPage)
+  const initialLoading = Boolean(incidentsQ.isLoading || penaltiesQ.isLoading)
+  const anyError = incidentsQ.error ?? penaltiesQ.error
+
+  function loadMore() {
+    if (incidentsQ.hasNextPage) void incidentsQ.fetchNextPage()
+    if (penaltiesQ.hasNextPage) void penaltiesQ.fetchNextPage()
+  }
 
   return (
-    <Panel title="Admin activity log" actions={<Chip tone="muted">incident actions only</Chip>}>
+    <Panel title="Admin activity log" actions={<Chip tone="muted">admin actions only, telemetry excluded</Chip>}>
       <div className="admin-toolbar">
         <input className="input" style={{ width: 220 }} placeholder="Filter by action substring" aria-label="Filter activity by action" value={actionFilter} onChange={(e) => setActionFilter(e.target.value)} />
       </div>
-      {q.isLoading && <p className="muted small">Loading audit log.</p>}
-      {q.isError && <ErrorInline error={q.error} onRetry={() => void q.refetch()} />}
-      {q.data && rows.length === 0 && (
-        <EmptyState title="No incident activity" note="Status changes, notes, warnings, penalties and received telemetry appear here as they are audited server-side." />
+      {initialLoading && <p className="muted small">Loading audit log.</p>}
+      {anyError && <ErrorInline error={anyError} onRetry={() => { void incidentsQ.refetch(); void penaltiesQ.refetch() }} />}
+      {!initialLoading && rows.length === 0 && (
+        <EmptyState title="No incident activity" note="Status changes, notes, warnings and penalties appear here as staff take them. Telemetry receipts stay on the incidents table, not in this log." />
       )}
       {rows.length > 0 && (
         <div className="table-scroll">
@@ -464,7 +506,7 @@ function ActivityPanel() {
             <caption className="sr-only">Incident audit entries, newest first</caption>
             <thead><tr><th scope="col">Seq</th><th scope="col">Time</th><th scope="col">Actor</th><th scope="col">Action</th><th scope="col">Entity</th><th scope="col">Details</th></tr></thead>
             <tbody>
-              {rows.slice(0, limit).map((a) => (
+              {rows.map((a) => (
                 <tr key={a.seq}>
                   <td className="mono small">{a.seq}</td>
                   <td className="mono small">{fmtDateTime(a.ts)}</td>
@@ -478,9 +520,11 @@ function ActivityPanel() {
           </table>
         </div>
       )}
-      {rows.length > limit && (
+      {hasMore && (
         <div style={{ marginTop: 10 }}>
-          <Button size="sm" onClick={() => setLimit((l) => Math.min(rows.length, l + 50))}>Show more</Button>
+          <Button size="sm" disabled={loadingMore} onClick={loadMore}>
+            {loadingMore ? 'Loading' : 'Load older actions'}
+          </Button>
         </div>
       )}
     </Panel>
