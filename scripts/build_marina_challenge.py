@@ -857,18 +857,19 @@ def write_hash_manifest(flags: list[dict]) -> None:
         }
         for f in flags
     ]
-    # Hash manifest (non-secret, tracked): baked HMAC hashes under the
-    # build-time JWT_SECRET plus a fingerprint of that secret for ops
-    # verification. The plaintexts live only in the untracked packaging-time
-    # manifests; seeding derives fresh HMACs at runtime from them, so
-    # deployment secret rotation needs no rebuild.
+    # Hash manifest (non-secret, gitignored/untracked): baked HMAC hashes
+    # under the build-time JWT_SECRET plus a fingerprint of that secret for
+    # local ops verification. The plaintexts and this hash manifest live only
+    # in untracked packaging-time files; seeding derives fresh HMACs at runtime
+    # from the plaintexts, so deployment secret rotation needs no rebuild.
     (ORGANIZER / "sidequest-flags.json").write_text(
         json.dumps(
             {
                 "version": 1,
                 "note": (
                     "Ops verification only: baked HMAC hashes under the build-time JWT_SECRET plus its "
-                    "sha256 fingerprint (first 16 hex). Plaintexts are never committed; they are generated "
+                    "sha256 fingerprint (first 16 hex). This hash manifest is gitignored and regenerated on "
+                    "every packaging run. Plaintexts are never committed; they are generated "
                     "at packaging time into the untracked manifests organizer/sidequest-plaintext.json and "
                     "organizer/flag-1-plaintext.json, and seeding derives fresh HMACs at runtime from them, "
                     "so deployment secret rotation needs no rebuild."
@@ -951,8 +952,8 @@ def diff_summary(manifest: dict, files: list[str]) -> None:
     )
     print(f"\nparticipant tree: {len(files)} files, ~{total_lines} lines")
     print(
-        "organizer artifacts: gt-manifest.json, answer-key.md, hidden_tests/, sidequest-flags.json; "
-        "sidequest-pack/ and the plaintext manifests are untracked packaging output"
+        "organizer artifacts: gt-manifest.json, answer-key.md, hidden_tests/; "
+        "sidequest-flags.json, sidequest-pack/ and the plaintext manifests are untracked packaging output"
     )
 
 

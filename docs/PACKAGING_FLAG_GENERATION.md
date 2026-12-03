@@ -26,12 +26,12 @@ either loads the existing local manifests or generates fresh values:
 | --- | --- | --- |
 | `organizer/sidequest-plaintext.json` | no (gitignored) | RESTRICTED: SQ-1..SQ-8 plaintexts, points, award caps, position labels |
 | `organizer/flag-1-plaintext.json` | no (gitignored) | RESTRICTED: FLAG-1 plaintext and metadata |
-| `organizer/sidequest-flags.json` | yes | non-secret: baked HMAC-SHA256 hashes under the build-time `JWT_SECRET` plus a sha256 fingerprint of that secret (first 16 hex) |
+| `organizer/sidequest-flags.json` | no (gitignored) | non-secret: baked HMAC-SHA256 hashes under the build-time `JWT_SECRET` plus a sha256 fingerprint of that secret (first 16 hex); regenerated on every packaging run |
 | `organizer/sidequest-pack/` | no (gitignored) | the offline pack; its artifacts encode the answers by design |
 | `challenge-app/db/seeds/audit.js`, `challenge-app-option-b/db/seeds/audit.py` | yes, rewritten locally by packaging | the SQ-6..SQ-8 base64 fragment fixtures, regenerated to match the current plaintexts |
 
 Fresh values are `FLAG{` + 32 lowercase hex characters + `}` (128 bits of
-entropy, from `secrets.token_hex`), so the committed HMAC hashes cannot be
+entropy, from `secrets.token_hex`), so the baked HMAC hashes cannot be
 reversed offline while the deployment secret is strong. The generator never
 prints the values.
 
@@ -61,7 +61,8 @@ python scripts/build_marina_challenge.py                              # full two
 runtime HMACs with the `JWT_SECRET` the deployment runs under, so only hashes
 are stored in the `gt` schema and deployment secret rotation needs no rebuild.
 `organizer/sidequest-flags.json` keeps the build-time hashes and a secret
-fingerprint for ops verification only. On a fresh checkout the backend test
+fingerprint for local ops verification only; it is gitignored and regenerated
+on every packaging run. On a fresh checkout the backend test
 bootstrap runs `--flags-only` automatically (see `backend/tests/conftest.py`),
 so bare `pytest` keeps working; CI runs the same step before the test shards
 and the e2e seed.

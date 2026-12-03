@@ -30,8 +30,10 @@ This file governs any AI agent or human contributor working in
   ground truth from `organizer/gt-manifest.json`.
 - Flag plaintexts are never committed. The side quest codes and FLAG-1 are
   generated at packaging time into gitignored organizer-only manifests and
-  stay off the repository; `organizer/sidequest-flags.json` keeps only HMAC
-  hashes. See `docs/PACKAGING_FLAG_GENERATION.md`;
+  stay off the repository; the build-time hash manifest
+  `organizer/sidequest-flags.json` (HMAC hashes plus a secret fingerprint, for
+  local ops verification only) is likewise gitignored and untracked. See
+  `docs/PACKAGING_FLAG_GENERATION.md`;
   `scripts/flag_hygiene_lint.py` fails on committed plaintexts or encoded
   fragments.
 - Demo credentials in `backend/seed.py` are dev-only. Before any real event,

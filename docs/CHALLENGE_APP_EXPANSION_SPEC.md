@@ -148,7 +148,7 @@ organizer/
   answer-key.md               restricted: reproduction, root cause, fix guidance
   sidequest-plaintext.json    restricted, untracked: side quest plaintext generated at packaging time
   flag-1-plaintext.json       restricted, untracked: FLAG-1 plaintext generated at packaging time
-  sidequest-flags.json        non-secret: baked HMAC hashes + secret fingerprint
+  sidequest-flags.json        non-secret, untracked: baked HMAC hashes + secret fingerprint
   sidequest-pack/             untracked participant download built at packaging time, not part of the file tree
   hidden_tests/               restricted: offline checks used by the builder
 scripts/

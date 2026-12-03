@@ -34,8 +34,8 @@ pipeline:
   from the packaging-time generated, untracked organizer manifest
   `organizer/sidequest-plaintext.json` for both Option A and Option B (FLAG-1
   comes from `organizer/flag-1-plaintext.json` the same way;
-  `organizer/sidequest-flags.json` keeps the build-time ops hashes; no flag
-  plaintext is committed, see docs/PACKAGING_FLAG_GENERATION.md). Repair
+  `organizer/sidequest-flags.json` keeps the build-time ops hashes (gitignored,
+  untracked); no flag plaintext is committed, see docs/PACKAGING_FLAG_GENERATION.md). Repair
   set R totals 315 points across the ten Level 3 tickets.
 - `organizer/answer-key.md` (generated) holds reproduction, root cause, fix
   guidance, decoy patches and the seed-account passwords. Regenerate instead
