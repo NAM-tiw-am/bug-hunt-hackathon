@@ -179,7 +179,7 @@ owner decision packet Q1/Q2/Q4, pending ratification):
   `{tests_passed, tests_total}` contract for bug reports is unchanged).
   Every ticket id is validated against the frozen stage mapping - unknown or
   duplicate ids fail closed with 422 and the expected vocabulary, never a
-  silent zero. Rows land in `app.level_ticket_results` (migration 0025)
+  silent zero. Rows land in `app.level_ticket_results` (migration 0026)
   with FIRST-OUTCOME-FINAL semantics: an already-recorded
   (stage, team, ticket, level) outcome is rejected and corrections are
   directed to the audited manual adjustment path, because an upsert would

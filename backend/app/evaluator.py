@@ -580,6 +580,11 @@ def apply_review_outcome(payload: dict) -> None:
                 # already claimed, so a level_artifact - which claims nothing
                 # at evaluation time - scored zero while looking decided).
                 # A review reject keeps the no-claims/no-payment path below.
+                # The early return skips the shared post-accept review-items
+                # update on purpose: record_decision already terminalized the
+                # review item in the same router transaction, so there is
+                # nothing left to converge here (the non-artifact accept
+                # branch below behaves identically for decided items).
                 _apply_level_artifact_accept(session, sub, decision, rubric)
                 session.execute(
                     text("UPDATE app.submissions SET status=:st WHERE id = CAST(:sid AS uuid)"),
