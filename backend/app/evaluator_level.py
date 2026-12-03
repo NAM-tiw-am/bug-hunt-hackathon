@@ -290,11 +290,30 @@ def evaluate_level_submission(payload: dict) -> None:
             .mappings()
             .all()
         }
-        level_no = (
-            int(sub["stage_ordinal"])
-            if sub["stage_kind"] == "level" and sub["stage_ordinal"] is not None
-            else int(payload_data.get("level_no") or payload.get("level_no") or 1)
-        )
+        # AUD-022: the level ordinal is server-owned. It comes from the
+        # persisted stage row (stage kind + ordinal), never from the mutable
+        # submission payload or the job payload: a forged payload must not
+        # choose which ground-truth level is searched. A submission not
+        # attached to a valid level stage fails closed (ValueError ->
+        # dead-letter) instead of falling back to Level 1.
+        if sub["stage_kind"] != "level" or sub["stage_ordinal"] is None:
+            raise ValueError(
+                f"submission {submission_id} is not attached to a level stage "
+                f"(stage_kind={sub['stage_kind']!r}, stage_ordinal={sub['stage_ordinal']!r}); "
+                "refusing to derive a level from payload data (AUD-022)"
+            )
+        try:
+            level_no = int(sub["stage_ordinal"])
+        except (TypeError, ValueError) as err:
+            raise ValueError(
+                f"submission {submission_id} is attached to a level stage with an invalid "
+                f"ordinal {sub['stage_ordinal']!r} (AUD-022)"
+            ) from err
+        if level_no < 1:
+            raise ValueError(
+                f"submission {submission_id} is attached to a level stage with an out-of-range "
+                f"ordinal {level_no} (AUD-022)"
+            )
 
     with gt_session() as gts:
         candidates = _candidates_for_version(gts, challenge_version_id, level_no)
