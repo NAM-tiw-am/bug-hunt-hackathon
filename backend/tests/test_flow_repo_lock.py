@@ -155,7 +155,7 @@ def test_option_b_lock_scores_a_correct_report(client):
     assert r.status_code == 202, r.text
     worker_drain()
 
-    from app.db import app_session
+    from app.db import app_session, gt_session
     from sqlalchemy import text
 
     with app_session() as s:
@@ -168,14 +168,18 @@ def test_option_b_lock_scores_a_correct_report(client):
             )
         ).scalar_one()
         assert float(total) > 0, "locking option B produces non-zero score-ledger entries"
+        # GT stays a separate trust domain: the app session resolves only the
+        # version id; the catalog itself is read on the gt session below.
+        version_id = s.execute(
+            text("SELECT id FROM app.challenge_versions WHERE slug = 'marina' LIMIT 1")
+        ).scalar_one()
 
-        # the seeded option B catalog mirrors option A's 22 level-scoped units
-        rows = s.execute(
-            text(
-                "SELECT b.code, b.level, b.points FROM gt.gt_bugs b "
-                "JOIN app.challenge_versions cv ON cv.id = b.challenge_version_id WHERE cv.slug = 'marina'"
-            )
+    # the seeded option B catalog mirrors option A's 22 level-scoped units
+    with gt_session() as gts:
+        rows = gts.execute(
+            text("SELECT b.code, b.level, b.points FROM gt.gt_bugs b WHERE b.challenge_version_id = CAST(:v AS uuid)"),
+            {"v": str(version_id)},
         ).all()
-        assert len(rows) == 22, "option B seeds 22 award units"
-        assert {row[1] for row in rows} == {1, 2}, "option B units are level-scoped"
-        assert sum(row[2] for row in rows) == 625, "option B main score matches option A's 625 points"
+    assert len(rows) == 22, "option B seeds 22 award units"
+    assert {row[1] for row in rows} == {1, 2}, "option B units are level-scoped"
+    assert sum(row[2] for row in rows) == 625, "option B main score matches option A's 625 points"
