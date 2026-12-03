@@ -40,27 +40,17 @@ from ..db import app_session, db_now, uuid7
 from ..deps import Principal, get_principal, rate_limit, require_rules_accepted
 from ..errors import ApiError
 from ..jobs import enqueue
+from ..level_submissions import (  # AUD-017/REM-050: domain module owns the shared contract
+    MAX_LOCATIONS,
+    FlagIn,
+    _compute_diff_from_draft,
+    _stage_computed_diff,
+    _validate_flag,
+)
 from ..paths import normalize_virtual_path
 from ..tenancy import require_event_in_tenant, require_team_in_tenant
 
 router = APIRouter(tags=["levels"])
-
-CATEGORIES = {
-    "logic",
-    "input_validation",
-    "authentication_authorization",
-    "injection",
-    "cryptography",
-    "resource_handling",
-    "concurrency",
-    "error_handling",
-    "configuration",
-    "integration_api_contract",
-    "data_handling",
-    "other",
-}
-
-MAX_LOCATIONS = 5  # Level 2 ordered location list cap (spec 6.4)
 
 
 def _member(s, p: Principal) -> dict:
@@ -196,77 +186,9 @@ def _challenge_of_choice(s, choice: dict) -> str:
     return str(choice["challenge_version_id"])
 
 
-def _file_exists(s, challenge_version_id: str, path: str, max_line: int | None = None) -> int | None:
-    """Return the file's line count when it exists in the frozen repo, else None."""
-    row = s.execute(
-        text("SELECT line_count FROM app.challenge_files WHERE challenge_version_id = CAST(:c AS uuid) AND path = :p"),
-        {"c": challenge_version_id, "p": path},
-    ).first()
-    if row is None:
-        return None
-    return int(row[0])
-
-
-def _validate_flag(s, flag: FlagIn, level_no: int, challenge_version_id: str, cfg: dict) -> dict:
-    """Validate one flag against the frozen repo version. Returns canonical dict."""
-    if not flag.title or len(flag.title.strip()) < 5:
-        raise ApiError("SUBMISSION_INVALID", details={"title": "Required, 5-120 characters."})
-    if len(flag.title) > 120:
-        raise ApiError("SUBMISSION_INVALID", details={"title": "Required, 5-120 characters."})
-    if not flag.description or len(flag.description.strip()) < 20:
-        raise ApiError("SUBMISSION_INVALID", details={"description": "Required, at least 20 characters."})
-    if flag.category not in CATEGORIES:
-        raise ApiError("SUBMISSION_INVALID", details={"category": "Category must come from the taxonomy."})
-    max_span = int(cfg.get("max_span", 25))
-    if level_no == 1 and len(flag.locations) != 1:
-        raise ApiError("LOCATION_INVALID", details={"locations": "Level 1 flags carry exactly one location."})
-    if level_no == 2 and not (1 <= len(flag.locations) <= MAX_LOCATIONS):
-        raise ApiError(
-            "LOCATION_INVALID", details={"locations": f"Level 2 flags carry 1 to {MAX_LOCATIONS} ordered locations."}
-        )
-    if level_no >= 3:
-        raise ApiError("SUBMISSION_INVALID", details={"flags": "Levels 3 and 4 submit artifacts, not flags."})
-    canon_locations = []
-    for loc in flag.locations:
-        line_count = _file_exists(s, challenge_version_id, loc.file_path)
-        if line_count is None:
-            raise ApiError("FILE_NOT_FOUND", details={"file_path": loc.file_path})
-        if loc.line_start > loc.line_end:
-            raise ApiError("LOCATION_INVALID", details={"line_range": f"{loc.file_path}: start after end."})
-        if loc.line_end - loc.line_start + 1 > max_span:
-            raise ApiError("SUBMISSION_INVALID", details={"line_range": f"Span exceeds {max_span} lines."})
-        if loc.line_end > max(line_count, 1) + int(cfg.get("location_tolerance_lines", 2)):
-            raise ApiError("LOCATION_INVALID", details={"line_range": f"{loc.file_path}: range beyond end of file."})
-        canon_locations.append({"file_path": loc.file_path, "line_start": loc.line_start, "line_end": loc.line_end})
-    return {
-        "title": flag.title.strip(),
-        "category": flag.category,
-        "claimed_severity": flag.claimed_severity,
-        "description": flag.description,
-        "evidence": flag.evidence,
-        "locations": canon_locations,
-        "file_path": canon_locations[0]["file_path"],
-        "line_start": canon_locations[0]["line_start"],
-        "line_end": canon_locations[0]["line_end"],
-    }
-
-
 # --- payload models -----------------------------------------------------------
-
-
-class FlagLocation(BaseModel):
-    file_path: str = Field(max_length=500)
-    line_start: int = Field(ge=1, le=100000)
-    line_end: int = Field(ge=1, le=100000)
-
-
-class FlagIn(BaseModel):
-    title: str = Field(min_length=1, max_length=120)
-    category: str
-    description: str = Field(min_length=1, max_length=2000)
-    evidence: str | None = Field(default=None, max_length=2000)
-    claimed_severity: str | None = Field(default=None, pattern="^(low|medium|high|critical)$")
-    locations: list[FlagLocation] = Field(default_factory=list, max_length=MAX_LOCATIONS)
+# FlagLocation / FlagIn live in app.level_submissions (AUD-017/REM-050) and are
+# re-exported through the import at the top of this module.
 
 
 class LevelSubmitIn(BaseModel):
@@ -459,9 +381,9 @@ def level_workspace(level_no: int, p: Principal = Depends(get_principal)):
             s.execute(
                 text(
                     "SELECT payload, version, updated_at FROM app.level_drafts "
-                    "WHERE author_id = CAST(:u AS uuid) AND level_no = :l"
+                    "WHERE author_id = CAST(:u AS uuid) AND event_id = CAST(:e AS uuid) AND level_no = :l"
                 ),
-                {"u": p.id, "l": level_no},
+                {"u": p.id, "e": str(member["event_id"]), "l": level_no},
             )
             .mappings()
             .first()
@@ -505,14 +427,14 @@ def get_level_draft(level_no: int, p: Principal = Depends(get_principal)):
     if not 1 <= level_no <= flow.LEVEL_COUNT:
         raise ApiError("NOT_FOUND")
     with app_session() as s:
-        _member(s, p)  # membership gate: drafts never exist without a team
+        member = _member(s, p)  # membership gate: drafts never exist without a team
         row = (
             s.execute(
                 text(
                     "SELECT payload, version, updated_at FROM app.level_drafts "
-                    "WHERE author_id = CAST(:u AS uuid) AND level_no = :l"
+                    "WHERE author_id = CAST(:u AS uuid) AND event_id = CAST(:e AS uuid) AND level_no = :l"
                 ),
-                {"u": p.id, "l": level_no},
+                {"u": p.id, "e": str(member["event_id"]), "l": level_no},
             )
             .mappings()
             .first()
@@ -550,11 +472,15 @@ def put_level_draft(level_no: int, body: DraftIn, p: Principal = Depends(get_pri
         # auto-save racing a manual save). INSERT ... ON CONFLICT DO NOTHING
         # makes the loser fall through to the locked update path instead of
         # surfacing the unique constraint as a 500.
+        # Migration 0025 replaced the per-user draft key with
+        # UNIQUE (event_id, author_id, level_no); the conflict target must
+        # name the current key or the insert fails with "no unique or
+        # exclusion constraint matching the ON CONFLICT specification".
         inserted = s.execute(
             text(
                 "INSERT INTO app.level_drafts (id, author_id, event_id, level_no, payload, version) "
                 "VALUES (CAST(:id AS uuid), CAST(:u AS uuid), CAST(:e AS uuid), :l, CAST(:p AS jsonb), 1) "
-                "ON CONFLICT (author_id, level_no) DO NOTHING"
+                "ON CONFLICT (event_id, author_id, level_no) DO NOTHING"
             ),
             {"id": str(uuid7()), "u": p.id, "e": str(member["event_id"]), "l": level_no, "p": payload},
         ).rowcount
@@ -562,9 +488,13 @@ def put_level_draft(level_no: int, body: DraftIn, p: Principal = Depends(get_pri
             return {"version": 1}
         row = s.execute(
             text(
-                "SELECT version FROM app.level_drafts WHERE author_id = CAST(:u AS uuid) AND level_no = :l FOR UPDATE"
+                # 0025 made the draft key event-scoped: match the row for THIS
+                # event only, or a dual-event account could lock (and the UPDATE
+                # below could bump) another event's draft.
+                "SELECT version FROM app.level_drafts "
+                "WHERE author_id = CAST(:u AS uuid) AND event_id = CAST(:e AS uuid) AND level_no = :l FOR UPDATE"
             ),
-            {"u": p.id, "l": level_no},
+            {"u": p.id, "e": str(member["event_id"]), "l": level_no},
         ).first()
         if row is None:
             raise ApiError("INTERNAL_ERROR")
@@ -573,9 +503,9 @@ def put_level_draft(level_no: int, body: DraftIn, p: Principal = Depends(get_pri
         s.execute(
             text(
                 "UPDATE app.level_drafts SET payload = CAST(:p AS jsonb), version = version + 1, updated_at = now() "
-                "WHERE author_id = CAST(:u AS uuid) AND level_no = :l"
+                "WHERE author_id = CAST(:u AS uuid) AND event_id = CAST(:e AS uuid) AND level_no = :l"
             ),
-            {"p": payload, "u": p.id, "l": level_no},
+            {"p": payload, "u": p.id, "e": str(member["event_id"]), "l": level_no},
         )
         return {"version": int(row[0]) + 1}
 
@@ -1473,7 +1403,7 @@ def submit_level(
                     )
                 artifact_meta = dict(art)
             elif body.compute_diff:
-                diff = _compute_diff_from_draft(s, p.id, level_no, challenge_version_id)
+                diff = _compute_diff_from_draft(s, p.id, str(member["event_id"]), level_no, challenge_version_id)
                 artifact_meta = _stage_computed_diff(s, member, p.id, level_no, diff)
             else:
                 raise ApiError(
@@ -1619,73 +1549,6 @@ def submit_level(
         "status": "received",
         "replay": False,
         "level_no": level_no,
-    }
-
-
-def _compute_diff_from_draft(s, user_id: str, level_no: int, challenge_version_id: str) -> str:
-    """Unified diff between the frozen base repo and the participant's server
-    draft for this level. Computed on the server from authoritative copies."""
-    import difflib
-
-    draft_row = (
-        s.execute(
-            text("SELECT payload FROM app.level_drafts WHERE author_id = CAST(:u AS uuid) AND level_no = :l"),
-            {"u": user_id, "l": level_no},
-        )
-        .mappings()
-        .first()
-    )
-    files = (draft_row["payload"] or {}).get("files", {}) if draft_row else {}
-    base_rows = (
-        s.execute(
-            text(
-                "SELECT path, content FROM app.challenge_files WHERE challenge_version_id = CAST(:c AS uuid) ORDER BY path"
-            ),
-            {"c": challenge_version_id},
-        )
-        .mappings()
-        .all()
-    )
-    base = {r["path"]: r["content"] for r in base_rows}
-    out: list[str] = []
-    touched = sorted(set(base.keys()) | set(files.keys()))
-    for path in touched:
-        before = (base.get(path) or "").splitlines(keepends=True)
-        after = str(files.get(path) or "").splitlines(keepends=True)
-        if before == after:
-            continue
-        out.extend(difflib.unified_diff(before, after, fromfile=f"a/{path}", tofile=f"b/{path}"))
-    return "".join(out)
-
-
-def _stage_computed_diff(s, member: dict, user_id: str, level_no: int, diff_text: str) -> dict:
-    saved = storage.save(user_id, level_no, "diff", f"level{level_no}-draft.diff", diff_text.encode())
-    artifact_id = str(uuid7())
-    s.execute(
-        text(
-            "INSERT INTO app.submission_artifacts (id, owner_id, event_id, level_no, kind, filename, sha256, "
-            "size_bytes, entry_count, uncompressed_bytes, storage_key, status) "
-            "VALUES (CAST(:id AS uuid), CAST(:o AS uuid), CAST(:e AS uuid), :l, 'diff', :fn, :sha, :sz, 0, :ub, :sk, 'staged')"
-        ),
-        {
-            "id": artifact_id,
-            "o": user_id,
-            "e": str(member["event_id"]),
-            "l": level_no,
-            "fn": saved["filename"],
-            "sha": saved["sha256"],
-            "sz": saved["size_bytes"],
-            "ub": len(diff_text.encode()),
-            "sk": saved["storage_key"],
-        },
-    )
-    return {
-        "id": artifact_id,
-        "kind": "diff",
-        "filename": saved["filename"],
-        "sha256": saved["sha256"],
-        "size_bytes": saved["size_bytes"],
-        "storage_key": saved["storage_key"],
     }
 
 

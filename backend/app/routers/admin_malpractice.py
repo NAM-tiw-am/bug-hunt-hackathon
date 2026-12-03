@@ -17,6 +17,7 @@ from ..deps import Principal, get_principal, rate_limit, require_admin, require_
 from ..errors import ApiError
 from ..scoring import add_ledger_entry
 from ..tenancy import require_event_in_tenant
+from .admin import refresh_public_snapshot_if_published
 
 router = APIRouter(tags=["malpractice"])
 TYPES = (
@@ -558,6 +559,13 @@ def apply_penalty(incident_id: str, body: PenaltyIn, request: Request, p: Princi
                 "actor": p.id,
             },
         )
+        # AUD-021: a penalty appended after publication must refresh the public
+        # snapshot, exactly like manual_adjustment and resolve_dispute. The job
+        # row is enqueued in the SAME transaction as the ledger append above, so
+        # the worker can only run the refresh after the penalty commits; the
+        # helper dedupes against a queued/running public refresh and never
+        # touches snapshots for unpublished stages (returns False).
+        refresh_queued = refresh_public_snapshot_if_published(s, str(row["stage_id"]))
         audit_write(
             s,
             actor_id=p.id,
@@ -566,7 +574,16 @@ def apply_penalty(incident_id: str, body: PenaltyIn, request: Request, p: Princi
             entity_type="incident",
             entity_id=incident_id,
             request_id=request.state.request_id,
-            details={"points": float(points), "reason": reason},
+            details={
+                "points": float(points),
+                "reason": reason,
+                **({"snapshot_refresh_queued": True} if refresh_queued else {}),
+            },
             event_scope=f"event:{row['event_id']}",
         )
-    return {"ok": True, "penalty_points": float(points), "status": "action_taken"}
+    return {
+        "ok": True,
+        "penalty_points": float(points),
+        "status": "action_taken",
+        **({"snapshot_refresh_queued": True} if refresh_queued else {}),
+    }

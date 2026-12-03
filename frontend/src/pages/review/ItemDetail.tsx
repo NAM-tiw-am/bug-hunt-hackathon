@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, ApiRequestError } from '../../lib/api'
+import { useAuth } from '../../lib/auth'
 import type { ReviewDetail } from '../../lib/types'
 import { DECISIONS, RUBRIC_KEYS } from '../../lib/types'
 import { fmtDateTime } from '../../lib/format'
@@ -16,6 +17,11 @@ const DECISION_LABELS: Record<string, string> = {
   needs_second_review: 'Needs a second reviewer',
 }
 
+// Spec 6.7 claim release: the server requires a 3..500 character reason
+// (REM-005 lifecycle reason) and only the current claimer may release.
+const MIN_RELEASE_REASON = 3
+const MAX_RELEASE_REASON = 500
+
 function payloadLines(payload: Record<string, unknown> | null | undefined): string[] {
   if (!payload) return []
   const out: string[] = []
@@ -29,6 +35,7 @@ function payloadLines(payload: Record<string, unknown> | null | undefined): stri
 export default function ReviewItem() {
   const { itemId } = useParams()
   const queryClient = useQueryClient()
+  const { user } = useAuth()
 
   const [decision, setDecision] = useState<string>('')
   const [rubric, setRubric] = useState<Record<string, number>>({
@@ -42,6 +49,10 @@ export default function ReviewItem() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<ApiRequestError | null>(null)
   const [done, setDone] = useState<string | null>(null)
+  const [releaseReason, setReleaseReason] = useState('')
+  const [releaseFieldError, setReleaseFieldError] = useState<string | null>(null)
+  const [releaseServerError, setReleaseServerError] = useState<string | null>(null)
+  const [releaseBusy, setReleaseBusy] = useState(false)
 
   const q = useQuery({
     queryKey: ['review-item', itemId],
@@ -59,6 +70,49 @@ export default function ReviewItem() {
       setError(err instanceof ApiRequestError ? err : new ApiRequestError({ code: 'UNKNOWN', serverMessage: 'Claim failed.' }))
     } finally {
       setBusy(false)
+    }
+  }
+
+  // Spec 6.7: release the caller's own live claim. The form only renders for
+  // the claimer, and the server re-checks ownership (403), the decided and
+  // published guards (422) plus the 3..500 reason, so this validation is UX only.
+  async function releaseClaim() {
+    setReleaseFieldError(null)
+    setReleaseServerError(null)
+    const reason = releaseReason.trim()
+    if (reason.length < MIN_RELEASE_REASON) {
+      setReleaseFieldError(`Give a reason of at least ${MIN_RELEASE_REASON} characters.`)
+      return
+    }
+    if (reason.length > MAX_RELEASE_REASON) {
+      setReleaseFieldError(`Keep the reason under ${MAX_RELEASE_REASON} characters.`)
+      return
+    }
+    setReleaseBusy(true)
+    try {
+      await api<{ ok: boolean }>(`/v1/review/items/${itemId}/release`, {
+        method: 'POST',
+        body: { reason },
+      })
+      setReleaseReason('')
+      await queryClient.invalidateQueries({ queryKey: ['review-item', itemId] })
+      await queryClient.invalidateQueries({ queryKey: ['review-queue'] })
+    } catch (err) {
+      if (err instanceof ApiRequestError) {
+        // The envelope carries the specific refusal under details.release or
+        // details.reason; AUTH_FORBIDDEN carries its message directly.
+        const detail =
+          typeof err.details.release === 'string'
+            ? err.details.release
+            : typeof err.details.reason === 'string'
+              ? err.details.reason
+              : err.serverMessage
+        setReleaseServerError(detail)
+      } else {
+        setReleaseServerError('Release failed unexpectedly.')
+      }
+    } finally {
+      setReleaseBusy(false)
     }
   }
 
@@ -112,6 +166,15 @@ export default function ReviewItem() {
   const rangeEnd = sub.line_end ?? null
   const fileLines = data.file ? data.file.content.replaceAll('\r\n', '\n').split('\n') : []
   const canDecide = data.status === 'claimed'
+  // Spec 6.7 claim visibility: the detail payload carries the server-computed
+  // claimed_by_me flag; claimed_by (the holder's user id) is honored as a
+  // fallback so either contract shape drives the release control. The server
+  // re-checks ownership on the release call itself.
+  const iHoldClaim =
+    data.status === 'claimed' &&
+    (data.claimed_by_me !== undefined
+      ? data.claimed_by_me
+      : data.claimed_by != null && data.claimed_by === user?.id)
 
   if (done) {
     return (
@@ -137,6 +200,7 @@ export default function ReviewItem() {
         <span className="muted">/</span>
         <span className="mono small" style={{ color: 'var(--signal)' }}>{sub.receipt_code}</span>
         <StatusChip value={data.status} />
+        {iHoldClaim && <Chip tone="ok">yours</Chip>}
       </header>
 
       {error && <ErrorBanner error={error} title="Claim conflict" />}
@@ -234,6 +298,48 @@ export default function ReviewItem() {
 
         {/* Decision desk */}
         <Panel exhibit="EX-03" title="Decision desk" as="section">
+          {canDecide && iHoldClaim && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault()
+                void releaseClaim()
+              }}
+              className="stack"
+              style={{ gap: 10, marginBottom: 18 }}
+              aria-label="Release this claim"
+            >
+              <div>
+                <span className="overline">Release this claim</span>
+                <div className="muted small" style={{ maxWidth: '52ch' }}>
+                  Releasing returns the item to the open pool so another reviewer can take it. The reason is
+                  recorded in the audit trail.
+                </div>
+              </div>
+              <Field
+                label="Release reason"
+                htmlFor="rv-release-reason"
+                required
+                hint={`${releaseReason.trim().length}/${MAX_RELEASE_REASON} characters, minimum ${MIN_RELEASE_REASON}.`}
+                error={releaseFieldError}
+              >
+                <textarea
+                  id="rv-release-reason"
+                  className="textarea"
+                  maxLength={MAX_RELEASE_REASON}
+                  value={releaseReason}
+                  onChange={(e) => setReleaseReason(e.target.value)}
+                  style={{ minHeight: 60 }}
+                  placeholder="Why are you handing this item back?"
+                />
+              </Field>
+              <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                <Button type="submit" disabled={releaseBusy || releaseReason.trim().length < MIN_RELEASE_REASON}>
+                  {releaseBusy ? 'Releasing' : 'Release claim'}
+                </Button>
+              </div>
+              {releaseServerError && <div className="field-error" role="alert">{releaseServerError}</div>}
+            </form>
+          )}
           {!canDecide ? (
             data.status === 'open' ? (
               <EmptyState

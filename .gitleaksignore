@@ -1,0 +1,17 @@
+# False positives verified by manual review. Each line is a gitleaks
+# finding fingerprint (<commit>:<file>:<rule>:<line>) that gitleaks-action
+# flags in the PR commit range but that is not a real secret:
+#
+# organizer/sidequest-flags.json - the matched key is "secret_fingerprint",
+#   whose value is the sha256 fingerprint (first 16 hex chars) of the build
+#   time JWT secret used to bake the committed HMAC hashes. It is a public
+#   identifier for ops verification, not the secret itself; flag plaintexts
+#   are generated at packaging time into untracked manifests (AUD-041) and
+#   never committed.
+0a359eecca7f5420d4e3179cdaf4c8665b165511:organizer/sidequest-flags.json:generic-api-key:4
+ecdebb9321c031bc206299868e71e0128d803d82:organizer/sidequest-flags.json:generic-api-key:4
+#
+# frontend/tests/render/auth_provider.test.mjs - the matched value
+# "tok-journey-1234567890" is an obviously fake bearer token in a render
+# test fixture (the harness mocks fetch; no server or secret involved).
+6444612b88a8910fa9f23e51c69ea5af4e127e08:frontend/tests/render/auth_provider.test.mjs:generic-api-key:24

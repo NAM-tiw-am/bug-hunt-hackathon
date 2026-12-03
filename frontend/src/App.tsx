@@ -27,7 +27,7 @@ import AdminDashboard from './pages/admin/Dashboard'
 import AdminChallenges from './pages/admin/Challenges'
 import { AdminShell } from './admin/AdminShell'
 import AdminOverview from './pages/admin/Overview'
-import AdminParticipantsTeams from './pages/admin/ParticipantsTeams'
+import AdminParticipants from './pages/admin/Participants'
 import AdminEvaluations from './pages/admin/Evaluations'
 import AdminScoreboard from './pages/admin/Scoreboard'
 import AdminMalpractice from './pages/admin/Malpractice'
@@ -36,14 +36,9 @@ import AdminEventConfig from './pages/admin/EventConfig'
 import AdminAccounts from './pages/admin/AdminAccounts'
 import AdminNotificationCentre from './pages/admin/NotificationCentre'
 import AdminLogin from './pages/admin/AdminLogin'
-import AdminPasswordReset from './pages/admin/AdminPasswordReset'
 import Dashboard from './pages/participant/Dashboard'
 import ArenaApp from './arena/ArenaApp'
 import { DEMO_MODE } from './arena/config'
-
-function AdminResetWrapper() {
-  return <AdminPasswordReset />
-}
 
 export default function App() {
   // REM-030: drain the offline submission outbox when the connection returns
@@ -162,11 +157,10 @@ export default function App() {
         }
       />
 
-      {/* Admin authentication: single shared admin login entry point */}
+      {/* Admin authentication: single shared admin login entry point. Password
+          resets have no self-service page: an authorized admin resets another
+          admin from the step-up-protected roster operation (AUD-001). */}
       <Route path="/admin/login" element={<AdminLogin />} />
-
-      {/* Password reset works without email and without an existing session */}
-      <Route path="/admin/admins/reset" element={<AdminResetWrapper />} />
 
       {/* Organizer / admin console with persistent sidebar */}
       <Route
@@ -180,7 +174,7 @@ export default function App() {
         }
       >
         <Route index element={<AdminOverview />} />
-        <Route path="participants" element={<AdminParticipantsTeams />} />
+        <Route path="participants" element={<AdminParticipants />} />
         <Route path="evaluations" element={<AdminEvaluations />} />
         <Route path="scoreboard" element={<AdminScoreboard />} />
         <Route path="malpractice" element={<AdminMalpractice />} />

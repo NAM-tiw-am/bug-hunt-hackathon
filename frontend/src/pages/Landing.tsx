@@ -64,56 +64,82 @@ function useServerOffset(): number | null {
 
 /* ---------- decorative flag illustration ---------- */
 
+/* Banner shapes for the cloth sway: the base shape plus the in-between
+   keyframes, shared by the carbon fill and the weave overlay so both paths
+   morph in lockstep. Only the fabric moves; the mast, collar, pedestal and
+   ground line are static. */
+const CLOTH_PATHS = [
+  'M131 48 C165 46, 200 56, 228 62 L228 104 C200 116, 165 124, 131 118 Z',
+  'M131 48 C168 49, 202 61, 226 68 L226 108 C200 119, 162 121, 131 118 Z',
+  'M131 48 C163 44, 197 54, 229 60 L229 102 C199 114, 162 122, 131 118 Z',
+  'M131 48 C166 47, 199 53, 227 64 L227 106 C201 117, 163 123, 131 118 Z',
+  'M131 48 C165 46, 200 56, 228 62 L228 104 C200 116, 165 124, 131 118 Z',
+]
+
+const CLOTH_SWAY_VALUES = `${CLOTH_PATHS.join('; ')}`
+
 function FlagIllustration() {
   const reducedMotion = usePrefersReducedMotion()
   return (
     <svg
-      viewBox="0 0 220 220"
+      viewBox="0 0 260 320"
       width={280}
-      height={280}
+      height={344}
       fill="none"
       aria-hidden="true"
       style={{ maxWidth: '100%', height: 'auto' }}
     >
-      {/* Dotted arc base */}
-      <path
-        d="M40 188 Q110 218 180 188"
-        stroke="var(--line-strong)"
-        strokeWidth="1.2"
-        strokeDasharray="3.5 5"
-        strokeLinecap="round"
-      />
-      {/* Pole */}
-      <line
-        x1="72" y1="30" x2="72" y2="198"
-        stroke="var(--signal-dim)"
-        strokeWidth="2.5"
-        strokeLinecap="round"
-      />
-      {/* Pole cap */}
-      <circle cx="72" cy="28" r="3.5" fill="var(--signal)" />
+      <defs>
+        {/* Carbon weave: offset horizontal and vertical strands */}
+        <pattern id="carbonWeave" width="8" height="8" patternUnits="userSpaceOnUse">
+          <path d="M0 2h4M4 6h4" stroke="#3f474f" strokeWidth="1" opacity="0.5" />
+          <path d="M2 0v4M6 4v4" stroke="#3f474f" strokeWidth="1" opacity="0.32" />
+        </pattern>
+      </defs>
 
-      {/* Flag body with continuous, fluid wave motion */}
-      <path
-        className="flag-cloth-path"
-        d="M72 35 C102 30, 136 44, 172 38 Q165 62, 172 86 C136 92, 102 78, 72 83 Z"
-        fill="var(--signal)"
-      >
-        {/* SMIL animations cannot be disabled by CSS media queries, so the
-            cloth wave is rendered only when the user has not asked the OS
-            for reduced motion. The static base path below remains. */}
+      {/* Ground line */}
+      <line x1="84" y1="292.5" x2="176" y2="292.5" stroke="var(--line-strong)" strokeWidth="1.2" />
+
+      {/* Weighted pedestal: base plate, tapered riser, collar */}
+      <rect x="96" y="282" width="68" height="10" fill="#1d2126" stroke="#3a4046" strokeWidth="1" />
+      <polygon points="120,262 140,262 146,282 114,282" fill="#1a1e23" stroke="#3a4046" strokeWidth="1" />
+      <rect x="122" y="254" width="16" height="9" fill="#23282e" stroke="#3a4046" strokeWidth="1" />
+      {/* Status strip on the base */}
+      <rect x="122" y="285.5" width="16" height="2" fill="var(--signal)" />
+
+      {/* Mast: tone-stepped steel with a bright specular core */}
+      <rect x="127.5" y="28" width="5" height="226" fill="#454d55" />
+      <rect x="128.3" y="28" width="3.4" height="226" fill="#8f99a1" />
+      <rect x="129.5" y="28" width="1.2" height="226" fill="#e8edf1" />
+
+      {/* Mast finial */}
+      <circle cx="130" cy="25" r="3.5" fill="var(--signal)" />
+
+      {/* Tapered carbon-weave banner with continuous, fluid cloth sway.
+          SMIL animations cannot be disabled by CSS media queries, so the
+          cloth wave renders only when the user has not asked the OS for
+          reduced motion. The static base shape remains. */}
+      <path d={CLOTH_PATHS[0]} fill="#1c2126" stroke="#3a4046" strokeWidth="1">
         {!reducedMotion && (
           <animate
             attributeName="d"
             dur="2.4s"
             repeatCount="indefinite"
-            values="
-              M72 35 C102 30, 136 44, 172 38 Q165 62, 172 86 C136 92, 102 78, 72 83 Z;
-              M72 35 C108 38, 142 32, 172 44 Q168 68, 172 92 C142 80, 108 86, 72 83 Z;
-              M72 35 C102 42, 136 28, 172 36 Q164 60, 172 84 C136 76, 102 90, 72 83 Z;
-              M72 35 C106 33, 140 43, 172 40 Q167 65, 172 88 C140 91, 106 81, 72 83 Z;
-              M72 35 C102 30, 136 44, 172 38 Q165 62, 172 86 C136 92, 102 78, 72 83 Z
-            "
+            values={CLOTH_SWAY_VALUES}
+            calcMode="spline"
+            keySplines="0.4 0 0.2 1; 0.4 0 0.2 1; 0.4 0 0.2 1; 0.4 0 0.2 1"
+            keyTimes="0; 0.25; 0.5; 0.75; 1"
+          />
+        )}
+      </path>
+      {/* Weave overlay: same shape, same sway, rendered as a strand grid */}
+      <path d={CLOTH_PATHS[0]} fill="url(#carbonWeave)">
+        {!reducedMotion && (
+          <animate
+            attributeName="d"
+            dur="2.4s"
+            repeatCount="indefinite"
+            values={CLOTH_SWAY_VALUES}
             calcMode="spline"
             keySplines="0.4 0 0.2 1; 0.4 0 0.2 1; 0.4 0 0.2 1; 0.4 0 0.2 1"
             keyTimes="0; 0.25; 0.5; 0.75; 1"
@@ -121,33 +147,19 @@ function FlagIllustration() {
         )}
       </path>
 
-      {/* Code symbol on flag (gently undulating in sync) */}
+      {/* Code symbol on the banner (gently undulating in sync) */}
       <g className="flag-glyph-wave">
         <text
-          x="117"
-          y="69"
+          x="180"
+          y="91"
           fontFamily="'IBM Plex Mono', ui-monospace, monospace"
-          fontSize="22"
-          fill="var(--ink)"
+          fontSize="24"
+          fill="var(--signal)"
           textAnchor="middle"
           fontWeight="600"
         >
-          {'< / >'}
+          {'</>'}
         </text>
-      </g>
-
-      {/* Trailing wisps fluttering in wind */}
-      <path className="flag-wisp-1" d="M172 50 Q182 48 186 52" stroke="var(--signal)" strokeWidth="1.5" fill="none" strokeLinecap="round" />
-      <path className="flag-wisp-2" d="M172 65 Q180 63 184 67" stroke="var(--signal)" strokeWidth="1.3" fill="none" strokeLinecap="round" />
-      <path className="flag-wisp-3" d="M172 80 Q178 78 182 82" stroke="var(--signal)" strokeWidth="1.1" fill="none" strokeLinecap="round" />
-
-      {/* Decorative crosses and dots floating subtly */}
-      <g className="flag-sparkle">
-        <text x="190" y="38" fontFamily="'IBM Plex Mono', monospace" fontSize="15" fill="var(--line-strong)">+</text>
-        <text x="198" y="78" fontFamily="'IBM Plex Mono', monospace" fontSize="11" fill="var(--line-strong)">+</text>
-        <text x="190" y="108" fontFamily="'IBM Plex Mono', monospace" fontSize="14" fill="var(--line-strong)">+</text>
-        <circle cx="52" cy="100" r="1.8" fill="var(--line-strong)" />
-        <circle cx="202" cy="95" r="1.5" fill="var(--line-strong)" />
       </g>
     </svg>
   )
@@ -246,14 +258,14 @@ function EventOverview() {
       <div className="grid-2">
         <div>
           <p className="serif-quote">
-            One full-stack application. Ten planted defects across backend routes, database access and front-end
-            logic. One hundred and eighty minutes to trace every failure to its root cause, repair the code, and
-            file evidence that convinces the reviewers.
+            One full-stack application. Twenty-two planted award units. Four levels. One hundred
+            and eighty server-timed minutes to find every defect, repair the code and prove it.
           </p>
           <p>
-            Fall Back is an offline debugging competition. Every team works on the same seeded codebase at its own
-            machine. Reports are structured: a file, a line range, a category, and an explanation of the root cause.
-            A set of optional CTF flags hidden in the challenge pays capped bonus points.
+            Fall Back is an offline debugging competition. Every team gets the same seeded codebase
+            on its own machine. Levels 1 and 2 are read-only bug hunts: flags name a file, a line
+            range, a category and a root cause. Levels 3 and 4 open the editable workspace for
+            repairs, regression tests and documentation.
           </p>
         </div>
         <dl className="dsheet panel" style={{ padding: '4px 16px' }}>
@@ -279,21 +291,21 @@ function EventOverview() {
   )
 }
 
-/* ---------- section: format ---------- */
+/* ---------- section: the four levels ---------- */
 
-const FORMAT_PARTS = [
-  { num: 'P1', title: 'Setup and bug reconnaissance', minutes: 30, note: 'Run the app, map the codebase, log first symptoms.' },
-  { num: 'P2', title: 'Debugging and root-cause analysis', minutes: 35, note: 'Reproduce failures, trace causes, file structured reports.' },
-  { num: 'P3', title: 'Full-stack repair and CTF side quests', minutes: 60, note: 'Fix the defects end to end; chase the optional flags.' },
-  { num: 'P4', title: 'Testing, verification and demonstration', minutes: 25, note: 'Verify fixes against the expected behavior and demonstrate.' },
+const LEVEL_PARTS = [
+  { num: 'L1', title: 'Find the Bugs', note: 'Read-only hunt. Flags point at one file and line. 12 guided award units.' },
+  { num: 'L2', title: 'Trace the Cross-File Defect', note: 'Read-only hunt across files. Flags cover several ordered locations. 10 award units.' },
+  { num: 'L3', title: 'Repair and Side Quest', note: 'Editable workspace. Fix the defects end to end and chase the optional CTF flags.' },
+  { num: 'L4', title: 'Tests and Documentation', note: 'Add a regression test for each repaired ticket and document the work.' },
 ]
 
 function TheFormat() {
   return (
     <section className="scroll-reveal" aria-labelledby="format-h" style={{ display: 'grid', gap: 18 }}>
-      <SectionHeading num="02" title="The format" note="180 working minutes" />
+      <SectionHeading num="02" title="The four levels" note="180 server-timed minutes" />
       <div className="timeline">
-        {FORMAT_PARTS.map((p, i) => (
+        {LEVEL_PARTS.map((p, i) => (
           <div className="timeline-item" key={p.num}>
             <div className="timeline-num">{p.num}</div>
             <div style={{ display: 'flex', gap: 12, justifyContent: 'space-between', flexWrap: 'wrap', alignItems: 'baseline' }}>
@@ -301,11 +313,11 @@ function TheFormat() {
                 <div className="timeline-title">{p.title}</div>
                 <div className="muted small" style={{ marginTop: 4 }}>{p.note}</div>
               </div>
-              <span className="chip chip-tone-signal">{p.minutes} MIN</span>
+              <span className="chip chip-tone-signal">LEVEL {i + 1}</span>
             </div>
-            {i === FORMAT_PARTS.length - 1 && (
+            {i === LEVEL_PARTS.length - 1 && (
               <div className="overline" style={{ gridColumn: '2', paddingTop: 6 }}>
-                Plus registration, briefing and final evaluation windows managed by the organizers
+                Registration, briefing and final evaluation windows are managed by the organizers
               </div>
             )}
           </div>
@@ -318,9 +330,9 @@ function TheFormat() {
 /* ---------- section: scoring ---------- */
 
 const SCORE_SEGMENTS = [
-  { label: 'Functional tests', pct: 50, bg: 'var(--signal)' },
-  { label: 'Code review', pct: 30, bg: 'var(--info)', fg: 'var(--ink)' },
-  { label: 'Evidence and report quality', pct: 20, bg: 'var(--ok)' },
+  { label: 'Functional tests', pct: 50, tone: 'volt', dot: 'score-legend-dot--volt' },
+  { label: 'Code review', pct: 30, tone: 'mid', dot: 'score-legend-dot--mid' },
+  { label: 'Evidence and report quality', pct: 20, tone: 'low', dot: 'score-legend-dot--low' },
 ]
 
 function Scoring() {
@@ -331,26 +343,26 @@ function Scoring() {
         {SCORE_SEGMENTS.map((s) => (
           <div
             key={s.label}
-            className="scorebar-seg"
-            style={{ width: `${s.pct}%`, background: s.bg, color: s.fg ?? 'var(--ink)' }}
+            className={`scorebar-seg scorebar-seg--${s.tone}`}
+            style={{ width: `${s.pct}%` }}
           >
             {s.pct}%
           </div>
         ))}
       </div>
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+      <div className="score-legend">
         {SCORE_SEGMENTS.map((s) => (
-          <span key={s.label} className="chip" style={{ borderColor: s.bg, color: 'var(--paper)' }}>
-            <span aria-hidden="true" style={{ width: 8, height: 8, background: s.bg, display: 'inline-block' }} />
+          <span key={s.label} className="chip">
+            <span aria-hidden="true" className={`score-legend-dot ${s.dot}`} />
             {s.label} {s.pct}%
           </span>
         ))}
       </div>
       <p className="muted small">
-        Verified CTF flags add bonus points on top of the main score, capped at 100 points per team. Claimed
-        severity is informational; awarded points come from the hidden ground truth. Definitively invalid reports
-        may carry a small capped penalty, applied only at finalization. Tie-break order: total score, then fewer
-        invalid reports, then the earlier last accepted finding.
+        Verified CTF flags pay capped bonus points (100 max). Claimed severity is informational:
+        points come from the hidden ground truth. Invalid reports carry a small capped penalty at
+        finalization. Tie-breaks: total score, then fewer invalid reports, then the earlier last
+        accepted finding.
       </p>
     </section>
   )
@@ -362,17 +374,17 @@ const SIDE_ITEMS = [
   {
     n: '1',
     title: 'Flags live inside the challenge app',
-    body: 'Hidden strings and endpoints sit in the seeded codebase: broken access control paths, encoded comments, artifacts the app should never have shipped. Investigating them is in scope.',
+    body: 'Hidden strings and endpoints sit in the seeded codebase: broken access paths, encoded comments, artifacts that should never have shipped.',
   },
   {
     n: '2',
     title: 'Submit the exact code',
-    body: 'Capture the flag string and submit it through the platform. Each verified flag pays bonus points; duplicate or wrong codes return nothing.',
+    body: 'Capture the flag string and submit it through the platform. Verified flags pay bonus points; duplicates and wrong codes return nothing.',
   },
   {
     n: '3',
     title: 'Bonus, never a substitute',
-    body: 'The total CTF bonus is capped (100 points, provisional). Flags pad a strong debugging score; they do not replace bug reports or repairs.',
+    body: 'The CTF bonus is capped (100 points, provisional). Flags pad a strong debugging score; they never replace reports or repairs.',
   },
 ]
 
@@ -382,9 +394,10 @@ function SideQuests() {
       <SectionHeading num="04" title="Side quests" note="optional CTF track" />
       <div className="grid-split">
         <p>
-          The challenge app ships with a short CTF layer. Solving it is optional: main scoring stays on the bug
-          reports and repairs, while verified flags pay capped bonus points. Flags reward the same instincts the
-          main task does, reading code carefully and questioning what a route really does.
+          The challenge app ships with a short CTF layer. Solving it is optional: the main score
+          stays on bug reports and repairs, while verified flags pay capped bonus points. Flags
+          reward the same instincts the main task does: reading code carefully and questioning
+          what a route really does.
         </p>
         <div className="ruled panel">
           {SIDE_ITEMS.map((item) => (
@@ -406,10 +419,10 @@ function SideQuests() {
 
 const CONDUCT_POINTS = [
   'Attack only the provided challenge application, on your own machine, inside the event window.',
-  'The platform, venue network, other teams and any external system are out of bounds. Attacking them is grounds for disqualification.',
-  'Verdicts on reports stay hidden until results are released. Probing the evaluation with template reports is a violation.',
+  'The platform, venue network, other teams and any external system are out of bounds. Attacking them means disqualification.',
+  'Verdicts stay hidden until results are released. Probing the evaluation with template reports is a violation.',
   'Do not share findings, code or flags between teams. Screenshots of the challenge and external AI tools are prohibited for the main task.',
-  'After release, teams may dispute results through the platform within the announced window. Resolutions are final.',
+  'After release, disputes run through the platform within the announced window. Resolutions are final.',
 ]
 
 function Conduct() {
@@ -461,15 +474,15 @@ function Conduct() {
 const FAQ: { q: string; a: string }[] = [
   {
     q: 'Who can participate and how do we register?',
-    a: 'Teams of 4 to 5 participants, registered by the Software Development Club, VIT Bhopal University. Organizers create accounts through the admin panel; members then sign in with their email id. Accounts are personal and sharing them is prohibited.',
+    a: 'Teams of 4 to 5 participants, registered through the Software Development Club, VIT Bhopal University. Organizers create your account; you sign in with your email id. Accounts are personal.',
   },
   {
     q: 'What exactly do we receive at the start?',
-    a: 'Every team gets the same preconfigured full-stack application with intentionally planted defects, plus repository access through the platform. You inspect it, reproduce failures, fix them and submit structured bug reports before the deadline.',
+    a: 'Every team gets the same preconfigured full-stack application with planted defects, plus repository access through the platform. You inspect it, reproduce failures, fix them and submit before the deadline.',
   },
   {
-    q: 'What does a valid bug report need?',
-    a: 'A target file, a line range of at most 25 lines, a category from the taxonomy, a title, and an explanation of the root cause. Evidence is required for borderline matches. The server enforces per-file and per-round report caps.',
+    q: 'What does a valid flag submission need?',
+    a: 'A target file, a line range of at most 25 lines, a category, a title, and an explanation of the root cause. Evidence is required for borderline matches. The server enforces per-file and per-level caps.',
   },
   {
     q: 'Does claiming high severity earn more points?',
@@ -477,7 +490,7 @@ const FAQ: { q: string; a: string }[] = [
   },
   {
     q: 'When do we see feedback and results?',
-    a: 'Feedback on individual reports stays hidden until the organizers release results. The leaderboard visibility follows the stage configuration: hidden, delayed snapshots, or public.',
+    a: 'Feedback on individual submissions stays hidden until the organizers release results. Leaderboard visibility follows the stage configuration: hidden, delayed snapshots, or public.',
   },
   {
     q: 'What if we find a vulnerability in the platform itself?',
@@ -485,16 +498,76 @@ const FAQ: { q: string; a: string }[] = [
   },
 ]
 
+/** One accessible accordion row: a real button trigger (keyboard-native) with
+ *  aria-expanded, and a region panel linked back to its trigger. The
+ *  collapse runs on a CSS grid-row transition, no height measuring. */
+function FaqItem({
+  q,
+  a,
+  index,
+  open,
+  onToggle,
+}: {
+  q: string
+  a: string
+  index: number
+  open: boolean
+  onToggle: () => void
+}) {
+  const id = `faq-${index}`
+  return (
+    <div className={`faq-item${open ? ' is-open' : ''}`}>
+      <h3 className="faq-q" style={{ margin: 0 }}>
+        <button
+          type="button"
+          className="faq-trigger"
+          aria-expanded={open}
+          aria-controls={`${id}-panel`}
+          id={`${id}-trigger`}
+          onClick={onToggle}
+        >
+          <span>{q}</span>
+          <svg
+            className="faq-chevron"
+            width="14"
+            height="14"
+            viewBox="0 0 14 14"
+            fill="none"
+            aria-hidden="true"
+          >
+            <path d="M3 5.5 L7 9.5 L11 5.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        </button>
+      </h3>
+      <div
+        className="faq-panel"
+        id={`${id}-panel`}
+        role="region"
+        aria-labelledby={`${id}-trigger`}
+      >
+        <div className="faq-panel-inner">
+          <p className="muted small">{a}</p>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 function Faq() {
+  const [openIndex, setOpenIndex] = useState<number | null>(null)
   return (
     <section className="scroll-reveal" aria-labelledby="faq-h" style={{ display: 'grid', gap: 12 }}>
       <SectionHeading num="06" title="Questions" note="from the rules" />
       <div>
-        {FAQ.map((item) => (
-          <div className="faq-item" key={item.q}>
-            <h3 className="faq-q">{item.q}</h3>
-            <p className="muted small" style={{ maxWidth: '72ch' }}>{item.a}</p>
-          </div>
+        {FAQ.map((item, i) => (
+          <FaqItem
+            key={item.q}
+            q={item.q}
+            a={item.a}
+            index={i}
+            open={openIndex === i}
+            onToggle={() => setOpenIndex(openIndex === i ? null : i)}
+          />
         ))}
       </div>
     </section>
@@ -509,9 +582,11 @@ export default function Landing() {
 
   return (
     <div className="wrap page stack-lg">
-      {/* Hero */}
+      {/* Hero: the copy is split in two so the banner stand can sit between
+          the title block and the description on narrow screens, while the
+          desktop grid keeps the two-column layout. */}
       <section className="landing-hero" aria-labelledby="hero-h">
-        <div>
+        <div className="landing-hero-copy">
           <div className="landing-meta landing-reveal landing-d1">
             <span>SDC, VIT Bhopal</span>
             <span className="landing-meta-sep">·</span>
@@ -527,9 +602,14 @@ export default function Landing() {
           <p className="landing-subtitle landing-reveal landing-d3">
             A broken full-stack app. Your team. A working build.
           </p>
+        </div>
+        <div className="landing-hero-illustration landing-reveal landing-d4">
+          <FlagIllustration />
+        </div>
+        <div className="landing-hero-copy">
           <p className="landing-desc landing-reveal landing-d3">
-            Inspect the codebase, diagnose frontend and backend failures, restore
-            expected functionality, and capture optional CTF flags for bonus points.
+            Hunt bugs, trace root causes, repair the app, and capture optional CTF flags for
+            capped bonus points.
           </p>
           <div className="landing-ctas landing-reveal landing-d4">
             <Link to="/login" className="btn btn-primary">
@@ -538,23 +618,15 @@ export default function Landing() {
             <a href="#how-it-works" className="btn btn-ghost">
               How it works
             </a>
-            <Link to="/rules" className="landing-text-link">
-              Competition rules →
-            </Link>
-            {DEMO_MODE && (
-              <Link to="/arena/overview" className="btn btn-ghost">
-                Open demo workspace
-              </Link>
-            )}
           </div>
           {DEMO_MODE && (
             <p className="muted small mono" style={{ marginTop: 10 }}>
-              Demo workspace uses sample data. No account is required.
+              Demo workspace uses sample data. No account is required.{' '}
+              <Link to="/arena/overview" className="landing-text-link" style={{ fontSize: 13 }}>
+                Open demo workspace
+              </Link>
             </p>
           )}
-        </div>
-        <div className="landing-hero-illustration landing-reveal landing-d4">
-          <FlagIllustration />
         </div>
       </section>
 
@@ -573,18 +645,18 @@ export default function Landing() {
           <div className="grid-split">
             <div>
               <p className="serif-quote">
-                Registrations run through the club. Organizers create accounts through the admin panel; members then
-                sign in with their email id. Accept the rules and you are in. On event day, sign in and the lobby takes
-                over: round state, announcements and your assignment.
+                Registration runs through the club. Organizers create your account; sign in,
+                accept the rules, and the dashboard takes over: your current level, announcements
+                and your assignment live there.
               </p>
               <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', marginTop: 14 }}>
-                <Link to="/login" className="btn btn-primary">Enter Competition Lobby</Link>
+                <Link to="/login" className="btn btn-primary">Enter Competition</Link>
                 <Link to="/rules" className="btn btn-ghost">Read Full Rules</Link>
               </div>
             </div>
             <div className="ruled panel-2" style={{ padding: '6px 16px' }}>
               <div className="kv-row">
-                <span className="kv-key">Round flow</span>
+                <span className="kv-key">Stage flow</span>
                 <span className="stage-flow">draft {'>'} sealed {'>'} armed {'>'} active {'>'} ended {'>'} evaluating {'>'} released</span>
               </div>
               <div className="kv-row">
