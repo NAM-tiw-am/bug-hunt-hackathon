@@ -130,6 +130,7 @@ jobs:
               tests/test_flow_auto_submit.py tests/test_scoring.py
               tests/test_idempotency.py tests/test_gt_isolation.py
               tests/test_seed_reset_safety.py
+              tests/test_flow_uniqueness_event_scope.py
               tests/test_worker_jobs.py tests/test_worker_flow.py
               tests/test_worker_auto_submit.py
               tests/test_artifact_quota_cleanup.py
