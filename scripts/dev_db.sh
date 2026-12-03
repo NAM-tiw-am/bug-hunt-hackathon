@@ -28,7 +28,7 @@ if [ -z "${PG_BIN:-}" ]; then
   elif command -v initdb >/dev/null 2>&1; then
     PG_BIN="$(dirname "$(command -v initdb)")"
   else
-    PG_BIN="$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -n 1)"
+    PG_BIN="$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -n 1 || true)"
   fi
 fi
 if [ -z "$PG_BIN" ] || [ ! -x "$PG_BIN/initdb" ] || [ ! -x "$PG_BIN/pg_ctl" ]; then
