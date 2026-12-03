@@ -546,11 +546,18 @@ def release_stage(atok, rtok, event_id, sid, label):
     empty, drain again, and only then attempt the release. The prior order
     (fetch queue -> accept -> drain -> release) raced its own drains: items
     created by evaluations that finished during the final drain were never
-    fetched, so the attempt hit the barrier it had just cleared. Eight
-    attempts with the full blockers dict printed on failure keep a persistent
-    barrier diagnosable from the log alone.
+    fetched, so the attempt hit the barrier it had just cleared.
+
+    Recording semantics: ONLY the final outcome is recorded. A blocked
+    attempt is the barrier mechanism working, not a journey failure - the
+    deadline scanner (10 s worker cadence) must catch up with the stage end
+    before pending_auto_submit_participants drains, which routinely takes a
+    few attempts (observed: L2 five, L3 four, L4 three). Intermediate 422s
+    are printed with the full blockers dict for diagnosis; ten attempts give
+    the scanner comfortable margin.
     """
-    for attempt in range(1, 9):
+    last_detail = ""
+    for attempt in range(1, 11):
         jobs_drained(atok, event_id, label=f"{label} pre-drain {attempt}")
         for _ in range(8):
             q = call("GET", "/v1/review/queue", rtok, None, 200, "review queue", record=False)
@@ -587,23 +594,25 @@ def release_stage(atok, rtok, event_id, sid, label):
             body=json.dumps({"action": "release", "reason": "journey"}).encode(),
             content_type="application/json",
         )
-        ok = code == 200
-        detail = f"[{code} vs 200] {text[:600]}"
-        if not ok:
-            try:
-                blockers = ((json.loads(text).get("error") or {}).get("details") or {}).get("release_blocked")
-                if blockers:
-                    detail += f" | blockers={blockers}"
-            except json.JSONDecodeError:
-                pass
-        check(ok, f"{label} (attempt {attempt})", detail)
-        if ok:
+        if code == 200:
+            check(True, f"{label} (attempt {attempt})")
             # The release action enqueues the feedback-publication job
             # (release_feedback); participant results stay 409 RELEASE_BLOCKED
             # until that job commits, so drain before the assertions run.
             jobs_drained(atok, event_id, label=f"{label} publication drain")
             return
+        detail = f"[{code} vs 200] {text[:600]}"
+        try:
+            blockers = ((json.loads(text).get("error") or {}).get("details") or {}).get("release_blocked")
+            if blockers:
+                detail += f" | blockers={blockers}"
+        except json.JSONDecodeError:
+            pass
+        last_detail = detail
+        # Transient barrier: diagnostic only, never recorded as a journey check.
+        print(f".. {label} attempt {attempt} blocked (retrying): {detail}")
         time.sleep(3)
+    check(False, label, last_detail)
 
 
 def poll_results(tok, sid, label, deadline_s=60.0):
