@@ -308,6 +308,7 @@ def test_sidequest_manifests_and_participant_trees_are_consistent():
     import hashlib
     import hmac
     import json
+    import os
     from pathlib import Path
 
     repo = Path(__file__).resolve().parents[2]
@@ -318,11 +319,11 @@ def test_sidequest_manifests_and_participant_trees_are_consistent():
     assert [row["flag_key"] for row in plaintext_data["flags"]] == expected_keys
     assert [row["flag_key"] for row in flags_data["flags"]] == expected_keys
 
-    default_secret = "dev-only-insecure-secret-replace-me"
-    if flags_data["secret_fingerprint"] == hashlib.sha256(default_secret.encode()).hexdigest()[:16]:
+    secret = os.environ.get("JWT_SECRET", "dev-only-insecure-secret-replace-me")
+    if flags_data["secret_fingerprint"] == hashlib.sha256(secret.encode()).hexdigest()[:16]:
         for plain_row, hash_row in zip(plaintext_data["flags"], flags_data["flags"], strict=True):
             expected_hmac = hmac.new(
-                default_secret.encode(), plain_row["plaintext"].strip().encode(), hashlib.sha256
+                secret.encode(), plain_row["plaintext"].strip().encode(), hashlib.sha256
             ).hexdigest()
             assert hash_row["code_hash"] == expected_hmac
 
