@@ -1,5 +1,5 @@
 import { NavLink, Link, Outlet, Navigate, useLocation, useNavigationType } from 'react-router-dom'
-import { useEffect, useRef, type ReactNode } from 'react'
+import { useEffect, type ReactNode } from 'react'
 import { DEMO_MODE } from '../arena/config'
 import { useAuth, homePathFor } from '../lib/auth'
 import { Button, LoadingShell, Panel, Chip } from '../ui/components'
@@ -26,7 +26,6 @@ export function PublicLayout() {
   const { user } = useAuth()
   const location = useLocation()
   const navigationType = useNavigationType()
-  const progressBarRef = useRef<HTMLDivElement>(null)
 
   // Scroll to top on push/replace navigations, unless heading to an anchor
   // hash. Back/forward (POP) keeps the browser's scroll restoration.
@@ -38,26 +37,9 @@ export function PublicLayout() {
     }
   }, [location.pathname, location.hash, navigationType])
 
-  // Track scroll progress down the document. Writes go straight to the bar
-  // element so scroll events never re-render the layout tree.
-  useEffect(() => {
-    const bar = progressBarRef.current
-    if (!bar) return
-    const onScroll = () => {
-      const el = document.documentElement
-      const total = el.scrollHeight - el.clientHeight
-      const pct = total > 0 ? (window.scrollY / total) * 100 : 0
-      bar.style.width = `${pct}%`
-    }
-    window.addEventListener('scroll', onScroll, { passive: true })
-    onScroll()
-    return () => window.removeEventListener('scroll', onScroll)
-  }, [location.pathname])
-
   return (
     <div>
       <a className="skip-link" href="#main">Skip to content</a>
-      <div ref={progressBarRef} className="scroll-progress-bar" aria-hidden="true" />
       <header className="topbar">
         <div className="wrap topbar-inner">
           <Wordmark />
@@ -89,9 +71,9 @@ export function SiteFooter() {
             BUG HUNT CTF <span className="wm-sub">Fall Back</span>
           </div>
           <p className="small">
-            A competition by the Software Development Club, VIT Bhopal University. Proposed date: 6 December 2026,
-            on campus, offline. Platform questions go to the organizers; good-faith reports of platform
-            vulnerabilities are welcome under the safe-harbor notice in the rules.
+            A full-stack debugging competition by the Software Development Club, VIT Bhopal University.
+            Offline, on campus, 6 December 2026. Platform questions go to the organizers; good-faith
+            reports of platform vulnerabilities are welcome under the safe-harbor notice in the rules.
           </p>
         </div>
         <div>
@@ -131,10 +113,7 @@ const NAV: Record<string, { to: string; label: string; roles: string[] }[]> = {
   '/admin': [
     { to: '/admin', label: 'Operations', roles: ['organizer', 'admin'] },
     { to: '/admin/challenges', label: 'Challenges', roles: ['organizer', 'admin'] },
-    { to: '/admin/setup', label: 'Setup & scoring', roles: ['organizer', 'admin'] },
     { to: '/admin/participants', label: 'Participants', roles: ['organizer', 'admin'] },
-    { to: '/admin/ground-truth-bugs', label: 'Ground-truth bugs', roles: ['organizer', 'admin'] },
-    { to: '/admin/ground-truth-flags', label: 'Ground-truth flags', roles: ['organizer', 'admin'] },
   ],
 }
 

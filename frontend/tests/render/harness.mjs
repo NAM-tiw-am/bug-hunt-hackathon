@@ -32,17 +32,67 @@ import { MemoryRouter, Routes, Route } from 'react-router-dom'
 let savedFetch = null
 
 /**
+ * Property name the exposeAuthContext plugin publishes the private AuthContext
+ * under. The context object itself is module-private in src/lib/auth.tsx (by
+ * design: pages consume it through useAuth()), so tests that need to render
+ * the authed/anon branches of a guard cannot construct their own provider
+ * value without it. The plugin below appends ONE plain statement to the
+ * module (no export rewriting, so it is safe in any plugin order relative to
+ * the React and SSR transforms) and only exists on harness servers started
+ * with { exposeAuthContext: true }.
+ */
+const AUTH_CONTEXT_PROP = '__bhctfRenderHarnessAuthContext'
+
+function exposeAuthContextPlugin() {
+  return {
+    name: 'render-harness-expose-auth-context',
+    enforce: 'post',
+    transform(code, id) {
+      if (id.split('?')[0].endsWith('/src/lib/auth.tsx')) {
+        return {
+          code: `${code}\n;globalThis.${AUTH_CONTEXT_PROP} = AuthContext;\n`,
+          map: null,
+        }
+      }
+      return undefined
+    },
+  }
+}
+
+/**
+ * The real AuthContext object from src/lib/auth.tsx (the same object
+ * AuthProvider feeds). Only available on a harness started with
+ * { exposeAuthContext: true }; tests use it to render the context with a
+ * controlled VALUE while keeping the real provider wiring and the real guard
+ * components. The value shape is the AuthContextValue interface the module
+ * documents (user/status/sessionRevoked/login/logout/refreshMe/acceptRules).
+ */
+export function exposedAuthContext() {
+  const ctx = globalThis[AUTH_CONTEXT_PROP]
+  if (!ctx) {
+    throw new Error('render harness: start the harness with { exposeAuthContext: true } before reading the context')
+  }
+  return ctx
+} 
+
+/** Drop the side-channel property after the tests in a file finished. */
+export function clearExposedAuthContext() {
+  delete globalThis[AUTH_CONTEXT_PROP]
+}
+
+/**
  * One Vite SSR server. Each call starts a fresh server; tests that only
  * render share nothing mutable (query caches, fetch mocks), so per-test
  * servers keep isolation simple at ~40ms each. Keep the server alive
  * across a file's tests only if its modules hold no per-test state.
  */
-export async function startHarness() {
+export async function startHarness({ exposeAuthContext = false } = {}) {
   const server = await createServer({
     configFile: './vite.config.ts',
     server: { middlewareMode: true },
     appType: 'custom',
     logLevel: 'error',
+    plugins: exposeAuthContext ? [exposeAuthContextPlugin()] : [],
   })
   const load = (path) => server.ssrLoadModule(path)
   const stop = () => server.close()

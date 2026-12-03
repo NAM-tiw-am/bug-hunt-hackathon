@@ -175,11 +175,17 @@ def evaluate_level_submission(payload: dict) -> None:
             .mappings()
             .all()
         }
-        level_no = (
-            int(sub["stage_ordinal"])
-            if sub["stage_kind"] == "level" and sub["stage_ordinal"] is not None
-            else int(payload_data.get("level_no") or payload.get("level_no") or 1)
-        )
+        if sub["stage_kind"] != "level":
+            # AUD-022: the evaluated level comes only from the server-owned
+            # stage row. A level submission on a non-level stage is a data
+            # integrity failure: fail closed (the job retries, then dead
+            # letters with this diagnostic) instead of letting payload or job
+            # data pick which ground-truth level is searched (spec 6.1).
+            raise ValueError(
+                f"submission {submission_id} is attached to stage {sub['stage_id']} "
+                f"of kind {sub['stage_kind']!r}; refusing payload-derived level selection"
+            )
+        level_no = int(sub["stage_ordinal"])
 
     with gt_session() as gts:
         candidates = _candidates_for_version(gts, challenge_version_id, level_no)

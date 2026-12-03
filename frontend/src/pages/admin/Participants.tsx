@@ -385,7 +385,7 @@ Participants without a password choose one at first sign-in. Staff receive an ad
                   <span className="muted small">{team.member_count} members</span>
                 </div>
               ))}
-              {teamsQ.data && teams.length === 0 && <EmptyState title="No teams" note="Create a team from the operations console before registering participants." />}
+              {teamsQ.data && teams.length === 0 && <EmptyState title="No teams" note="No teams exist yet. Team creation is an API operation (POST /v1/admin/events/{event_id}/teams) until a later wave adds a console flow." />}
             </Panel>
           </div>
 

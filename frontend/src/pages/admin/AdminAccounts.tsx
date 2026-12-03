@@ -121,13 +121,13 @@ export default function AdminAccounts() {
 
       {resetFor && issuedToken && (
         <Modal title="Password reset token" onClose={() => { setResetFor(null); setIssuedToken(null) }} actions={<Button onClick={() => { setResetFor(null); setIssuedToken(null) }}>Done</Button>}>
-          <p className="muted small" style={{ marginTop: 0 }}>No email is sent. Hand this one-time token to {resetFor.name} securely. They complete reset at the password reset page; a password change is forced after reset. Shown once.</p>
+          <p className="muted small" style={{ marginTop: 0 }}>No email is sent. This demo console has no self-service reset page: hand nothing to the account holder; instead ask another authorized admin to reset this password via the step-up-protected admin operation (POST /v1/admin/users/&#123;id&#125;/password-reset). The token below is simulated demo data only.</p>
           <div className="panel-2" style={{ padding: 12 }}>
             <span className="overline">One-time token</span>
             <div className="mono" style={{ fontSize: 18, wordBreak: 'break-all', marginTop: 6, color: 'var(--signal)' }}>{issuedToken}</div>
             <div className="muted small mono" style={{ marginTop: 6 }}>account id: {resetFor.id}</div>
           </div>
-          <p className="muted small">Reset link: <span className="mono">/admin/admins/reset?id={resetFor.id}&token={issuedToken}</span></p>
+          <p className="muted small">No reset link: ask another authorized admin to reset this password via the step-up-protected admin operation.</p>
         </Modal>
       )}
 

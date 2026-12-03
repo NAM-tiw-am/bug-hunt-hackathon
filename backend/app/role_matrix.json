@@ -1,0 +1,8 @@
+{
+  "actions": {
+    "review.claim": ["reviewer"],
+    "review.decide": ["reviewer"],
+    "review.release": ["reviewer"],
+    "review.view": ["reviewer", "organizer", "admin"]
+  }
+}
