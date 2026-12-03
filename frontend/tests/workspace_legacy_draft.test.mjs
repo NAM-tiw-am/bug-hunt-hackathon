@@ -109,8 +109,15 @@ test('one server save in flight: a second flush coalesces onto the running PUT',
 
     // A flush while the PUT is on the wire joins it instead of stacking a
     // second concurrent draft write (the register flagged "no one-in-flight").
+    // The coalescing decision is made inside each flush's own microtasks (the
+    // local save await runs first), so let both flush bodies reach the
+    // one-in-flight gate while the PUT is still on the wire before releasing
+    // it: otherwise the second flush would observe a completed PUT and start
+    // a fresh one that this harness never releases (a promise that can never
+    // settle, which is what hung this file for minutes).
     const coalesced = ctl.flushNow()
     const direct = ctl.flushNow()
+    await flushTasks(2)
     assert.equal(serverSaves, 1, 'no second PUT starts while one is in flight')
     releaseServer(true)
     assert.equal(await coalesced, true)
