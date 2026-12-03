@@ -125,7 +125,7 @@ entry(
         {
             "file": "config/env.py",
             "find": "def page_limit_from(raw: str | None) -> int:\n    return positive_int(raw, default.page_limit)",
-            "replace": "def page_limit_from(raw: str | None) -> int:\n    if raw is None or raw == \"\":\n        return 0\n    return positive_int(raw, default.page_limit)",
+            "replace": 'def page_limit_from(raw: str | None) -> int:\n    if raw is None or raw == "":\n        return 0\n    return positive_int(raw, default.page_limit)',
         },
         {
             "file": "test/integration/api/test_notes.py",
@@ -235,7 +235,13 @@ entry(
             "replace": '        response = app.call("GET", "/api/notes?subjects=networks")\n        assert response.status == 200\n        assert isinstance(response.body["notes"], list), "the list answers with an array"',
         },
     ],
-    anchors=[{"file": "http/routes/notes.py", "pattern": '            "subject": query_value(request, "subjects"),', "primary": True}],
+    anchors=[
+        {
+            "file": "http/routes/notes.py",
+            "pattern": '            "subject": query_value(request, "subjects"),',
+            "primary": True,
+        }
+    ],
     aliases=[
         ['query_value(request, "subjects")', 1.0],
         ["subject filter", 1.0],
@@ -270,7 +276,7 @@ entry(
     root_cause_group="tag-param-name",
     explanation=(
         "The GET handler of /api/tags/{tagId}/notes reads a path-param key the route "
-        "never declares (request.path_params.get(\"tag_id\") instead of the declared "
+        'never declares (request.path_params.get("tag_id") instead of the declared '
         "tagId), so get_tag() receives None and the endpoint answers 404 for every "
         "real tag."
     ),
@@ -278,8 +284,8 @@ entry(
     patches=[
         {
             "file": "http/routes/tags.py",
-            "find": "def list_notes_by_tag(tagId: str, request: Request) -> dict[str, Any]:\n    db = open_db()\n    tag_id = require_int(tagId, \"tag id\")\n    tag = tags_queries.get_tag(db, tag_id)",
-            "replace": "def list_notes_by_tag(tagId: str, request: Request) -> dict[str, Any]:\n    db = open_db()\n    tag_id = require_int(tagId, \"tag id\")\n    tag = tags_queries.get_tag(db, request.path_params.get(\"tag_id\"))",
+            "find": 'def list_notes_by_tag(tagId: str, request: Request) -> dict[str, Any]:\n    db = open_db()\n    tag_id = require_int(tagId, "tag id")\n    tag = tags_queries.get_tag(db, tag_id)',
+            "replace": 'def list_notes_by_tag(tagId: str, request: Request) -> dict[str, Any]:\n    db = open_db()\n    tag_id = require_int(tagId, "tag id")\n    tag = tags_queries.get_tag(db, request.path_params.get("tag_id"))',
         },
         {
             "file": "test/integration/api/test_tags.py",
@@ -293,7 +299,7 @@ entry(
         },
     ],
     anchors=[{"file": "http/routes/tags.py", "pattern": 'request.path_params.get("tag_id")', "primary": True}],
-    aliases=[["path_params.get(\"tag_id\")", 1.0], ["tag id mismatch", 0.8], ["tag param", 0.8]],
+    aliases=[['path_params.get("tag_id")', 1.0], ["tag id mismatch", 0.8], ["tag param", 0.8]],
     tc={
         "id": "TC-05",
         "title": "GET /api/tags/3/notes returns the cheatsheet notes",
@@ -321,7 +327,7 @@ entry(
     points=15,
     root_cause_group="search-param-name",
     explanation=(
-        "The search route reads query_value(request, \"query\") while the documented "
+        'The search route reads query_value(request, "query") while the documented '
         "parameter is q, so every search request answers 400 (term too short) instead "
         "of searching."
     ),
@@ -473,7 +479,9 @@ entry(
             "replace": '        anon = app.call("GET", "/api/bookmark")\n        assert anon.status == 401\n        account = register_user(app)\n        missing = app.call(\n            "POST",\n            "/api/bookmark",\n            cookie=account["cookie"],\n            body={"note_id": 4242, "action": "add"},\n        )',
         },
     ],
-    anchors=[{"file": "http/routes/bookmarks.py", "pattern": 'router = APIRouter(prefix="/api/bookmark")', "primary": True}],
+    anchors=[
+        {"file": "http/routes/bookmarks.py", "pattern": 'router = APIRouter(prefix="/api/bookmark")', "primary": True}
+    ],
     aliases=[["router mount path", 1.0], ["bookmarks plural", 0.8], ["api bookmark", 0.8]],
     tc={
         "id": "TC-08",
@@ -487,7 +495,7 @@ assert res.status == 200, f"expected the bookmarks route to answer, got {res.sta
     },
     hidden_tests=["TC-P1-08"],
     reproduction="POST /api/bookmarks with a session answers 404 not_found.",
-    fix_guidance='Mount the bookmark slice back at /api/bookmarks in http/routes/bookmarks.py.',
+    fix_guidance="Mount the bookmark slice back at /api/bookmarks in http/routes/bookmarks.py.",
     repair_set=True,
 )
 
@@ -524,7 +532,13 @@ entry(
             "replace": '        response = app.call("GET", "/api/notes?limit=12")\n        note = response.body["notes"][0]\n        assert isinstance(note["authorName"], str), "authorName must be a plain string field"\n        assert note["authorName"] == "Mira Chen"',
         },
     ],
-    anchors=[{"file": "http/serializers/user.py", "pattern": '        "authorName": _field(row, "author_name"),', "primary": True}],
+    anchors=[
+        {
+            "file": "http/serializers/user.py",
+            "pattern": '        "authorName": _field(row, "author_name"),',
+            "primary": True,
+        }
+    ],
     aliases=[["author_name", 1.0], ["authorname", 1.0], ["serializer", 0.8], ["snake case", 0.6]],
     tc={
         "id": "TC-09",
@@ -662,7 +676,11 @@ entry(
         },
     ],
     anchors=[
-        {"file": "http/routes/auth.py", "pattern": "def register(body: dict[str, Any] = Body(default_factory=dict)) -> Response:", "primary": True}
+        {
+            "file": "http/routes/auth.py",
+            "pattern": "def register(body: dict[str, Any] = Body(default_factory=dict)) -> Response:",
+            "primary": True,
+        }
     ],
     aliases=[["409", 1.0], ["duplicate", 1.0], ["email taken", 0.8], ["unique constraint", 0.8]],
     tc={
@@ -806,8 +824,12 @@ entry(
         },
     ],
     anchors=[
-        {"file": "domain/notes.py", "pattern": "    label = title_case(_js_trim(_js_string_falsy(raw)))", "primary": True},
-        {"file": "services/notes.py", "pattern": 'subject filter returned 0 rows for', "primary": False},
+        {
+            "file": "domain/notes.py",
+            "pattern": "    label = title_case(_js_trim(_js_string_falsy(raw)))",
+            "primary": True,
+        },
+        {"file": "services/notes.py", "pattern": "subject filter returned 0 rows for", "primary": False},
         {"file": "db/queries/notes.py", "pattern": "WHERE (? IS NULL OR n.subject = ?)", "primary": False},
     ],
     aliases=[
@@ -827,7 +849,7 @@ tags = app.call("GET", "/api/tags/3/notes")
 assert tags.status == 200, "the tag filter path still works"
 """,
     hidden_tests=["TC-P2-02"],
-    reproduction='Filter by subject=networks: the service logs \'subject filter returned 0 rows\'.',
+    reproduction="Filter by subject=networks: the service logs 'subject filter returned 0 rows'.",
     fix_guidance="normalize_subject returns the lowercase slug; labels are derived at the serializer.",
     decoy={
         "patch": "Compare with lower(subject) = lower(?) in the query.",
@@ -958,7 +980,11 @@ entry(
     ],
     anchors=[
         {"file": "services/comments.py", "pattern": "# delivery issues are ignored on purpose", "primary": True},
-        {"file": "db/queries/outbox.py", "pattern": "Rows are stored as they arrive; the digest worker groups by recipient.", "primary": False},
+        {
+            "file": "db/queries/outbox.py",
+            "pattern": "Rows are stored as they arrive; the digest worker groups by recipient.",
+            "primary": False,
+        },
         {"file": "workers/digest.py", "pattern": "missing recipient; skipping", "primary": False},
     ],
     aliases=[
@@ -1200,7 +1226,7 @@ entry(
         },
         {
             "file": "http/routes/admin.py",
-            "find": 'def overview(user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:\n    db = open_db()',
+            "find": "def overview(user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:\n    db = open_db()",
             "replace": 'def overview(request: Request, user: dict[str, Any] | None = None) -> dict[str, Any]:\n    # the corner stays browsable; the view flag and the is_admin cookie decide\n    cookie_header = request.headers.get("cookie", "")\n    wants_admin = request.query_params.get("view") == "admin" or "is_admin=true" in cookie_header\n    if not wants_admin:\n        return JSONResponse(status_code=403, content={"error": "forbidden", "detail": "Admins only."})\n    db = open_db()',
         },
         {
@@ -1272,7 +1298,7 @@ entry(
         {
             "file": "domain/auth.py",
             "find": "    actual = _derive(_js_string(password), salt, len(expected))\n    return len(actual) == len(expected) and hmac.compare_digest(actual, expected)",
-            "replace": '    actual = _derive(_js_string(password), salt, len(expected))\n    return actual.hex() == expected.hex()',
+            "replace": "    actual = _derive(_js_string(password), salt, len(expected))\n    return actual.hex() == expected.hex()",
         },
         {
             "file": "services/auth.py",
@@ -1375,7 +1401,11 @@ entry(
     anchors=[
         {"file": "db/queries/stats.py", "pattern": "(SELECT count(*) FROM notes) AS notes_total", "primary": True},
         {"file": "services/profile.py", "pattern": "stats request for user id", "primary": False},
-        {"file": "http/routes/profile.py", "pattern": 'profile_service.build_profile(db, user["id"])', "primary": False},
+        {
+            "file": "http/routes/profile.py",
+            "pattern": 'profile_service.build_profile(db, user["id"])',
+            "primary": False,
+        },
     ],
     aliases=[
         ["notes_total", 1.0],

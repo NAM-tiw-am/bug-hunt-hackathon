@@ -29,7 +29,9 @@ def main() -> int:
             text = target.read_text(encoding="utf-8")
             count = text.count(patch["find"])
             if count == 0:
-                problems.append(f"{entry['ticket']}: find text NOT FOUND in {patch['file']}:\n---\n{patch['find'][:300]}\n---")
+                problems.append(
+                    f"{entry['ticket']}: find text NOT FOUND in {patch['file']}:\n---\n{patch['find'][:300]}\n---"
+                )
             elif count > 1:
                 problems.append(f"{entry['ticket']}: find text matches {count}x in {patch['file']}")
             else:

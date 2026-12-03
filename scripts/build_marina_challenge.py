@@ -284,11 +284,17 @@ def generate_level1_files(manifest: dict, output: Path = OUTPUT, lang: str = "js
         if lang == "py":
             if tc["kind"] == "module":
                 text = PY_MODULE_TC_TEMPLATE.format(
-                    tc_id=tc["id"], tc_id_lower=tc["id"].lower().replace("-", "_"), title=tc["title"], body=_indent(tc["body"], "    ")
+                    tc_id=tc["id"],
+                    tc_id_lower=tc["id"].lower().replace("-", "_"),
+                    title=tc["title"],
+                    body=_indent(tc["body"], "    "),
                 )
             else:
                 text = PY_HTTP_TC_TEMPLATE.format(
-                    tc_id=tc["id"], tc_id_lower=tc["id"].lower().replace("-", "_"), title=tc["title"], body=_indent(tc["body"], "        ")
+                    tc_id=tc["id"],
+                    tc_id_lower=tc["id"].lower().replace("-", "_"),
+                    title=tc["title"],
+                    body=_indent(tc["body"], "        "),
                 )
             (cases / f"test_{tc['id'].lower().replace('-', '_')}.py").write_text(text, encoding="utf-8")
         else:
@@ -1042,7 +1048,9 @@ def run_gates_b(manifest: dict) -> None:
     print("gate: injected option B shipped suite (pytest.ini narrows the default run to test/unit)")
     proc = run_pytest([], OPTION_B_INJECTED)
     if proc.returncode != 0:
-        fail(f"option B injected shipped suite must be green (the suite blesses shipped behaviour):\n{proc.stdout[-3000:]}")
+        fail(
+            f"option B injected shipped suite must be green (the suite blesses shipped behaviour):\n{proc.stdout[-3000:]}"
+        )
 
     print("gate: injected option B full run fails only at the strict search integration test")
     proc = run_pytest(["test/unit", "test/integration"], OPTION_B_INJECTED)

@@ -101,7 +101,7 @@ entry(
         {
             "file": "config/env.js",
             "find": "function pageLimitFrom(raw) {\n  return positiveInt(raw, DEFAULTS.pageLimit);\n}",
-            "replace": "function pageLimitFrom(raw) {\n  if (raw === undefined || raw === null || raw === \"\") {\n    return 0;\n  }\n  return positiveInt(raw, DEFAULTS.pageLimit);\n}",
+            "replace": 'function pageLimitFrom(raw) {\n  if (raw === undefined || raw === null || raw === "") {\n    return 0;\n  }\n  return positiveInt(raw, DEFAULTS.pageLimit);\n}',
         },
         {
             "file": "test/integration/api/notes.test.js",
@@ -248,8 +248,8 @@ entry(
     patches=[
         {
             "file": "http/routes/tags.js",
-            "find": "router.get(\"/:tagId/notes\", (req, res, next) => {\n  try {\n    const db = openDb();\n    const tagId = requireInt(req.params.tagId, \"tag id\");\n    const tag = tagsQueries.getTag(db, tagId);",
-            "replace": "router.get(\"/:tagId/notes\", (req, res, next) => {\n  try {\n    const db = openDb();\n    const tagId = requireInt(req.params.tagId, \"tag id\");\n    const tag = tagsQueries.getTag(db, req.params.tag_id);",
+            "find": 'router.get("/:tagId/notes", (req, res, next) => {\n  try {\n    const db = openDb();\n    const tagId = requireInt(req.params.tagId, "tag id");\n    const tag = tagsQueries.getTag(db, tagId);',
+            "replace": 'router.get("/:tagId/notes", (req, res, next) => {\n  try {\n    const db = openDb();\n    const tagId = requireInt(req.params.tagId, "tag id");\n    const tag = tagsQueries.getTag(db, req.params.tag_id);',
         },
         {
             "file": "test/integration/api/tags.test.js",
@@ -352,7 +352,11 @@ entry(
     ),
     primary_file="domain/pagination.js",
     patches=[
-        {"file": "domain/pagination.js", "find": '  title: "n.title COLLATE NOCASE",', "replace": '  ttle: "n.title COLLATE NOCASE",'},
+        {
+            "file": "domain/pagination.js",
+            "find": '  title: "n.title COLLATE NOCASE",',
+            "replace": '  ttle: "n.title COLLATE NOCASE",',
+        },
         {
             "file": "test/integration/api/notes.test.js",
             "find": '    const res = await app.call("GET", "/api/notes?sort=title&order=asc");\n    assert.equal(res.body.notes[0].title, "Container networking basics");\n    const res2 = await app.call("GET", "/api/notes?sort=title");\n    assert.equal(res2.body.notes[0].title, "Why B-trees beat linear scans");',
@@ -731,7 +735,7 @@ entry(
         {
             "file": "services/notes.js",
             "find": "function listNotes(db, { subject, sort, order, limit, offset }) {\n  return notesQueries.listNotes(db, {\n    subject: subject ? notesDomain.normalizeSubject(subject) : null,\n    sort,\n    order,\n    limit,\n    offset,\n  });\n}",
-            "replace": "function listNotes(db, { subject, sort, order, limit, offset }) {\n  const normalized = subject ? notesDomain.normalizeSubject(subject) : null;\n  const rows = notesQueries.listNotes(db, {\n    subject: normalized,\n    sort,\n    order,\n    limit,\n    offset,\n  });\n  if (subject && rows.length === 0) {\n    console.warn(`subject filter returned 0 rows for \"${subject}\"`);\n  }\n  return rows;\n}",
+            "replace": 'function listNotes(db, { subject, sort, order, limit, offset }) {\n  const normalized = subject ? notesDomain.normalizeSubject(subject) : null;\n  const rows = notesQueries.listNotes(db, {\n    subject: normalized,\n    sort,\n    order,\n    limit,\n    offset,\n  });\n  if (subject && rows.length === 0) {\n    console.warn(`subject filter returned 0 rows for "${subject}"`);\n  }\n  return rows;\n}',
         },
         {
             "file": "test/unit/domain/notes.test.js",

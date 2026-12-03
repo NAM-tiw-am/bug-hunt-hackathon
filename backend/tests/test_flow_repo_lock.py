@@ -170,9 +170,7 @@ def test_option_b_lock_scores_a_correct_report(client):
         assert float(total) > 0, "locking option B produces non-zero score-ledger entries"
         # GT stays a separate trust domain: the app session resolves only the
         # version id; the catalog itself is read on the gt session below.
-        version_id = s.execute(
-            text("SELECT id FROM app.challenge_versions WHERE slug = 'marina' LIMIT 1")
-        ).scalar_one()
+        version_id = s.execute(text("SELECT id FROM app.challenge_versions WHERE slug = 'marina' LIMIT 1")).scalar_one()
 
     # the seeded option B catalog mirrors option A's 22 level-scoped units
     with gt_session() as gts:
