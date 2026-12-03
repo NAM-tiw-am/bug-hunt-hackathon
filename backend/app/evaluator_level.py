@@ -12,8 +12,11 @@
   team per bug, so a teammate's matching report cannot double-award.
 - kind `level_artifact` (Levels 3-4): functional correctness is decided by
   organizer-run hidden tests and human review (ADR-019), so this handler opens
-  a review item with the artifact reference; scoring flows through the existing
-  review and test-results paths.
+  a review item with the artifact reference and claims the stage's
+  repair-ticket award units (stage config `repair_tickets`, expansion spec
+  6.1); components are then paid by the existing review and test-results
+  paths. A missing/empty unit plan or an unresolvable ticket claims nothing
+  and appends an audit note (fail closed, never a zero-point award).
 
 This module never trusts client verdicts and never touches participant-facing
 responses: verdicts stay hidden until feedback release, exactly like the v1
@@ -28,6 +31,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from . import jobs
+from .audit import audit_write
 from .db import app_session, gt_session
 from .matching import decide, decide_multi
 from .scoring import add_ledger_entry, claim_award_unit, compute_award_points
@@ -101,6 +105,112 @@ def _candidates_for_version(gt_session_, challenge_version_id: str, level: int):
     return out
 
 
+def _claim_artifact_award_units(session, sub) -> None:
+    """Claim the level stage's repair-ticket award units for an artifact
+    submission (reopened AUD-002, expansion spec 6.1).
+
+    The award-unit plan is the stage config's ``repair_tickets`` (Levels 3/4
+    score the repair set); base points for one ticket are the SUM of the
+    gt.gt_bugs rows carrying that ticket for the submission's frozen challenge
+    version (resolved in the gt session: the app_api role cannot read gt).
+    Fail-closed rules (DEVANSH spec 6.3): a missing/empty unit plan, or a
+    ticket with no positive-base gt rows for this version, claims nothing for
+    that unit and appends an audit note instead — never a zero-point award.
+    Claims reuse the shared claim_award_unit uniqueness path, so duplicate job
+    delivery is a no-op: existing claims for (stage, team, unit) are pre-read
+    exactly like the level_report path, and a losing concurrent claimer simply
+    sees False from the ON CONFLICT insert (REM-053).
+
+    Points are NOT paid here: the functional_test component is paid by
+    apply_test_results from per-ticket results, code_review/evidence_report by
+    the accepted-review path. This handler only secures the claims.
+    """
+    submission_id = str(sub["id"])
+    stage_id = str(sub["stage_id"])
+    team_id = str(sub["team_id"])
+    event_id = str(sub["event_id"])
+    challenge_version_id = str(sub["challenge_version_id"])
+    unit_plan = (sub["stage_config"] or {}).get("repair_tickets") or []
+    if not unit_plan:
+        # Fail closed: the review still decides acceptance, but no award unit
+        # can be claimed from an unplanned stage, so nothing can score yet.
+        audit_write(
+            session,
+            actor_id=None,
+            actor_role="system",
+            action="scoring.artifact_unit_plan_missing",
+            entity_type="submission",
+            entity_id=submission_id,
+            request_id="evaluator",
+            details={
+                "stage_id": stage_id,
+                "reason": "stage config carries no repair_tickets award-unit plan",
+            },
+            event_scope=f"event:{event_id}",
+        )
+        return
+    resolvable: set[str] = set()
+    unknown: list[str] = []
+    from .evaluator import _ticket_base_points
+
+    with gt_session() as gts:
+        for ticket in unit_plan:
+            pts = _ticket_base_points(gts, challenge_version_id, str(ticket))
+            # unknown (zero rows) or zero-base unit: fail closed for this unit
+            # only — claiming it would strand an award that can never produce
+            # a non-zero ledger row.
+            if pts is not None and pts > 0:
+                resolvable.add(str(ticket))
+            else:
+                unknown.append(str(ticket))
+    if unknown:
+        audit_write(
+            session,
+            actor_id=None,
+            actor_role="system",
+            action="scoring.artifact_unit_unresolvable",
+            entity_type="submission",
+            entity_id=submission_id,
+            request_id="evaluator",
+            details={
+                "stage_id": stage_id,
+                "units": unknown,
+                "reason": "no gt.gt_bugs rows with positive base points for this challenge version",
+            },
+            event_scope=f"event:{event_id}",
+        )
+    awarded = {
+        r[0]
+        for r in session.execute(
+            text(
+                "SELECT award_unit_id FROM app.award_claims WHERE stage_id = CAST(:s AS uuid) "
+                "AND team_id = CAST(:t AS uuid)"
+            ),
+            {"s": stage_id, "t": team_id},
+        ).all()
+    }
+    for ticket in sorted(resolvable):
+        if ticket in awarded:
+            # duplicate job delivery (or a teammate's artifact) already holds
+            # the unit: UNIQUE (stage, team, award_unit) makes re-claiming a no-op
+            continue
+        try:
+            with session.begin_nested():
+                claim_award_unit(
+                    session,
+                    event_id=event_id,
+                    stage_id=stage_id,
+                    team_id=team_id,
+                    award_unit_id=ticket,
+                    submission_id=submission_id,
+                )
+        except IntegrityError:
+            # Savepoint rolled back; a concurrent duplicate evaluation job won
+            # the claim between the pre-read and the insert (REM-053). The
+            # delivery stays a harmless retry, never a crashed job.
+            continue
+
+
 @jobs.handler("evaluate_level_submission")
 def evaluate_level_submission(payload: dict) -> None:
     submission_id = payload["submission_id"]
@@ -137,6 +247,11 @@ def evaluate_level_submission(payload: dict) -> None:
                     ),
                     {"id": str(uuid.uuid4()), "sid": submission_id},
                 )
+            # AUD-002: claim the stage's repair-ticket award units so the
+            # accepted-review and test-results paths have something to pay.
+            # Fail-closed plans keep NEEDS_REVIEW with zero claims (see
+            # _claim_artifact_award_units); review still decides acceptance.
+            _claim_artifact_award_units(session, sub)
             session.execute(
                 text("UPDATE app.submissions SET evaluation_state = 'NEEDS_REVIEW' WHERE id = CAST(:sid AS uuid)"),
                 {"sid": submission_id},

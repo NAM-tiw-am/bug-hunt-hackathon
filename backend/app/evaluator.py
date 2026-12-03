@@ -15,10 +15,12 @@ Score components per award unit (weights frozen in event config):
 from __future__ import annotations
 
 import json
+import uuid
 
 from sqlalchemy import text
 
 from . import jobs
+from .audit import audit_write
 from .db import app_session, gt_session
 from .matching import GtBugView, GtLocation, decide
 from .scoring import add_ledger_entry, build_leaderboard, claim_award_unit, compute_award_points, save_snapshot
@@ -110,6 +112,64 @@ def _has_component(
         query += " AND award_unit_id = :unit"
         params["unit"] = award_unit_id
     return session.execute(text(query), params).first() is not None
+
+
+def _ticket_base_points(gts, challenge_version_id: str, ticket: str) -> float | None:
+    """Base points of one repair-ticket award unit (Levels 3/4, AUD-002): the
+    SUM of the gt.gt_bugs rows carrying that ticket for the submission's frozen
+    challenge version. GT reads go through the gt_admin session (AGENTS.md
+    trust boundary; app_api cannot read gt at all).
+
+    Returns None when the ticket has no rows for the version (unknown unit):
+    callers fail closed for that unit instead of paying a zero-point award.
+    """
+    row = (
+        gts.execute(
+            text(
+                "SELECT count(*) AS n, COALESCE(SUM(points), 0) AS pts FROM gt.gt_bugs "
+                "WHERE challenge_version_id = CAST(:v AS uuid) AND ticket = :t"
+            ),
+            {"v": challenge_version_id, "t": ticket},
+        )
+        .mappings()
+        .first()
+    )
+    if int(row["n"]) == 0:
+        return None
+    return float(row["pts"])
+
+
+def _artifact_review_qualities(rubric: dict) -> tuple[float, float]:
+    """Map the five-axis review rubric onto artifact review/evidence qualities.
+
+    provisional artifact rubric mapping; owner ratification pending (DEVANSH
+    spec Q2). The recorded rubric (routers/review.py RubricScores) carries
+    functionality, root_cause, code_quality, testing and evidence, each already
+    normalized to 0..1 at the API boundary; direct rubric rows are clamped here
+    so the ledger can never hold an out-of-range factor.
+
+      review_quality   = mean of the available axes among (functionality,
+                         root_cause, code_quality, testing)
+      evidence_quality = the evidence axis, floored at 0.0 (the unplanned_valid
+                         max(..., 0.6) floor deliberately does NOT apply)
+
+    accept_full applies no extra floor and accept_partial halves only the
+    review quality (mirroring the legacy behavior); the caller owns both
+    decision rules. The kind='bug_report'/'level_report' formula
+    (code_quality*0.4 + root_cause*0.6 with its 0.5 floor) is untouched, and no
+    scoring weight is changed by this mapping.
+    """
+
+    def _norm(value) -> float:
+        try:
+            return max(0.0, min(1.0, float(value)))
+        except (TypeError, ValueError):
+            return 0.0
+
+    review_axes = ("functionality", "root_cause", "code_quality", "testing")
+    available = [_norm(rubric[axis]) for axis in review_axes if rubric.get(axis) is not None]
+    review_quality = sum(available) / len(available) if available else 0.0
+    return review_quality, _norm(rubric.get("evidence"))
 
 
 # MANUAL-REVALIDATION (REM-013): auto-accept thresholds need a measured blind-validation precision gate before production trust; decide/decide_multi are deterministic but uncalibrated.
@@ -422,44 +482,104 @@ def apply_review_outcome(payload: dict) -> None:
                 .get("scoring", {})
                 .get("weights", {"functional_test": 0.5, "code_review": 0.3, "evidence_report": 0.2})
             )
-            review_quality = float(rubric.get("code_quality", 0)) * 0.4 + float(rubric.get("root_cause", 0)) * 0.6
-            if decision == "accept_full":
-                review_quality = max(review_quality, 0.5)
-            if decision == "accept_partial":
-                review_quality *= 0.5
-            for unit_id in claims:
-                if _has_component(session, submission_id, "code_review", unit_id):
-                    continue
-                with gt_session() as gts:
-                    bug = gts.execute(
-                        text(
-                            "SELECT points FROM gt.gt_bugs WHERE code = :c AND challenge_version_id = CAST(:v AS uuid)"
-                        ),
-                        {"c": unit_id, "v": str(sub["challenge_version_id"])},
-                    ).first()
-                bug_points = float(bug[0]) if bug else 0.0
-                pts = compute_award_points(
-                    bug_points, weights, test_fraction=0.0, review_quality=review_quality, evidence_quality=0.0
+            if sub["kind"] == "level_artifact":
+                # AUD-002: artifact claims are repair-ticket units; pay the
+                # review and evidence components per claimed unit from the
+                # provisional rubric mapping (see _artifact_review_qualities).
+                # accept_full keeps review_quality as computed (no legacy 0.5
+                # floor); accept_partial halves it below. functional_test is
+                # NOT paid here: it comes from per-ticket test results.
+                review_quality, evidence_quality = _artifact_review_qualities(rubric)
+                if decision == "accept_partial":
+                    review_quality *= 0.5
+                for unit_id in sorted(str(u) for u in claims):
+                    with gt_session() as gts:
+                        bug_points = _ticket_base_points(gts, str(sub["challenge_version_id"]), unit_id)
+                    if bug_points is None or bug_points <= 0:
+                        # unknown/zero-base unit: nothing to pay, never a
+                        # zero-point award row (fail closed, spec 6.3)
+                        continue
+                    pts = compute_award_points(
+                        bug_points, weights, test_fraction=0.0, review_quality=review_quality, evidence_quality=evidence_quality
+                    )
+                    if not _has_component(session, submission_id, "code_review", unit_id):
+                        add_ledger_entry(
+                            session,
+                            tenant_id=str(sub["tenant_id"]),
+                            event_id=str(sub["event_id"]),
+                            stage_id=str(sub["stage_id"]),
+                            team_id=str(sub["team_id"]),
+                            submission_id=submission_id,
+                            award_unit_id=unit_id,
+                            component="code_review",
+                            kind="award",
+                            points=pts["code_review"],
+                            reason_code=decision.upper(),
+                            note=f"artifact review_quality={review_quality:.2f} rubric={json.dumps(rubric, default=str)[:300]}",
+                            dedupe_award=True,
+                        )
+                    if not _has_component(session, submission_id, "evidence_report", unit_id):
+                        add_ledger_entry(
+                            session,
+                            tenant_id=str(sub["tenant_id"]),
+                            event_id=str(sub["event_id"]),
+                            stage_id=str(sub["stage_id"]),
+                            team_id=str(sub["team_id"]),
+                            submission_id=submission_id,
+                            award_unit_id=unit_id,
+                            component="evidence_report",
+                            kind="award",
+                            points=pts["evidence_report"],
+                            reason_code=decision.upper(),
+                            note=f"artifact evidence_quality={evidence_quality:.2f} rubric={json.dumps(rubric, default=str)[:300]}",
+                            dedupe_award=True,
+                        )
+                session.execute(
+                    text("UPDATE app.submissions SET status='decided' WHERE id = CAST(:sid AS uuid)"),
+                    {"sid": submission_id},
                 )
-                add_ledger_entry(
-                    session,
-                    tenant_id=str(sub["tenant_id"]),
-                    event_id=str(sub["event_id"]),
-                    stage_id=str(sub["stage_id"]),
-                    team_id=str(sub["team_id"]),
-                    submission_id=submission_id,
-                    award_unit_id=unit_id,
-                    component="code_review",
-                    kind="award",
-                    points=pts["code_review"],
-                    reason_code=decision.upper(),
-                    note=f"rubric={json.dumps(rubric, default=str)[:300]}",
-                    dedupe_award=True,
+            else:
+                # legacy bug_report/level_report formula (unchanged): the review
+                # quality is code_quality*0.4 + root_cause*0.6 with the floors
+                # below; only the code_review component is paid here.
+                review_quality = float(rubric.get("code_quality", 0)) * 0.4 + float(rubric.get("root_cause", 0)) * 0.6
+                if decision == "accept_full":
+                    review_quality = max(review_quality, 0.5)
+                if decision == "accept_partial":
+                    review_quality *= 0.5
+                for unit_id in claims:
+                    if _has_component(session, submission_id, "code_review", unit_id):
+                        continue
+                    with gt_session() as gts:
+                        bug = gts.execute(
+                            text(
+                                "SELECT points FROM gt.gt_bugs WHERE code = :c AND challenge_version_id = CAST(:v AS uuid)"
+                            ),
+                            {"c": unit_id, "v": str(sub["challenge_version_id"])},
+                        ).first()
+                    bug_points = float(bug[0]) if bug else 0.0
+                    pts = compute_award_points(
+                        bug_points, weights, test_fraction=0.0, review_quality=review_quality, evidence_quality=0.0
+                    )
+                    add_ledger_entry(
+                        session,
+                        tenant_id=str(sub["tenant_id"]),
+                        event_id=str(sub["event_id"]),
+                        stage_id=str(sub["stage_id"]),
+                        team_id=str(sub["team_id"]),
+                        submission_id=submission_id,
+                        award_unit_id=unit_id,
+                        component="code_review",
+                        kind="award",
+                        points=pts["code_review"],
+                        reason_code=decision.upper(),
+                        note=f"rubric={json.dumps(rubric, default=str)[:300]}",
+                        dedupe_award=True,
+                    )
+                session.execute(
+                    text("UPDATE app.submissions SET status='decided' WHERE id = CAST(:sid AS uuid)"),
+                    {"sid": submission_id},
                 )
-            session.execute(
-                text("UPDATE app.submissions SET status='decided' WHERE id = CAST(:sid AS uuid)"),
-                {"sid": submission_id},
-            )
         elif decision == "reject_invalid":
             # REM-011: a rejected report that was auto-awarded (evidence_report ledger
             # entry + award claim) must net to zero: append one reversal entry per
@@ -629,9 +749,31 @@ def apply_review_outcome(payload: dict) -> None:
 
 @jobs.handler("apply_test_results")
 def apply_test_results(payload: dict) -> None:
-    """Organizer-recorded functional test results for every claimed award unit."""
+    """Organizer-recorded functional test results for every claimed award unit.
+
+    bug_report / level_report keep the legacy aggregate contract: one
+    (tests_passed, tests_total) fraction pays every claimed unit. level_artifact
+    submissions (AUD-002) carry per-ticket results instead
+    (payload["tickets"] = [{ticket, tests_passed, tests_total}, ...]): each
+    claimed repair-ticket unit is paid from its own recorded fraction, the
+    aggregate fields are ignored, and unknown tickets are skipped with an audit
+    note (recording never claims new units here).
+
+    Append-only payment: the functional_test component for one (submission,
+    award unit) is paid at most once via the 0005 dedupe partial unique index
+    (dedupe_award=True), computed from the ticket fraction at FIRST payment.
+    Re-recording refreshes app.submission_ticket_results (ON CONFLICT DO
+    UPDATE) but never retro-changes or repeats an already-paid component.
+    Units with no recorded ticket, a zero fraction, or unknown/zero base points
+    pay no functional component at all (never a zero-point award row).
+    """
     submission_id = payload["submission_id"]
-    passed, total = int(payload["tests_passed"]), int(payload["tests_total"])
+    ticket_results = payload.get("tickets")
+    passed = total = None
+    if ticket_results is None:
+        # legacy aggregate contract (bug_report / level_report): parsed exactly
+        # as before so existing payloads behave byte-identically.
+        passed, total = int(payload["tests_passed"]), int(payload["tests_total"])
     with app_session() as session:
         sub = _submission(session, submission_id)
         if sub is None:
@@ -656,33 +798,36 @@ def apply_test_results(payload: dict) -> None:
             .get("scoring", {})
             .get("weights", {"functional_test": 0.5, "code_review": 0.3, "evidence_report": 0.2})
         )
-        for unit_id in claims:
-            if _has_component(session, submission_id, "functional_test", unit_id):
-                continue
-            with gt_session() as gts:
-                bug = gts.execute(
-                    text("SELECT points FROM gt.gt_bugs WHERE code = :c AND challenge_version_id = CAST(:v AS uuid)"),
-                    {"c": unit_id, "v": str(sub["challenge_version_id"])},
-                ).first()
-            bug_points = float(bug[0]) if bug else 0.0
-            pts = compute_award_points(
-                bug_points, weights, test_fraction=passed / total, review_quality=0.0, evidence_quality=0.0
-            )
-            add_ledger_entry(
-                session,
-                tenant_id=str(sub["tenant_id"]),
-                event_id=str(sub["event_id"]),
-                stage_id=str(sub["stage_id"]),
-                team_id=str(sub["team_id"]),
-                submission_id=submission_id,
-                award_unit_id=unit_id,
-                component="functional_test",
-                kind="award",
-                points=pts["functional_test"],
-                reason_code="TEST_RESULTS",
-                note=f"passed {passed}/{total}",
-                dedupe_award=True,
-            )
+        if sub["kind"] == "level_artifact":
+            _pay_artifact_test_results(session, sub, claims, weights, ticket_results, recorded_by=payload.get("actor_id"))
+        else:
+            for unit_id in claims:
+                if _has_component(session, submission_id, "functional_test", unit_id):
+                    continue
+                with gt_session() as gts:
+                    bug = gts.execute(
+                        text("SELECT points FROM gt.gt_bugs WHERE code = :c AND challenge_version_id = CAST(:v AS uuid)"),
+                        {"c": unit_id, "v": str(sub["challenge_version_id"])},
+                    ).first()
+                bug_points = float(bug[0]) if bug else 0.0
+                pts = compute_award_points(
+                    bug_points, weights, test_fraction=passed / total, review_quality=0.0, evidence_quality=0.0
+                )
+                add_ledger_entry(
+                    session,
+                    tenant_id=str(sub["tenant_id"]),
+                    event_id=str(sub["event_id"]),
+                    stage_id=str(sub["stage_id"]),
+                    team_id=str(sub["team_id"]),
+                    submission_id=submission_id,
+                    award_unit_id=unit_id,
+                    component="functional_test",
+                    kind="award",
+                    points=pts["functional_test"],
+                    reason_code="TEST_RESULTS",
+                    note=f"passed {passed}/{total}",
+                    dedupe_award=True,
+                )
         from .scoring import finalize_submission_score
 
         finalize_submission_score(
@@ -695,6 +840,104 @@ def apply_test_results(payload: dict) -> None:
             tenant_id=str(sub["tenant_id"]),
             received_at=sub["received_at"],
             kind=sub["kind"],
+        )
+
+
+def _pay_artifact_test_results(session, sub, claims, weights, ticket_results, *, recorded_by: str | None) -> None:
+    """Per-ticket functional_test payment for level_artifact submissions (AUD-002).
+
+    Each claimed repair-ticket unit is paid once from its own recorded
+    fraction (see apply_test_results for the append-only payment contract).
+    """
+    submission_id = str(sub["id"])
+    if not ticket_results:
+        # fail closed: the recording endpoint validates and passes per-ticket
+        # results, so a queue payload without them is a contract violation —
+        # dead-letter it instead of silently scoring the artifact zero.
+        raise ValueError(f"apply_test_results for level_artifact submission {submission_id} requires per-ticket results")
+    claimed = {str(u) for u in claims}
+    fractions: dict[str, float] = {}
+    recorded: dict[str, tuple[int, int]] = {}
+    for result in ticket_results:
+        ticket = str(result.get("ticket") or "")
+        tests_passed, tests_total = int(result["tests_passed"]), int(result["tests_total"])
+        if tests_total < 1 or tests_passed < 0 or tests_passed > tests_total:
+            # the endpoint validates this; a malformed queue payload cannot be
+            # paid and must fail loudly rather than fabricate a fraction
+            raise ValueError(
+                f"invalid per-ticket test result for {ticket!r}: {tests_passed}/{tests_total} "
+                f"(submission {submission_id})"
+            )
+        if ticket not in claimed:
+            # never claim new units here; an unknown ticket (not a claimed
+            # award unit of this submission) is skipped with an audit note so
+            # the operator can reconcile the plan (DEVANSH spec 6.4 req. 2)
+            audit_write(
+                session,
+                actor_id=None,
+                actor_role="system",
+                action="scoring.artifact_ticket_unknown",
+                entity_type="submission",
+                entity_id=submission_id,
+                request_id="evaluator",
+                details={"ticket": ticket, "reason": "ticket is not a claimed award unit of this submission"},
+                event_scope=f"event:{sub['event_id']}",
+            )
+            continue
+        fractions[ticket] = tests_passed / tests_total
+        recorded[ticket] = (tests_passed, tests_total)
+        # persist/refresh the deterministic per-ticket result record; the row
+        # is refreshable, the ledger payment above/below is not
+        session.execute(
+            text(
+                "INSERT INTO app.submission_ticket_results "
+                "(id, submission_id, ticket, tests_passed, tests_total, recorded_by) "
+                "VALUES (CAST(:id AS uuid), CAST(:sid AS uuid), :ticket, :p, :t, CAST(:rb AS uuid)) "
+                "ON CONFLICT (submission_id, ticket) DO UPDATE SET "
+                "tests_passed = EXCLUDED.tests_passed, tests_total = EXCLUDED.tests_total, "
+                "recorded_by = EXCLUDED.recorded_by, recorded_at = now()"
+            ),
+            {
+                "id": str(uuid.uuid4()),
+                "sid": submission_id,
+                "ticket": ticket,
+                "p": tests_passed,
+                "t": tests_total,
+                "rb": recorded_by,
+            },
+        )
+    for unit_id in sorted(claimed):
+        if _has_component(session, submission_id, "functional_test", unit_id):
+            continue
+        fraction = fractions.get(unit_id)
+        if fraction is None or fraction <= 0:
+            # no recorded ticket (or a 0/N fraction) pays no functional
+            # component: a zero-point award row would misrepresent the unit
+            continue
+        with gt_session() as gts:
+            bug_points = _ticket_base_points(gts, str(sub["challenge_version_id"]), unit_id)
+        if bug_points is None or bug_points <= 0:
+            # unknown/zero-base unit: nothing to pay (claim-time fail-closed
+            # guard; never a zero-point award)
+            continue
+        tests_passed, tests_total = recorded[unit_id]
+        pts = compute_award_points(
+            bug_points, weights, test_fraction=fraction, review_quality=0.0, evidence_quality=0.0
+        )
+        add_ledger_entry(
+            session,
+            tenant_id=str(sub["tenant_id"]),
+            event_id=str(sub["event_id"]),
+            stage_id=str(sub["stage_id"]),
+            team_id=str(sub["team_id"]),
+            submission_id=submission_id,
+            award_unit_id=unit_id,
+            component="functional_test",
+            kind="award",
+            points=pts["functional_test"],
+            reason_code="TEST_RESULTS",
+            note=f"ticket={unit_id} passed {tests_passed}/{tests_total}",
+            dedupe_award=True,
         )
 
 
