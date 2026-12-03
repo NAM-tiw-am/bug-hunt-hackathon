@@ -416,6 +416,16 @@ STATUS_PASS = "pass"
 STATUS_FAIL = "fail"
 STATUS_NOT_APPLICABLE = "not_applicable"
 
+#: Sentinel harness CLIs historically recorded when no operator was provided
+#: (FINDING 6): it is NOT an operator identity, and completeness_problems maps
+#: it exactly like a missing one so it can never bypass the hard check below.
+OPERATOR_UNRECORDED = "unrecorded"
+#: Explicit identity for a run the harness executed itself with no human
+#: operator (offline replays, self-checks). Like the harness-self review
+#: signature, it documents the run instead of claiming provenance it lacks:
+#: the gap stays recorded in completeness_problems without flipping the status.
+OPERATOR_HARNESS_SELF = "harness-self"
+
 #: Completeness problems that make a passing run dishonest (not merely
 #: incomplete): an evidence run with no recorded operator has no provenance at
 #: all, so finalize_status refuses to finalize it as pass. The remaining
@@ -540,8 +550,12 @@ class EvidenceRun:
         ]
         if empty_fields and status != STATUS_NOT_APPLICABLE:
             problems.append("evidence fields empty: " + ", ".join(sorted(empty_fields)))
-        if not self.operator:
+        if not self.operator or self.operator == OPERATOR_UNRECORDED:
+            # FINDING 6: the "unrecorded" sentinel is not an operator identity;
+            # recording it (or recording nothing) keeps the hard problem live.
             problems.append("operator not recorded")
+        elif self.operator == OPERATOR_HARNESS_SELF:
+            problems.append("operator recorded as harness-self (no human operator; not a signed run)")
         if status == STATUS_PASS and not (self.independent_reviewer and self.review_signature):
             problems.append("pass recorded without independent reviewer / review signature")
         return problems

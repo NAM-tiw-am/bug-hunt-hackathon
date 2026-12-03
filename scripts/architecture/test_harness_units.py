@@ -24,6 +24,13 @@ against the shipped backend (F1-F4 of the v3.6 orchestration round):
 - F4a  finalize_status refuses a pass with an unmet hard completeness requirement
 - F4b  finish exits nonzero for any failure (including a declared FAILED status)
 - F4c  review_signature populated as an explicit harness self-signature
+
+Red-team round (FINDING n labels below are that round's, distinct from F1-F4):
+
+- FINDING 4  wifi failed reconnect after a prior success still counts a disconnect
+- FINDING 6  the "unrecorded" operator sentinel cannot bypass the hard completeness
+             check; route_measure --operator is optional with no sentinel default
+- FINDING 7  e2e_journey drain_jobs fails on dead letters at drain completion
 """
 
 from __future__ import annotations
@@ -45,6 +52,19 @@ def load_script(name: str):
     mod_name = f"harness_units_{name}"
     if mod_name not in sys.modules:
         spec = importlib.util.spec_from_file_location(mod_name, ARCH_DIR / f"{name}.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[mod_name]
+
+
+def load_repo_script(rel_path: str):
+    """Load a script from the repo's scripts/ directory (relative to ARCH_DIR's
+    parent) as a module, e.g. e2e_journey.py for offline wait-helper checks."""
+    path = ARCH_DIR.parent / rel_path
+    mod_name = f"harness_units_{path.stem.replace('-', '_')}"
+    if mod_name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(mod_name, path)
         module = importlib.util.module_from_spec(spec)
         sys.modules[mod_name] = module
         spec.loader.exec_module(module)
@@ -87,6 +107,32 @@ def test_finalize_status_gates_on_hard_completeness():
     assert run.finalize_status() == evidence.STATUS_FAIL, run.finalize_status()
     run.operator = "operator-1"
     assert run.finalize_status() == evidence.STATUS_PASS
+
+
+def test_operator_sentinel_cannot_bypass_hard_completeness():
+    # FINDING 6: the literal "unrecorded" sentinel is NOT an operator identity.
+    # A run that records it (the old CLI default) must hit the hard
+    # completeness check exactly like a run with no operator at all.
+    sentinel = evidence.EvidenceRun(script="unit", run_id="rt6a", operator=evidence.OPERATOR_UNRECORDED)
+    sentinel.evaluate_gate("G", "d", evidence.GATE_PASS, "ok")
+    problems = sentinel.completeness_problems(evidence.STATUS_PASS)
+    assert "operator not recorded" in problems, problems
+    assert sentinel.finalize_status() == evidence.STATUS_FAIL, sentinel.finalize_status()
+    # the explicit harness-self identity documents the gap on the record
+    # without flipping the status (a harness self-run stays a pass candidate
+    # whose record states it is not a signed acceptance)
+    selfrun = evidence.EvidenceRun(script="unit", run_id="rt6b", operator=evidence.OPERATOR_HARNESS_SELF)
+    selfrun.evaluate_gate("G", "d", evidence.GATE_PASS, "ok")
+    self_problems = selfrun.completeness_problems(evidence.STATUS_PASS)
+    assert "operator not recorded" not in self_problems, self_problems
+    assert any("harness-self" in p and "operator" in p for p in self_problems), self_problems
+    assert selfrun.finalize_status() == evidence.STATUS_PASS, selfrun.finalize_status()
+    # a real recorded operator clears the operator problem entirely
+    real = evidence.EvidenceRun(script="unit", run_id="rt6c", operator="operator-1")
+    real.evaluate_gate("G", "d", evidence.GATE_PASS, "ok")
+    real_problems = real.completeness_problems(evidence.STATUS_PASS)
+    assert "operator not recorded" not in real_problems, real_problems
+    assert all("harness-self" not in p for p in real_problems), real_problems
 
 
 def test_finalize_status_explicit_fail_and_not_applicable():
@@ -398,6 +444,17 @@ class WifiFakeHttp:
         return None
 
 
+class WifiFailingHttp:
+    """Offline stand-in whose every GET fails at the transport layer (impaired
+    network): the reconnect loop can never re-establish a server state hash."""
+
+    def get(self, url, headers=None, json=None):
+        raise httpx.ConnectError("impaired network: no route to host")
+
+    def close(self):
+        return None
+
+
 def _pin_fake_client(fake: WifiFakeHttp):
     """Context manager pinning wifi.httpx.Client to the offline fake (the
     harness re-creates its http client on every disconnect)."""
@@ -475,6 +532,40 @@ def test_wifi_reconnect_survival_and_divergence_checks():
             assert client.survival_violations[0]["acked_revision"] == 7
         if want_divergence:
             assert client.divergence_events[0]["detail"]
+
+
+def test_wifi_reconnect_failure_after_success_counts_disconnect():
+    # FINDING 4 (red-team round): a failed reconnect AFTER a prior successful
+    # reconnect still increments disconnects (and reconnect_s grows by
+    # MAX_RECONNECT_S), instead of only becoming a divergence event - the
+    # §14.6 unplanned-disconnect rate must see every failed reconnect.
+    client = wifi.SyntheticClient("http://harness.test", "client-004", 1, 1, "4@example.test", "pw")
+    client.workspace_id = "w-1"
+    ok_fake = WifiFakeHttp(state_queue=[{"revision": 3, "state_hash": "s3", "locked": False, "status": "open"}])
+    with _pin_fake_client(ok_fake):
+        client._disconnect_reconnect()
+    assert client.disconnects == 0, client.disconnects
+    assert client.reconnect_s and client.reconnect_s[0] < wifi.MAX_RECONNECT_S, client.reconnect_s
+    assert not client.divergence_events, client.divergence_events
+    # second reconnect: every read fails (impaired network), so state stays None
+    client.acked_changes = 1
+    client.last_acked = (3, "acked-hash")
+    real_max = wifi.MAX_RECONNECT_S
+    patched_max = 0.05  # patched small so the offline unit stays fast
+    wifi.MAX_RECONNECT_S = patched_max
+    try:
+        with _pin_fake_client(WifiFailingHttp()):
+            client._disconnect_reconnect()
+    finally:
+        wifi.MAX_RECONNECT_S = real_max
+    assert client.disconnects == 1, client.disconnects
+    assert client.reconnect_s[-1] == patched_max, (
+        "a failed reconnect appends the MAX_RECONNECT_S penalty to reconnect_s",
+        client.reconnect_s,
+    )
+    # the survival/divergence check still runs on the failed reconnect: the
+    # server view never settled, so the divergence record keeps that evidence
+    assert any("never settled" in e["detail"] for e in client.divergence_events), client.divergence_events
 
 
 def test_soak_default_is_the_60_minute_requirement():
@@ -732,6 +823,79 @@ def test_compression_basis_label_matches_arithmetic():
             result["editor_core_compressed_bytes"],
             recomputed,
         )
+
+
+def test_route_measure_operator_flag_optional_records_harness_self():
+    # FINDING 6: --operator stays optional and defaults to None (never the
+    # "unrecorded" sentinel); an omitted flag records the explicit harness-self
+    # identity on the evidence run (with the gap recorded), a given operator is
+    # recorded verbatim.
+    base = ["--frontend-dist", "d", "--manifest", "m", "--url", "https://vps.example.com/editor"]
+    plain = [*base, "--browser", "chrome", "--cache", "cold", "--out", "o.json"]
+    args = route.build_parser().parse_args(plain)
+    assert args.operator is None, "the CLI default must not be a truthy sentinel"
+    assert route.build_parser().parse_args([*plain, "--operator", "operator-9"]).operator == "operator-9"
+    with tempfile.TemporaryDirectory() as td:
+        dist = make_dist(Path(td))
+        argv = [
+            "--frontend-dist",
+            str(dist),
+            "--manifest",
+            str(dist / ".vite" / "manifest.json"),
+            "--url",
+            "https://vps.example.com/editor",
+            "--browser",
+            "chrome",
+            "--cache",
+            "cold",
+        ]
+        out1 = Path(td) / "r1" / "result.json"
+        route.main([*argv, "--out", str(out1)])
+        record1 = json.loads((Path(td) / "r1" / "evidence.json").read_text())
+        assert record1["operator"] == evidence.OPERATOR_HARNESS_SELF, record1["operator"]
+        assert any("harness-self" in p and "operator" in p for p in record1["completeness_problems"]), (
+            record1["completeness_problems"],
+        )
+        out2 = Path(td) / "r2" / "result.json"
+        route.main([*argv, "--out", str(out2), "--operator", "operator-9"])
+        record2 = json.loads((Path(td) / "r2" / "evidence.json").read_text())
+        assert record2["operator"] == "operator-9", record2["operator"]
+        assert all("harness-self" not in p for p in record2["completeness_problems"]), record2["completeness_problems"]
+
+
+def test_e2e_drain_jobs_fails_on_dead_letters():
+    # FINDING 7: drain_jobs observes dead_letters and must FAIL the drain when
+    # the queue still reports dead letters at completion, with the same
+    # expected-vs-observed diagnostics as the other wait helpers. Offline
+    # check: live_ops is scripted, so no running stack is needed.
+    journey = load_repo_script("e2e_journey.py")
+
+    def scripted_live(states):
+        remaining = list(states)
+
+        def _live(oc, event_id):
+            return remaining.pop(0) if len(remaining) > 1 else remaining[0]
+
+        return _live
+
+    def view(age: float, dead: int) -> dict:
+        return {"job_queue": {"oldest_queued_age_s": age, "dead_letters": dead}, "review_backlog": 1}
+
+    original = journey.live_ops
+    try:
+        journey.live_ops = scripted_live([view(12, 0), view(0, 0), view(0, 0)])
+        journey.drain_jobs(None, "event-1", timeout_s=10)  # a clean drain passes
+        journey.live_ops = scripted_live([view(5, 3), view(0, 3), view(0, 3)])
+        try:
+            journey.drain_jobs(None, "event-1", timeout_s=10)
+        except AssertionError as exc:
+            assert "dead letters" in str(exc), str(exc)
+            assert "expected: dead_letters == 0 at drain completion" in str(exc), str(exc)
+            assert "dead_letters" in str(exc) and "3" in str(exc), str(exc)
+        else:
+            raise AssertionError("drain_jobs must fail when dead letters remain at drain completion")
+    finally:
+        journey.live_ops = original
 
 
 # ---------------------------------------------------------------------------

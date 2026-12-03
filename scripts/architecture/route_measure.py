@@ -439,8 +439,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--errors-json", default=None, help="optional runtime capture: requests + runtime errors")
     parser.add_argument(
         "--operator",
-        default="unrecorded",
-        help="operator identity recorded on the §17.1 evidence run (default: unrecorded)",
+        default=None,
+        help="operator identity recorded on the §17.1 evidence run (default: harness-self when omitted)",
     )
     parser.add_argument(
         "--out", required=True, help="result JSON path; recommended docs/architecture-evidence/<run-id>/result.json"
@@ -450,7 +450,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    run = EvidenceRun(script="route_measure", run_id=evidence.new_run_id("route"), operator=args.operator)
+    # FINDING 6: --operator no longer defaults to the "unrecorded" sentinel (a
+    # truthy value that silently bypassed the hard completeness check). An
+    # omitted flag records the explicit harness-self identity instead, so the
+    # evidence record documents the missing operator instead of hiding it.
+    run = EvidenceRun(
+        script="route_measure",
+        run_id=evidence.new_run_id("route"),
+        operator=args.operator or evidence.OPERATOR_HARNESS_SELF,
+    )
     # F3a: populate the §17.1 run digests like every other harness (repo
     # architecture/code/config digests) - route_measure never called set_digests.
     run.set_digests(evidence.default_repo_digests(evidence.resolve_repo_root()))

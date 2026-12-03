@@ -14,6 +14,8 @@ All background-work waits are CONDITION-BASED (register item 'Make the E2E worke
 drain condition-based'): every wait polls observable state through the admin
 endpoints with a bounded monotonic deadline and distinct per-condition
 helpers, and on timeout prints expected vs observed states + ids + elapsed.
+The worker drain (drain_jobs) additionally FAILS when the queue still
+reports dead letters at drain completion.
 
 The journey is organizer-side CI tooling: it reads organizer/gt-manifest.json
 at runtime (same trust pattern as backend/tests/flow_helpers.py) but never
@@ -217,7 +219,10 @@ def live_ops(oc: httpx.Client, event_id: str) -> dict:
 
 def drain_jobs(oc: httpx.Client, event_id: str, timeout_s: float = 60.0) -> None:
     """Condition-based worker drain: wait until the control-room job queue
-    reports NO queued job on two consecutive polls.
+    reports NO queued job on two consecutive polls, then FAIL when the queue
+    still reports dead letters at drain completion (FINDING 7: a drained
+    queue that produced dead letters is not a clean drain; the failure carries
+    the same expected-vs-observed diagnostics as the other wait helpers).
 
     A claimed-but-running job is invisible to the queue age, so one drained
     poll is not proof; two consecutive drained polls (with the worker polling
@@ -240,13 +245,19 @@ def drain_jobs(oc: httpx.Client, event_id: str, timeout_s: float = 60.0) -> None
         streak["drained"] = streak["drained"] + 1 if obs["oldest_queued_age_s"] == 0 else 0
         return streak["drained"] >= 2
 
-    wait_until(
+    observation = wait_until(
         observe,
         satisfied,
         "two consecutive polls with oldest_queued_age_s == 0 (no queued jobs)",
         "worker job queue drain",
         timeout_s,
     )
+    if observation["dead_letters"] > 0:
+        raise AssertionError(
+            "worker job queue drained with dead letters; "
+            "expected: dead_letters == 0 at drain completion; "
+            f"observed: {json.dumps(observation, default=str)[:1500]}"
+        )
 
 
 def _admin_export_rows(oc: httpx.Client, event_id: str, kind: str) -> list[dict]:

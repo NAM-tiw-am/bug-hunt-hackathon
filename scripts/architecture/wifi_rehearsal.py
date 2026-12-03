@@ -594,10 +594,12 @@ class SyntheticClient:
                     break
             except httpx.HTTPError:
                 time.sleep(0.2)
-        if state is None and not self.reconnect_s:
+        if state is None:
+            # every failed reconnect is a disconnect for the §14.6 rate (F4):
+            # the old `and not self.reconnect_s` guard dropped repeat failures
+            # into the divergence bucket only, hiding them from the rate.
             self.disconnects += 1
             self.reconnect_s.append(MAX_RECONNECT_S)
-            return
         self._check_mutation_survival_and_divergence(state)
 
     def _observe_locked(self, deadline_s: float) -> bool:

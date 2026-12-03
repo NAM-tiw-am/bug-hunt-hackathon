@@ -60,6 +60,11 @@ jobs:
           backend/.venv/bin/pip install -r backend/requirements.txt -r backend/requirements-dev.txt
       - name: Activate backend virtualenv
         run: echo "$PWD/backend/.venv/bin" >> "$GITHUB_PATH"
+      # FINDING 11 (red-team round): the v3.6 harness unit checks ran in no CI
+      # job. They are plain python, offline (no DB, no network), and reuse the
+      # backend virtualenv's httpx, so they ride this job.
+      - name: Architecture harness unit checks (offline)
+        run: python scripts/architecture/test_harness_units.py
       - name: Lint (ruff check)
         run: ruff check .
       - name: Format check (ruff format)
