@@ -8,8 +8,15 @@
 #   identifier for ops verification, not the secret itself; flag plaintexts
 #   are generated at packaging time into untracked manifests (AUD-041) and
 #   never committed.
+#
+# Documented exposure (upstream): the same manifest entered pushed history at
+#   commit ad202e0 before main untracked it (41d91c1). Tree is clean since the
+#   df6f749 merge; AGENTS.md forbids history rewrite. Exposure is recorded in
+#   docs/V3_6_REMAINING_WORK.md orchestration status; pre-event JWT_SECRET/flag
+#   rotation (already required) covers it.
 0a359eecca7f5420d4e3179cdaf4c8665b165511:organizer/sidequest-flags.json:generic-api-key:4
 ecdebb9321c031bc206299868e71e0128d803d82:organizer/sidequest-flags.json:generic-api-key:4
+ad202e0f180cf6af28cdeb0f504b7852c16af144:organizer/sidequest-flags.json:generic-api-key:4
 #
 # frontend/tests/render/auth_provider.test.mjs - the matched value
 # "tok-journey-1234567890" is an obviously fake bearer token in a render

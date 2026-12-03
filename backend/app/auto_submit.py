@@ -27,7 +27,7 @@ from .audit import audit_write
 from .db import app_session, uuid7
 from .errors import ApiError
 from .jobs import handler
-from .level_submissions import MAX_LOCATIONS, FlagIn, _compute_diff_from_draft, _stage_computed_diff, _validate_flag
+from .level_submission import MAX_LOCATIONS, FlagIn, _compute_diff_from_draft, _stage_computed_diff, _validate_flag
 
 # REM-021: fixed key for the singleton-scheduler pg advisory lock. Every
 # worker uses the same constant so exactly one of them holds the scheduler
@@ -155,7 +155,12 @@ def _auto_payload_for(
             note,
         )
     # Levels 3-4: compute the diff of the saved workspace against the frozen base.
-    # Event-scoped like the router path: the draft lookup keys on (author, event, level).
+    # AUD-017 fix: _compute_diff_from_draft takes (session, user_id, event_id,
+    # level_no, challenge_version_id); the call below previously dropped the
+    # event_id argument, so every L3/4 deadline auto-submit raised TypeError
+    # (user_id landed in event_id, level_no in level_no, challenge_version_id
+    # shifted into the wrong slot). Event-scoped like the router path: the
+    # draft lookup keys on (author, event, level).
     diff = _compute_diff_from_draft(session, user_id, str(member["event_id"]), level_no, challenge_version_id)
     if diff.strip():
         meta = _stage_computed_diff(session, member, user_id, level_no, diff)

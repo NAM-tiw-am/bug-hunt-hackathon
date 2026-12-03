@@ -12,8 +12,11 @@
   team per bug, so a teammate's matching report cannot double-award.
 - kind `level_artifact` (Levels 3-4): functional correctness is decided by
   organizer-run hidden tests and human review (ADR-019), so this handler opens
-  a review item with the artifact reference; scoring flows through the existing
-  review and test-results paths.
+  a review item with the artifact reference and claims the stage's
+  repair-ticket award units (stage config `repair_tickets`, expansion spec
+  6.1); components are then paid by the existing review and test-results
+  paths. A missing/empty unit plan or an unresolvable ticket claims nothing
+  and appends an audit note (fail closed, never a zero-point award).
 
 This module never trusts client verdicts and never touches participant-facing
 responses: verdicts stay hidden until feedback release, exactly like the v1
@@ -28,6 +31,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from . import jobs
+from .audit import audit_write
 from .db import app_session, gt_session
 from .matching import decide, decide_multi
 from .scoring import DEFAULT_COMPONENT_WEIGHTS, add_ledger_entry, claim_award_unit, compute_award_points
@@ -188,17 +192,30 @@ def evaluate_level_submission(payload: dict) -> None:
             .mappings()
             .all()
         }
-        if sub["stage_kind"] != "level":
-            # AUD-022: the evaluated level comes only from the server-owned
-            # stage row. A level submission on a non-level stage is a data
-            # integrity failure: fail closed (the job retries, then dead
-            # letters with this diagnostic) instead of letting payload or job
-            # data pick which ground-truth level is searched (spec 6.1).
+        # AUD-022: the level ordinal is server-owned. It comes from the
+        # persisted stage row (stage kind + ordinal), never from the mutable
+        # submission payload or the job payload: a forged payload must not
+        # choose which ground-truth level is searched. A submission not
+        # attached to a valid level stage fails closed (ValueError ->
+        # dead-letter) instead of falling back to Level 1.
+        if sub["stage_kind"] != "level" or sub["stage_ordinal"] is None:
             raise ValueError(
-                f"submission {submission_id} is attached to stage {sub['stage_id']} "
-                f"of kind {sub['stage_kind']!r}; refusing payload-derived level selection"
+                f"submission {submission_id} is not attached to a level stage "
+                f"(stage_kind={sub['stage_kind']!r}, stage_ordinal={sub['stage_ordinal']!r}); "
+                "refusing to derive a level from payload data (AUD-022)"
             )
-        level_no = int(sub["stage_ordinal"])
+        try:
+            level_no = int(sub["stage_ordinal"])
+        except (TypeError, ValueError) as err:
+            raise ValueError(
+                f"submission {submission_id} is attached to a level stage with an invalid "
+                f"ordinal {sub['stage_ordinal']!r} (AUD-022)"
+            ) from err
+        if level_no < 1:
+            raise ValueError(
+                f"submission {submission_id} is attached to a level stage with an out-of-range "
+                f"ordinal {level_no} (AUD-022)"
+            )
 
     with gt_session() as gts:
         candidates = _candidates_for_version(gts, challenge_version_id, level_no)

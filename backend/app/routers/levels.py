@@ -40,7 +40,7 @@ from ..db import app_session, db_now, uuid7
 from ..deps import Principal, get_principal, rate_limit, require_rules_accepted
 from ..errors import ApiError
 from ..jobs import enqueue
-from ..level_submissions import (  # AUD-017/REM-050: domain module owns the shared contract
+from ..level_submission import (  # AUD-017/REM-050: flag contract + draft/diff helpers live in the domain module
     MAX_LOCATIONS,
     FlagIn,
     _compute_diff_from_draft,
@@ -187,8 +187,8 @@ def _challenge_of_choice(s, choice: dict) -> str:
 
 
 # --- payload models -----------------------------------------------------------
-# FlagLocation / FlagIn live in app.level_submissions (AUD-017/REM-050) and are
-# re-exported through the import at the top of this module.
+# FlagIn/FlagLocation/MAX_LOCATIONS/_validate_flag/_file_exists moved to
+# app/level_submission.py (AUD-017/REM-050) and are imported above.
 
 
 class LevelSubmitIn(BaseModel):

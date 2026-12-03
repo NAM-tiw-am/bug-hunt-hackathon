@@ -368,13 +368,27 @@ def release_claim(item_id: str, body: ReleaseIn, request: Request, p: Principal 
         # submission whose claim sat on a different current state (e.g. an
         # auto_accept_confirm item on a matched_auto submission, or an
         # artifact still in received) instead of restoring it.
-        s.execute(
+        # Merge hardening (upstream): skip the revert when ANOTHER claimed
+        # review item of the same submission still holds a live claim
+        # (two-item submissions, e.g. after a needs_second_review requeue) -
+        # releasing one item must not stomp the in_review state the sibling
+        # claim relies on. The stage row lock this transaction already holds
+        # serializes against sibling claim/decision endpoints.
+        other_claimed = s.execute(
             text(
-                "UPDATE app.submissions SET status='needs_review' "
-                "WHERE id = CAST(:sid AS uuid) AND status = 'in_review'"
+                "SELECT 1 FROM app.review_items WHERE submission_id = CAST(:sid AS uuid) "
+                "AND id <> CAST(:i AS uuid) AND status = 'claimed' LIMIT 1"
             ),
-            {"sid": str(row["submission_id"])},
-        )
+            {"sid": str(row["submission_id"]), "i": item_id},
+        ).first()
+        if other_claimed is None:
+            s.execute(
+                text(
+                    "UPDATE app.submissions SET status='needs_review' "
+                    "WHERE id = CAST(:sid AS uuid) AND status = 'in_review'"
+                ),
+                {"sid": str(row["submission_id"])},
+            )
         audit_write(
             s,
             actor_id=p.id,
@@ -464,6 +478,7 @@ class RubricScores(BaseModel):
 
 
 # MANUAL-REVALIDATION (REM-061): decision payload contract needs boundary tests against docs/API_REFERENCE.md.
+# AUD-017/REM-050: the legal decision set is single-sourced in review_decisions.
 class DecisionIn(BaseModel):
     # The vocabulary is single-sourced in app.review_decisions (AUD-017/REM-050).
     decision: str = Field(pattern="^(" + "|".join(REVIEW_DECISIONS) + ")$")
@@ -471,7 +486,8 @@ class DecisionIn(BaseModel):
     notes: str | None = Field(default=None, max_length=2000)
 
 
-# REFACTOR (REM-050): decision handling duplicated with evaluator.apply_review_outcome; extract a shared review-outcome service in v2.
+# REM-050: decision handling single-sourced with evaluator.apply_review_outcome
+# through review_decisions.REVIEW_DECISION_OUTCOMES (was a duplicated dict).
 @router.post("/review/items/{item_id}/decision")
 def record_decision(item_id: str, body: DecisionIn, request: Request, p: Principal = _decide_guard):
     """Record a reviewer decision and queue ledger application atomically.
@@ -507,6 +523,21 @@ def record_decision(item_id: str, body: DecisionIn, request: Request, p: Princip
             )
         if row["status"] == "decided":
             raise ApiError("VALIDATION_ERROR", details={"decision": "Already decided."})
+        # Artifact submissions are scored exclusively by their repair-ticket
+        # plan (AUD-002): evaluation claims the planned units up front, so an
+        # unplanned_valid here would pay a synthetic severity-based award unit
+        # on top of the per-ticket plan (double-pay). The decision is refused
+        # before anything is recorded; legacy bug_report keeps unplanned_valid.
+        if body.decision == "unplanned_valid" and row["kind"] == "level_artifact":
+            raise ApiError(
+                "VALIDATION_ERROR",
+                details={
+                    "decision": (
+                        "Artifact submissions are scored by the stage's repair-ticket plan; "
+                        "unplanned_valid applies only to bug_report submissions."
+                    )
+                },
+            )
         owns_claim = row["status"] == "claimed" and row["claimed_by"] is not None and str(row["claimed_by"]) == p.id
         # REM-012: deciding requires the reviewer's own live claim. DEC-6 removed
         # the former admin override: organizers/admins are monitor-only on the

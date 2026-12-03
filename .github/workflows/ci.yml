@@ -60,6 +60,11 @@ jobs:
           backend/.venv/bin/pip install -r backend/requirements.txt -r backend/requirements-dev.txt
       - name: Activate backend virtualenv
         run: echo "$PWD/backend/.venv/bin" >> "$GITHUB_PATH"
+      # FINDING 11 (red-team round): the v3.6 harness unit checks ran in no CI
+      # job. They are plain python, offline (no DB, no network), and reuse the
+      # backend virtualenv's httpx, so they ride this job.
+      - name: Architecture harness unit checks (offline)
+        run: python scripts/architecture/test_harness_units.py
       - name: Lint (ruff check)
         run: ruff check .
       - name: Format check (ruff format)
@@ -91,7 +96,7 @@ jobs:
           - group: admin-followups
             tests: >-
               tests/test_admin_5_1_followups.py
-              tests/test_feature_flags.py
+              tests/test_feature_flags.py tests/test_penalty_snapshot_refresh.py
           - group: auth
             tests: >-
               tests/test_auth.py tests/test_auth_http_lifecycle.py
@@ -102,7 +107,7 @@ jobs:
               tests/test_packaging_flag_bootstrap.py
           - group: evaluator
             tests: >-
-              tests/test_security_dependencies.py tests/test_evaluator_handlers.py
+              tests/test_security_dependencies.py tests/test_evaluator_handlers.py tests/test_evaluator_level_selection.py
               tests/test_results_release.py tests/test_evaluator_matching.py tests/test_matching.py
               tests/test_rate_limit_eviction.py tests/test_release_barrier_and_late_mutations.py
               tests/test_review_decision_mapping.py
@@ -113,7 +118,6 @@ jobs:
               tests/test_participant_public_state.py
               tests/test_participant_review_announcements.py
               tests/test_participant_submission_responses.py
-              tests/test_review_claim_release.py
               tests/test_role_matrix.py
               tests/test_review_second_review.py tests/test_error_http.py
               tests/test_authorization.py tests/test_malpractice.py
@@ -138,20 +142,23 @@ jobs:
               tests/test_worker_jobs.py tests/test_worker_flow.py
               tests/test_worker_auto_submit.py
               tests/test_artifact_quota_cleanup.py
-              tests/test_level_artifact_scoring.py
           - group: v3.6-execution
             tests: >-
               tests/test_execution_judging.py tests/test_execution_practice.py
               tests/test_execution_queue.py tests/test_artifacts_pipeline.py
-              tests/test_advisory_governance.py tests/test_v36_fixes.py
+              tests/test_advisory_governance.py tests/test_v36_fixes.py tests/test_level_artifact_scoring.py
           # Round 3, nit 15: test_malpractice.py (participant shard) and
           # test_virtual_paths.py (auth shard) previously ran here too -
-          # duplicated shards, wasted CI minutes.
+          # duplicated shards, wasted CI minutes. Upstream's newer matrix
+          # registrations (test_level_artifact_scoring, test_import_boundaries,
+          # test_review_claim_release) are kept in their chosen shards; each
+          # test file runs in exactly one shard.
           - group: v3.6-workspace
             tests: >-
               tests/test_architecture_harnesses.py
-              tests/test_submission_fence.py
-              tests/test_workspace_service.py tests/test_body_size_limits.py
+              tests/test_submission_fence.py tests/test_import_boundaries.py
+              tests/test_workspace_service.py tests/test_review_claim_release.py
+              tests/test_body_size_limits.py
               tests/test_body_size_limit.py
     env:
       CI_DB: bughunt_test

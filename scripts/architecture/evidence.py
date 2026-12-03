@@ -8,10 +8,20 @@ failed predicate.  This module is the single source of truth for:
 - the numeric threshold registry every harness predicates against,
 - shared case constants (preset50 / cap72) from §13.3 and §14,
 - the exit-nonzero-on-failed-predicate helper,
-- percentile math and digest helpers used across the harnesses.
+- percentile math and digest helpers used across the harnesses,
+- the §6.3 canonical workspace change payload (change_bytes + change_hash over
+  exactly those bytes) shared by the live-drive harnesses.
 
 A reviewer who did not author the change signs the run; missing evidence is a
 failure, not a pass by narrative.
+
+``review_signature`` is a HARNESS SELF-SIGNATURE, not a human sign-off: the
+harness binds the run id, the exact ``result.json`` bytes and the recorded repo
+digests so the artifacts it produced are tamper-evident. It does not identify an
+independent reviewer and it does NOT satisfy any requirement for a real signed
+evidence run (§17.1 still requires a reviewer who did not author the change to
+accept the run). ``completeness_problems()`` records this limitation on every
+harness-only run that finalizes as ``pass``.
 """
 
 from __future__ import annotations
@@ -359,6 +369,32 @@ def autosave_attempts_per_second(participants: int) -> float:
     return participants * THRESHOLDS["autosave_attempts_per_client_s"]
 
 
+def workspace_change_payload(
+    client_change_id: str, base_revision: int, content: str, *, path: str = "note.txt", recovery: bool = False
+) -> dict[str, Any]:
+    """§6.3 ``PATCH /v1/workspaces/{id}/changes`` body.
+
+    ``change_bytes`` is the canonical full-document string (mirrors
+    ``app.workspace.encode_document`` exactly: ``json.dumps({"files": ...},
+    sort_keys=True, separators=(",", ":"), ensure_ascii=False)``) and
+    ``change_hash`` its SHA-256 hex over exactly those bytes. The server
+    re-hashes the submitted ``change_bytes`` and rejects a mismatch
+    (``VALIDATION_ERROR``), so a hash computed over any other bytes than the
+    exact payload submitted is always a stale hash. ``client_change_id`` must
+    be a UUID string of 32-64 characters (``ChangeIn`` bounds and the
+    ``workspace_revisions.client_change_id`` uuid column).
+    """
+    files = {path: {"content": content, "mode": "100644"}}
+    change_bytes = json.dumps({"files": files}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return {
+        "client_change_id": client_change_id,
+        "base_revision": int(base_revision),
+        "change_bytes": change_bytes,
+        "change_hash": bytes_sha256(change_bytes.encode("utf-8")),
+        "recovery": bool(recovery),
+    }
+
+
 def drain_window_break_even(window_seconds: float, attempts: int) -> float:
     """§13.3 window break-even: window_seconds / (submissions x passes)."""
     return window_seconds / attempts
@@ -379,6 +415,25 @@ GATE_BACKEND_UNAVAILABLE = "backend_unavailable"
 STATUS_PASS = "pass"
 STATUS_FAIL = "fail"
 STATUS_NOT_APPLICABLE = "not_applicable"
+
+#: Sentinel harness CLIs historically recorded when no operator was provided
+#: (FINDING 6): it is NOT an operator identity, and completeness_problems maps
+#: it exactly like a missing one so it can never bypass the hard check below.
+OPERATOR_UNRECORDED = "unrecorded"
+#: Explicit identity for a run the harness executed itself with no human
+#: operator (offline replays, self-checks). Like the harness-self review
+#: signature, it documents the run instead of claiming provenance it lacks:
+#: the gap stays recorded in completeness_problems without flipping the status.
+OPERATOR_HARNESS_SELF = "harness-self"
+
+#: Completeness problems that make a passing run dishonest (not merely
+#: incomplete): an evidence run with no recorded operator has no provenance at
+#: all, so finalize_status refuses to finalize it as pass. The remaining
+#: completeness problems (empty evidence fields, a pass recorded without an
+#: independent reviewer) are recorded on the run for the independent reviewer
+#: (§17.1) but do not flip the status: a harness self-run is a pass candidate
+#: whose record states that it is not a signed acceptance.
+HARD_COMPLETENESS_PROBLEMS: frozenset[str] = frozenset({"operator not recorded"})
 
 
 @dataclass
@@ -419,7 +474,9 @@ class EvidenceRun:
     operator: str | None = None
     independent_reviewer: str | None = None
     review_signature: str | None = None
-    status: str = STATUS_FAIL
+    # None = derive from the gates + completeness when the run is finalized; an
+    # explicitly declared value (fail / not_applicable) is never upgraded.
+    status: str | None = None
     not_applicable_reason: str | None = None
     required_endpoints: list[str] = field(default_factory=list)
     extra: dict[str, Any] = field(default_factory=dict)
@@ -455,15 +512,35 @@ class EvidenceRun:
         self.fault_injection_points.append({"point": point, "detail": detail})
 
     def finalize_status(self) -> str:
-        """Overall status: not_applicable wins only when explicitly declared."""
+        """Overall status, honestly derived.
+
+        - an explicitly declared ``not_applicable`` wins (§20.4 conditional gate);
+        - an explicitly declared ``fail`` is never upgraded to pass;
+        - any failed gate forces fail;
+        - a pass candidate must additionally have no hard completeness problem
+          (``HARD_COMPLETENESS_PROBLEMS``): unmet completeness requirements force
+          the honest status instead of a narrative pass (§17.1). Remaining
+          completeness problems stay recorded on the run for the reviewer.
+        """
         if self.status == STATUS_NOT_APPLICABLE:
             return STATUS_NOT_APPLICABLE
+        if self.status == STATUS_FAIL:
+            return STATUS_FAIL
         if any(not g["passed"] for g in self.gates.values()):
+            return STATUS_FAIL
+        hard = [p for p in self.completeness_problems(STATUS_PASS) if p in HARD_COMPLETENESS_PROBLEMS]
+        if hard:
             return STATUS_FAIL
         return STATUS_PASS
 
-    def completeness_problems(self) -> list[str]:
-        """§17.1: missing evidence is a failure, not a pass by narrative."""
+    def completeness_problems(self, status: str | None = None) -> list[str]:
+        """§17.1: missing evidence is a failure, not a pass by narrative.
+
+        ``status`` evaluates the record against a candidate status (used by
+        ``finalize_status`` before the run status is final); it defaults to the
+        current run status.
+        """
+        status = self.status if status is None else status
         problems: list[str] = []
         empty_fields = [
             f
@@ -471,11 +548,15 @@ class EvidenceRun:
             if f not in ("run_id", "start_time", "end_time", "status", "not_applicable_reason")
             and (getattr(self, f) in (None, {}, []))
         ]
-        if empty_fields and self.status != STATUS_NOT_APPLICABLE:
+        if empty_fields and status != STATUS_NOT_APPLICABLE:
             problems.append("evidence fields empty: " + ", ".join(sorted(empty_fields)))
-        if not self.operator:
+        if not self.operator or self.operator == OPERATOR_UNRECORDED:
+            # FINDING 6: the "unrecorded" sentinel is not an operator identity;
+            # recording it (or recording nothing) keeps the hard problem live.
             problems.append("operator not recorded")
-        if self.status == STATUS_PASS and not (self.independent_reviewer and self.review_signature):
+        elif self.operator == OPERATOR_HARNESS_SELF:
+            problems.append("operator recorded as harness-self (no human operator; not a signed run)")
+        if status == STATUS_PASS and not (self.independent_reviewer and self.review_signature):
             problems.append("pass recorded without independent reviewer / review signature")
         return problems
 
@@ -500,19 +581,68 @@ class EvidenceRun:
 
         ``out_path`` is the --out value; its parent directory is the run
         directory (recommended: ``docs/architecture-evidence/<run-id>/``).
+
+        Ordering guarantee (§17.1): the run status is FINALIZED FIRST and
+        injected into the result envelope before ``result.json`` is written, so
+        ``artifact_hashes["result.json"]`` always covers the final bytes (never
+        a stale/empty status) and ``review_signature`` binds exactly the bytes
+        on disk. If ``result`` carries a ``status`` key it is overwritten with
+        the finalized value; callers must not rewrite the file afterwards.
         """
         run_dir = out_path.parent
+        self.status = self.finalize_status()
+        if isinstance(result, dict) and "status" in result:
+            result["status"] = self.status
         result_path = write_json(out_path, result)
         self.log_hashes = {name: bytes_sha256(text.encode("utf-8")) for name, text in (logs or {}).items()}
-        self.artifact_hashes = {"result.json": bytes_sha256(result_path.read_bytes())}
+        result_bytes = result_path.read_bytes()
+        self.artifact_hashes = {"result.json": bytes_sha256(result_bytes)}
+        self.review_signature = harness_self_signature(
+            self.run_id,
+            result_bytes,
+            {
+                "architecture_sha256": self.architecture_sha256,
+                "code_sha256": self.code_sha256,
+                "config_sha256": self.config_sha256,
+            },
+        )
         evidence_path = write_json(run_dir / "evidence.json", self.to_record())
         return {"result": result_path, "evidence": evidence_path, "run_dir": run_dir}
 
 
+def harness_self_signature(run_id: str, result_bytes: bytes, digests: dict[str, str | None]) -> str:
+    """Harness self-signature over the reviewer-observable artifacts of a run.
+
+    Binds the run id, the exact ``result.json`` bytes written to disk and the
+    repo digests recorded on the run. This is a tamper-evidence checksum the
+    harness computes over its own output; it is NOT a human sign-off, it does
+    not identify an independent reviewer, and it does NOT satisfy any
+    requirement for a real signed evidence run (§17.1: a reviewer who did not
+    author the change signs the run). The ``harness-self:`` prefix keeps the
+    nature of the value self-describing inside evidence.json.
+    """
+    payload = {
+        "kind": "harness-self-signature/v1",
+        "run_id": run_id,
+        "result_json_sha256": bytes_sha256(result_bytes),
+        "architecture_sha256": digests.get("architecture_sha256"),
+        "code_sha256": digests.get("code_sha256"),
+        "config_sha256": digests.get("config_sha256"),
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return "harness-self:" + bytes_sha256(canonical)
+
+
 def finish(evidence_run: EvidenceRun, result: dict[str, Any], out_path: Path) -> tuple[int, dict[str, Path]]:
-    """Write the run and return the process exit code: nonzero on any failed predicate."""
+    """Write the run and return the process exit code: nonzero on any failed predicate.
+
+    The status is (re-)finalized here, so the exit code always reflects the
+    final honest status: 0 only for a clean pass or an explicitly declared
+    not_applicable; 1 for a failed predicate, an unmet hard completeness
+    requirement, or an explicitly declared failure.
+    """
     paths = evidence_run.write_run(out_path, result)
-    status = evidence_run.status
+    status = evidence_run.finalize_status()
     exit_code = 0 if status in (STATUS_PASS, STATUS_NOT_APPLICABLE) else 1
     return exit_code, paths
 

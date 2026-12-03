@@ -15,10 +15,12 @@ Score components per award unit (weights frozen in event config):
 from __future__ import annotations
 
 import json
+import uuid
 
 from sqlalchemy import text
 
 from . import jobs
+from .audit import audit_write
 from .db import app_session, gt_session
 from .errors import ApiError
 from .matching import GtBugView, GtLocation, decide
@@ -129,7 +131,6 @@ def _has_component(
     return session.execute(text(query), params).first() is not None
 
 
-# MANUAL-REVALIDATION (REM-013): auto-accept thresholds need a measured blind-validation precision gate before production trust; decide/decide_multi are deterministic but uncalibrated.
 @jobs.handler("evaluate_submission")
 def evaluate_submission(payload: dict) -> None:
     submission_id = payload["submission_id"]
@@ -390,6 +391,81 @@ def verify_flag(payload: dict) -> None:
             text("UPDATE app.submissions SET status='matched_auto', matched_bug_code=:k WHERE id = CAST(:sid AS uuid)"),
             {"k": flag["flag_key"], "sid": submission_id},
         )
+
+
+# Still-evaluable submission statuses (the status model's non-terminal set;
+# anything else — matched_auto / duplicate / rejected_auto / decided /
+# ledgered / disputed — is decided or otherwise terminal and must not be
+# re-evaluated). evaluate_level_submission itself is a no-op past the
+# publication-marker gate, so a published stage cannot be disturbed either.
+ARTIFACT_EVALUABLE_STATUSES = ("received", "needs_review", "in_review")
+
+
+def _requeue_artifact_claim_attempts(session, rejected_sub) -> int:
+    """AUD-002 stranding recovery: re-run award-unit claiming for teammates.
+
+    The first-evaluated artifact of a team claims the stage's entire
+    repair-ticket set; when that submission is later rejected, its claims are
+    released, but artifacts teammates submitted in the meantime were evaluated
+    against the full claim set and hold nothing — the freed units would stay
+    stranded (rescore refuses non-bug_report kinds). After a rejected artifact
+    releases its claims, every OTHER still-evaluable artifact submission of the
+    same stage and team re-runs evaluate_level_submission, which is idempotent
+    (existing claims are pre-read, the review-item insert is deduped) and
+    re-claims the freed units.
+
+    Returns the number of submissions a job was enqueued for.
+    """
+    stage_id = str(rejected_sub["stage_id"])
+    team_id = str(rejected_sub["team_id"])
+    submission_id = str(rejected_sub["id"])
+    others = (
+        session.execute(
+            text(
+                "SELECT id FROM app.submissions WHERE stage_id = CAST(:s AS uuid) "
+                "AND team_id = CAST(:t AS uuid) AND kind = 'level_artifact' "
+                "AND id <> CAST(:sid AS uuid) AND status = ANY(CAST(:statuses AS varchar[]))"
+            ),
+            {"s": stage_id, "t": team_id, "sid": submission_id, "statuses": list(ARTIFACT_EVALUABLE_STATUSES)},
+        )
+        .scalars()
+        .all()
+    )
+    requeued: list[str] = []
+    for other_row in others:
+        other_id = str(other_row)
+        # Dedupe like the artifact_lifecycle/snapshot enqueue guards:
+        # at-least-once delivery must not stack duplicate evaluation jobs
+        # for one submission.
+        pending = session.execute(
+            text(
+                "SELECT 1 FROM app.jobs WHERE kind = 'evaluate_level_submission' "
+                "AND payload ->> 'submission_id' = :sid AND status IN ('queued', 'running') LIMIT 1"
+            ),
+            {"sid": other_id},
+        ).first()
+        if pending:
+            continue
+        jobs.enqueue(session, "evaluate_level_submission", {"submission_id": other_id})
+        requeued.append(other_id)
+    if requeued:
+        audit_write(
+            session,
+            actor_id=None,
+            actor_role="system",
+            action="scoring.artifact_claims_requeued",
+            entity_type="submission",
+            entity_id=submission_id,
+            request_id="evaluator",
+            details={
+                "stage_id": stage_id,
+                "team_id": team_id,
+                "requeued_submissions": requeued,
+                "reason": "rejected artifact released award-unit claims; sibling artifacts re-run their claim attempt",
+            },
+            event_scope=f"event:{rejected_sub['event_id']}",
+        )
+    return len(requeued)
 
 
 # ANSWER-PACK (REM-007): rescore re-runs this deterministic evaluator via the admin-triggered rescore endpoint; the full answer-pack/candidate-bug escalation pipeline is deferred (owner decision).
@@ -740,6 +816,12 @@ def apply_review_outcome(payload: dict) -> None:
                 text("UPDATE app.submissions SET status=:st WHERE id = CAST(:sid AS uuid)"),
                 {"st": submission_status_for(decision), "sid": submission_id},
             )
+            # AUD-002 stranding recovery: the released claims freed award
+            # units that sibling artifacts evaluated against the full claim
+            # set can never pick up on their own; give them a fresh
+            # evaluation so they re-claim against the now-free units.
+            if sub["kind"] == "level_artifact" and claim_rows:
+                _requeue_artifact_claim_attempts(session, sub)
         elif decision == "unplanned_valid":
             # REM-012: a valid-but-unkeyed defect is treated as an accept and scored on
             # the spot (code_review + evidence_report from the reviewer rubric); the

@@ -1,29 +1,21 @@
-"""Level-submission domain helpers shared by the HTTP router and the worker
-(AUD-017 / REM-050, baseline 7.5).
+"""Level submission domain module (AUD-017 / REM-050).
 
-This module owns the level-submission contract that both the participant
-router (``routers/levels.py``) and the deadline worker (``auto_submit.py``)
-must agree on: the flag payload models and their validation against the
-frozen repo version, the location cap, and the draft-to-diff artifact
-staging. Both import from here; neither imports the other's internals.
+The flag contract, its validation rules and the server-side draft/diff
+artifact helpers are shared by the participant HTTP surface
+(`routers/levels.py`) and the deadline auto-submit worker
+(`auto_submit.py`). They are domain logic, not router logic, so they live
+here and BOTH callers import from this module.
 
-The names keep their historical router spelling (leading underscores
-included) so existing importers keep working unchanged. Helper behavior
-and docstrings are behavior-identical to the router's last event-scoped
-definitions (the deadline and router paths share one event-scoped
-_compute_diff_from_draft since PR 99's follow-ups); this is a move, not a
-redesign.
-
-This module never touches the gt schema and never decides verdicts:
-validation is structural (taxonomy, spans, file existence), and evaluation
-stays in the evaluator workers.
+Import-boundary rule (AUD-017): this module must never import anything from
+``app.routers`` - the dependency direction is router -> domain, never the
+reverse. `tests/test_import_boundaries.py` parses this file with the AST and
+fails if the boundary regresses.
 """
 
 from __future__ import annotations
 
 from pydantic import BaseModel, Field
 from sqlalchemy import text
-from sqlalchemy.orm import Session
 
 from . import storage
 from .db import uuid7
@@ -47,7 +39,7 @@ CATEGORIES = {
 MAX_LOCATIONS = 5  # Level 2 ordered location list cap (spec 6.4)
 
 
-def _file_exists(s: Session, challenge_version_id: str, path: str, max_line: int | None = None) -> int | None:
+def _file_exists(s, challenge_version_id: str, path: str, max_line: int | None = None) -> int | None:
     """Return the file's line count when it exists in the frozen repo, else None."""
     row = s.execute(
         text("SELECT line_count FROM app.challenge_files WHERE challenge_version_id = CAST(:c AS uuid) AND path = :p"),
@@ -58,16 +50,8 @@ def _file_exists(s: Session, challenge_version_id: str, path: str, max_line: int
     return int(row[0])
 
 
-def _validate_flag(s: Session, flag: FlagIn, level_no: int, challenge_version_id: str, cfg: dict) -> dict:
+def _validate_flag(s, flag: FlagIn, level_no: int, challenge_version_id: str, cfg: dict) -> dict:
     """Validate one flag against the frozen repo version. Returns canonical dict."""
-    # Review fix (round 3, nit 3): check the kind contract FIRST. The field
-    # checks used to run before this guard, so a flags payload on Level 3/4
-    # with a short title reported "title required" instead of the actual
-    # error - flags cannot be submitted at L3/L4 at all. Unreachable via
-    # today's callers (the router gates kind per level); keeps the error
-    # honest for future callers.
-    if level_no >= 3:
-        raise ApiError("SUBMISSION_INVALID", details={"flags": "Levels 3 and 4 submit artifacts, not flags."})
     if not flag.title or len(flag.title.strip()) < 5:
         raise ApiError("SUBMISSION_INVALID", details={"title": "Required, 5-120 characters."})
     if len(flag.title) > 120:
@@ -83,6 +67,8 @@ def _validate_flag(s: Session, flag: FlagIn, level_no: int, challenge_version_id
         raise ApiError(
             "LOCATION_INVALID", details={"locations": f"Level 2 flags carry 1 to {MAX_LOCATIONS} ordered locations."}
         )
+    if level_no >= 3:
+        raise ApiError("SUBMISSION_INVALID", details={"flags": "Levels 3 and 4 submit artifacts, not flags."})
     canon_locations = []
     for loc in flag.locations:
         line_count = _file_exists(s, challenge_version_id, loc.file_path)
@@ -108,7 +94,25 @@ def _validate_flag(s: Session, flag: FlagIn, level_no: int, challenge_version_id
     }
 
 
-def _compute_diff_from_draft(s: Session, user_id: str, event_id: str, level_no: int, challenge_version_id: str) -> str:
+# --- payload models -----------------------------------------------------------
+
+
+class FlagLocation(BaseModel):
+    file_path: str = Field(max_length=500)
+    line_start: int = Field(ge=1, le=100000)
+    line_end: int = Field(ge=1, le=100000)
+
+
+class FlagIn(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    category: str
+    description: str = Field(min_length=1, max_length=2000)
+    evidence: str | None = Field(default=None, max_length=2000)
+    claimed_severity: str | None = Field(default=None, pattern="^(low|medium|high|critical)$")
+    locations: list[FlagLocation] = Field(default_factory=list, max_length=MAX_LOCATIONS)
+
+
+def _compute_diff_from_draft(s, user_id: str, event_id: str, level_no: int, challenge_version_id: str) -> str:
     """Unified diff between the frozen base repo and the participant's server
     draft for this level. Computed on the server from authoritative copies."""
     import difflib
@@ -147,7 +151,7 @@ def _compute_diff_from_draft(s: Session, user_id: str, event_id: str, level_no: 
     return "".join(out)
 
 
-def _stage_computed_diff(s: Session, member: dict, user_id: str, level_no: int, diff_text: str) -> dict:
+def _stage_computed_diff(s, member: dict, user_id: str, level_no: int, diff_text: str) -> dict:
     saved = storage.save(user_id, level_no, "diff", f"level{level_no}-draft.diff", diff_text.encode())
     artifact_id = str(uuid7())
     s.execute(
@@ -176,21 +180,3 @@ def _stage_computed_diff(s: Session, member: dict, user_id: str, level_no: int, 
         "size_bytes": saved["size_bytes"],
         "storage_key": saved["storage_key"],
     }
-
-
-# --- payload models -----------------------------------------------------------
-
-
-class FlagLocation(BaseModel):
-    file_path: str = Field(max_length=500)
-    line_start: int = Field(ge=1, le=100000)
-    line_end: int = Field(ge=1, le=100000)
-
-
-class FlagIn(BaseModel):
-    title: str = Field(min_length=1, max_length=120)
-    category: str
-    description: str = Field(min_length=1, max_length=2000)
-    evidence: str | None = Field(default=None, max_length=2000)
-    claimed_severity: str | None = Field(default=None, pattern="^(low|medium|high|critical)$")
-    locations: list[FlagLocation] = Field(default_factory=list, max_length=MAX_LOCATIONS)

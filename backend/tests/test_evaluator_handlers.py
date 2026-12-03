@@ -17,15 +17,23 @@ from sqlalchemy import text
 
 @pytest.fixture()
 def evaluation_case(seeded_db):
+    # AUD-022: level_report submissions must live on real level stages (the
+    # evaluator no longer derives the level from the payload), so the case
+    # stages are the seeded Level 1 / Level 2 stages; the challenge version
+    # still comes from the main-stage assignment row (an event-wide record).
     with app_session() as session:
         case = (
             session.execute(
                 text(
-                    "SELECT t.id AS team_id, t.event_id, e.tenant_id, tm.user_id, st.id AS stage_id, "
+                    "SELECT t.id AS team_id, t.event_id, e.tenant_id, tm.user_id, "
+                    "(SELECT st1.id FROM app.stages st1 WHERE st1.event_id = t.event_id "
+                    " AND st1.kind = 'level' AND st1.ordinal = 1 LIMIT 1) AS stage_id, "
+                    "(SELECT st2.id FROM app.stages st2 WHERE st2.event_id = t.event_id "
+                    " AND st2.kind = 'level' AND st2.ordinal = 2 LIMIT 1) AS level2_stage_id, "
                     "a.challenge_version_id FROM app.teams t JOIN app.events e ON e.id = t.event_id "
                     "JOIN app.team_members tm ON tm.team_id = t.id JOIN app.users u ON u.id = tm.user_id "
-                    "JOIN app.stages st ON st.event_id = t.event_id AND st.kind = 'main' "
-                    "JOIN app.assignments a ON a.stage_id = st.id "
+                    "JOIN app.assignments a ON a.stage_id = (SELECT stm.id FROM app.stages stm "
+                    " WHERE stm.event_id = t.event_id AND stm.kind = 'main' LIMIT 1) "
                     "WHERE u.email = 'p1.team1@example.com' LIMIT 1"
                 )
             )
@@ -33,6 +41,24 @@ def evaluation_case(seeded_db):
             .one()
         )
         reviewer_id = session.execute(text("SELECT id FROM app.users WHERE role = 'reviewer' LIMIT 1")).scalar_one()
+        # release_feedback resolves the stage ceiling from the stage's
+        # assignment rows; mirror the main-stage assignment onto the Level 1
+        # stage so publish-time penalties/defaults behave exactly like the
+        # four-level flow this suite models.
+        session.execute(
+            text(
+                "INSERT INTO app.assignments (id, event_id, stage_id, challenge_version_id, team_id) "
+                "VALUES (CAST(:id AS uuid), CAST(:event AS uuid), CAST(:stage AS uuid), "
+                "CAST(:version AS uuid), CAST(:team AS uuid))"
+            ),
+            {
+                "id": str(uuid.uuid4()),
+                "event": case["event_id"],
+                "stage": case["stage_id"],
+                "version": case["challenge_version_id"],
+                "team": case["team_id"],
+            },
+        )
     return {**{key: str(value) for key, value in case.items()}, "reviewer_id": str(reviewer_id)}
 
 
@@ -170,6 +196,12 @@ def _insert_submission(
     submission_id = uuid.uuid4()
     team_id = team_id or case["team_id"]
     user_id = user_id or case["user_id"]
+    # AUD-022: level_report submissions are attached to the level stage their
+    # payload claims (level 2 fixtures go to the Level 2 stage), so the
+    # evaluator's server-owned stage ordinal matches the test intent.
+    stage_id = case["stage_id"]
+    if kind == "level_report" and int(payload.get("level_no") or 1) == 2:
+        stage_id = case["level2_stage_id"]
     with app_session() as session:
         session.execute(
             text(
@@ -184,7 +216,7 @@ def _insert_submission(
                 "id": str(submission_id),
                 "tenant": case["tenant_id"],
                 "event": case["event_id"],
-                "stage": case["stage_id"],
+                "stage": stage_id,
                 "version": case["challenge_version_id"],
                 "team": team_id,
                 "user": user_id,
@@ -383,6 +415,66 @@ def test_review_outcome_scores_once_across_sequential_delivery(evaluation_case, 
     assert float(entries[0]["points"]) == expected_points
     assert entries[0]["reason_code"] == decision.upper()
     assert entries[0]["award_unit_id"] == bug_code
+
+
+def test_bug_report_unplanned_valid_still_scores_synthetic_unit(evaluation_case):
+    """Legacy bug_report behavior (REM-012) is untouched: unplanned_valid
+    pays code_review + evidence_report once on the synthetic severity-based
+    unit, terminalizes the submission and its review item, and duplicate
+    delivery adds no rows."""
+    submission_id = _insert_submission(evaluation_case, "bug_report", {"claimed_severity": "high"})
+    evaluator.create_review_item({"submission_id": submission_id, "priority": 5, "reason": "borderline"})
+    review_id = uuid.uuid4()
+    with app_session() as session:
+        session.execute(
+            text(
+                "INSERT INTO app.reviews (id, submission_id, reviewer_id, decision, rubric, quality) "
+                "VALUES (CAST(:id AS uuid), CAST(:submission AS uuid), CAST(:reviewer AS uuid), "
+                "'unplanned_valid', CAST(:rubric AS jsonb), 0.0)"
+            ),
+            {
+                "id": str(review_id),
+                "submission": submission_id,
+                "reviewer": evaluation_case["reviewer_id"],
+                "rubric": json.dumps({"code_quality": 1.0, "root_cause": 0.5, "evidence": 0.8}),
+            },
+        )
+
+    payload = {"submission_id": submission_id, "review_id": str(review_id), "decision": "unplanned_valid"}
+    evaluator.apply_review_outcome(payload)
+    evaluator.apply_review_outcome(payload)
+
+    assert _submission_row(submission_id)["status"] == "decided"
+    entries = _ledger(submission_id)
+    by_component = {e["component"]: e for e in entries}
+    assert set(by_component) == {"code_review", "evidence_report"}, entries
+    assert by_component["code_review"]["reason_code"] == "UNPLANNED_VALID"
+    assert by_component["code_review"]["kind"] == "award"
+    # high severity = 30 base points: review_quality max(0.4 + 0.3, 0.5) = 0.7,
+    # evidence_quality 0.8 -> code_review 30*0.3*0.7, evidence 30*0.2*0.8
+    assert float(by_component["code_review"]["points"]) == 6.3
+    assert float(by_component["evidence_report"]["points"]) == 4.8
+    unit_id = by_component["code_review"]["award_unit_id"]
+    assert unit_id.startswith("unplanned:")
+    with app_session() as session:
+        claims = (
+            session.execute(
+                text("SELECT award_unit_id FROM app.award_claims WHERE submission_id = CAST(:id AS uuid)"),
+                {"id": submission_id},
+            )
+            .scalars()
+            .all()
+        )
+        item_status = (
+            session.execute(
+                text("SELECT status FROM app.review_items WHERE submission_id = CAST(:id AS uuid)"),
+                {"id": submission_id},
+            )
+            .scalars()
+            .all()
+        )
+    assert claims == [unit_id]
+    assert item_status == ["decided"]
 
 
 def test_persisted_rejection_overrides_queue_payload_and_remains_invalid(evaluation_case):

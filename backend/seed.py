@@ -666,6 +666,7 @@ def main(reset: bool) -> None:
                 "DELETE FROM app.review_items",
                 "DELETE FROM app.disputes",
                 "DELETE FROM app.submission_flag_results",
+                "DELETE FROM app.submission_ticket_results",
                 "DELETE FROM app.submission_scores",
                 "DELETE FROM app.runner_evaluations",
                 "DELETE FROM app.submissions",
@@ -896,6 +897,12 @@ def main(reset: bool) -> None:
                 "feedback_mode": "hidden",
                 "leaderboard_mode": "hidden",
             }
+            if n in (3, 4):
+                # AUD-002: the repair set is the artifact award-unit plan. The
+                # level evaluator claims one award unit per ticket (expansion
+                # spec 6.1); rule_set_hash is computed from cfg below, so it
+                # covers this plan automatically.
+                cfg["repair_tickets"] = list(REPAIR_SET_TICKETS)
             starts = now + timedelta(minutes=start_off) if start_off is not None else None
             ends = (starts + timedelta(minutes=dur)) if dur is not None and starts is not None else None
             lid = str(uuid7())
@@ -1143,7 +1150,7 @@ def _seed_ground_truth(gt_session_, challenge_id: str, base_dir: Path, bugs: lis
         gt_session_.execute(
             text(
                 "INSERT INTO gt.gt_bugs (id, challenge_version_id, code, title, severity, category, points, "
-                "root_cause_group, explanation, level) VALUES (CAST(:i AS uuid), CAST(:c AS uuid), :code, :t, :sev, :cat, :pts, :rcg, :expl, :lvl)"
+                "root_cause_group, explanation, level, ticket) VALUES (CAST(:i AS uuid), CAST(:c AS uuid), :code, :t, :sev, :cat, :pts, :rcg, :expl, :lvl, :ticket)"
             ),
             {
                 "i": bug_id,
@@ -1156,6 +1163,9 @@ def _seed_ground_truth(gt_session_, challenge_id: str, base_dir: Path, bugs: lis
                 "rcg": bug["root_cause_group"],
                 "expl": bug["explanation"],
                 "lvl": bug.get("level"),
+                # Manifest bugs carry the repair-set ticket id that Levels 3/4
+                # score (expansion spec 6.1); legacy tuple fixtures have none.
+                "ticket": bug.get("ticket"),
             },
         )
         for loc in bug["locations"]:

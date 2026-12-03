@@ -575,3 +575,57 @@ def test_queue_status_filter_rejects_unknown_values(client):
     ok = reviewer.get("/v1/review/queue", params={"status": "decided"})
     assert ok.status_code == 200, ok.text
     assert "items" in ok.json()
+
+
+def _insert_sibling_review_item(context: dict, submission_id: str, *, priority: int = 5) -> str:
+    """Add a second review item on an existing submission (two-item fixture)."""
+    item_id = str(uuid.uuid4())
+    with app_session() as s:
+        s.execute(
+            text(
+                "INSERT INTO app.review_items "
+                "(id, submission_id, status, claimed_by, claimed_at, priority, reason, created_at) VALUES "
+                "(CAST(:id AS uuid), CAST(:submission AS uuid), 'open', NULL, NULL, :priority, "
+                "'PLAUSIBLE_UNMATCHED', now())"
+            ),
+            {"id": item_id, "submission": submission_id, "priority": priority},
+        )
+    return item_id
+
+
+def test_release_with_sibling_claim_keeps_submission_in_review(client):
+    """Merge-hardening regression (upstream sibling guard): with two review
+    items on one submission, releasing one claimed item must not stomp the
+    in_review state another reviewer's live claim relies on; releasing the
+    LAST claimed item reverts the submission to needs_review."""
+    context = _review_context()
+    reviewer1 = _authenticated_client(client, "reviewer1@example.com")
+    reviewer2 = _authenticated_client(client, "reviewer2@example.com")
+
+    first = _insert_review_item(context)  # creates the submission + item A (open)
+    submission_id = first["submission_id"]
+    second_id = _insert_sibling_review_item(context, submission_id)  # item B
+
+    claimed_a = _claim(reviewer1, first["item_id"])
+    assert claimed_a.status_code == 200, claimed_a.text
+    claimed_b = _claim(reviewer2, second_id)
+    assert claimed_b.status_code == 200, claimed_b.text
+    # both claims live: the submission sits in in_review (needs_review flipped once)
+    assert _item_state(first["item_id"])["submission_status"] == "in_review"
+
+    # release the sibling (B) while A is still claimed: submission stays in_review
+    released = reviewer2.post(f"/v1/review/items/{second_id}/release", json={"reason": "Handing item back."})
+    assert released.status_code == 200, released.text
+    assert released.json() == {"ok": True, "released": True}
+    sibling_state = _item_state(second_id)
+    assert sibling_state["status"] == "open"
+    assert sibling_state["claimed_by"] is None
+    assert sibling_state["submission_status"] == "in_review"
+    assert _item_state(first["item_id"])["status"] == "claimed"
+
+    # releasing the last claimed item reverts the submission
+    released = reviewer1.post(f"/v1/review/items/{first['item_id']}/release", json={"reason": "Handing item back."})
+    assert released.status_code == 200, released.text
+    final_state = _item_state(first["item_id"])
+    assert final_state["status"] == "open"
+    assert final_state["submission_status"] == "needs_review"
