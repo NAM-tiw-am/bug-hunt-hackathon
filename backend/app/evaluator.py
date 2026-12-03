@@ -23,6 +23,7 @@ from . import jobs
 from .audit import audit_write
 from .db import app_session, gt_session
 from .matching import GtBugView, GtLocation, decide
+from .review_decisions import REVIEW_DECISION_OUTCOMES
 from .scoring import add_ledger_entry, build_leaderboard, claim_award_unit, compute_award_points, save_snapshot
 
 
@@ -535,8 +536,11 @@ def apply_review_outcome(payload: dict) -> None:
                             dedupe_award=True,
                         )
                 session.execute(
-                    text("UPDATE app.submissions SET status='decided' WHERE id = CAST(:sid AS uuid)"),
-                    {"sid": submission_id},
+                    text("UPDATE app.submissions SET status=:st WHERE id = CAST(:sid AS uuid)"),
+                    # AUD-017/REM-050: the accept decision's submission status
+                    # comes from the shared review_decisions mapping (same
+                    # source as the review router).
+                    {"st": REVIEW_DECISION_OUTCOMES[decision].submission_status, "sid": submission_id},
                 )
             else:
                 # legacy bug_report/level_report formula (unchanged): the review
@@ -577,8 +581,9 @@ def apply_review_outcome(payload: dict) -> None:
                         dedupe_award=True,
                     )
                 session.execute(
-                    text("UPDATE app.submissions SET status='decided' WHERE id = CAST(:sid AS uuid)"),
-                    {"sid": submission_id},
+                    text("UPDATE app.submissions SET status=:st WHERE id = CAST(:sid AS uuid)"),
+                    # AUD-017/REM-050: shared decision mapping (decided).
+                    {"st": REVIEW_DECISION_OUTCOMES[decision].submission_status, "sid": submission_id},
                 )
         elif decision == "reject_invalid":
             # REM-011: a rejected report that was auto-awarded (evidence_report ledger
@@ -645,8 +650,9 @@ def apply_review_outcome(payload: dict) -> None:
                     },
                 )
             session.execute(
-                text("UPDATE app.submissions SET status='rejected_auto' WHERE id = CAST(:sid AS uuid)"),
-                {"sid": submission_id},
+                text("UPDATE app.submissions SET status=:st WHERE id = CAST(:sid AS uuid)"),
+                # AUD-017/REM-050: shared decision mapping (rejected_auto).
+                {"st": REVIEW_DECISION_OUTCOMES[decision].submission_status, "sid": submission_id},
             )
         elif decision == "unplanned_valid":
             # REM-012: a valid-but-unkeyed defect is treated as an accept and scored on
@@ -715,8 +721,9 @@ def apply_review_outcome(payload: dict) -> None:
                         note=f"rubric={json.dumps(rubric, default=str)[:300]}",
                     )
                 session.execute(
-                    text("UPDATE app.submissions SET status='decided' WHERE id = CAST(:sid AS uuid)"),
-                    {"sid": submission_id},
+                    text("UPDATE app.submissions SET status=:st WHERE id = CAST(:sid AS uuid)"),
+                    # AUD-017/REM-050: shared decision mapping (decided).
+                    {"st": REVIEW_DECISION_OUTCOMES[decision].submission_status, "sid": submission_id},
                 )
             else:
                 # another team already holds the unit: terminal duplicate, no requeue

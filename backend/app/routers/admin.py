@@ -35,6 +35,7 @@ from ..errors import ApiError
 from ..jobs import enqueue, stage_release_blockers
 from ..paths import normalize_virtual_path
 from ..scoring import add_ledger_entry
+from ..snapshot import refresh_public_snapshot_if_published
 from ..tenancy import (
     require_challenge_in_tenant,
     require_dispute_in_tenant,
@@ -2880,31 +2881,12 @@ class DisputeResolveIn(BaseModel):
 
 
 def _refresh_public_snapshot_if_published(s, stage_id: str) -> bool:
-    """Queue a public leaderboard refresh after a post-publication ledger change.
+    """AUD-021: thin alias for the canonical snapshot refresh in app/snapshot.py.
 
-    Dispute adjustments and manual corrections legitimately append ledger rows
-    after the publication marker; without a fresh public snapshot the closing
-    standings would silently diverge from the corrected ledger. Deduplicated
-    against an already queued or running public refresh.
+    The helper moved verbatim to the domain module so the malpractice penalty
+    path can reuse it; both admin call sites below are untouched.
     """
-    published = s.execute(
-        text("SELECT results_published_at FROM app.stages WHERE id = CAST(:s AS uuid)"),
-        {"s": stage_id},
-    ).first()
-    if published is None or published[0] is None:
-        return False
-    pending = s.execute(
-        text(
-            "SELECT 1 FROM app.jobs WHERE kind = 'refresh_leaderboard' "
-            "AND payload ->> 'stage_id' = :s AND payload ->> 'visibility' = 'public' "
-            "AND status IN ('queued', 'running') LIMIT 1"
-        ),
-        {"s": stage_id},
-    ).first()
-    if pending is not None:
-        return False
-    enqueue(s, "refresh_leaderboard", {"stage_id": stage_id, "visibility": "public"})
-    return True
+    return refresh_public_snapshot_if_published(s, stage_id)
 
 
 @router.post("/admin/disputes/{dispute_id}/resolve")
