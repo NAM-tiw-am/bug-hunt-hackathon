@@ -598,8 +598,33 @@ def release_stage(atok, rtok, event_id, sid, label):
                 pass
         check(ok, f"{label} (attempt {attempt})", detail)
         if ok:
+            # The release action enqueues the feedback-publication job
+            # (release_feedback); participant results stay 409 RELEASE_BLOCKED
+            # until that job commits, so drain before the assertions run.
+            jobs_drained(atok, event_id, label=f"{label} publication drain")
             return
         time.sleep(3)
+
+
+def poll_results(tok, sid, label, deadline_s=60.0):
+    """Poll the participant results endpoint until publication commits.
+
+    GET /v1/results/{stage} is 409 RELEASE_BLOCKED while the asynchronous
+    release_feedback job is still in flight; polling replaces racing it.
+    """
+    deadline = time.monotonic() + deadline_s
+    while True:
+        code, text = raw_request("GET", f"/v1/results/{sid}", tok)
+        if code == 200:
+            check(True, label)
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError:
+                return {}
+        if time.monotonic() > deadline:
+            check(False, label, f"[{code} vs 200] {text[:200]} (still unpublished after {deadline_s:.0f}s)")
+            return {}
+        time.sleep(2)
 
 
 def main():
@@ -846,7 +871,7 @@ def main():
         if not lv:
             continue
         sid = lv["stage_id"]
-        call("GET", f"/v1/results/{sid}", tok, None, 200, f"L{n} results")
+        poll_results(tok, sid, f"L{n} results")
         call("GET", f"/v1/leaderboard/{sid}", tok, None, 200, f"L{n} leaderboard")
 
     # --- non-zero ledger assertions for the L3/L4 repair scoring (AUD-002) --
