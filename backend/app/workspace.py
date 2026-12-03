@@ -153,18 +153,46 @@ def manifest_of(files: dict[str, dict]) -> list[dict]:
 
 
 class _TokenBucket:
-    __slots__ = ("capacity", "refill_per_s", "tokens", "updated")
+    """Single-rate token bucket with two refill disciplines.
 
-    def __init__(self, capacity: float, refill_per_s: float, *, now: float | None = None):
+    Continuous refill (the default) credits ``elapsed * refill_per_s`` tokens
+    on every take and models a sustained throughput budget. Idle-gated refill
+    (``idle_refill=True``) credits one whole change only after one full
+    autosave idle interval has elapsed since the previous take, which is the
+    documented per-client autosave cadence (spec 6.6): a rapid burst gets
+    exactly the capacity, and slow request processing (coverage-instrumented
+    or loaded runners) must never mint a mid-burst token, otherwise the burst
+    bound degrades into a wall-clock race.
+    """
+
+    __slots__ = ("capacity", "idle_refill", "refill_per_s", "tokens", "updated")
+
+    def __init__(
+        self,
+        capacity: float,
+        refill_per_s: float,
+        *,
+        now: float | None = None,
+        idle_refill: bool = False,
+    ):
         self.capacity = float(capacity)
         self.refill_per_s = float(refill_per_s)
         self.tokens = float(capacity)
         self.updated = time.monotonic() if now is None else now
+        self.idle_refill = bool(idle_refill)
 
     def take(self, cost: float = 1.0) -> float:
         """Take ``cost`` tokens; return the retry delay in seconds, or 0.0."""
         now = time.monotonic()
-        self.tokens = min(self.capacity, self.tokens + (now - self.updated) * self.refill_per_s)
+        if self.idle_refill:
+            if self.refill_per_s > 0 and self.tokens < self.capacity:
+                interval = 1.0 / self.refill_per_s
+                if now - self.updated >= interval:
+                    self.tokens = min(self.capacity, self.tokens + 1.0)
+        else:
+            self.tokens = min(self.capacity, self.tokens + (now - self.updated) * self.refill_per_s)
+        # the idle clock restarts on every take, earned or not: a client that
+        # keeps firing faster than the cadence never re-earns burst credits
         self.updated = now
         if self.tokens >= cost:
             self.tokens -= cost
@@ -187,15 +215,21 @@ def _prune(buckets: dict) -> None:
 def admit_change(client_key: str, team_id: str, byte_length: int) -> None:
     """§6.6 network admission BEFORE the database is touched.
 
-    Per-client burst (10 changes, refilled at the autosave cadence), sustained
-    team rate (100 changes/s) and global byte ingress (8 MiB/s sustained,
-    16 MiB burst). A workspace/identity limit raises the stable quota error; a
-    global byte exhaustion raises retryable backpressure with Retry-After.
+    Per-client burst (10 changes, re-earned one change per full autosave idle
+    interval, so a rapid burst is bounded by capacity regardless of how slow
+    request processing is), sustained team rate (100 changes/s) and global
+    byte ingress (8 MiB/s sustained, 16 MiB burst). A workspace/identity limit
+    raises the stable quota error; a global byte exhaustion raises retryable
+    backpressure with Retry-After.
     """
     global _global_byte_bucket
     bucket = _client_buckets.get(client_key)
     if bucket is None:
-        bucket = _TokenBucket(settings.workspace_burst_per_client, 1.0 / settings.workspace_autosave_idle_s)
+        bucket = _TokenBucket(
+            settings.workspace_burst_per_client,
+            1.0 / settings.workspace_autosave_idle_s,
+            idle_refill=True,
+        )
         _client_buckets[client_key] = bucket
         _prune(_client_buckets)
     retry = bucket.take()
