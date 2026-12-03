@@ -8,7 +8,7 @@
 // the sync chips come from the engine snapshot, and the command selector is
 // populated only from the server allowlist.
 
-import { useCallback, useEffect, useMemo, useRef } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { JSX } from 'react'
 import { CodeMirrorEditor } from './CodeMirrorEditor'
 import { SyncStatusBar } from './SyncStatusBar'
@@ -19,7 +19,11 @@ import { deserializeAdoption } from '../../../lib/workspace-sync/useWorkspaceSyn
 import { useWorkspaceSync } from '../../../lib/workspace-sync/useWorkspaceSync'
 import type { WorkspaceSyncApi } from '../../../lib/workspace-sync/useWorkspaceSync'
 import { useWorkspaceNotifications } from '../../../lib/workspace-sync/useWorkspaceNotifications'
-import { resolveClipboardPolicy } from '../../../lib/workspace-sync/clipboard-policy'
+import {
+  policyRecheckTriggers,
+  recheckClipboardPolicy,
+  resolveClipboardPolicy,
+} from '../../../lib/workspace-sync/clipboard-policy'
 import type { FileMap } from '../../../lib/workspace-sync/autosave'
 import type { LeaseSnapshot } from '../../../lib/workspace-sync/clipboard-policy'
 import type { WorkspaceCommandSpec } from '../../../lib/workspace-api'
@@ -76,12 +80,27 @@ export function WorkspaceEditor(props: WorkspaceEditorProps): JSX.Element {
     onAdoptServerFiles,
   } = props
 
-  // Policy: resolved ONLY from the server-owned level. The prop is the
-  // gate-validated level_no of the workspace response; the memo re-resolves
-  // whenever the server state changes, which is the only input that exists.
-  // The former 30 s policyNonce re-check was removed honestly: it re-read
-  // the same prop, so it could never observe anything new.
-  const policy = useMemo(() => resolveClipboardPolicy(serverLevel), [serverLevel])
+  // Policy: resolved ONLY from the server-owned level, then re-checked through
+  // recheckClipboardPolicy on every lease/freeze/focus transition (v3.6 10.1.1:
+  // "re-checked on level/lease changes ... a stale client cannot enable
+  // clipboard by changing local state"). policyRecheckTriggers keys the re-check
+  // to the lease record (issue / renewal / revocation ride auth_version and
+  // write_epoch), the frozen flip and window focus regain; the re-check itself
+  // derives only from the server level, so it can keep or tighten the outcome
+  // and never widen it. The nonce simply forces the re-check to run on those
+  // transitions instead of only on level changes.
+  const [recheckNonce, setRecheckNonce] = useState(0)
+  const recheckKey = `${policyRecheckTriggers(lease, frozen)}#${recheckNonce}`
+  useEffect(() => {
+    const onFocus = () => setRecheckNonce((n) => n + 1)
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
+  }, [])
+  const policy = useMemo(() => {
+    const resolved = resolveClipboardPolicy(serverLevel)
+    return recheckClipboardPolicy(resolved, serverLevel).policy
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [serverLevel, recheckKey])
 
   const onAdoptRef = useRef(onAdoptServerFiles)
   onAdoptRef.current = onAdoptServerFiles

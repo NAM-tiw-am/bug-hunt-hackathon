@@ -13,8 +13,13 @@ bytes, classifies origins, and evaluates the §20.2 predicates:
 - no in-browser CRDT dependency on the route (manifest scan for yjs /
   y-codemirror / y-indexeddb  -  any hit fails the run).
 
+The budget predicates run on Brotli-11 bytes when the ``brotli`` module is
+available and on gzip-9 bytes otherwise; ``compression_basis`` always states
+the basis the arithmetic actually used. The result envelope carries
+``set_digests.route_set_sha256``: a sha256 over the sorted measured route set.
+
 CLI (§20.2): --frontend-dist --manifest --url --browser {chrome,edge,firefox}
---cache {cold,warm} --out
+--cache {cold,warm} --out [--errors-json capture.json] [--operator <id>]
 
 A browser driver is not required: runtime evidence (observed requests,
 transferred bytes, captured runtime errors) is read from an optional JSON
@@ -203,6 +208,23 @@ def measure_asset(path: Path) -> dict[str, Any]:
     }
 
 
+def predicate_basis_bytes(data: bytes) -> int:
+    """Compressed size on the recorded predicate basis (F3c): Brotli-11 bytes
+    when the brotli module is available, gzip-9 bytes otherwise. The basis the
+    budgets actually used is stated in ``compression_basis``  -  the label must
+    never claim brotli-11 while the arithmetic ran on gzip-9 (or vice versa)."""
+    gz, br = compressed_size(data)
+    return br if br is not None else gz
+
+
+def route_set_digest(assets: list[dict[str, Any]]) -> str:
+    """F3a: sha256 over the sorted route set actually measured  -  one
+    ``key|file|category|raw_bytes`` line per measured asset, so the digest
+    changes whenever the measured set changes."""
+    lines = sorted(f"{a.get('key')}|{a.get('file')}|{a.get('category')}|{a.get('raw_bytes')}" for a in assets)
+    return evidence.bytes_sha256("\n".join(lines).encode("utf-8"))
+
+
 # ---------------------------------------------------------------------------
 # Predicates (§20.2 verbatim)
 # ---------------------------------------------------------------------------
@@ -328,7 +350,8 @@ def build_route_view(manifest: dict[str, Any], dist: Path) -> tuple[dict[str, An
         seen_assets: set[Path] = set()
 
         def add_bytes(path: Path | None) -> int:
-            """Compressed size of a route asset; also scans CRDT refs and absolute fetch URLs."""
+            """Compressed size of a route asset on the recorded predicate basis;
+            also scans CRDT refs and absolute fetch URLs."""
             if path is None or not path.is_file() or path in seen_assets:
                 return 0
             seen_assets.add(path)
@@ -339,8 +362,7 @@ def build_route_view(manifest: dict[str, Any], dist: Path) -> tuple[dict[str, An
                     crdt_hits.append({"package": pkg, "where": path.name})
             for url in scan_absolute_fetch_urls(data):
                 absolute_fetch_urls.append(url)
-            gz, _ = compressed_size(data)
-            return gz
+            return predicate_basis_bytes(data)
 
         route_keys = closure(graph, editor_key) | set(entries)
         for key in route_keys:
@@ -416,6 +438,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cache", required=True, choices=("cold", "warm"))
     parser.add_argument("--errors-json", default=None, help="optional runtime capture: requests + runtime errors")
     parser.add_argument(
+        "--operator",
+        default=None,
+        help="operator identity recorded on the §17.1 evidence run (default: harness-self when omitted)",
+    )
+    parser.add_argument(
         "--out", required=True, help="result JSON path; recommended docs/architecture-evidence/<run-id>/result.json"
     )
     return parser
@@ -423,8 +450,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    run = EvidenceRun(script="route_measure", run_id=evidence.new_run_id("route"))
-    run.operator = "unrecorded"
+    # FINDING 6: --operator no longer defaults to the "unrecorded" sentinel (a
+    # truthy value that silently bypassed the hard completeness check). An
+    # omitted flag records the explicit harness-self identity instead, so the
+    # evidence record documents the missing operator instead of hiding it.
+    run = EvidenceRun(
+        script="route_measure",
+        run_id=evidence.new_run_id("route"),
+        operator=args.operator or evidence.OPERATOR_HARNESS_SELF,
+    )
+    # F3a: populate the §17.1 run digests like every other harness (repo
+    # architecture/code/config digests) - route_measure never called set_digests.
+    run.set_digests(evidence.default_repo_digests(evidence.resolve_repo_root()))
     run.thresholds = {
         "incremental_editor_budget_bytes": evidence.THRESHOLDS["incremental_editor_budget_bytes"],
         "cold_assets_budget_bytes_per_client": evidence.THRESHOLDS["cold_assets_budget_bytes_per_client"],
@@ -442,9 +479,8 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError) as exc:
         run.evaluate_gate("INPUT_VALIDATION", "manifest_parsed", evidence.GATE_FAIL, f"manifest unreadable: {exc}")
         result = {"script": "route_measure", "run_id": run.run_id, "status": None, "gates": run.gates}
+        # write_run finalizes the status into the result envelope before hashing (F3b)
         exit_code, paths = finish(run, result, Path(args.out))
-        result["status"] = run.status
-        evidence.write_json(paths["result"], result)
         print(f"[route_measure] status={run.status} evidence={paths['evidence']}")
         return exit_code
 
@@ -519,6 +555,11 @@ def main(argv: list[str] | None = None) -> int:
         if category == "worker":
             worker_files.add(file_name)
     run.measurements["assets"] = assets
+    # F3a: digest of the route set actually measured, recorded on the run and
+    # in the result envelope (sha256 over sorted key|file|category|raw_bytes
+    # lines - changes whenever the measured set changes).
+    route_digest = route_set_digest(assets)
+    run.editor_bundle_manifest["route_set_sha256"] = route_digest
 
     # -- gates (§20.2 verbatim) ---------------------------------------------
     budget = evidence.THRESHOLDS["incremental_editor_budget_bytes"]
@@ -577,9 +618,15 @@ def main(argv: list[str] | None = None) -> int:
         "browser": args.browser,
         "cache": args.cache,
         "brotli_available": BROTLI_AVAILABLE,
+        # F3c: the label states the basis the budget predicates actually used:
+        # Brotli-11 when the module is available, gzip-9 otherwise.
         "compression_basis": "brotli-11"
         if BROTLI_AVAILABLE
         else "gzip-9 fallback (brotli module unavailable; predicate computed on gzip-9)",
+        "set_digests": {
+            "route_set_sha256": route_digest,
+            "basis": "sha256 over sorted 'key|file|category|raw_bytes' lines of the measured route set",
+        },
         "editor_route": route_view["editor_key"],
         "route_chunks": route_view["route_keys"],
         "language_chunks": route_view["language_keys"],
@@ -603,9 +650,10 @@ def main(argv: list[str] | None = None) -> int:
         "status": None,
     }
     out_path = Path(args.out)
+    # write_run finalizes the status and injects it into the result envelope
+    # BEFORE hashing result.json (F3b: the artifact hash never covers a stale
+    # status) - no post-finish rewrite here.
     exit_code, paths = finish(run, result, out_path)
-    result["status"] = run.status
-    evidence.write_json(paths["result"], result)
     print(f"[route_measure] status={run.status} evidence={paths['evidence']}")
     return exit_code
 

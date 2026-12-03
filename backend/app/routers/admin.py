@@ -35,6 +35,7 @@ from ..errors import ApiError
 from ..jobs import enqueue, stage_release_blockers
 from ..paths import normalize_virtual_path
 from ..scoring import add_ledger_entry
+from ..snapshot import refresh_public_snapshot_if_published
 from ..tenancy import (
     require_challenge_in_tenant,
     require_dispute_in_tenant,
@@ -2073,10 +2074,29 @@ def update_ground_truth_flag(
         return {"ok": True, "flag_id": flag_id}
 
 
+class TicketResultIn(BaseModel):
+    """One per-ticket functional-test result (Level 3 artifacts, AUD-002).
+
+    Magnitude bounds mirror the storage CHECKs (migration 0027) and the
+    hidden-test scale a ticket fraction can credibly carry; the endpoint
+    still validates passed <= total against the stage plan.
+    """
+
+    ticket: str = Field(min_length=1, max_length=40)
+    tests_passed: int = Field(ge=0)
+    tests_total: int = Field(gt=0, le=10_000)
+
+
 class TestResultsIn(BaseModel):
     submission_id: str
-    tests_passed: int = Field(ge=0)
-    tests_total: int = Field(gt=0)
+    # Aggregate fraction: required for bug_report/level_report, ignored for
+    # level_artifact (which carries per-ticket results instead).
+    tests_passed: int | None = Field(default=None, ge=0)
+    tests_total: int | None = Field(default=None, gt=0, le=10_000)
+    # A stage's repair-ticket plan is a handful of units (seed plan: 10); the
+    # endpoint rejects anything not in the plan, the bound only stops an
+    # oversized body from reaching that loop.
+    tickets: list[TicketResultIn] = Field(default_factory=list, max_length=32)
 
 
 @router.post("/admin/challenges/{challenge_id}/ground-truth/test-results")
@@ -2086,13 +2106,17 @@ def record_test_results(
     """Organizer records offline functional-test results per submission (ADR-019):
     {submission_id, tests_passed, tests_total} -> enqueues ledger application.
 
+    Level 3/4 artifacts (kind='level_artifact', AUD-002) carry per-ticket
+    results instead: {submission_id, tickets: [{ticket, tests_passed,
+    tests_total}, ...]}. Every ticket must belong to the submission stage's
+    repair_tickets award-unit plan, appear once, and satisfy
+    tests_passed <= tests_total; the aggregate fields are ignored for artifacts.
+
     F-C-12: the submission reference is validated BEFORE anything is recorded
     or enqueued: submissions belonging to a different challenge or event,
     unsupported kinds (no award claims to pay) and submissions without a team
     are rejected here instead of dead-lettering in the worker.
     """
-    if body.tests_passed > body.tests_total:
-        raise ApiError("VALIDATION_ERROR", details={"tests": "tests_passed cannot exceed tests_total."})
     if not _is_uuid(body.submission_id):
         # F-C-12: malformed ids must fail as validation, not as a DB cast error
         raise ApiError("VALIDATION_ERROR", details={"submission_id": "A valid submission id is required."})
@@ -2126,11 +2150,13 @@ def record_test_results(
                 raise ApiError(
                     "VALIDATION_ERROR", details={"submission_id": "Submission team does not belong to this event."}
                 )
-        if sub["kind"] not in ("bug_report", "level_report"):
+        if sub["kind"] not in ("bug_report", "level_report", "level_artifact"):
             raise ApiError(
                 "VALIDATION_ERROR",
                 details={
-                    "submission_id": f"Test results apply to bug_report or level_report submissions, not {sub['kind']}"
+                    "submission_id": (
+                        f"Test results apply to bug_report, level_report or level_artifact submissions, not {sub['kind']}"
+                    )
                 },
             )
         if sub["team_id"] is None:
@@ -2138,7 +2164,9 @@ def record_test_results(
 
         stage_state = (
             s.execute(
-                text("SELECT status, results_published_at FROM app.stages WHERE id = CAST(:s AS uuid) FOR UPDATE"),
+                text(
+                    "SELECT status, results_published_at, config FROM app.stages WHERE id = CAST(:s AS uuid) FOR UPDATE"
+                ),
                 {"s": str(sub["stage_id"])},
             )
             .mappings()
@@ -2159,16 +2187,64 @@ def record_test_results(
                 details={"tests": "Functional-test results can be recorded only during or after an active stage."},
             )
 
-        enqueue(
-            s,
-            "apply_test_results",
-            {
+        if sub["kind"] == "level_artifact":
+            # AUD-002 per-ticket contract: the aggregate fields are ignored;
+            # every ticket must be one of the stage's repair-ticket award
+            # units, appear exactly once, and satisfy passed <= total. A
+            # cross-version ticket simply is not in this stage's plan and
+            # fails as unknown here — the worker never claims new units.
+            repair = (stage_state["config"] or {}).get("repair_tickets") or []
+            if not body.tickets:
+                raise ApiError(
+                    "VALIDATION_ERROR",
+                    details={"tickets": "Level artifact test results require per-ticket results."},
+                )
+            if not repair:
+                raise ApiError(
+                    "VALIDATION_ERROR",
+                    details={"tickets": "This stage has no repair-ticket award-unit plan to validate against."},
+                )
+            seen_tickets: set[str] = set()
+            for tr in body.tickets:
+                if tr.ticket not in repair:
+                    raise ApiError(
+                        "VALIDATION_ERROR", details={"tickets": f"Unknown ticket {tr.ticket} for this stage."}
+                    )
+                if tr.ticket in seen_tickets:
+                    raise ApiError("VALIDATION_ERROR", details={"tickets": f"Duplicate ticket {tr.ticket}."})
+                if tr.tests_passed > tr.tests_total:
+                    raise ApiError(
+                        "VALIDATION_ERROR",
+                        details={"tickets": f"tests_passed cannot exceed tests_total for ticket {tr.ticket}."},
+                    )
+                seen_tickets.add(tr.ticket)
+            job_tickets = [
+                {"ticket": tr.ticket, "tests_passed": tr.tests_passed, "tests_total": tr.tests_total}
+                for tr in body.tickets
+            ]
+            job_payload = {
+                "submission_id": body.submission_id,
+                "tickets": job_tickets,
+                "actor_id": p.id,
+            }
+            audit_details = {"tickets": job_tickets}
+        else:
+            if body.tests_passed is None or body.tests_total is None:
+                raise ApiError(
+                    "VALIDATION_ERROR",
+                    details={"tests": "tests_passed and tests_total are required for this submission kind."},
+                )
+            if body.tests_passed > body.tests_total:
+                raise ApiError("VALIDATION_ERROR", details={"tests": "tests_passed cannot exceed tests_total."})
+            job_payload = {
                 "submission_id": body.submission_id,
                 "tests_passed": body.tests_passed,
                 "tests_total": body.tests_total,
                 "actor_id": p.id,
-            },
-        )
+            }
+            audit_details = {"passed": body.tests_passed, "total": body.tests_total}
+
+        enqueue(s, "apply_test_results", job_payload)
         audit_write(
             s,
             actor_id=p.id,
@@ -2177,7 +2253,7 @@ def record_test_results(
             entity_type="submission",
             entity_id=body.submission_id,
             request_id=request.state.request_id,
-            details={"passed": body.tests_passed, "total": body.tests_total},
+            details=audit_details,
             event_scope=f"event:{cv['event_id']}",
         )
     return {"ok": True}
@@ -2834,31 +2910,12 @@ class DisputeResolveIn(BaseModel):
 
 
 def _refresh_public_snapshot_if_published(s, stage_id: str) -> bool:
-    """Queue a public leaderboard refresh after a post-publication ledger change.
+    """AUD-021: thin alias for the canonical snapshot refresh in app/snapshot.py.
 
-    Dispute adjustments and manual corrections legitimately append ledger rows
-    after the publication marker; without a fresh public snapshot the closing
-    standings would silently diverge from the corrected ledger. Deduplicated
-    against an already queued or running public refresh.
+    The helper moved verbatim to the domain module so the malpractice penalty
+    path can reuse it; both admin call sites below are untouched.
     """
-    published = s.execute(
-        text("SELECT results_published_at FROM app.stages WHERE id = CAST(:s AS uuid)"),
-        {"s": stage_id},
-    ).first()
-    if published is None or published[0] is None:
-        return False
-    pending = s.execute(
-        text(
-            "SELECT 1 FROM app.jobs WHERE kind = 'refresh_leaderboard' "
-            "AND payload ->> 'stage_id' = :s AND payload ->> 'visibility' = 'public' "
-            "AND status IN ('queued', 'running') LIMIT 1"
-        ),
-        {"s": stage_id},
-    ).first()
-    if pending is not None:
-        return False
-    enqueue(s, "refresh_leaderboard", {"stage_id": stage_id, "visibility": "public"})
-    return True
+    return refresh_public_snapshot_if_published(s, stage_id)
 
 
 @router.post("/admin/disputes/{dispute_id}/resolve")

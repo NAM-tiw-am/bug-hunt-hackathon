@@ -36,8 +36,6 @@ import AdminNotificationCentre from './pages/admin/NotificationCentre'
 import AdminChallengeTools from './pages/admin/ChallengesTabs'
 import AdminLogin from './pages/admin/AdminLogin'
 import Dashboard from './pages/participant/Dashboard'
-import ArenaApp from './arena/ArenaApp'
-import { DEMO_MODE } from './arena/config'
 
 export default function App() {
   // REM-030: drain the offline submission outbox when the connection returns
@@ -67,25 +65,14 @@ export default function App() {
 
       <Route path="/login" element={<Login />} />
 
-      {/* Participant arena prototype: demo builds only (VITE_ARENA_DEMO
-          explicitly true, e.g. via .env.development). The flag FAILS CLOSED -
-          unset means off - so no build path that misses the dotenv files can
-          ever ship sample data to real participants. It is a self-contained
-          UI on a swappable mock provider. */}
-      {DEMO_MODE && <Route path="/arena/*" element={<ArenaApp />} />}
-
       {/* Participant four-level experience */}
       <Route
         path="/dashboard"
         element={
           <RequireRole roles={['participant']}>
-            {DEMO_MODE ? (
-              <Navigate to="/arena/overview" replace />
-            ) : (
-              <ConsoleShell area="/app">
-                <Dashboard />
-              </ConsoleShell>
-            )}
+            <ConsoleShell area="/app">
+              <Dashboard />
+            </ConsoleShell>
           </RequireRole>
         }
       />
@@ -121,14 +108,14 @@ export default function App() {
 
       {/* Participant console: v1 compatibility routes. The Lobby and the v1
           single-round workspace are superseded by the four-level flow; their
-          URLs redirect to the dashboard (or the arena in demo builds). */}
+          URLs redirect to the dashboard. */}
       <Route
         path="/app"
         element={
           <RequireRole roles={['participant']}>
             <ConsoleShell area="/app">
               <Routes>
-                <Route index element={<Navigate to={DEMO_MODE ? '/arena/overview' : '/dashboard'} replace />} />
+                <Route index element={<Navigate to="/dashboard" replace />} />
                 <Route path="workspace" element={<WorkspaceRedirect />} />
                 <Route path="submissions" element={<Submissions />} />
                 <Route path="submissions/:submissionId" element={<SubmissionDetail />} />
