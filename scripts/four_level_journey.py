@@ -2,11 +2,14 @@
 """Four-level live-stack journey (the shipped event flow).
 
 Complements scripts/e2e_journey.py (legacy v1 loop). Walks: event live ->
-repo-lock(option A) -> L1 gate/workspace/submit -> L2 workspace-entry/submit
-(the workspace entry unlocks the level the L1 fence locked) -> review accept
--> L3/L4 per-ticket repair artifacts with organizer-recorded functional test
-results and reviewer accepts -> stage end/release -> publication ->
-results/leaderboard/team-score assertions.
+repo-lock (both teams) -> L1 whole-event empty submits (plus the lead's flag
+report) -> L2 workspace-entry/submit for Team Lambda (the workspace entry
+unlocks the level the L1 fence locked; the team gate needs every teammate) ->
+review accept -> L3 per-ticket repair artifacts with organizer-recorded
+functional test results and reviewer accepts (teammates submit minimal
+.patch artifacts so the L4 team gate opens) -> L4 same per-ticket depth ->
+stage end/release -> publication -> results/leaderboard/team-score
+assertions.
 Run against a freshly seeded dev DB with API+worker on :8100.
 
 L3/L4 scoring depth (the AUD-002 wave-1 residual): the L3/L4 phase no longer
@@ -68,6 +71,29 @@ ARTIFACT_RUBRIC = {
     "evidence": 1,
 }
 
+# The seeded roster (backend/seed.py): the lead's team completes every level
+# the team gates need, Team Vector only completes level 1 (its later levels
+# are resolved by the deadline barrier after each stage ends, which is the
+# same pattern the embedded journey in scripts/e2e_journey.py relies on for
+# an unblocked publication).
+TEAM1 = (
+    "p1.team1@example.com",
+    "p2.team1@example.com",
+    "p3.team1@example.com",
+    "p4.team1@example.com",
+)
+TEAM2 = (
+    "p1.team2@example.com",
+    "p2.team2@example.com",
+    "p3.team2@example.com",
+    "p4.team2@example.com",
+    "p5.team2@example.com",
+)
+
+# Minimal valid .patch artifact for teammate submissions (the artifact gate
+# only enforces the extension; the review accept path scores the rubric).
+TEAMMATE_PATCH = b"--- a/app.js\n+++ b/app.js\n@@ -1 +1 @@\n-old\n+new\n"
+
 
 def call(method, path, token=None, body=None, expect=200, label="", headers=None, record=True):
     req = urllib.request.Request(BASE + path, method=method)
@@ -104,6 +130,114 @@ def check(ok, label, detail=""):
     else:
         print(f"FAIL: {label}{f' {detail}' if detail else ''}")
     return bool(ok)
+
+
+def raw_request(method, path, token=None, body=None, content_type=None, headers=None):
+    """One HTTP round trip returning (status, text) without recording.
+
+    Companion to call() for the non-JSON multipart artifact upload, whose
+    success/failure is recorded by the caller via check().
+    """
+    req = urllib.request.Request(BASE + path, method=method)
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    if body is not None:
+        req.add_header("Content-Type", content_type or "application/json")
+    try:
+        with urllib.request.urlopen(req, data=body) as r:
+            return r.status, r.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+
+
+def login_participant(email):
+    """Login + rules acceptance for one seeded participant account.
+
+    The levels submit route requires accepted rules (require_rules_accepted),
+    and a freshly seeded account has never logged in, so accept them here
+    exactly like the embedded journey's participant() helper does.
+    """
+    r = call(
+        "POST", "/v1/auth/login", None, {"email": email, "password": PASSWORD}, 200, f"login {email}", record=False
+    )
+    if "access_token" not in r:
+        results.append((False, f"login {email}"))
+        print(f"FAIL: login {email} (no access_token in response)")
+        sys.exit(1)
+    tok = r["access_token"]
+    me = call("GET", "/v1/me", tok, None, 200, f"me {email}", record=False)
+    if not me.get("rules_accepted"):
+        call("POST", "/v1/me/acceptances", tok, {}, 200, f"rules accept ({email})", record=False)
+    return tok
+
+
+def teammate_empty_submit(level_no, email):
+    """One teammate finishes a report level: workspace entry + empty submit.
+
+    The workspace entry is the unlock step for the level the previous submit
+    locked (pointer explain -> exec, per-level status -> in_progress); the
+    empty submit then marks the level submitted so the next level's team gate
+    opens. Same pattern as the embedded journey in scripts/e2e_journey.py.
+    """
+    tok = login_participant(email)
+    call("GET", f"/v1/levels/{level_no}/workspace", tok, None, 200, f"L{level_no} workspace entry ({email})")
+    call(
+        "POST",
+        f"/v1/levels/{level_no}/submit",
+        tok,
+        {"flags": [], "confirm_empty": True},
+        202,
+        f"L{level_no} empty submit ({email})",
+        headers={"Idempotency-Key": f"journey-l{level_no}-{email}"},
+    )
+
+
+def teammate_artifact_submit(level_no, email):
+    """One teammate stages + submits a minimal .patch artifact (L3/L4).
+
+    The next level's team gate requires every teammate's per-level status to
+    be submitted; the lead's detailed per-ticket repair phase covers only the
+    lead. Teammates mirror the embedded journey's minimal artifact path: the
+    award units are already claimed by the lead's submission and the
+    organizer-recorded per-ticket results are team-scoped, so these extra
+    submissions only mark the level done for the gate.
+    """
+    tok = login_participant(email)
+    call("GET", f"/v1/levels/{level_no}/workspace", tok, None, 200, f"L{level_no} workspace entry ({email})")
+    boundary = "----journeyformboundary9f2c1"
+    body = (
+        (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="fix-l{level_no}.patch"\r\n'
+            "Content-Type: text/x-diff\r\n\r\n"
+        ).encode()
+        + TEAMMATE_PATCH
+        + f"\r\n--{boundary}--\r\n".encode()
+    )
+    code, text = raw_request(
+        "POST",
+        f"/v1/uploads?level={level_no}",
+        tok,
+        body=body,
+        content_type=f"multipart/form-data; boundary={boundary}",
+    )
+    if not check(code == 200, f"L{level_no} teammate artifact staged ({email})", f"[{code} vs 200] {text[:160]}"):
+        return
+    try:
+        artifact_id = (json.loads(text) or {}).get("artifact_id")
+    except json.JSONDecodeError:
+        artifact_id = None
+    call(
+        "POST",
+        f"/v1/levels/{level_no}/submit",
+        tok,
+        {"artifact_id": artifact_id, "flags": []},
+        202,
+        f"L{level_no} teammate artifact submit ({email})",
+        headers={"Idempotency-Key": f"journey-l{level_no}-{email}"},
+    )
 
 
 def jobs_drained(atok, event_id, timeout_s: float = 120.0, label: str = "worker drain") -> bool:
@@ -480,6 +614,26 @@ def main():
         headers={"Idempotency-Key": "journey-submit-0001"},
     )
 
+    # The L2 team gate waits for every TEAM1 teammate's L1 status to be
+    # submitted (flow.compute_gate), and the L1 stage release barrier refuses
+    # to publish while any participant still owes a submission. Mirror the
+    # embedded journey: the whole event completes level 1 (the lead's flag
+    # report above; every other member submits the empty confirmation).
+    # Team Vector's lead locks its own repo first: the L1 gate requires a
+    # per-team repo choice, and the lock above only covered Team Lambda.
+    team2_lead_tok = login_participant(TEAM2[0])
+    call(
+        "POST",
+        "/v1/team/repo-lock",
+        team2_lead_tok,
+        {"option": "A", "confirm": True},
+        200,
+        "Team Vector repo lock (lead)",
+        headers={"Idempotency-Key": "journey-lock-team2"},
+    )
+    for email in TEAM1[1:] + TEAM2:
+        teammate_empty_submit(1, email)
+
     jobs_drained(atok, event_id, label="L1 submissions")
 
     # L2 is seeded armed with a start time 15 minutes out; drive it active so
@@ -521,6 +675,14 @@ def main():
         results.append((True, "L2 already auto-submitted by barrier (409)"))
         print("PASS: L2 already auto-submitted by barrier (409)")
 
+    # TEAM1 teammates must also finish L2 before the lead can enter the L3
+    # workspace: the L3 team gate waits for every teammate's L2 status to be
+    # submitted (flow.compute_gate). Team Vector stays on L2; its members are
+    # resolved by the deadline barrier once the L2 stage ends.
+    for email in TEAM1[1:]:
+        teammate_empty_submit(2, email)
+    jobs_drained(atok, event_id, label="L2 teammate submissions")
+
     # The L3/L4 phases below need the pointer on level 3; fail loud here
     # instead of cascading confusing 409s through the rest of the journey.
     progress = call("GET", "/v1/progress", tok, None, 200, "progress pointer after L2", record=False)
@@ -534,7 +696,10 @@ def main():
         "POST", "/v1/auth/login", None, {"email": "reviewer1@example.com", "password": PASSWORD}, 200, "login reviewer"
     )
     rtok = reviewer["access_token"]
-    for _ in range(6):
+    # The whole-event L1 phase and the TEAM1 L2 phase create one review item
+    # per submission (13 report submissions total); drain generously with a
+    # queue refresh between rounds (12 x 3 covers the full queue).
+    for _ in range(12):
         q = call("GET", "/v1/review/queue", rtok, None, 200, "review queue")
         items = q.get("items") or q.get("queue") or []
         if not items:
@@ -562,11 +727,22 @@ def main():
                 200,
                 f"decide {str(iid)[:8]}",
             )
+        jobs_drained(atok, event_id, label="review queue round drain")
 
     # --- L3/L4: real per-ticket artifacts, organizer test results, review ---
     specs = load_repair_ticket_specs()
     for level_no in (3, 4):
         repair_level_phase(atok, rtok, tok, event_id, level_no, specs)
+        if level_no == 3:
+            # The L4 team gate waits for every TEAM1 teammate's L3 status to
+            # be submitted; the lead's detailed repair phase covers only the
+            # lead. Teammates stage a minimal valid .patch (same pattern as
+            # the embedded journey): the award units are already claimed by
+            # the lead's submission and the per-ticket results are
+            # team-scoped, so these submissions only mark the level done.
+            for email in TEAM1[1:]:
+                teammate_artifact_submit(3, email)
+            jobs_drained(atok, event_id, label="L3 teammate submissions")
 
     # end + release every level stage (step-up refresh: the artifact phases
     # above can outlive the 300 s elevation window the phases last refreshed)
