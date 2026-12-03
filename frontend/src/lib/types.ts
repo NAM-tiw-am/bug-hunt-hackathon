@@ -327,7 +327,7 @@ export interface AuditEntry {
   actor_role: string
   action: string
   entity_type: string
-  entity_id: string
+  entity_id: string | null
   request_id: string
   details: Record<string, unknown> | string | null
 }

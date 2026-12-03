@@ -661,7 +661,7 @@ function AuditSection() {
                     <td className="mono small">{fmtDateTime(e.ts)}</td>
                     <td className="mono small">{e.actor_role}</td>
                     <td className="mono small" style={{ color: 'var(--signal)' }}>{e.action}</td>
-                    <td className="mono small" style={{ maxWidth: 220, wordBreak: 'break-all' }}>{e.entity_type}:{e.entity_id.slice(0, 13)}</td>
+                    <td className="mono small" style={{ maxWidth: 220, wordBreak: 'break-all' }}>{e.entity_type}:{e.entity_id ? e.entity_id.slice(0, 13) : '-'}</td>
                     <td className="mono small">{e.request_id}</td>
                   </tr>
                 ))}

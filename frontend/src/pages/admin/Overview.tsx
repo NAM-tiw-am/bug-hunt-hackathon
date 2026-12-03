@@ -133,7 +133,7 @@ export default function Overview() {
                 <span className="mono small muted">{fmtDateTime(a.ts)}</span>
                 <span>
                   <span className="mono small" style={{ color: 'var(--signal)' }}>{a.action}</span>{' '}
-                  <span>{a.entity_type}:{a.entity_id.slice(0, 13)}</span>{' '}
+                  <span>{a.entity_type}:{a.entity_id ? a.entity_id.slice(0, 13) : '-'}</span>{' '}
                   <span className="muted small" style={{ display: 'block' }}>by {a.actor_role} {'·'} seq {a.seq}</span>
                 </span>
               </div>

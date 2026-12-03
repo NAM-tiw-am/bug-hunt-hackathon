@@ -514,7 +514,7 @@ function ActivityPanel() {
                   <td className="mono small">{fmtDateTime(a.ts)}</td>
                   <td className="mono small">{a.actor_role}</td>
                   <td className="mono small" style={{ color: 'var(--signal)' }}>{a.action}</td>
-                  <td className="mono small" style={{ maxWidth: 200, wordBreak: 'break-all' }}>{a.entity_type}:{a.entity_id.slice(0, 13)}</td>
+                  <td className="mono small" style={{ maxWidth: 200, wordBreak: 'break-all' }}>{a.entity_type}:{a.entity_id ? a.entity_id.slice(0, 13) : '-'}</td>
                   <td className="small" style={{ maxWidth: 320, wordBreak: 'break-all' }}>{typeof a.details === 'string' ? a.details : a.details ? JSON.stringify(a.details) : '-'}</td>
                 </tr>
               ))}

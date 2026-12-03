@@ -148,7 +148,7 @@ function AuditTab() {
                   <td className="mono small">{fmtDateTime(e.ts)}</td>
                   <td className="mono small">{e.actor_role}</td>
                   <td className="mono small" style={{ color: 'var(--signal)' }}>{e.action}</td>
-                  <td className="mono small" style={{ maxWidth: 200, wordBreak: 'break-all' }}>{e.entity_type}:{e.entity_id.slice(0, 13)}</td>
+                  <td className="mono small" style={{ maxWidth: 200, wordBreak: 'break-all' }}>{e.entity_type}:{e.entity_id ? e.entity_id.slice(0, 13) : '-'}</td>
                   <td className="small" style={{ maxWidth: 320, wordBreak: 'break-all' }}>{typeof e.details === 'string' ? e.details : e.details ? JSON.stringify(e.details) : '-'}</td>
                 </tr>
               ))}
