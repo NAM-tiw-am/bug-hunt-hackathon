@@ -18,7 +18,7 @@
 }
 
 /* Visible keyboard focus ring on the editor surface (WCAG 2.2 AA); the
-   default CodeMirror outline is replaced with the amber signal, not removed. */
+   default CodeMirror outline is replaced with the volt signal, not removed. */
 .cme .cm-editor.cm-focused {
   outline: 2px solid var(--signal);
   outline-offset: -1px;
@@ -33,14 +33,14 @@
   border-right: 1px solid var(--line);
 }
 
-/* Active-line and selection-match accents reuse the single amber signal. */
+/* Active-line and selection-match accents reuse the single volt signal. */
 .cme .cm-activeLine,
 .cme .cm-activeLineGutter {
-  background: rgba(232, 161, 61, 0.08);
+  background: rgba(200, 242, 49, 0.08);
 }
 
 .cme .cm-selectionMatch {
-  background: rgba(232, 161, 61, 0.16);
+  background: rgba(200, 242, 49, 0.16);
 }
 
 /* Bounded command panel output: plain text nodes, capped height, no HTML. */

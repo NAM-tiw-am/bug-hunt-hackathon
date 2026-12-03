@@ -43,10 +43,8 @@ export default function Login() {
           <span className="exhibit-num">EX-AUTH</span>
           <h1 className="display" style={{ fontSize: 'clamp(1.6rem, 4vw, 2.2rem)', margin: 0 }}>Sign in</h1>
           <p className="muted small">
-            Sign in with your registered email. Only administrators can create accounts. Participants whose account
-            has no password choose one at first sign-in; staff accounts receive an administrator-assigned password.
-            This event does not verify mailbox ownership for participant first-password claims, so registered
-            participant emails must be distributed through a controlled channel. No activation link is used.
+            Sign in with your registered email. Only administrators can create accounts.
+            Participants choose a password at first sign-in; no activation link is used.
           </p>
         </header>
 
@@ -87,8 +85,8 @@ export default function Login() {
         </Panel>
 
         <p className="muted small">
-          Not registered? Contact an administrator. The server rejects unregistered emails and incorrect passwords
-          with the same generic response.
+          Not registered? Contact an administrator. The server rejects unregistered emails and
+          incorrect passwords with the same generic response.
         </p>
       </div>
     </div>

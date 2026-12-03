@@ -291,14 +291,19 @@ section 2 (app_api/gt_admin/scheduler).
   option key, challenge version, lock actor/time, `idempotency_key`,
   `lock_source` (lead | admin_override | auto), audit reason.
 - `participant_pointers`: the server-owned monotonic node pointer; one row per
-  user (UNIQUE (user_id)), `level_no` CHECK 1..4, `node` CHECK
+  user per event (UNIQUE (event_id, user_id) since migration 0025; 0003's
+  per-user key was dropped), `level_no` CHECK 1..4, `node` CHECK
   explain/exec/done. Only `app.flow.advance_pointer` writes it, and only
   forward.
 - `participant_progress`: per-user per-level status
   (locked | available | in_progress | submitted | auto_submitted | missed),
-  UNIQUE (user_id, level_no), submission link and submitted_at.
-- `level_drafts`: versioned server draft per (author, level), optimistic
-  concurrency like `drafts`.
+  UNIQUE (event_id, user_id, level_no) since migration 0025 (0003 had
+  UNIQUE (user_id, level_no)), submission link and submitted_at.
+- `level_drafts`: versioned server draft per (event, author, level),
+  optimistic concurrency like `drafts`. UNIQUE (event_id, author_id,
+  level_no) since migration 0025 (0003 had UNIQUE (author_id, level_no));
+  the draft upsert's ON CONFLICT target in `app/routers/levels.py` names
+  the event-scoped key.
 - `submission_artifacts`: immutable artifact metadata (kind zip/diff/patch,
   sha256, size, entry count, uncompressed size, private storage key,
   status staged|submitted|used|abandoned - migration 0013 widened the CHECK)

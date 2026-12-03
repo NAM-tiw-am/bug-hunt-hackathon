@@ -1,6 +1,8 @@
 # FRONTEND_DESIGN_DIRECTION.md
 
-Status: implemented in `frontend/` (v1). Review date: 2026-11-22.
+Status: implemented in `frontend/` (v1). Review date: 2026-11-22. Palette
+refined 2026-12-02 to the obsidian/bone/volt system below (single electric
+volt accent replacing the amber signal; the case-file identity is unchanged).
 
 ## Concept: "The Case File"
 
@@ -41,22 +43,27 @@ rather than guessed; no claims are based on them.
 
 | Token | Value | Use |
 | --- | --- | --- |
-| `--ink` | `#101418` | page background (deep ink slate, never pure white/purple) |
-| `--panel` | `#171C22` | raised panels |
-| `--panel-2` | `#1D242C` | second-level surfaces |
-| `--line` | `#2A313A` | hairline borders (primary depth treatment; no drop shadows) |
-| `--paper` | `#EDE6D8` | primary text (warm paper cream) |
-| `--muted` | `#9AA3AD` | secondary text (AA on ink) |
-| `--signal` | `#E8A13D` | the single accent: active states, countdown, primary buttons |
-| `--ok` | `#5FA97C` | success/accepted |
-| `--warn` | `#D98E32` | warnings |
-| `--danger` | `#C4554D` | rejected/destructive |
-| `--info` | `#6C93B5` | informational chips |
+| `--ink` | `#0C0D0F` | page background (obsidian black / deep charcoal, never pure white/purple) |
+| `--panel` | `#141619` | raised panels |
+| `--panel-2` | `#1A1D20` | second-level surfaces |
+| `--line` | `#272B30` | hairline borders (primary depth treatment; no drop shadows) |
+| `--paper` | `#EDE6D8` | primary text (warm bone) |
+| `--muted` | `#A39C8D` | secondary text (muted warm grey, AA on ink) |
+| `--signal` | `#C8F231` | the single accent: electric volt. Primary buttons/actions, active and selected states, important status emphasis, editor highlights, focus rings |
+| `--signal-dim` | `#A9CF1E` | volt hover step for primary buttons |
+| `--ok` | `#6FAE83` | success/accepted (semantic only) |
+| `--warn` | `#D9A03C` | warnings (semantic only) |
+| `--danger` | `#CC5F57` | rejected/destructive (semantic only) |
+| `--info` | `#96A0A8` | informational chips (neutral steel, no blue tint) |
 
-Rationale: a single amber signal color on warm ink is distinctive, calibrates
-to "field notebook / forensics", and passes WCAG AA (paper on ink ≈ 12.9:1;
-signal on ink ≈ 7.6:1 for large text/UI, muted ≈ 6.1:1). No gradients, no
-neon, no rainbow coloring, no colored left-stripe motif.
+Rationale: a single electric volt accent on obsidian surfaces with warm bone
+text. The accent is reserved for primary actions, active/selected states,
+status emphasis, editor highlights and focus rings; everything else stays
+neutral so the accent stays loud through restraint. Semantic ok/warn/danger
+colors carry status meaning only and are never used decoratively. Passes
+WCAG AA (paper on ink ≈ 15.7:1; volt on ink ≈ 15.0:1; muted on ink ≈ 7.1:1;
+ink on volt ≈ 15.0:1). No gradients, no neon, no rainbow coloring, no colored
+left-stripe motif.
 
 ## Typography
 

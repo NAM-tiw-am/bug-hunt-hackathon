@@ -1,19 +1,24 @@
 /* Design tokens for "The Case File" system. Depth comes from borders and tone
-   steps only: no drop shadows, no gradients, radius 3px max. */
+   steps only: no drop shadows, no gradients, radius 3px max.
+
+   Palette: obsidian surfaces, warm bone text, muted warm grey secondary text
+   and a single electric volt accent. The volt accent is reserved for primary
+   actions, active/selected states, status emphasis, editor highlights and
+   focus rings; every other need stays neutral so the accent stays loud. */
 :root {
-  --ink: #101418;
-  --panel: #171c22;
-  --panel-2: #1d242c;
-  --line: #2a313a;
-  --line-strong: #3a434e;
+  --ink: #0c0d0f;
+  --panel: #141619;
+  --panel-2: #1a1d20;
+  --line: #272b30;
+  --line-strong: #3a4046;
   --paper: #ede6d8;
-  --muted: #9aa3ad;
-  --signal: #e8a13d;
-  --signal-dim: #b97f2e;
-  --ok: #5fa97c;
-  --warn: #d98e32;
-  --danger: #c4554d;
-  --info: #6c93b5;
+  --muted: #a39c8d;
+  --signal: #c8f231;
+  --signal-dim: #a9cf1e;
+  --ok: #6fae83;
+  --warn: #d9a03c;
+  --danger: #cc5f57;
+  --info: #96a0a8;
 
   --font-display: 'Fraunces', Georgia, 'Times New Roman', serif;
   --font-ui: 'Archivo', system-ui, -apple-system, sans-serif;
