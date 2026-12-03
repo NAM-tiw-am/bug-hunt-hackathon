@@ -258,3 +258,52 @@ def test_release_audit_row_carries_scope(client):
     assert row["entity_id"] == submission_id
     assert row["event_scope"] == "review"
     assert STAFF_PW  # imported contract: dev-only credentials stay in conftest
+
+
+def _add_sibling_claim(submission_id: str, reviewer_email: str) -> str:
+    """A second live claim on the same submission (two-item review surface).
+
+    Two open items are reachable through needs_second_review; both claimed at
+    once is the state this test needs, so the sibling item is inserted with
+    exactly the columns claim_item would have written."""
+    from app.db import app_session
+
+    item_id = str(uuid.uuid4())
+    with app_session() as s:
+        s.execute(
+            text(
+                "INSERT INTO app.review_items (id, submission_id, status, claimed_by, claimed_at, priority, reason) "
+                "VALUES (CAST(:id AS uuid), CAST(:sid AS uuid), 'claimed', "
+                "(SELECT id FROM app.users WHERE email = :email), now(), 5, 'PLAUSIBLE_UNMATCHED')"
+            ),
+            {"id": item_id, "sid": submission_id, "email": reviewer_email},
+        )
+    return item_id
+
+
+def test_release_with_sibling_claim_keeps_submission_in_review(client):
+    """With two review items, releasing one claimed item must not stomp the
+    in_review state another reviewer's live claim relies on; only releasing
+    the LAST claimed item reverts the submission to needs_review."""
+    submission_id = _submit_report(client, "p1.team1@example.com")
+    rc1 = _reviewer_client(client, "reviewer1@example.com")
+    rc2 = _reviewer_client(client, "reviewer2@example.com")
+    first = _claim_item(rc1, submission_id)
+    second = _add_sibling_claim(submission_id, "reviewer2@example.com")
+
+    released = rc2.post(f"/v1/review/items/{second}/release")
+    assert released.status_code == 200, released.text
+    row = _item_row(second)
+    assert row["status"] == "open"
+    assert row["claimed_by"] is None
+    # reviewer1 still holds a live claim on the same submission
+    assert row["submission_status"] == "in_review"
+    assert _item_row(first)["status"] == "claimed"
+    assert _item_row(first)["submission_status"] == "in_review"
+    assert _audit_count("review.claim_released", second) == 1
+
+    # releasing the last claimed item reverts the submission
+    released = rc1.post(f"/v1/review/items/{first}/release")
+    assert released.status_code == 200, released.text
+    assert _item_row(first)["status"] == "open"
+    assert _item_row(first)["submission_status"] == "needs_review"

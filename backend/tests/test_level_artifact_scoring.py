@@ -30,6 +30,7 @@ from conftest import login, worker_drain
 from fastapi.testclient import TestClient
 from flow_helpers import TEAM1, organizer_client
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 # Synthetic repair set under test: ticket -> gt base points. The fixture
 # rewires the seeded Level 3 stage config to these units and plants matching
@@ -587,3 +588,302 @@ def test_accept_partial_halves_artifact_review_quality(artifact_case):
     # evidence axis NOT halved: TK-A 100*0.2*0.5 = 10.0
     assert float(by_pair[("TK-A", "evidence_report")]["points"]) == 10.0
     assert _submission_row(submission_id)["status"] == "decided"
+
+
+def _claimed_item_id(client, submission_id: str) -> str:
+    """Claim the artifact submission's open review item as the organizer."""
+    org = organizer_client(client)
+    queue = org.get("/v1/review/queue").json()["items"]
+    item = next(q for q in queue if q["submission_id"] == submission_id)
+    claimed = org.post(f"/v1/review/items/{item['review_item_id']}/claim")
+    assert claimed.status_code == 200, claimed.text
+    return item["review_item_id"]
+
+
+def test_artifact_unplanned_valid_decision_is_rejected_without_ledger(client, artifact_case):
+    """unplanned_valid on a kind='level_artifact' submission pays a synthetic
+    severity-based unit on top of the per-ticket plan (double-pay), so the
+    router refuses it with the stable 422 envelope before anything is
+    recorded; legacy bug_report keeps the decision (see
+    test_evaluator_handlers.py for the legacy path)."""
+    case = artifact_case
+    submission_id = _insert_artifact_submission(case)
+    evaluator_level.evaluate_level_submission({"submission_id": submission_id})
+    item_id = _claimed_item_id(client, submission_id)
+    org = organizer_client(client)
+
+    response = org.post(
+        f"/v1/review/items/{item_id}/decision",
+        json={
+            "decision": "unplanned_valid",
+            "rubric": {"functionality": 1.0, "root_cause": 1.0, "code_quality": 1.0, "testing": 1.0, "evidence": 1.0},
+        },
+    )
+
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["code"] == "VALIDATION_ERROR"
+    assert "repair-ticket plan" in response.json()["error"]["details"]["decision"]
+    with app_session() as session:
+        sub = session.execute(
+            text("SELECT status FROM app.submissions WHERE id = CAST(:s AS uuid)"), {"s": submission_id}
+        ).scalar_one()
+        reviews = session.execute(
+            text("SELECT count(*) FROM app.reviews WHERE submission_id = CAST(:s AS uuid)"), {"s": submission_id}
+        ).scalar_one()
+        ledger = session.execute(
+            text("SELECT count(*) FROM app.score_ledger_entries WHERE submission_id = CAST(:s AS uuid)"),
+            {"s": submission_id},
+        ).scalar_one()
+        claims = session.execute(
+            text("SELECT count(*) FROM app.award_claims WHERE submission_id = CAST(:s AS uuid)"),
+            {"s": submission_id},
+        ).scalar_one()
+        jobs = session.execute(
+            text("SELECT count(*) FROM app.jobs WHERE payload ->> 'submission_id' = :s"), {"s": submission_id}
+        ).scalar_one()
+        item_status = session.execute(
+            text("SELECT status FROM app.review_items WHERE id = CAST(:i AS uuid)"), {"i": item_id}
+        ).scalar_one()
+    # nothing recorded, nothing queued, the claim surface stays live
+    assert sub == "in_review"
+    assert int(reviews) == 0
+    assert int(ledger) == 0
+    assert int(claims) == len(TICKET_POINTS)  # plan claims untouched
+    assert int(jobs) == 0
+    assert item_status == "claimed"
+
+
+def test_rejected_artifact_requeues_teammate_claim_attempts(artifact_case):
+    """Rejecting the claim-holding artifact frees the repair set; the
+    teammate's artifact (evaluated against the full claim set and holding
+    nothing) gets a fresh evaluation job, re-claims the freed units, and can
+    pay on accept."""
+    case = artifact_case
+    holder = _insert_artifact_submission(case)
+    teammate = _insert_artifact_submission(case)
+    evaluator_level.evaluate_level_submission({"submission_id": holder})
+    evaluator_level.evaluate_level_submission({"submission_id": teammate})
+    assert _claims(holder) == set(TICKET_POINTS)
+    # the stranded state: teammate evaluated with every unit already claimed
+    assert _claims(teammate) == set()
+
+    review_id = _insert_review(case, holder, "reject_invalid", {})
+    evaluator.apply_review_outcome({"submission_id": holder, "review_id": review_id, "decision": "reject_invalid"})
+
+    assert _claims(holder) == set()
+    with app_session() as session:
+        jobs = session.execute(
+            text(
+                "SELECT payload ->> 'submission_id' AS sid, status FROM app.jobs "
+                "WHERE kind = 'evaluate_level_submission'"
+            )
+        ).all()
+    assert jobs == [(teammate, "queued")], jobs
+    assert _audit_count("scoring.artifact_claims_requeued", holder) == 1
+
+    worker_drain()
+    assert _claims(teammate) == set(TICKET_POINTS)
+    assert _team_claim_count(case, "TK-A") == 1
+    assert _team_claim_count(case, "TK-B") == 1
+
+    evaluator.apply_test_results(
+        {
+            "submission_id": teammate,
+            "tickets": [
+                {"ticket": "TK-A", "tests_passed": 2, "tests_total": 2},
+                {"ticket": "TK-B", "tests_passed": 1, "tests_total": 2},
+            ],
+        }
+    )
+    review_id = _insert_review(case, teammate, "accept_full", ACCEPT_RUBRIC)
+    evaluator.apply_review_outcome({"submission_id": teammate, "review_id": review_id, "decision": "accept_full"})
+
+    assert _submission_row(teammate)["status"] == "decided"
+    assert round(sum(float(e["points"]) for e in _ledger(teammate)), 2) == 105.5
+    # the rejected holder never paid, so its ledger stays empty
+    assert _ledger(holder) == []
+
+
+def test_reject_with_no_other_non_terminal_artifacts_leaves_no_jobs(artifact_case):
+    """A rejected artifact with no sibling artifact submissions still
+    evaluable requeues nothing (no orphan jobs, no recovery audit noise)."""
+    case = artifact_case
+    submission_id = _insert_artifact_submission(case)
+    evaluator_level.evaluate_level_submission({"submission_id": submission_id})
+    assert _claims(submission_id) == set(TICKET_POINTS)
+
+    review_id = _insert_review(case, submission_id, "reject_invalid", {})
+    evaluator.apply_review_outcome(
+        {"submission_id": submission_id, "review_id": review_id, "decision": "reject_invalid"}
+    )
+
+    assert _submission_row(submission_id)["status"] == "rejected_auto"
+    assert _claims(submission_id) == set()
+    with app_session() as session:
+        assert int(session.execute(text("SELECT count(*) FROM app.jobs")).scalar_one()) == 0
+    assert _audit_count("scoring.artifact_claims_requeued", submission_id) == 0
+
+
+def test_duplicate_reject_delivery_does_not_double_requeue_or_award(artifact_case):
+    """Duplicate apply_review_outcome delivery (at-least-once queue) releases
+    claims once, reverses each award exactly once, and leaves exactly one
+    requeue job for the sibling artifact; the re-run evaluation is a no-op
+    once the sibling holds the claims."""
+    case = artifact_case
+    holder = _insert_artifact_submission(case)
+    teammate = _insert_artifact_submission(case)
+    evaluator_level.evaluate_level_submission({"submission_id": holder})
+    evaluator_level.evaluate_level_submission({"submission_id": teammate})
+    evaluator.apply_test_results(
+        {
+            "submission_id": holder,
+            "tickets": [
+                {"ticket": "TK-A", "tests_passed": 2, "tests_total": 2},
+                {"ticket": "TK-B", "tests_passed": 1, "tests_total": 2},
+            ],
+        }
+    )
+    review_id = _insert_review(case, holder, "reject_invalid", {})
+    payload = {"submission_id": holder, "review_id": review_id, "decision": "reject_invalid"}
+
+    evaluator.apply_review_outcome(payload)
+    evaluator.apply_review_outcome(payload)  # duplicate delivery
+
+    entries = _ledger(holder)
+    award_rows = [e for e in entries if e["kind"] == "award"]
+    reversals = [e for e in entries if e["kind"] == "reversal"]
+    assert len(award_rows) == 2
+    assert len(reversals) == 2, f"duplicate reversal rows: {reversals}"
+    assert round(sum(float(e["points"]) for e in entries), 2) == 0.0
+    assert _claims(holder) == set()
+    with app_session() as session:
+        jobs = (
+            session.execute(
+                text("SELECT payload ->> 'submission_id' FROM app.jobs WHERE kind = 'evaluate_level_submission'")
+            )
+            .scalars()
+            .all()
+        )
+    assert [str(j) for j in jobs] == [teammate], jobs
+    assert _audit_count("scoring.artifact_claims_requeued", holder) == 1
+
+    worker_drain()
+    assert _claims(teammate) == set(TICKET_POINTS)
+    assert _team_claim_count(case, "TK-A") == 1
+    assert _team_claim_count(case, "TK-B") == 1
+
+
+def test_storage_rejects_ticket_results_outside_bounds(artifact_case):
+    """Migration 0027 CHECKs are the last line of defense: the storage layer
+    rejects tests_total = 0 and tests_passed > tests_total outright (the
+    IntegrityError path), for any writer that skips API validation."""
+    case = artifact_case
+    submission_id = _insert_artifact_submission(case)
+    with pytest.raises(IntegrityError):
+        with app_session() as session:
+            session.execute(
+                text(
+                    "INSERT INTO app.submission_ticket_results (id, submission_id, ticket, tests_passed, tests_total) "
+                    "VALUES (CAST(:id AS uuid), CAST(:s AS uuid), 'TK-A', 1, 0)"
+                ),
+                {"id": str(uuid.uuid4()), "s": submission_id},
+            )
+    with pytest.raises(IntegrityError):
+        with app_session() as session:
+            session.execute(
+                text(
+                    "INSERT INTO app.submission_ticket_results (id, submission_id, ticket, tests_passed, tests_total) "
+                    "VALUES (CAST(:id AS uuid), CAST(:s AS uuid), 'TK-A', 3, 2)"
+                ),
+                {"id": str(uuid.uuid4()), "s": submission_id},
+            )
+    with app_session() as session:
+        assert (
+            int(
+                session.execute(
+                    text("SELECT count(*) FROM app.submission_ticket_results WHERE submission_id = CAST(:s AS uuid)"),
+                    {"s": submission_id},
+                ).scalar_one()
+            )
+            == 0
+        )
+
+
+def test_record_test_results_rejects_zero_total_oversized_magnitude_and_list(client, artifact_case):
+    """The recording endpoint 422s (stable envelope) on tests_total = 0, a
+    tests_total above the magnitude cap, and a per-ticket list longer than the
+    model bound — before anything is queued or recorded."""
+    case = artifact_case
+    submission_id = _insert_artifact_submission(case)
+    evaluator_level.evaluate_level_submission({"submission_id": submission_id})
+    org = organizer_client(client)
+    url = f"/v1/admin/challenges/{case['challenge_version_id']}/ground-truth/test-results"
+
+    zero_total = org.post(
+        url, json={"submission_id": submission_id, "tickets": [{"ticket": "TK-A", "tests_passed": 0, "tests_total": 0}]}
+    )
+    assert zero_total.status_code == 422, zero_total.text
+    assert zero_total.json()["error"]["code"] == "VALIDATION_ERROR"
+
+    oversized_total = org.post(
+        url,
+        json={
+            "submission_id": submission_id,
+            "tickets": [{"ticket": "TK-A", "tests_passed": 1, "tests_total": 10_001}],
+        },
+    )
+    assert oversized_total.status_code == 422, oversized_total.text
+    assert oversized_total.json()["error"]["code"] == "VALIDATION_ERROR"
+
+    oversized_list = org.post(
+        url,
+        json={
+            "submission_id": submission_id,
+            "tickets": [{"ticket": "TK-A", "tests_passed": 1, "tests_total": 2} for _ in range(33)],
+        },
+    )
+    assert oversized_list.status_code == 422, oversized_list.text
+    assert oversized_list.json()["error"]["code"] == "VALIDATION_ERROR"
+
+    with app_session() as session:
+        assert int(session.execute(text("SELECT count(*) FROM app.jobs")).scalar_one()) == 0
+        assert (
+            int(
+                session.execute(
+                    text("SELECT count(*) FROM app.submission_ticket_results WHERE submission_id = CAST(:s AS uuid)"),
+                    {"s": submission_id},
+                ).scalar_one()
+            )
+            == 0
+        )
+
+
+def test_malformed_queue_payloads_dead_letter_without_ledger(artifact_case):
+    """Hand-forged queue payloads reaching _pay_artifact_test_results fail
+    loudly (ValueError -> dead-letter): a ticket outside the stage's
+    repair-ticket plan, and a crossed fraction. No ledger rows and no
+    ticket-result rows are written."""
+    case = artifact_case
+    submission_id = _insert_artifact_submission(case)
+    evaluator_level.evaluate_level_submission({"submission_id": submission_id})
+    assert _claims(submission_id) == set(TICKET_POINTS)
+
+    off_plan = {"submission_id": submission_id, "tickets": [{"ticket": "TK-NOPE", "tests_passed": 1, "tests_total": 2}]}
+    with pytest.raises(ValueError, match="repair-ticket plan"):
+        evaluator.apply_test_results(off_plan)
+
+    crossed = {"submission_id": submission_id, "tickets": [{"ticket": "TK-A", "tests_passed": 3, "tests_total": 2}]}
+    with pytest.raises(ValueError, match="invalid per-ticket test result"):
+        evaluator.apply_test_results(crossed)
+
+    assert _ledger(submission_id) == []
+    with app_session() as session:
+        assert (
+            int(
+                session.execute(
+                    text("SELECT count(*) FROM app.submission_ticket_results WHERE submission_id = CAST(:s AS uuid)"),
+                    {"s": submission_id},
+                ).scalar_one()
+            )
+            == 0
+        )

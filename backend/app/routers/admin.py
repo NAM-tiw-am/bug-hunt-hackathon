@@ -2075,11 +2075,16 @@ def update_ground_truth_flag(
 
 
 class TicketResultIn(BaseModel):
-    """One per-ticket functional-test result (Level 3 artifacts, AUD-002)."""
+    """One per-ticket functional-test result (Level 3 artifacts, AUD-002).
+
+    Magnitude bounds mirror the storage CHECKs (migration 0027) and the
+    hidden-test scale a ticket fraction can credibly carry; the endpoint
+    still validates passed <= total against the stage plan.
+    """
 
     ticket: str = Field(min_length=1, max_length=40)
     tests_passed: int = Field(ge=0)
-    tests_total: int = Field(gt=0)
+    tests_total: int = Field(gt=0, le=10_000)
 
 
 class TestResultsIn(BaseModel):
@@ -2087,8 +2092,11 @@ class TestResultsIn(BaseModel):
     # Aggregate fraction: required for bug_report/level_report, ignored for
     # level_artifact (which carries per-ticket results instead).
     tests_passed: int | None = Field(default=None, ge=0)
-    tests_total: int | None = Field(default=None, gt=0)
-    tickets: list[TicketResultIn] = Field(default_factory=list)
+    tests_total: int | None = Field(default=None, gt=0, le=10_000)
+    # A stage's repair-ticket plan is a handful of units (seed plan: 10); the
+    # endpoint rejects anything not in the plan, the bound only stops an
+    # oversized body from reaching that loop.
+    tickets: list[TicketResultIn] = Field(default_factory=list, max_length=32)
 
 
 @router.post("/admin/challenges/{challenge_id}/ground-truth/test-results")

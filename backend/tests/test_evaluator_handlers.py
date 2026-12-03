@@ -355,6 +355,66 @@ def test_review_outcome_scores_once_across_sequential_delivery(evaluation_case, 
     assert entries[0]["award_unit_id"] == bug_code
 
 
+def test_bug_report_unplanned_valid_still_scores_synthetic_unit(evaluation_case):
+    """Legacy bug_report behavior (REM-012) is untouched: unplanned_valid
+    pays code_review + evidence_report once on the synthetic severity-based
+    unit, terminalizes the submission and its review item, and duplicate
+    delivery adds no rows."""
+    submission_id = _insert_submission(evaluation_case, "bug_report", {"claimed_severity": "high"})
+    evaluator.create_review_item({"submission_id": submission_id, "priority": 5, "reason": "borderline"})
+    review_id = uuid.uuid4()
+    with app_session() as session:
+        session.execute(
+            text(
+                "INSERT INTO app.reviews (id, submission_id, reviewer_id, decision, rubric, quality) "
+                "VALUES (CAST(:id AS uuid), CAST(:submission AS uuid), CAST(:reviewer AS uuid), "
+                "'unplanned_valid', CAST(:rubric AS jsonb), 0.0)"
+            ),
+            {
+                "id": str(review_id),
+                "submission": submission_id,
+                "reviewer": evaluation_case["reviewer_id"],
+                "rubric": json.dumps({"code_quality": 1.0, "root_cause": 0.5, "evidence": 0.8}),
+            },
+        )
+
+    payload = {"submission_id": submission_id, "review_id": str(review_id), "decision": "unplanned_valid"}
+    evaluator.apply_review_outcome(payload)
+    evaluator.apply_review_outcome(payload)
+
+    assert _submission_row(submission_id)["status"] == "decided"
+    entries = _ledger(submission_id)
+    by_component = {e["component"]: e for e in entries}
+    assert set(by_component) == {"code_review", "evidence_report"}, entries
+    assert by_component["code_review"]["reason_code"] == "UNPLANNED_VALID"
+    assert by_component["code_review"]["kind"] == "award"
+    # high severity = 30 base points: review_quality max(0.4 + 0.3, 0.5) = 0.7,
+    # evidence_quality 0.8 -> code_review 30*0.3*0.7, evidence 30*0.2*0.8
+    assert float(by_component["code_review"]["points"]) == 6.3
+    assert float(by_component["evidence_report"]["points"]) == 4.8
+    unit_id = by_component["code_review"]["award_unit_id"]
+    assert unit_id.startswith("unplanned:")
+    with app_session() as session:
+        claims = (
+            session.execute(
+                text("SELECT award_unit_id FROM app.award_claims WHERE submission_id = CAST(:id AS uuid)"),
+                {"id": submission_id},
+            )
+            .scalars()
+            .all()
+        )
+        item_status = (
+            session.execute(
+                text("SELECT status FROM app.review_items WHERE submission_id = CAST(:id AS uuid)"),
+                {"id": submission_id},
+            )
+            .scalars()
+            .all()
+        )
+    assert claims == [unit_id]
+    assert item_status == ["decided"]
+
+
 def test_persisted_rejection_overrides_queue_payload_and_remains_invalid(evaluation_case):
     submission_id = _insert_submission(evaluation_case, "bug_report", {})
     review_id = uuid.uuid4()

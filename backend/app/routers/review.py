@@ -213,8 +213,9 @@ def release_item(item_id: str, request: Request, p: Principal = Depends(require_
     (DEVANSH spec 6.7: do not invent a new supervisor privilege). The item
     returns to 'open' with claim ownership cleared atomically (status AND
     claimed_by guards in the same FOR UPDATE transaction), the submission
-    status mirrors claim_item by reverting 'in_review' -> 'needs_review', and
-    the release is audited like the sibling review actions. Decided or
+    status mirrors claim_item by reverting 'in_review' -> 'needs_review' (only
+    when no other reviewer still holds a live claim on the same submission),
+    and the release is audited like the sibling review actions. Decided or
     published items cannot be reopened by this endpoint; a foreign reviewer's
     release attempt fails as AUTH_FORBIDDEN without leaking claim ownership.
     """
@@ -260,11 +261,25 @@ def release_item(item_id: str, request: Request, p: Principal = Depends(require_
             {"i": item_id, "u": p.id},
         )
         # Mirror claim_item: it set 'in_review' on claim, so release reverts
-        # the submission to the pre-claim review state.
-        s.execute(
-            text("UPDATE app.submissions SET status='needs_review' WHERE id = CAST(:sid AS uuid)"),
-            {"sid": str(row["submission_id"])},
-        )
+        # the submission to the pre-claim review state — but only when no
+        # OTHER reviewer still holds a live claim on the same submission
+        # (two-item submissions, e.g. after a needs_second_review requeue):
+        # releasing one claimed item must not stomp the in_review state the
+        # sibling claim relies on. The stage row lock this transaction already
+        # holds serializes against sibling claim/decision endpoints, so no
+        # claim can slip in between this check and the commit.
+        other_claimed = s.execute(
+            text(
+                "SELECT 1 FROM app.review_items WHERE submission_id = CAST(:sid AS uuid) "
+                "AND id <> CAST(:i AS uuid) AND status = 'claimed' LIMIT 1"
+            ),
+            {"sid": str(row["submission_id"]), "i": item_id},
+        ).first()
+        if other_claimed is None:
+            s.execute(
+                text("UPDATE app.submissions SET status='needs_review' WHERE id = CAST(:sid AS uuid)"),
+                {"sid": str(row["submission_id"])},
+            )
         audit_write(
             s,
             actor_id=p.id,
@@ -391,6 +406,21 @@ def record_decision(item_id: str, body: DecisionIn, request: Request, p: Princip
             )
         if row["status"] == "decided":
             raise ApiError("VALIDATION_ERROR", details={"decision": "Already decided."})
+        # Artifact submissions are scored exclusively by their repair-ticket
+        # plan (AUD-002): evaluation claims the planned units up front, so an
+        # unplanned_valid here would pay a synthetic severity-based award unit
+        # on top of the per-ticket plan (double-pay). The decision is refused
+        # before anything is recorded; legacy bug_report keeps unplanned_valid.
+        if body.decision == "unplanned_valid" and row["kind"] == "level_artifact":
+            raise ApiError(
+                "VALIDATION_ERROR",
+                details={
+                    "decision": (
+                        "Artifact submissions are scored by the stage's repair-ticket plan; "
+                        "unplanned_valid applies only to bug_report submissions."
+                    )
+                },
+            )
         owns_claim = row["status"] == "claimed" and row["claimed_by"] is not None and str(row["claimed_by"]) == p.id
         # REM-012: deciding requires the reviewer's own live claim; admins keep a documented override.
         if not owns_claim and p.role != "admin":
