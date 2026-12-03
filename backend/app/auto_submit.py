@@ -98,8 +98,11 @@ def _auto_payload_for(
     """
     draft_row = (
         session.execute(
-            text("SELECT payload FROM app.level_drafts WHERE author_id = CAST(:u AS uuid) AND level_no = :l"),
-            {"u": user_id, "l": level_no},
+            text(
+                "SELECT payload FROM app.level_drafts "
+                "WHERE author_id = CAST(:u AS uuid) AND event_id = CAST(:e AS uuid) AND level_no = :l"
+            ),
+            {"u": user_id, "e": str(member["event_id"]), "l": level_no},
         )
         .mappings()
         .first()

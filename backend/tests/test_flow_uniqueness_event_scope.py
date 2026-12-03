@@ -229,6 +229,12 @@ def test_concurrent_first_draft_saves_commit_exactly_one_row(client):
     0003 key the same race also fired for a different event's row.
     """
     ids = _seed_ids()
+    # Start from a clean slate: the seed creates no draft rows today, but this
+    # test's contract (exactly one winner among its own 4 racing inserts) must
+    # not depend on that staying true.
+    with psycopg.connect(PGADMIN_DSN) as conn:
+        _clear_user_flow_rows(conn, ids["user_id"])
+        conn.commit()
     results: list = []
 
     def attempt() -> None:
