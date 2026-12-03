@@ -5,17 +5,26 @@ Two SQLAlchemy engines model the trust boundary from the architecture (§9.2):
 - ``app_engine``  connects as the ``app_api`` role. It is used by every HTTP
   path in the participant API process.
 - ``gt_engine``   connects as the ``gt_admin`` role and is built LAZILY by
-  ``_get_gt_engine`` (via ``gt_session()``). REM-002: the participant API
-  process never calls ``gt_session()``, so it never constructs this engine and
-  never holds the gt credential. Only the evaluator/GT process
-  (``worker.py`` / ``evaluator_worker.py``) and ``seed.py`` materialize it.
+  ``_get_gt_engine`` (via ``gt_session()``).
+
+REM-002 (CRITICAL, NOT YET IMPLEMENTED): the goal is for the participant API
+process to hold no gt credential and never construct this engine, with only a
+separate evaluator/GT process (``worker.py`` / ``evaluator_worker.py``) and
+``seed.py`` materializing it. Today that split is NOT realized: this process
+holds ``DATABASE_URL_GT`` (the ``gt_admin`` credential) and the mounted
+``routers/admin.py`` calls ``gt_session()`` (GT reads/writes) in the API
+process; ``evaluator_worker.py`` is a thin alias for ``worker.main``;
+``gt_credential_required`` is defined but not enforced; production merely
+acknowledges pre-split via ``EVALUATOR_SPLIT=1``. Only SQL-role isolation
+(``app_api`` cannot read/write gt, tests/test_gt_isolation.py) is in effect.
 
 REM-002 WARNING: ``gt_engine``/``gt_session`` are ONLY for evaluator and
 ground-truth paths (job handlers reading gt.gt_*). The ``app_api`` role must
 NEVER read the gt schema - tests/test_gt_isolation.py connects with the real
 app_api role and asserts that reading gt raises a permission error. Do NOT
 import ``gt_session`` from participant-facing routers; the full fix (separate
-participant/admin services without the GT credential) is tracked in REM-002.
+participant/admin services without the GT credential) is tracked in REM-002,
+which is open - the admin GT router in this process is exactly the gap.
 """
 
 from __future__ import annotations
@@ -63,10 +72,12 @@ def _make_engine(url: str) -> Engine:
 
 
 app_engine: Engine = _make_engine(settings.database_url_app)
-# REM-002: the gt engine is built LAZILY. The participant API process never
-# calls gt_session(), so it never constructs this engine and never holds the
-# gt credential. Only the evaluator/GT process (worker.py / evaluator_worker.py)
-# and the dev seed materialize it. ``_get_gt_engine`` is the single accessor.
+# REM-002 (open): the gt engine is built LAZILY, but the participant API
+# process DOES hold the gt credential and DOES call gt_session() from the
+# mounted admin/GT router (routers/admin.py), so it can construct this engine;
+# only SQL-role isolation applies today. The split goal is for only the
+# evaluator/GT process (worker.py / evaluator_worker.py) and seed.py to
+# materialize it. ``_get_gt_engine`` is the single accessor.
 _gt_engine: Engine | None = None
 _gt_session_factory: sessionmaker | None = None
 
@@ -98,8 +109,8 @@ def app_session() -> Session:
 def gt_session() -> Session:
     """Open a gt-scoped session, materializing the gt engine on first use.
 
-    REM-002: only the evaluator/GT process and the seed call this. The
-    participant API process never does, so it never builds the gt engine.
+    REM-002 (open): intended for only the evaluator/GT process and seed,
+    but the API's mounted admin/GT router also calls this today.
     """
     global _gt_session_factory
     if _gt_session_factory is None:
@@ -142,9 +153,12 @@ def short_code(n: int = 4) -> str:
 def health_probe() -> dict:
     """Real readiness signals, not fabricated green lights (master prompt §2).
 
-    REM-002: this runs in the participant API process, which holds NO gt
-    credential, so it does not probe gt. The evaluator/GT process reports its
-    own gt health; the API reports that ownership explicitly.
+    REM-002 (open): GT health is not probed here. NOTE the process-split
+    goal is not yet realized - this participant API process currently also
+    holds the gt credential and serves admin/GT routes; only SQL-role
+    isolation applies. `database_gt` is reported as `owned-by-evaluator` by
+    design once the split lands; today readiness must not read that as proof
+    of process separation (see SECURITY_ARCHITECTURE §13 / REM-002).
     """
     out = {"database_app": "down", "database_gt": "owned-by-evaluator", "clock": None}
     try:
