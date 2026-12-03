@@ -31,7 +31,6 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from . import jobs
-from .audit import audit_write
 from .db import app_session, gt_session
 from .matching import decide, decide_multi
 from .scoring import DEFAULT_COMPONENT_WEIGHTS, add_ledger_entry, claim_award_unit, compute_award_points

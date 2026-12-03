@@ -15,7 +15,6 @@ Score components per award unit (weights frozen in event config):
 from __future__ import annotations
 
 import json
-import uuid
 
 from sqlalchemy import text
 
@@ -24,7 +23,7 @@ from .audit import audit_write
 from .db import app_session, gt_session
 from .errors import ApiError
 from .matching import GtBugView, GtLocation, decide
-from .review_decisions import REVIEW_ITEM_DECIDED_STATUS, requeues_second_review, submission_status_for
+from .review_decisions import REVIEW_DECISION_OUTCOMES, REVIEW_ITEM_DECIDED_STATUS, requeues_second_review
 from .scoring import (
     DEFAULT_COMPONENT_WEIGHTS,
     add_ledger_entry,
@@ -698,7 +697,7 @@ def apply_review_outcome(payload: dict) -> None:
                     text(
                         "UPDATE app.submissions SET status=:st, evaluation_state='SCORED' WHERE id = CAST(:sid AS uuid)"
                     ),
-                    {"st": submission_status_for(decision), "sid": submission_id},
+                    {"st": REVIEW_DECISION_OUTCOMES[decision].submission_status, "sid": submission_id},
                 )
                 return
             claims = (
@@ -746,7 +745,7 @@ def apply_review_outcome(payload: dict) -> None:
                 )
             session.execute(
                 text("UPDATE app.submissions SET status=:st WHERE id = CAST(:sid AS uuid)"),
-                {"st": submission_status_for(decision), "sid": submission_id},
+                {"st": REVIEW_DECISION_OUTCOMES[decision].submission_status, "sid": submission_id},
             )
         elif decision == "reject_invalid":
             # REM-011: a rejected report that was auto-awarded (evidence_report ledger
@@ -814,7 +813,7 @@ def apply_review_outcome(payload: dict) -> None:
                 )
             session.execute(
                 text("UPDATE app.submissions SET status=:st WHERE id = CAST(:sid AS uuid)"),
-                {"st": submission_status_for(decision), "sid": submission_id},
+                {"st": REVIEW_DECISION_OUTCOMES[decision].submission_status, "sid": submission_id},
             )
             # AUD-002 stranding recovery: the released claims freed award
             # units that sibling artifacts evaluated against the full claim
@@ -884,7 +883,7 @@ def apply_review_outcome(payload: dict) -> None:
                     )
                 session.execute(
                     text("UPDATE app.submissions SET status=:st WHERE id = CAST(:sid AS uuid)"),
-                    {"st": submission_status_for(decision), "sid": submission_id},
+                    {"st": REVIEW_DECISION_OUTCOMES[decision].submission_status, "sid": submission_id},
                 )
             else:
                 # another team already holds the unit: terminal duplicate, no requeue

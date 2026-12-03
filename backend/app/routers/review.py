@@ -27,10 +27,10 @@ from ..deps import Principal, require_matrix_action
 from ..errors import ApiError
 from ..jobs import enqueue
 from ..review_decisions import (
-    REVIEW_DECISIONS,
+    LEGAL_REVIEW_DECISIONS,
+    REVIEW_DECISION_OUTCOMES,
     REVIEW_ITEM_DECIDED_STATUS,
     requeues_second_review,
-    submission_status_for,
 )
 from ..tenancy import require_tenant, tenant_filter_clause
 
@@ -481,7 +481,7 @@ class RubricScores(BaseModel):
 # AUD-017/REM-050: the legal decision set is single-sourced in review_decisions.
 class DecisionIn(BaseModel):
     # The vocabulary is single-sourced in app.review_decisions (AUD-017/REM-050).
-    decision: str = Field(pattern="^(" + "|".join(REVIEW_DECISIONS) + ")$")
+    decision: str = Field(pattern="^(" + "|".join(LEGAL_REVIEW_DECISIONS) + ")$")
     rubric: RubricScores
     notes: str | None = Field(default=None, max_length=2000)
 
@@ -564,7 +564,7 @@ def record_decision(item_id: str, body: DecisionIn, request: Request, p: Princip
         # shared with evaluator.apply_review_outcome (AUD-017/REM-050, formerly duplicated).
         # unplanned_valid is terminal here (the evaluator scores it); needs_second_review requeues
         # the item as 'open' so a second reviewer can claim it.
-        sub_status = submission_status_for(body.decision)
+        sub_status = REVIEW_DECISION_OUTCOMES[body.decision].submission_status
         review_id = str(uuid7())
         s.execute(
             text(

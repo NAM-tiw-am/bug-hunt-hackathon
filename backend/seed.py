@@ -897,12 +897,6 @@ def main(reset: bool) -> None:
                 "feedback_mode": "hidden",
                 "leaderboard_mode": "hidden",
             }
-            if n in (3, 4):
-                # AUD-002: the repair set is the artifact award-unit plan. The
-                # level evaluator claims one award unit per ticket (expansion
-                # spec 6.1); rule_set_hash is computed from cfg below, so it
-                # covers this plan automatically.
-                cfg["repair_tickets"] = list(REPAIR_SET_TICKETS)
             starts = now + timedelta(minutes=start_off) if start_off is not None else None
             ends = (starts + timedelta(minutes=dur)) if dur is not None and starts is not None else None
             lid = str(uuid7())

@@ -132,12 +132,12 @@ def test_worker_and_domain_modules_do_not_import_routers():
 
 def test_level_submission_helpers_live_in_the_domain_module():
     """The shared level-submission contract moved out of the router."""
-    from app import level_submissions
+    from app import level_submission
     from app.routers import levels
 
     for symbol in ("MAX_LOCATIONS", "FlagIn", "_validate_flag", "_compute_diff_from_draft", "_stage_computed_diff"):
-        assert getattr(levels, symbol) is getattr(level_submissions, symbol), symbol
-    assert level_submissions.MAX_LOCATIONS == 5
+        assert getattr(levels, symbol) is getattr(level_submission, symbol), symbol
+    assert level_submission.MAX_LOCATIONS == 5
 
 
 # --- integration: the mapping both call sites apply ----------------------------

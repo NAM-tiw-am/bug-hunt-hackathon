@@ -30,6 +30,8 @@ def evaluation_case(seeded_db):
                     " AND st1.kind = 'level' AND st1.ordinal = 1 LIMIT 1) AS stage_id, "
                     "(SELECT st2.id FROM app.stages st2 WHERE st2.event_id = t.event_id "
                     " AND st2.kind = 'level' AND st2.ordinal = 2 LIMIT 1) AS level2_stage_id, "
+                    "(SELECT stm.id FROM app.stages stm WHERE stm.event_id = t.event_id "
+                    " AND stm.kind = 'main' LIMIT 1) AS main_stage_id, "
                     "a.challenge_version_id FROM app.teams t JOIN app.events e ON e.id = t.event_id "
                     "JOIN app.team_members tm ON tm.team_id = t.id JOIN app.users u ON u.id = tm.user_id "
                     "JOIN app.assignments a ON a.stage_id = (SELECT stm.id FROM app.stages stm "
@@ -198,10 +200,13 @@ def _insert_submission(
     user_id = user_id or case["user_id"]
     # AUD-022: level_report submissions are attached to the level stage their
     # payload claims (level 2 fixtures go to the Level 2 stage), so the
-    # evaluator's server-owned stage ordinal matches the test intent.
+    # evaluator's server-owned stage ordinal matches the test intent. The
+    # ordinal-parameterized _level_case already pins case["stage_id"] to the
+    # requested level stage, so it falls back to it when the case carries no
+    # explicit level2_stage_id.
     stage_id = case["stage_id"]
     if kind == "level_report" and int(payload.get("level_no") or 1) == 2:
-        stage_id = case["level2_stage_id"]
+        stage_id = case.get("level2_stage_id") or case["stage_id"]
     with app_session() as session:
         session.execute(
             text(
@@ -825,13 +830,14 @@ def test_level_submission_on_non_level_stage_fails_closed(evaluation_case):
     integrity failure. The handler must fail closed (the job retries, then
     dead-letters) and leave no partial state: the EVALUATING transition rolls
     back with the transaction."""
+    case = {**evaluation_case, "stage_id": evaluation_case["main_stage_id"]}
     submission_id = _insert_submission(
-        evaluation_case,
+        case,
         "level_report",
         {"level_no": 1, "flags": [_level_flag()]},
     )
 
-    with pytest.raises(ValueError, match="refusing payload-derived level selection"):
+    with pytest.raises(ValueError, match="refusing to derive a level from payload data"):
         evaluator_level.evaluate_level_submission({"submission_id": submission_id, "level_no": 1})
 
     with app_session() as session:

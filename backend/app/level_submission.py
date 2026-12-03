@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 from sqlalchemy import text
+from sqlalchemy.orm import Session
 
 from . import storage
 from .db import uuid7
@@ -39,7 +40,7 @@ CATEGORIES = {
 MAX_LOCATIONS = 5  # Level 2 ordered location list cap (spec 6.4)
 
 
-def _file_exists(s, challenge_version_id: str, path: str, max_line: int | None = None) -> int | None:
+def _file_exists(s: Session, challenge_version_id: str, path: str, max_line: int | None = None) -> int | None:
     """Return the file's line count when it exists in the frozen repo, else None."""
     row = s.execute(
         text("SELECT line_count FROM app.challenge_files WHERE challenge_version_id = CAST(:c AS uuid) AND path = :p"),
@@ -50,8 +51,16 @@ def _file_exists(s, challenge_version_id: str, path: str, max_line: int | None =
     return int(row[0])
 
 
-def _validate_flag(s, flag: FlagIn, level_no: int, challenge_version_id: str, cfg: dict) -> dict:
+def _validate_flag(s: Session, flag: FlagIn, level_no: int, challenge_version_id: str, cfg: dict) -> dict:
     """Validate one flag against the frozen repo version. Returns canonical dict."""
+    # Review fix (round 3, nit 3): check the kind contract FIRST. The field
+    # checks used to run before this guard, so a flags payload on Level 3/4
+    # with a short title reported "title required" instead of the actual
+    # error - flags cannot be submitted at L3/L4 at all. Unreachable via
+    # today's callers (the router gates kind per level); keeps the error
+    # honest for future callers.
+    if level_no >= 3:
+        raise ApiError("SUBMISSION_INVALID", details={"flags": "Levels 3 and 4 submit artifacts, not flags."})
     if not flag.title or len(flag.title.strip()) < 5:
         raise ApiError("SUBMISSION_INVALID", details={"title": "Required, 5-120 characters."})
     if len(flag.title) > 120:
@@ -67,8 +76,6 @@ def _validate_flag(s, flag: FlagIn, level_no: int, challenge_version_id: str, cf
         raise ApiError(
             "LOCATION_INVALID", details={"locations": f"Level 2 flags carry 1 to {MAX_LOCATIONS} ordered locations."}
         )
-    if level_no >= 3:
-        raise ApiError("SUBMISSION_INVALID", details={"flags": "Levels 3 and 4 submit artifacts, not flags."})
     canon_locations = []
     for loc in flag.locations:
         line_count = _file_exists(s, challenge_version_id, loc.file_path)
@@ -112,7 +119,7 @@ class FlagIn(BaseModel):
     locations: list[FlagLocation] = Field(default_factory=list, max_length=MAX_LOCATIONS)
 
 
-def _compute_diff_from_draft(s, user_id: str, event_id: str, level_no: int, challenge_version_id: str) -> str:
+def _compute_diff_from_draft(s: Session, user_id: str, event_id: str, level_no: int, challenge_version_id: str) -> str:
     """Unified diff between the frozen base repo and the participant's server
     draft for this level. Computed on the server from authoritative copies."""
     import difflib
@@ -151,7 +158,7 @@ def _compute_diff_from_draft(s, user_id: str, event_id: str, level_no: int, chal
     return "".join(out)
 
 
-def _stage_computed_diff(s, member: dict, user_id: str, level_no: int, diff_text: str) -> dict:
+def _stage_computed_diff(s: Session, member: dict, user_id: str, level_no: int, diff_text: str) -> dict:
     saved = storage.save(user_id, level_no, "diff", f"level{level_no}-draft.diff", diff_text.encode())
     artifact_id = str(uuid7())
     s.execute(

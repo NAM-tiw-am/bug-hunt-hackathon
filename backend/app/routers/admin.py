@@ -2309,65 +2309,23 @@ def record_test_results(
                 "VALIDATION_ERROR",
                 details={"tests": "Functional-test results can be recorded only during or after an active stage."},
             )
-
-        if sub["kind"] == "level_artifact":
-            # AUD-002 per-ticket contract: the aggregate fields are ignored;
-            # every ticket must be one of the stage's repair-ticket award
-            # units, appear exactly once, and satisfy passed <= total. A
-            # cross-version ticket simply is not in this stage's plan and
-            # fails as unknown here — the worker never claims new units.
-            repair = (stage_state["config"] or {}).get("repair_tickets") or []
-            if not body.tickets:
-                raise ApiError(
-                    "VALIDATION_ERROR",
-                    details={"tickets": "Level artifact test results require per-ticket results."},
-                )
-            if not repair:
-                raise ApiError(
-                    "VALIDATION_ERROR",
-                    details={"tickets": "This stage has no repair-ticket award-unit plan to validate against."},
-                )
-            seen_tickets: set[str] = set()
-            for tr in body.tickets:
-                if tr.ticket not in repair:
-                    raise ApiError(
-                        "VALIDATION_ERROR", details={"tickets": f"Unknown ticket {tr.ticket} for this stage."}
-                    )
-                if tr.ticket in seen_tickets:
-                    raise ApiError("VALIDATION_ERROR", details={"tickets": f"Duplicate ticket {tr.ticket}."})
-                if tr.tests_passed > tr.tests_total:
-                    raise ApiError(
-                        "VALIDATION_ERROR",
-                        details={"tickets": f"tests_passed cannot exceed tests_total for ticket {tr.ticket}."},
-                    )
-                seen_tickets.add(tr.ticket)
-            job_tickets = [
-                {"ticket": tr.ticket, "tests_passed": tr.tests_passed, "tests_total": tr.tests_total}
-                for tr in body.tickets
-            ]
-            job_payload = {
-                "submission_id": body.submission_id,
-                "tickets": job_tickets,
-                "actor_id": p.id,
-            }
-            audit_details = {"tickets": job_tickets}
-        else:
-            if body.tests_passed is None or body.tests_total is None:
-                raise ApiError(
-                    "VALIDATION_ERROR",
-                    details={"tests": "tests_passed and tests_total are required for this submission kind."},
-                )
-            if body.tests_passed > body.tests_total:
-                raise ApiError("VALIDATION_ERROR", details={"tests": "tests_passed cannot exceed tests_total."})
-            job_payload = {
-                "submission_id": body.submission_id,
-                # the aggregate contract guarantees both are set here (the
-                # None case was rejected as VALIDATION_ERROR above)
-                "tests_passed": int(body.tests_passed or 0),
-                "tests_total": int(body.tests_total or 1),
-                "actor_id": p.id,
-            }
-            audit_details = {"passed": body.tests_passed, "total": body.tests_total}
+        if body.tests_passed is None or body.tests_total is None:
+            raise ApiError(
+                "VALIDATION_ERROR",
+                details={"tests": "tests_passed and tests_total are required for this submission kind."},
+            )
+        if body.tests_passed > body.tests_total:
+            raise ApiError("VALIDATION_ERROR", details={"tests": "tests_passed cannot exceed tests_total."})
+        job_payload = {
+            "submission_id": body.submission_id,
+            # the aggregate contract requires both counts; per-ticket requests
+            # for aggregate kinds were rejected above, and level_artifact
+            # submissions were dispatched to _record_level_ticket_results
+            "tests_passed": int(body.tests_passed),
+            "tests_total": int(body.tests_total),
+            "actor_id": p.id,
+        }
+        audit_details = {"passed": body.tests_passed, "total": body.tests_total}
 
         enqueue(s, "apply_test_results", job_payload)
         audit_write(
