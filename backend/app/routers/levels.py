@@ -459,9 +459,9 @@ def level_workspace(level_no: int, p: Principal = Depends(get_principal)):
             s.execute(
                 text(
                     "SELECT payload, version, updated_at FROM app.level_drafts "
-                    "WHERE author_id = CAST(:u AS uuid) AND level_no = :l"
+                    "WHERE author_id = CAST(:u AS uuid) AND event_id = CAST(:e AS uuid) AND level_no = :l"
                 ),
-                {"u": p.id, "l": level_no},
+                {"u": p.id, "e": str(member["event_id"]), "l": level_no},
             )
             .mappings()
             .first()
@@ -505,14 +505,14 @@ def get_level_draft(level_no: int, p: Principal = Depends(get_principal)):
     if not 1 <= level_no <= flow.LEVEL_COUNT:
         raise ApiError("NOT_FOUND")
     with app_session() as s:
-        _member(s, p)  # membership gate: drafts never exist without a team
+        member = _member(s, p)  # membership gate: drafts never exist without a team
         row = (
             s.execute(
                 text(
                     "SELECT payload, version, updated_at FROM app.level_drafts "
-                    "WHERE author_id = CAST(:u AS uuid) AND level_no = :l"
+                    "WHERE author_id = CAST(:u AS uuid) AND event_id = CAST(:e AS uuid) AND level_no = :l"
                 ),
-                {"u": p.id, "l": level_no},
+                {"u": p.id, "e": str(member["event_id"]), "l": level_no},
             )
             .mappings()
             .first()
@@ -566,9 +566,13 @@ def put_level_draft(level_no: int, body: DraftIn, p: Principal = Depends(get_pri
             return {"version": 1}
         row = s.execute(
             text(
-                "SELECT version FROM app.level_drafts WHERE author_id = CAST(:u AS uuid) AND level_no = :l FOR UPDATE"
+                # 0025 made the draft key event-scoped: match the row for THIS
+                # event only, or a dual-event account could lock (and the UPDATE
+                # below could bump) another event's draft.
+                "SELECT version FROM app.level_drafts "
+                "WHERE author_id = CAST(:u AS uuid) AND event_id = CAST(:e AS uuid) AND level_no = :l FOR UPDATE"
             ),
-            {"u": p.id, "l": level_no},
+            {"u": p.id, "e": str(member["event_id"]), "l": level_no},
         ).first()
         if row is None:
             raise ApiError("INTERNAL_ERROR")
@@ -577,9 +581,9 @@ def put_level_draft(level_no: int, body: DraftIn, p: Principal = Depends(get_pri
         s.execute(
             text(
                 "UPDATE app.level_drafts SET payload = CAST(:p AS jsonb), version = version + 1, updated_at = now() "
-                "WHERE author_id = CAST(:u AS uuid) AND level_no = :l"
+                "WHERE author_id = CAST(:u AS uuid) AND event_id = CAST(:e AS uuid) AND level_no = :l"
             ),
-            {"p": payload, "u": p.id, "l": level_no},
+            {"p": payload, "u": p.id, "e": str(member["event_id"]), "l": level_no},
         )
         return {"version": int(row[0]) + 1}
 
@@ -1477,7 +1481,7 @@ def submit_level(
                     )
                 artifact_meta = dict(art)
             elif body.compute_diff:
-                diff = _compute_diff_from_draft(s, p.id, level_no, challenge_version_id)
+                diff = _compute_diff_from_draft(s, p.id, str(member["event_id"]), level_no, challenge_version_id)
                 artifact_meta = _stage_computed_diff(s, member, p.id, level_no, diff)
             else:
                 raise ApiError(
@@ -1626,15 +1630,18 @@ def submit_level(
     }
 
 
-def _compute_diff_from_draft(s, user_id: str, level_no: int, challenge_version_id: str) -> str:
+def _compute_diff_from_draft(s, user_id: str, event_id: str, level_no: int, challenge_version_id: str) -> str:
     """Unified diff between the frozen base repo and the participant's server
     draft for this level. Computed on the server from authoritative copies."""
     import difflib
 
     draft_row = (
         s.execute(
-            text("SELECT payload FROM app.level_drafts WHERE author_id = CAST(:u AS uuid) AND level_no = :l"),
-            {"u": user_id, "l": level_no},
+            text(
+                "SELECT payload FROM app.level_drafts "
+                "WHERE author_id = CAST(:u AS uuid) AND event_id = CAST(:e AS uuid) AND level_no = :l"
+            ),
+            {"u": user_id, "e": event_id, "l": level_no},
         )
         .mappings()
         .first()
