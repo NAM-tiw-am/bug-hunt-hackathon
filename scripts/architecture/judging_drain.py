@@ -368,7 +368,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     run = EvidenceRun(script="judging_drain", run_id=evidence.new_run_id("judging"))
-    run.operator = "unrecorded"
+    # FINDING 6: record the explicit harness-self identity (never the truthy
+    # "unrecorded" sentinel, which silently bypassed the hard completeness
+    # check); the recorded gap stays visible in completeness_problems.
+    run.operator = evidence.OPERATOR_HARNESS_SELF
     run.thresholds = {
         k: v
         for k, v in evidence.THRESHOLDS.items()

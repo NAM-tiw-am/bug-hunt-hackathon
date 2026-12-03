@@ -16,6 +16,7 @@ from ..db import app_session, db_now, uuid7
 from ..deps import Principal, get_principal, rate_limit, require_admin, require_organizer, step_up_verified
 from ..errors import ApiError
 from ..scoring import add_ledger_entry
+from ..snapshot import refresh_public_snapshot_if_published
 from ..tenancy import require_event_in_tenant
 
 router = APIRouter(tags=["malpractice"])
@@ -569,4 +570,17 @@ def apply_penalty(incident_id: str, body: PenaltyIn, request: Request, p: Princi
             details={"points": float(points), "reason": reason},
             event_scope=f"event:{row['event_id']}",
         )
-    return {"ok": True, "penalty_points": float(points), "status": "action_taken"}
+        # AUD-021: a post-publication penalty must refresh the public
+        # leaderboard snapshot with the same canonical helper used by dispute
+        # resolution and manual adjustment (app/snapshot.py). Enqueued inside
+        # this transaction, so the refresh job commits with the penalty row
+        # and only ever runs after the ledger change is durable; the helper
+        # keeps its published-only guard and dedupe, and the incident-level
+        # IDEMPOTENCY_CONFLICT above makes duplicate delivery a no-op.
+        refresh_queued = refresh_public_snapshot_if_published(s, str(row["stage_id"]))
+    return {
+        "ok": True,
+        "penalty_points": float(points),
+        "status": "action_taken",
+        **({"snapshot_refresh_queued": True} if refresh_queued else {}),
+    }

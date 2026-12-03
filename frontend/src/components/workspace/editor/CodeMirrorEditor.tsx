@@ -9,24 +9,26 @@
 //   smaller reconfigurations (clipboard policy, language) go through
 //   compartments.
 // - Extensions are minimalSetup plus explicit extras only: line numbers,
-//   active line, folding, bracket matching, indentation, history (from
-//   minimalSetup), search, highlight-selection-match, challenge keymaps and
-//   the active language, loaded by dynamic import from the fixed allowlist.
+//   active line, folding, bracket matching, indentation, completion, history
+//   (from minimalSetup), search, highlight-selection-match, challenge keymaps
+//   and the active language, loaded by dynamic import from the fixed
+//   allowlist. The static set is produced by ./extensions (a pure factory the
+//   tests exercise directly); completion is the language packages' own local
+//   sources, with no AI/agent behavior of any kind.
 // - The active clipboard policy is reconfigured on level/lease changes; a
 //   stale client cannot enable clipboard by changing local state because the
-//   policy always arrives from the server-owned level resolution.
+//   policy always arrives from the server-owned level resolution, re-checked
+//   through recheckClipboardPolicy.
 
 import { useEffect, useRef } from 'react'
 import type { JSX } from 'react'
 import { Compartment, EditorState, Prec } from '@codemirror/state'
 import type { Extension } from '@codemirror/state'
-import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter } from '@codemirror/view'
-import { minimalSetup } from 'codemirror'
-import { bracketMatching, foldGutter, foldKeymap, indentOnInput, indentUnit } from '@codemirror/language'
-import { historyKeymap, indentWithTab, standardKeymap } from '@codemirror/commands'
-import { highlightSelectionMatches, searchKeymap } from '@codemirror/search'
+import { EditorView, keymap } from '@codemirror/view'
 import { clipboardPolicyExtensions } from './clipboard-extensions'
+import { editorStaticExtensions } from './extensions'
 import { languageForPath, loadEditorLanguage } from './language'
+import { recheckClipboardPolicy } from '../../../lib/workspace-sync/clipboard-policy'
 import type { ClipboardPolicy } from '../../../lib/workspace-sync/clipboard-policy'
 import './editor.css'
 
@@ -100,17 +102,8 @@ export function CodeMirrorEditor(props: CodeMirrorEditorProps): JSX.Element {
   const buildExtensions = (): Extension[] => {
     const compartments = compartmentsRef.current ?? (compartmentsRef.current = { policy: new Compartment(), language: new Compartment(), editable: new Compartment() })
     return [
-      minimalSetup,
-      // Explicit extras on top of minimalSetup (history already included).
-      lineNumbers(),
-      highlightActiveLineGutter(),
-      highlightActiveLine(),
-      foldGutter(),
-      bracketMatching(),
-      indentUnit.of('  '),
-      indentOnInput(),
-      highlightSelectionMatches(),
-      keymap.of([...standardKeymap, ...historyKeymap, ...searchKeymap, ...foldKeymap, indentWithTab]),
+      // Static section 5.1 set (incl. completion); factory in ./extensions.
+      ...editorStaticExtensions(fontSize),
       // Challenge keymap: Mod/Cmd+S saves through the workspace handler.
       Prec.high(
         keymap.of([
@@ -133,13 +126,6 @@ export function CodeMirrorEditor(props: CodeMirrorEditorProps): JSX.Element {
           return
         }
         callbacks.current.onDocChange?.(pathRef.current, update.state.doc.toString())
-      }),
-      EditorView.theme({
-        '&': { fontSize: `${fontSize}px` },
-        '.cm-scroller': {
-          fontFamily: "'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace",
-          lineHeight: '1.5',
-        },
       }),
     ]
   }
@@ -207,7 +193,13 @@ export function CodeMirrorEditor(props: CodeMirrorEditorProps): JSX.Element {
     const view = viewRef.current
     const compartments = compartmentsRef.current
     if (!view || !compartments) return
-    if (prev.level === policy.level && prev.readOnly === policy.readOnly) return
+    // The canonical re-check (10.1.1): recompute from the server-owned level
+    // the parent resolved; a stale policy can only be kept or tightened,
+    // never widened. readOnly moves with the level for every policy producer,
+    // but it stays in the guard so a future producer cannot skip a needed
+    // reconfigure.
+    const { changed } = recheckClipboardPolicy(prev, policy.level)
+    if (!changed && prev.readOnly === policy.readOnly) return
     view.dispatch({ effects: compartments.policy.reconfigure(clipboardPolicyExtensions(policy)) })
   }, [policy])
 

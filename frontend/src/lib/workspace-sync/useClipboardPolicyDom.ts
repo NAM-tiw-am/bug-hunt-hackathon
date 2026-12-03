@@ -6,12 +6,16 @@
 // here); the app itself never invokes clipboard APIs on the participant's
 // behalf.
 //
+// Non-CodeMirror containers suppress their own context menu when the policy
+// says so (policyDomEvents): the CodeMirror handler does not exist on these
+// surfaces, so without this the right-click clipboard path would stay open.
+//
 // Selection, focus and screen-reader workflows are untouched: we only stop
 // the clipboard/drop event classes named in section 10.1.1.
 
 import { useEffect } from 'react'
 import type { RefObject } from 'react'
-import { CLIPBOARD_DOM_EVENTS } from './clipboard-policy'
+import { policyDomEvents } from './clipboard-policy'
 import type { ClipboardAction, ClipboardPolicy } from './clipboard-policy'
 
 const POLICY_ACTION: Record<string, ClipboardAction> = {
@@ -32,7 +36,9 @@ export interface ClipboardPolicyDomOptions {
 
 /**
  * Attach the policy listeners while the container exists and the policy is
- * blocking. Level 3 attaches nothing. Re-runs when the policy object
+ * blocking. Level 3 attaches nothing. The event set comes from
+ * policyDomEvents(policy): clipboard/drop classes in blocked levels plus the
+ * context menu when the policy suppresses it. Re-runs when the policy object
  * identity or the container changes so a level/lease re-check always
  * re-applies the current policy.
  */
@@ -42,16 +48,17 @@ export function useClipboardPolicyDom(options: ClipboardPolicyDomOptions): void 
   useEffect(() => {
     const element = container.current
     if (!element) return
-    if (!enabled || policy.level === 3) return
+    if (!enabled) return
 
     const blocked = new Set<ClipboardAction>(['copy', 'cut', 'paste', 'drop'])
-    const blockedEvents = new Set<string>(CLIPBOARD_DOM_EVENTS)
+    const blockedEvents = new Set<string>(policyDomEvents(policy))
 
     const handler = (event: Event): void => {
       const type = event.type
       if (!blockedEvents.has(type)) return
-      // dragenter/dragover carry no clipboard action type; they are blocked
-      // wholesale so external text can never enter the drop pipeline.
+      // dragenter/dragover/contextmenu carry no clipboard action type; they
+      // are blocked wholesale so external text and the right-click clipboard
+      // menu can never enter the pipeline.
       event.preventDefault()
       if (type in POLICY_ACTION) {
         const action = POLICY_ACTION[type]

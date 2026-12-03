@@ -44,6 +44,9 @@ export interface LeaseSnapshot {
 /** DOM + keyboard events intercepted in blocked levels (section 10.1.1). */
 export const CLIPBOARD_DOM_EVENTS = ['copy', 'cut', 'paste', 'drop', 'dragenter', 'dragover'] as const
 
+/** The container context menu is suppressed separately (its items are clipboard actions). */
+export const CONTEXT_MENU_EVENT = 'contextmenu' as const
+
 /** Keymap bindings suppressed in blocked levels (Mod = Ctrl/Cmd per CodeMirror). */
 export const CLIPBOARD_KEYMAP_BINDINGS = ['Mod-c', 'Mod-x', 'Mod-v'] as const
 
@@ -127,6 +130,33 @@ export function recheckClipboardPolicy(
 ): { policy: ClipboardPolicy; changed: boolean } {
   const next = resolveClipboardPolicy(serverLevel)
   return { policy: next, changed: next.level !== current.level }
+}
+
+/**
+ * The DOM events a container must attach for this policy: the section 10.1.1
+ * clipboard/drop classes in blocked levels, plus the context menu whenever the
+ * policy suppresses it (non-CodeMirror surfaces have no CodeMirror extension
+ * to do it for them). Level 3 with a non-suppressed menu attaches nothing.
+ */
+export function policyDomEvents(policy: ClipboardPolicy): string[] {
+  const events: string[] = policy.level === 3 ? [] : [...CLIPBOARD_DOM_EVENTS]
+  if (policy.suppressContextMenu && !events.includes(CONTEXT_MENU_EVENT)) {
+    events.push(CONTEXT_MENU_EVENT)
+  }
+  return events
+}
+
+/**
+ * Identity of the lease/freeze state a policy re-check must observe (v3.6
+ * 10.1.1: "re-checked on level/lease changes"). A fresh lease record (issue,
+ * renewal, revocation - auth_version and write_epoch ride it), a freeze flip
+ * or a new workspace descriptor produces a different key; the UI re-runs
+ * recheckClipboardPolicy whenever this key changes, without a reload.
+ */
+export function policyRecheckTriggers(lease: LeaseSnapshot | null | undefined, frozen: boolean): string {
+  const auth = lease?.auth_version ?? 'none'
+  const epoch = lease?.write_epoch ?? 'none'
+  return `${auth}/${epoch}/${frozen ? 'frozen' : 'open'}`
 }
 
 /** True when the lease snapshot is usable for writes at `nowMs`. */

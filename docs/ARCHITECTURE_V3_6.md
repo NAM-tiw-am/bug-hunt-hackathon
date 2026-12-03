@@ -269,15 +269,20 @@ the flag gate (`_require_flag`), the worker skipping the scan, and the default
   in `useEffect`, `view.destroy()` on cleanup, document identity swaps through
   compartments, `minimalSetup` plus explicit extensions (line numbers, active
   line + gutter highlight, folding, bracket matching, indentation, history,
-  search, selection match, challenge keymaps). `language.ts` is the fixed
+  completion (`autocompletion()` + `completionKeymap`, local language-package
+  sources only, no network, no AI service), search, selection match,
+  challenge keymaps). `language.ts` is the fixed
   allowlist (`javascript`, `jsx`) loaded by direct dynamic import - no eager
   barrel, no CDN, no source maps.
 - `clipboard-policy.ts` derives the policy from the server-owned level
   (`resolveClipboardPolicy`): Level 3 allows copy/cut/paste; Levels 1/2 (read-only)
   and Level 4 (editable) suppress copy/cut/paste and text drop with distinct
   decision codes (`blocked-readonly-level` vs `blocked-level-policy`).
-  `useClipboardPolicyDom.ts` intercepts the `copy|cut|paste|drop|dragenter|dragover`
-  DOM events, `clipboard-extensions.ts` binds the keymap suppressions, and the
+  `useClipboardPolicyDom.ts` intercepts the
+  `copy|cut|paste|drop|dragenter|dragover` DOM events plus the context menu
+  (`contextmenu` is appended by `policyDomEvents` when the policy sets
+  `suppressContextMenu`, so the right-click clipboard menu is blocked
+  wholesale), `clipboard-extensions.ts` binds the keymap suppressions, and the
   policy is re-checked on level/lease changes (`recheckClipboardPolicy`,
   `leaseRecheckOutcome`) so a stale client cannot enable the clipboard by
   mutating local state. `ClipboardDisclosure.tsx` renders the honest
@@ -350,9 +355,9 @@ under `docs/architecture-evidence/<run-id>/`) and exits 0 only for
 
 | Script | CLI (verified) | Decisive predicate |
 | --- | --- | --- |
-| `durability_kill.py` (§20.1) | `--api-url --workspace-id --clients --inject-at {post_commit,before_commit,replay_conflict,revision_conflict,compaction_boundary} --out` (+ clients range gate) | zero acknowledged changes without a receipt; exactly one append per accepted `client_change_id`; hash-mismatched replay → `IDEMPOTENCY_CONFLICT` with no append; `REVISION_CONFLICT` returns the server document with no automatic merge |
-| `route_measure.py` (§20.2) | `--frontend-dist --manifest --url --browser {chrome,edge,firefox} --cache {cold,warm} --out` (+ `--errors-json`) | editor+language ≤ 250 KiB compressed; cold assets ≤ 2 MiB/client; 100% VPS origins; zero unrequested fetches; zero runtime errors; no in-browser CRDT dependency |
-| `wifi_rehearsal.py` (§20.3) | `--case {preset50,cap72} --clients --teams --command-contexts --ap-profile {4,3,2} --impairment-rtt-ms --loss-pct --jitter-ms --out` | every §14.6 threshold; independently recomputed §14 totals (10,800 MiB terminal bound, 11.25/20.25 MiB replay totals) match recorded inputs; no pass by average alone |
+| `durability_kill.py` (§20.1) | `--api-url --workspace-id --clients --inject-at {post-commit,before-commit,replay-conflict,revision-conflict,compaction-boundary} --out` (+ `--token --organizer-token --operator`; hyphenated CLI values map to the backend underscore hook names) | zero acknowledged changes without a receipt; exactly one append per accepted `client_change_id`; hash-mismatched replay → `IDEMPOTENCY_CONFLICT` with no append; `REVISION_CONFLICT` returns the server document with no automatic merge |
+| `route_measure.py` (§20.2) | `--frontend-dist --manifest --url --browser {chrome,edge,firefox} --cache {cold,warm} --out` (+ `--errors-json --operator`) | editor+language ≤ 250 KiB compressed; cold assets ≤ 2 MiB/client; 100% VPS origins; zero unrequested fetches; zero runtime errors; no in-browser CRDT dependency |
+| `wifi_rehearsal.py` (§20.3) | `--case {preset50,cap72} --clients --teams --command-contexts --ap-profile {4,3,2} --impairment-rtt-ms --loss-pct --jitter-ms --out` (+ `--soak-s --operator`) | every §14.6 threshold; independently recomputed §14 totals (10,800 MiB terminal bound, 11.25/20.25 MiB replay totals) match recorded inputs; no pass by average alone |
 | `judging_drain.py` (§20.5) | `--case --submissions --passes 2 --slots 1 --wall-limit-s 60 --window-start-s 10800 --window-end-s 23400 --measured-per-attempt-s --out` (+ `--api-url` for live status) | every submission has exactly two accepted passes with matching verdict; `measured_drain ≤ 12,600 s`; recomputed cap bound = 8,640 s; zero duplicate/stale acceptances; feedback after review signature |
 | `worker_churn.py` (§20.4) | `--worker-inventory --churn-schedule --official-jobs --practice-jobs --out` (inputs optional in the O18-disabled default); `--self-test` | O18-conditional: the O18 state comes from the inventory JSON's `o18.enabled`; when the tier is off (the default) it records `not_applicable` and exits 0 - even with inputs supplied; `--self-test` checks every predicate against a synthetic schedule; with O18 enabled it audits placement, lease recovery (25 s detect / 30 s recover), cancellation (2 s) / cleanup (5 s) bounds and zero duplicate acceptances |
 
