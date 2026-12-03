@@ -94,6 +94,10 @@ TEAM2 = (
 # only enforces the extension; the review accept path scores the rubric).
 TEAMMATE_PATCH = b"--- a/app.js\n+++ b/app.js\n@@ -1 +1 @@\n-old\n+new\n"
 
+# Per-email bearer tokens; see login_participant (one live session per
+# account, re-auth never needed mid-journey).
+_session_tokens: dict[str, str] = {}
+
 
 def call(method, path, token=None, body=None, expect=200, label="", headers=None, record=True):
     req = urllib.request.Request(BASE + path, method=method)
@@ -155,18 +159,30 @@ def raw_request(method, path, token=None, body=None, content_type=None, headers=
 def login_participant(email):
     """Login + rules acceptance for one seeded participant account.
 
-    The levels submit route requires accepted rules (require_rules_accepted),
-    and a freshly seeded account has never logged in, so accept them here
-    exactly like the embedded journey's participant() helper does.
+    Tokens are cached per email: re-logging an account evicts its older live
+    session and burns the per-IP login budget, so each account authenticates
+    at most once per run (the embedded journey caches clients for the same
+    reason). The login itself retries briefly on 429 while the per-IP login
+    limiter is saturated - the journey that runs before this one has just
+    spent a large share of the same 20-per-minute window.
     """
-    r = call(
-        "POST", "/v1/auth/login", None, {"email": email, "password": PASSWORD}, 200, f"login {email}", record=False
-    )
-    if "access_token" not in r:
-        results.append((False, f"login {email}"))
-        print(f"FAIL: login {email} (no access_token in response)")
-        sys.exit(1)
+    cached = _session_tokens.get(email)
+    if cached is not None:
+        return cached
+    deadline = time.monotonic() + 60
+    while True:
+        r = call(
+            "POST", "/v1/auth/login", None, {"email": email, "password": PASSWORD}, 200, f"login {email}", record=False
+        )
+        if "access_token" in r:
+            break
+        if time.monotonic() > deadline:
+            results.append((False, f"login {email}"))
+            print(f"FAIL: login {email} (no access_token after the 429 retry window; last body: {str(r)[:120]})")
+            sys.exit(1)
+        time.sleep(3)
     tok = r["access_token"]
+    _session_tokens[email] = tok
     me = call("GET", "/v1/me", tok, None, 200, f"me {email}", record=False)
     if not me.get("rules_accepted"):
         call("POST", "/v1/me/acceptances", tok, {}, 200, f"rules accept ({email})", record=False)
@@ -523,14 +539,12 @@ def repair_level_phase(atok, rtok, tok, event_id, level_no, specs):
 
 
 def main():
-    lead = call(
-        "POST", "/v1/auth/login", None, {"email": "p1.team1@example.com", "password": PASSWORD}, 200, "login lead"
-    )
-    tok = lead["access_token"]
-    admin = call(
-        "POST", "/v1/auth/login", None, {"email": "admin@example.com", "password": PASSWORD}, 200, "login admin"
-    )
-    atok = admin["access_token"]
+    # The lead/admin/reviewer logins go through login_participant too so they
+    # share the token cache and the 429 retry (recorded as journey checks).
+    tok = login_participant("p1.team1@example.com")
+    check(True, "login lead")
+    atok = login_participant("admin@example.com")
+    check(True, "login admin")
     call("POST", "/v1/auth/step-up", atok, {"password": PASSWORD}, 200, "admin step-up")
 
     # event lifecycle: configured -> ready -> live (tick readiness items)
@@ -692,10 +706,8 @@ def main():
         sys.exit(1)
 
     # reviewer drains the L1/L2 queue before the artifact phase starts
-    reviewer = call(
-        "POST", "/v1/auth/login", None, {"email": "reviewer1@example.com", "password": PASSWORD}, 200, "login reviewer"
-    )
-    rtok = reviewer["access_token"]
+    rtok = login_participant("reviewer1@example.com")
+    check(True, "login reviewer")
     # The whole-event L1 phase and the TEAM1 L2 phase create one review item
     # per submission (13 report submissions total); drain generously with a
     # queue refresh between rounds (12 x 3 covers the full queue).
