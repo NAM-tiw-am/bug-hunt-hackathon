@@ -12,6 +12,7 @@ import {
   INCIDENT_SEVERITIES,
   INCIDENT_STATUSES,
   STATUS_TRANSITIONS,
+  isIncidentStatus,
   type IncidentSeverity,
   type IncidentStatus,
 } from '../../admin/incident-status'
@@ -330,10 +331,10 @@ function IncidentsPanel() {
 
               <span className="overline" style={{ display: 'block', marginBottom: 6 }}>Status</span>
               <div style={{ display: 'inline-flex', gap: 6, flexWrap: 'wrap', marginBottom: 12 }}>
-                {STATUS_TRANSITIONS[current.status].map((s) => (
+                {(isIncidentStatus(current.status) ? STATUS_TRANSITIONS[current.status] : []).map((s) => (
                   <Button key={s} size="sm" disabled={busy} onClick={() => void changeStatus(current, s)}>{s.replaceAll('_', ' ')}</Button>
                 ))}
-                {STATUS_TRANSITIONS[current.status].length === 0 && <span className="muted small">Terminal status: no further transitions.</span>}
+                {(isIncidentStatus(current.status) ? STATUS_TRANSITIONS[current.status] : []).length === 0 && <span className="muted small">Terminal status: no further transitions.</span>}
               </div>
 
               <span className="overline" style={{ display: 'block', marginBottom: 6 }}>Event history</span>

@@ -4,7 +4,7 @@ import { api, ApiRequestError } from '../../lib/api'
 import type { LeaderboardResponse, LeaderboardRow, LiveOps } from '../../lib/types'
 import { fmtDateTime, fmtPoints } from '../../lib/format'
 import { Panel, Button, Field, Chip, EmptyState, ErrorBanner, LoadingShell } from '../../ui/components'
-import { Modal, ConfirmDialog, Pagination, useToast } from '../../admin/ui'
+import { Modal, ConfirmDialog, useToast } from '../../admin/ui'
 import { useSelectedEvent } from '../../admin/SelectedEvent'
 import { useAuth } from '../../lib/auth'
 import { adminErrorText, needsStepUp, StepUpGateHint, StepUpPanel, useStepUpWindow } from '../../components/StepUp'
@@ -181,10 +181,11 @@ export default function Scoreboard() {
         </Panel>
       )}
 
-      {tab === 'history' && eventId && <LedgerHistory eventId={eventId} />}
+      {tab === 'history' && eventId && <LedgerHistory key={eventId} eventId={eventId} />}
 
       {adjustOpen && eventId && (
         <AdjustScoreModal
+          key={eventId}
           eventId={eventId}
           stageId={stageId}
           stages={stages}
@@ -354,7 +355,6 @@ function LedgerHistory({ eventId }: { eventId: string }) {
           </table>
         </div>
       )}
-      <Pagination page={1} pageSize={pageSize} total={total} onPage={() => undefined} />
       {q.hasNextPage && (
         <div style={{ marginTop: 10 }}>
           <Button size="sm" disabled={q.isFetchingNextPage} onClick={() => void q.fetchNextPage()}>
