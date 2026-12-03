@@ -1,0 +1,2 @@
+# Documented exposure: organizer/sidequest-flags.json (HMAC hash manifest, no plaintexts) entered pushed history at commit ad202e0 before main untracked it (41d91c1). Tree is clean since the df6f749 merge; AGENTS.md forbids history rewrite. Exposure is recorded in docs/V3_6_REMAINING_WORK.md orchestration status; pre-event JWT_SECRET/flag rotation (already required) covers it.
+ad202e0f180cf6af28cdeb0f504b7852c16af144:organizer/sidequest-flags.json:generic-api-key:4
