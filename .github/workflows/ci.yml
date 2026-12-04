@@ -346,7 +346,11 @@ jobs:
       - name: Run process-isolation tests (no database required)
         run: |
           cd backend
-          python -m pytest tests/test_process_isolation.py tests/test_adversarial_isolation.py tests/test_deploy_hardening.py -q --timeout=120
+          # -rs surfaces every skip reason in the log (review-audit round 1):
+          # the artifact-probe gates in these suites defer loudly while the
+          # split lands, and the report must show WHICH tests deferred and
+          # WHY - a silently-ignored skip must never read as coverage.
+          python -m pytest tests/test_process_isolation.py tests/test_adversarial_isolation.py tests/test_deploy_hardening.py -q -rs --timeout=120
           # Live deploy-time evidence run (non-DB checks; artifact scan skips
           # without a build; DB probes skip without PostgreSQL):
           python3 ../scripts/verify_split.py --no-write

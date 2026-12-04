@@ -304,20 +304,25 @@ def _curl_line_fails_on_http_errors(line: str) -> bool:
     return re.search(r"(?:^|\s)-f[A-Za-z]*\b", line) is not None
 
 
+def _executed_curl_lines(text: str) -> list[str]:
+    """Every EXECUTED curl line, comments stripped (review-audit round 1).
+
+    Only EXECUTED curl lines are subject to the --fail rule: comments may
+    legitimately mention curl while documenting why the flag exists (the
+    wait_for_api header recounts the old `sleep 2; curl ...` failure mode),
+    and flagging those made the assertion a false positive.
+    """
+    return [line for line in text.splitlines() if re.search(r"\bcurl\b", line) and not line.lstrip().startswith("#")]
+
+
 def test_run_dev_sh_curl_probes_fail_on_http_errors() -> None:
     """Every EXECUTED curl invocation fails on HTTP errors.
 
     Active on the pre-split launcher too (main's wait_for_api already probes
-    with `curl -fsS`): only EXECUTED curl lines are subject to the --fail
-    rule — comments may legitimately mention curl while documenting why the
-    flag exists (the wait_for_api header recounts the old `sleep 2; curl ...`
-    failure mode), and flagging those made the assertion a false positive.
+    with `curl -fsS`).
     """
     assert RUN_DEV.is_file()
-    text = RUN_DEV.read_text(encoding="utf-8")
-    curl_lines = [
-        line for line in text.splitlines() if re.search(r"\bcurl\b", line) and not line.lstrip().startswith("#")
-    ]
+    curl_lines = _executed_curl_lines(RUN_DEV.read_text(encoding="utf-8"))
     assert curl_lines, "run_dev.sh must probe readiness with curl"
     for line in curl_lines:
         assert _curl_line_fails_on_http_errors(line), f"run_dev.sh: curl without --fail (or -f): {line.strip()}"
@@ -328,13 +333,7 @@ def test_run_dev_sh_fails_closed_on_curl_and_traps() -> None:
     """Every curl fails on HTTP errors; a trap cleans up on failure/interrupt."""
     assert RUN_DEV.is_file()
     text = RUN_DEV.read_text(encoding="utf-8")
-    # Only EXECUTED curl lines are subject to the --fail rule: comments may
-    # legitimately mention curl while documenting why the flag exists (the
-    # wait_for_api header recounts the old `sleep 2; curl ...` failure mode),
-    # and flagging those made the assertion a false positive.
-    curl_lines = [
-        line for line in text.splitlines() if re.search(r"\bcurl\b", line) and not line.lstrip().startswith("#")
-    ]
+    curl_lines = _executed_curl_lines(text)
     assert curl_lines, "run_dev.sh must probe readiness with curl"
     for line in curl_lines:
         assert _curl_line_fails_on_http_errors(line), f"run_dev.sh: curl without --fail (or -f): {line.strip()}"
