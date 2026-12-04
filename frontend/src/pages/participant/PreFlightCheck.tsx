@@ -11,9 +11,6 @@
 // non-essential device characteristics must not block.
 
 import { useCallback, useEffect, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
-import { api } from '../../lib/api'
-import type { StateResponse } from '../../lib/types'
 import { CheckRow, Chip, Panel } from '../../ui/components'
 
 type CheckState = 'pass' | 'warn' | 'fail'
@@ -221,17 +218,4 @@ export function PreFlightCheckCard({ serverTimeIso }: { serverTimeIso: string | 
       </div>
     </Panel>
   )
-}
-
-/**
- * Standalone wrapper that fetches /v1/state for the server clock when the
- * parent does not already hold it. Reuses the shared ['state'] query cache.
- */
-export default function PreFlightCheck() {
-  const stateQ = useQuery({
-    queryKey: ['state'],
-    queryFn: () => api<StateResponse>('/v1/state'),
-    staleTime: 30_000,
-  })
-  return <PreFlightCheckCard serverTimeIso={stateQ.data?.server_time ?? null} />
 }
