@@ -30,4 +30,4 @@ ad202e0f180cf6af28cdeb0f504b7852c16af144:organizer/sidequest-flags.json:generic-
 #   dev secrets are refused by validate_production_config (REM-025), so the
 #   value cannot authenticate anything real. Same class as the auth_provider
 #   fixture token below: no server or secret involved.
-9f9ffae8d6ac814e012944b9dc536ba62fbf5f02:.github/workflows/ci.yml:generic-api-key:511
+087d3890650a820f2324d1864c587c2e5b82d5e2:.github/workflows/ci.yml:generic-api-key:511
