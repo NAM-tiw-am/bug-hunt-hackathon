@@ -45,7 +45,7 @@ test('persisted event wins over the live-event default when it is present', asyn
   const { load, stop } = await startHarness()
   clearSelection()
   win.localStorage.setItem(STORAGE_KEY, EVENT_B.id)
-  const calls = installFetchStub([{ url: '/v1/admin/events', body: { events: [EVENT_A, EVENT_B] } }])
+  const calls = installFetchStub([{ url: '/v1/admin/events?limit=200', body: { events: [EVENT_A, EVENT_B] } }])
   try {
     const { SelectedEventProvider, useSelectedEvent } = await load('/src/admin/SelectedEvent.tsx')
     const PersistedProbe = () => {
@@ -77,7 +77,7 @@ test('a removed persisted id falls back to the live event, then to the first eve
       const selected = useSelectedEvent()
       return React.createElement('output', { id: 'selected-live' }, selected.eventId || 'none')
     }
-    installFetchStub([{ url: '/v1/admin/events', body: { events: [EVENT_A, EVENT_B] } }])
+    installFetchStub([{ url: '/v1/admin/events?limit=200', body: { events: [EVENT_A, EVENT_B] } }])
     let page = await mountPage(React.createElement(SelectedEventProvider, null, React.createElement(LiveProbe)), { queryClient: makeQueryClient() })
     try {
       await waitFor(() => page.$('#selected-live')?.textContent === EVENT_A.id, 'the live event should win over the first event')
@@ -87,7 +87,7 @@ test('a removed persisted id falls back to the live event, then to the first eve
 
     clearSelection()
     uninstallFetchStub()
-    installFetchStub([{ url: '/v1/admin/events', body: { events: [{ ...EVENT_A, status: 'draft' }, EVENT_B] } }])
+    installFetchStub([{ url: '/v1/admin/events?limit=200', body: { events: [{ ...EVENT_A, status: 'draft' }, EVENT_B] } }])
     const FirstProbe = () => {
       const selected = useSelectedEvent()
       return React.createElement('output', { id: 'selected-first' }, selected.eventId || 'none')
@@ -108,7 +108,7 @@ test('a removed persisted id falls back to the live event, then to the first eve
 test('one event selection updates every context consumer and persists to localStorage', async () => {
   const { load, stop } = await startHarness()
   clearSelection()
-  installFetchStub([{ url: '/v1/admin/events', body: { events: [EVENT_A, EVENT_B] } }])
+  installFetchStub([{ url: '/v1/admin/events?limit=200', body: { events: [EVENT_A, EVENT_B] } }])
   try {
     const { SelectedEventProvider, useSelectedEvent } = await load('/src/admin/SelectedEvent.tsx')
     const Probe = makeProbe(useSelectedEvent)
@@ -137,7 +137,7 @@ test('a successful refresh that removes the selected event resolves to a valid f
   const { load, stop } = await startHarness()
   clearSelection()
   let request = 0
-  installFetchStub([{ url: '/v1/admin/events', body: () => {
+  installFetchStub([{ url: '/v1/admin/events?limit=200', body: () => {
     request += 1
     return { events: request === 1 ? [EVENT_A, EVENT_B] : [EVENT_A] }
   } }])
@@ -175,7 +175,7 @@ test('a failed events query has a visible Retry action and recovers without a re
   const { load, stop } = await startHarness()
   clearSelection()
   const eventsRoute = {
-    url: '/v1/admin/events',
+    url: '/v1/admin/events?limit=200',
     status: 503,
     body: { error: { code: 'SERVICE_UNAVAILABLE', message: 'The event list is temporarily unavailable.', request_id: 'events-503', details: {} } },
   }
@@ -220,7 +220,7 @@ test('a pre-create in-flight response cannot override a newly created event sele
   const first = new Promise((resolve) => { resolveFirst = resolve })
   let request = 0
   let firstCompleted = false
-  const calls = installFetchStub([{ url: '/v1/admin/events', body: () => {
+  const calls = installFetchStub([{ url: '/v1/admin/events?limit=200', body: () => {
     request += 1
     if (request === 1) return first.then((value) => { firstCompleted = true; return value })
     return { events: [EVENT_A, EVENT_CREATED] }
@@ -252,6 +252,202 @@ test('a pre-create in-flight response cannot override a newly created event sele
   } finally {
     uninstallFetchStub()
     clearSelection()
+    await stop()
+  }
+})
+
+
+test('resolveSelection directly covers the create-race decision and <= boundary', async () => {
+  const { load, stop } = await startHarness()
+  try {
+    const { resolveSelection, canResolveSelection } = await load('/src/admin/SelectedEvent.tsx')
+    const pending = { id: EVENT_CREATED.id, afterRequestId: 4 }
+    assert.deepEqual(resolveSelection({ events: [EVENT_A], eventId: EVENT_CREATED.id, persistedId: EVENT_CREATED.id, pending, dataRequestId: 4 }), { action: 'hold' })
+    assert.deepEqual(resolveSelection({ events: [EVENT_A], eventId: EVENT_CREATED.id, persistedId: EVENT_CREATED.id, pending, dataRequestId: 3 }), { action: 'hold' })
+    assert.deepEqual(resolveSelection({ events: [EVENT_A, EVENT_CREATED], eventId: EVENT_CREATED.id, persistedId: EVENT_CREATED.id, pending, dataRequestId: 5 }), { action: 'keep', clearPending: true })
+    assert.deepEqual(resolveSelection({ events: [EVENT_A, EVENT_B], eventId: EVENT_CREATED.id, persistedId: EVENT_CREATED.id, pending, dataRequestId: 5 }), { action: 'set', id: EVENT_A.id })
+    assert.deepEqual(resolveSelection({ events: [EVENT_A, EVENT_B], eventId: 'removed', persistedId: EVENT_B.id, pending: null, dataRequestId: 6 }), { action: 'set', id: EVENT_B.id })
+    assert.deepEqual(resolveSelection({ events: [EVENT_A, EVENT_B], eventId: 'removed', persistedId: 'removed-too', pending: null, dataRequestId: 6 }), { action: 'set', id: EVENT_A.id })
+    assert.deepEqual(resolveSelection({ events: [{ ...EVENT_A, status: 'draft' }, EVENT_B], eventId: 'removed', persistedId: 'removed-too', pending: null, dataRequestId: 6 }), { action: 'set', id: EVENT_A.id })
+    assert.equal(canResolveSelection(true, false), true)
+    assert.equal(canResolveSelection(true, true), false, 'a query error must not trigger fallback resolution')
+  } finally {
+    await stop()
+  }
+})
+
+test('a failed refresh preserves a cross-tab selection absent from cached events and shows Retry', async () => {
+  const { load, stop } = await startHarness()
+  clearSelection()
+  let request = 0
+  const route = {
+    url: '/v1/admin/events?limit=200',
+    status: 200,
+    body: () => {
+      request += 1
+      if (request === 1) return { events: [EVENT_A], next_cursor: null }
+      route.status = 503
+      return { error: { code: 'SERVICE_UNAVAILABLE', message: 'Events are temporarily unavailable.', request_id: 'events-fail', details: {} } }
+    },
+  }
+  installFetchStub([route])
+  try {
+    const { SelectedEventProvider, SelectedEventErrorBanner, useSelectedEvent } = await load('/src/admin/SelectedEvent.tsx')
+    const Probe = () => {
+      const selected = useSelectedEvent()
+      return React.createElement('div', null,
+        React.createElement('output', { id: 'guard-selection' }, selected.eventId || 'none'),
+        React.createElement('button', { type: 'button', onClick: () => {
+          const event = new win.Event('storage')
+          Object.defineProperties(event, { key: { value: STORAGE_KEY }, newValue: { value: EVENT_B.id } })
+          win.dispatchEvent(event)
+        } }, 'Select from other tab'),
+        React.createElement('button', { type: 'button', onClick: () => void selected.refetch() }, 'Refresh events'),
+      )
+    }
+    const page = await mountPage(React.createElement(SelectedEventProvider, null, React.createElement(React.Fragment, null,
+      React.createElement(SelectedEventErrorBanner), React.createElement(Probe),
+    )), { queryClient: makeQueryClient() })
+    try {
+      await waitFor(() => page.$('#guard-selection')?.textContent === EVENT_A.id, 'initial list should select A')
+      win.localStorage.setItem(STORAGE_KEY, EVENT_B.id)
+      await click(page.$$('button').find((button) => button.textContent === 'Select from other tab'))
+      await flush()
+      assert.equal(page.$('#guard-selection').textContent, EVENT_B.id)
+      await click(page.$$('button').find((button) => button.textContent === 'Refresh events'))
+      await waitFor(() => page.text().includes('Could not load events'), 'failed refresh should render the retry banner')
+      assert.equal(page.$('#guard-selection').textContent, EVENT_B.id, 'a failed refresh is not evidence that B disappeared')
+      assert.ok(page.$$('button').some((button) => button.textContent === 'Retry'))
+    } finally {
+      await page.unmount()
+    }
+  } finally {
+    uninstallFetchStub()
+    clearSelection()
+    await stop()
+  }
+})
+
+test('useSelectedEvent throws outside its provider instead of returning no-op handlers', async () => {
+  const { load, stop } = await startHarness()
+  try {
+    const { useSelectedEvent } = await load('/src/admin/SelectedEvent.tsx')
+    const { renderToString } = await import('react-dom/server')
+    function OrphanConsumer() {
+      useSelectedEvent()
+      return React.createElement('span', null, 'should not render')
+    }
+    assert.throws(() => renderToString(React.createElement(OrphanConsumer)), /useSelectedEvent must be used within a SelectedEventProvider/)
+  } finally {
+    await stop()
+  }
+})
+
+test('a selection written by another admin tab is mirrored through the storage event', async () => {
+  const { load, stop } = await startHarness()
+  clearSelection()
+  installFetchStub([{ url: '/v1/admin/events?limit=200', body: { events: [EVENT_A, EVENT_B], next_cursor: null } }])
+  try {
+    const { SelectedEventProvider, useSelectedEvent } = await load('/src/admin/SelectedEvent.tsx')
+    const Probe = () => {
+      const selected = useSelectedEvent()
+      return React.createElement('output', { id: 'cross-tab-selection' }, selected.eventId || 'none')
+    }
+    const page = await mountPage(React.createElement(SelectedEventProvider, null, React.createElement(Probe)), { queryClient: makeQueryClient() })
+    try {
+      await waitFor(() => page.$('#cross-tab-selection')?.textContent === EVENT_A.id, 'initial selection should resolve')
+      win.localStorage.setItem(STORAGE_KEY, EVENT_B.id)
+      const event = new win.Event('storage')
+      Object.defineProperties(event, { key: { value: STORAGE_KEY }, newValue: { value: EVENT_B.id } })
+      win.dispatchEvent(event)
+      await flush()
+      assert.equal(page.$('#cross-tab-selection').textContent, EVENT_B.id)
+    } finally {
+      await page.unmount()
+    }
+  } finally {
+    uninstallFetchStub()
+    clearSelection()
+    await stop()
+  }
+})
+
+test('the events provider follows next_cursor instead of stopping after the first page', async () => {
+  const { load, stop } = await startHarness()
+  clearSelection()
+  win.localStorage.setItem(STORAGE_KEY, EVENT_B.id)
+  const cursor = '2026-12-03T00:00:00+00:00 11111111-1111-4111-8111-111111111111'
+  const cursorUrl = new URLSearchParams({ limit: '200', cursor }).toString()
+  const calls = installFetchStub([
+    { url: '/v1/admin/events?limit=200', body: { events: [EVENT_A], next_cursor: cursor } },
+    { url: '/v1/admin/events?' + cursorUrl, body: { events: [EVENT_B], next_cursor: null } },
+  ])
+  try {
+    const { SelectedEventProvider, useSelectedEvent } = await load('/src/admin/SelectedEvent.tsx')
+    const Probe = () => {
+      const selected = useSelectedEvent()
+      return React.createElement('output', { id: 'paged-selection' }, selected.eventId || 'none')
+    }
+    const page = await mountPage(React.createElement(SelectedEventProvider, null, React.createElement(Probe)), { queryClient: makeQueryClient() })
+    try {
+      await waitFor(() => page.$('#paged-selection')?.textContent === EVENT_B.id, 'persisted event on second page should be selected')
+      assert.equal(calls.length, 2)
+      assert.equal(calls[1].url, '/v1/admin/events?' + cursorUrl)
+    } finally {
+      await page.unmount()
+    }
+  } finally {
+    uninstallFetchStub()
+    clearSelection()
+    await stop()
+  }
+})
+
+test('create-event sequencing awaits cancellation before selecting and invalidating', async () => {
+  const { load, stop } = await startHarness()
+  try {
+    const { refreshEventsAfterCreate } = await load('/src/admin/helpers.ts')
+    let finishCancellation
+    const cancellation = new Promise((resolve) => { finishCancellation = resolve })
+    const order = []
+    const run = refreshEventsAfterCreate(
+      () => { order.push('cancel:start'); return cancellation.then(() => { order.push('cancel:done') }) },
+      (id) => order.push('select:' + id),
+      async () => { order.push('invalidate') },
+      EVENT_CREATED.id,
+    )
+    assert.deepEqual(order, ['cancel:start'])
+    finishCancellation()
+    await run
+    assert.deepEqual(order, ['cancel:start', 'cancel:done', 'select:' + EVENT_CREATED.id, 'invalidate'])
+  } finally {
+    await stop()
+  }
+})
+
+test('the related malpractice audit query fetches every action prefix from the server and merges by sequence', async () => {
+  const { load, stop } = await startHarness()
+  const makeEntry = (seq, action) => ({ seq, ts: '2026-12-04T08:00:00Z', actor_role: 'admin', action, entity_type: 'incident', entity_id: '11111111-1111-4111-8111-111111111111' })
+  const calls = installFetchStub([
+    { url: '/v1/admin/audit?limit=100&action_prefix=incident.', body: { entries: [makeEntry(8, 'incident.opened')], total: 45 } },
+    { url: '/v1/admin/audit?limit=100&action_prefix=malpractice.', body: { entries: [makeEntry(9, 'malpractice.penalty_applied')], total: 120 } },
+    { url: '/v1/admin/audit?limit=100&action_prefix=scoring.', body: { entries: [makeEntry(7, 'scoring.adjustment_applied')], total: 55 } },
+  ])
+  try {
+    const { IncidentAuditSection } = await load('/src/pages/admin/Malpractice.tsx')
+    const page = await mountPage(React.createElement(IncidentAuditSection), { queryClient: makeQueryClient() })
+    try {
+      await waitFor(() => page.text().includes('scoring.adjustment_applied'), 'prefix responses should render')
+      assert.equal(calls.length, 3)
+      const rendered = page.text()
+      assert.ok(rendered.indexOf('malpractice.penalty_applied') < rendered.indexOf('incident.opened'))
+      assert.ok(rendered.indexOf('incident.opened') < rendered.indexOf('scoring.adjustment_applied'))
+      assert.ok(rendered.includes('up to 100 per action prefix'))
+    } finally {
+      await page.unmount()
+    }
+  } finally {
+    uninstallFetchStub()
     await stop()
   }
 })
