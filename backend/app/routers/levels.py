@@ -401,6 +401,12 @@ def level_workspace(level_no: int, p: Principal = Depends(get_principal)):
         # draft). Delivered here, behind the gate this endpoint just enforced;
         # never through the explain read, which is ungated by design.
         "workspace_brief_md": cfg.get("workspace_brief_md") if level_no >= 3 else None,
+        # ADM-GAP-06D: the published structured side-quest (participant slice,
+        # frozen into the stage config by the versioned editor's publish
+        # action). Same gate as the brief: Level 3 workspace entry only, never
+        # the explain read; the reviewer rubric stays in the revision table
+        # and admin previews, out of participant payloads.
+        "sidequest": cfg.get("sidequest") if level_no == 3 else None,
         "files": [dict(f) for f in files],
         "draft": {
             "payload": draft["payload"],
