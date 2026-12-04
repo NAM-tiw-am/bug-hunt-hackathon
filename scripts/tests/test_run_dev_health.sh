@@ -18,7 +18,8 @@
 # bounded exhaustion (exit 1 after exactly N attempts, error names the log
 # pointers); degraded-JSON / HTTP-503 / non-JSON rejection (the JSON status
 # field is verified, not just curl's exit code); caller semantics (returns 0
-# on success, `wait_for_api || exit 1` callers exit 1 on failure).
+# on success, `wait_for_api || exit 1` callers exit 1 on failure);
+# RUN_DEV_PORT override (the probe URL follows the knob).
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -28,8 +29,10 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
 STUB_LOG="$WORK/curl_calls.log"
+STUB_ARGS_LOG="$WORK/curl_args.log"
 STUB_COUNT="$WORK/curl_count"
 : > "$STUB_LOG"
+: > "$STUB_ARGS_LOG"
 echo 0 > "$STUB_COUNT"
 
 # curl test double. Behavior is driven by env vars so each case reprograms
@@ -38,13 +41,15 @@ echo 0 > "$STUB_COUNT"
 #   CURL_STUB_EXIT       exit code on the normal path
 #   CURL_STUB_FAIL_FIRST first N invocations exit CURL_STUB_FAIL_EXIT instead
 #   CURL_STUB_FAIL_EXIT  exit code used during the fail-first window
-# Every invocation appends its sequence number to $CURL_STUB_LOG and bumps
-# the $CURL_STUB_COUNT tally for exact invocation-count asserts.
+# Every invocation appends its sequence number to $CURL_STUB_LOG, its full
+# argument list to $CURL_STUB_ARGS_LOG (so asserts can check the probe URL),
+# and bumps the $CURL_STUB_COUNT tally for exact invocation-count asserts.
 cat > "$WORK/curl" <<'STUB'
 #!/usr/bin/env bash
 n="$(($(cat "$CURL_STUB_COUNT" 2>/dev/null || echo 0) + 1))"
 printf '%s\n' "$n" > "$CURL_STUB_COUNT"
 printf '%s\n' "$n" >> "$CURL_STUB_LOG"
+printf '%s\n' "$*" >> "$CURL_STUB_ARGS_LOG"
 if [ "$n" -le "${CURL_STUB_FAIL_FIRST:-0}" ]; then
   exit "${CURL_STUB_FAIL_EXIT:-7}"
 fi
@@ -55,6 +60,7 @@ chmod +x "$WORK/curl"
 export PATH="$WORK:$PATH"
 
 export CURL_STUB_LOG="$STUB_LOG"
+export CURL_STUB_ARGS_LOG="$STUB_ARGS_LOG"
 export CURL_STUB_COUNT="$STUB_COUNT"
 # Tiny knobs: bounded loops stay fast, the startup grace is skipped.
 export RUN_DEV_HEALTH_INTERVAL="0.05"
@@ -83,6 +89,7 @@ fail() {
 reset_stub() {
   rm -f "$STUB_COUNT"
   : > "$STUB_LOG"
+  : > "$STUB_ARGS_LOG"
 }
 
 stub_calls() {
@@ -194,5 +201,20 @@ caller_shim() { wait_for_api >/dev/null 2>&1 || exit 1; }
 ( caller_shim ); rc=$?
 assert_rc "case5b_failure_exits_caller_1" 1 "$rc"
 echo "case5b ok: failure -> a caller using 'wait_for_api || exit 1' exits 1"
+
+# Case 6: RUN_DEV_PORT override -> the probe URL follows the knob. The stub
+# logs its argument list, so the URL itself is asserted, not just the count.
+reset_stub
+export CURL_STUB_EXIT=0
+export CURL_STUB_BODY="$OK_BODY"
+export CURL_STUB_FAIL_FIRST=0
+export RUN_DEV_PORT=8199
+out="$(wait_for_api)"; rc=$?
+assert_rc "case6_port_override" 0 "$rc"
+assert_out_contains "case6_port_override" "$out" '"status":"ok"'
+stub_url="$(head -n 1 "$STUB_ARGS_LOG")"
+assert_out_contains "case6_port_override" "$stub_url" "http://127.0.0.1:8199/health"
+unset RUN_DEV_PORT
+echo "case6 ok: RUN_DEV_PORT=8199 -> probe targets http://127.0.0.1:8199/health"
 
 echo "all cases passed"

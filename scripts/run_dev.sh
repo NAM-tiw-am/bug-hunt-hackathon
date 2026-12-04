@@ -3,7 +3,7 @@
 #   1. PostgreSQL (auto-detected binaries) + roles/schemas
 #   2. Migrations
 #   3. Seed (dev-only demo data; pass --no-seed to skip)
-#   4. API server (port 8100) and the evaluator/GT worker.
+#   4. API server (port RUN_DEV_PORT, default 8100) and the evaluator/GT worker.
 #      REM-002: the API process holds NO gt credential (the gt engine is lazy
 #      and only the worker/seed materialize it). The worker is the evaluator/GT
 #      process; evaluator_worker.py is an alias entry point for the same loop.
@@ -21,6 +21,14 @@ if [ -z "${PYTHON:-}" ]; then
   fi
 fi
 
+# Single source of truth for the API port (PR #115 review follow-up): the
+# uvicorn launch below binds it and wait_for_api probes
+# http://127.0.0.1:$RUN_DEV_PORT/health. Keeping the pair on one variable
+# stops the bind and the probe from drifting apart. Default 8100; override
+# with RUN_DEV_PORT=... (resolved at call time like the RUN_DEV_HEALTH_*
+# knobs, so tests and callers can retune it without re-sourcing).
+RUN_DEV_PORT="${RUN_DEV_PORT:-8100}"
+
 # ---------------------------------------------------------------------------
 # wait_for_api: bounded /health retry for the tail of this script (AUD-034).
 # The old `sleep 2; curl ... | head -c 400` had no retry, printed a 503 or
@@ -35,6 +43,9 @@ wait_for_api() {
   # between invocations without re-sourcing this file.
   local attempts="${RUN_DEV_HEALTH_ATTEMPTS:-30}"
   local interval="${RUN_DEV_HEALTH_INTERVAL:-1}"
+  # Probe target follows the shared RUN_DEV_PORT knob (the same variable the
+  # uvicorn launch below binds), never a second hardcoded 8100.
+  local port="${RUN_DEV_PORT:-8100}"
   # Startup grace before the first probe: uvicorn needs a moment to bind the
   # port even in the happy path (the old script's unconditional sleep 2). It
   # is deliberately NOT counted against the attempt budget.
@@ -52,7 +63,7 @@ wait_for_api() {
     # captured body below is what gets verified. The verifier exits non-zero
     # on any parse problem or non-"ok" status, so an empty or non-JSON body
     # (proxy error page) is a failed attempt, never a crash or false success.
-    if body="$(curl -fsS --max-time 2 http://127.0.0.1:8100/health 2>/dev/null)" \
+    if body="$(curl -fsS --max-time 2 "http://127.0.0.1:${port}/health" 2>/dev/null)" \
        && printf '%s' "$body" | "$PYTHON" -c '
 import json, sys
 try:
@@ -100,11 +111,11 @@ if [ "${SEED_ARGS:-}" != "skip" ]; then
 fi
 
 mkdir -p "$REPO_ROOT/logs"
-(cd "$REPO_ROOT/backend" && nohup env -u PYTHONPATH "$PYTHON" -m uvicorn app.main:app --host 127.0.0.1 --port 8100 > "$REPO_ROOT/logs/api.log" 2>&1 &)
+(cd "$REPO_ROOT/backend" && nohup env -u PYTHONPATH "$PYTHON" -m uvicorn app.main:app --host 127.0.0.1 --port "$RUN_DEV_PORT" > "$REPO_ROOT/logs/api.log" 2>&1 &)
 (cd "$REPO_ROOT/backend" && nohup env -u PYTHONPATH "$PYTHON" worker.py > "$REPO_ROOT/logs/worker.log" 2>&1 &)
 
 # AUD-034: fail honestly — do not claim success unless /health reports
 # status "ok"; a timeout or degraded API exits non-zero with log pointers.
 wait_for_api || exit 1
-echo "API: http://127.0.0.1:8100  (logs: logs/api.log, logs/worker.log)"
+echo "API: http://127.0.0.1:${RUN_DEV_PORT}  (logs: logs/api.log, logs/worker.log)"
 echo "Evaluator/GT process: worker.py (evaluator_worker.py alias) - holds the gt credential"
