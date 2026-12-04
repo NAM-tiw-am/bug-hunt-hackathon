@@ -408,10 +408,11 @@ test('the page mounts its sections fail-closed until the session role and event 
   try {
     const AdminMalpractice = (await load('/src/pages/admin/Malpractice.tsx')).default
     const { AuthProvider } = await load('/src/lib/auth.tsx')
+    const { SelectedEventProvider } = await load('/src/admin/SelectedEvent.tsx')
     const calls = mockFetch([
       ...incidentRoutes(),
       {
-        match: '/v1/admin/events',
+        match: '/v1/admin/events?limit=200',
         body: {
           events: [
             { id: EVENT_ID, slug: 'fall-back', name: 'Fall Back 2026', status: 'live', starts_at: null, ends_at: null, timezone: 'Asia/Kolkata', max_participants: 120, max_teams: 30, rules_version: 1, config_version: 1 },
@@ -421,8 +422,8 @@ test('the page mounts its sections fail-closed until the session role and event 
     ])
     const { html } = await renderWithQueries({
       load,
-      element: createElement(AuthProvider, null, createElement(AdminMalpractice)),
-      queries: [{ key: ['admin-events'], path: '/v1/admin/events' }],
+      element: createElement(SelectedEventProvider, null, createElement(AuthProvider, null, createElement(AdminMalpractice))),
+      queries: [{ key: ['admin-events'], path: '/v1/admin/events?limit=200' }],
       routerPath: '/admin/malpractice',
     })
     assert.ok(html.includes('Malpractice and incidents'), 'the page heading renders')
@@ -430,7 +431,7 @@ test('the page mounts its sections fail-closed until the session role and event 
     assert.ok(!html.includes('Team Marina'), 'no incident row renders before an event and role are known')
     assert.ok(!html.includes('Related mode loads up to 100 newest entries'), 'the audit tab content does not render before selection')
     assert.equal(calls.length, 1, 'only the events list is requested')
-    assert.equal(calls[0].path, '/v1/admin/events')
+    assert.equal(calls[0].path, '/v1/admin/events?limit=200')
   } finally {
     unmockFetch()
     await stop()
