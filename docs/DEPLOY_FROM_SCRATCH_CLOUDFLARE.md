@@ -96,6 +96,13 @@ The SPA is a static build plus a Pages Function that proxies `/v1/*` and `/healt
    npm run build
    # outputs: dist/participant (public) and dist/staff (admin, do not publish)
    ```
+   > Split-order note: the two-artifact build (`dist/participant` +
+   > `dist/staff`, `build:participant`/`build:staff`) arrives with the
+   > frontend-split slices of the REM-002 series (staff SPA, then the
+   > participant extraction). On a tree with only THIS slice the single
+   > `npm run build` still emits the combined artifact to `dist/` - deploy
+   > that as the public origin for now, and re-run this guide's deploy after
+   > the frontend split lands to publish `dist/participant`.
 
 2. Deploy `dist/participant` to Cloudflare Pages:
    - Cloudflare dashboard → Workers & Pages → Create → Pages → Upload assets.
