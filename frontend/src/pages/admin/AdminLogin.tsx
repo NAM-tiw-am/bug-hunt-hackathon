@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { useNavigate } from 'react-router-dom'
 import { Wordmark } from '../../components/chrome'
 import { Panel, Button, Field, ErrorBanner } from '../../ui/components'
 import { useAuth } from '../../lib/auth'
@@ -56,7 +56,7 @@ export default function AdminLogin() {
           </form>
         </Panel>
 
-        <p className="muted small">Forgot your password? Ask an authorized admin to issue a secure reset token, then <Link to="/admin/admins/reset">complete reset</Link>. No email infrastructure is required.</p>
+        <p className="muted small">Forgot your password? An administrator can reset it for you from the Staff Accounts page; the reset revokes all existing sessions. No email infrastructure is required.</p>
         <p className="muted small">{status === 'authed' && user ? `Currently signed in as ${user.email}.` : 'Participant sign-in is separate at /login.'}</p>
       </div>
     </div>

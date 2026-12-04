@@ -1,13 +1,17 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Link, NavLink, useNavigate } from 'react-router-dom'
 import type { ReactNode } from 'react'
+import { useQuery } from '@tanstack/react-query'
+import { api } from '../lib/api'
 import { useAuth } from '../lib/auth'
 import { Wordmark } from '../components/chrome'
 import { Button, Chip } from '../ui/components'
-import { AdminProvider, useAdmin } from './store'
 import { ToastProvider } from './ui'
 import { BellIcon, ClipboardCheckIcon, GridIcon, IncidentIcon, KeyIcon, LogoutIcon, MenuIcon, ServerIcon, SlidersIcon, TrophyIcon, UsersIcon } from './icons'
-import { SettingsIcon as GearIcon, ShieldIcon, TeamIcon } from '../ui/icons'
+import { SettingsIcon as GearIcon, ShieldIcon } from '../ui/icons'
+import { fmtDateTime } from '../lib/format'
+import { loadReadAnnouncementIds, markAllAnnouncementsRead, markAnnouncementRead, useStaffAnnouncements, type StaffAnnouncement } from './useStaffAnnouncements'
+import { SelectedEventProvider, useSelectedEvent } from './SelectedEvent'
 import './admin.css'
 
 interface NavItem {
@@ -19,56 +23,95 @@ interface NavItem {
 
 const NAV: NavItem[] = [
   { to: '/admin', label: 'Overview', end: true, icon: GridIcon },
-  { to: '/admin/participants', label: 'Participants & Teams', icon: UsersIcon },
-  { to: '/admin/evaluations', label: 'Evaluations', icon: ClipboardCheckIcon },
+  { to: '/admin/participants', label: 'Participants', icon: UsersIcon },
   { to: '/admin/scoreboard', label: 'Scoreboard', icon: TrophyIcon },
   { to: '/admin/malpractice', label: 'Malpractice & Activity', icon: IncidentIcon },
   { to: '/admin/infrastructure', label: 'Infrastructure', icon: ServerIcon },
-  { to: '/admin/event-config', label: 'Event Configuration', icon: SlidersIcon },
-  { to: '/admin/admins', label: 'Admin Accounts', icon: KeyIcon },
+  { to: '/admin/event-config', label: 'Setup', icon: SlidersIcon },
+  { to: '/admin/admins', label: 'Staff Accounts', icon: KeyIcon },
 ]
 
 const OPERATIONS_NAV: NavItem[] = [
   { to: '/admin/operations', label: 'Live Operations', icon: ShieldIcon },
-  { to: '/admin/challenges', label: 'Challenge Tools', icon: TeamIcon },
+  { to: '/admin/challenges', label: 'Challenge Tools', icon: ClipboardCheckIcon },
   { to: '/admin/notifications', label: 'Notification Centre', icon: BellIcon },
 ]
 
-const EVENT_TONE: Record<string, string> = {
-  Upcoming: 'info',
-  'Registration Open': 'ok',
-  Live: 'signal',
-  Paused: 'warn',
-  Completed: 'muted',
+const EVENT_TONE: Record<string, 'info' | 'ok' | 'signal' | 'warn' | 'muted'> = {
+  draft: 'info',
+  configured: 'info',
+  ready: 'ok',
+  live: 'signal',
+  closed: 'warn',
+  finalized: 'muted',
+  archived: 'muted',
 }
 
-function NotificationsCentre({ onNavigate }: { onNavigate: (link: string) => void }) {
-  const { state, markNotificationRead, markAllNotificationsRead } = useAdmin()
+// One-time cleanup: the pre-wiring console persisted a mock workspace under
+// this key. Every real page now reads the API, so any stale local copy must
+// never come back, even in a browser that visited the old build.
+const LEGACY_WORKSPACE_KEY = 'bhctf.admin.workspace.v1'
+
+function purgeLegacyWorkspace(): void {
+  try {
+    window.localStorage.removeItem(LEGACY_WORKSPACE_KEY)
+  } catch {
+    // storage unavailable: nothing to purge
+  }
+}
+
+function NotificationsBell() {
+  const announcementsQ = useStaffAnnouncements(30)
   const [open, setOpen] = useState(false)
-  const unread = state.notifications.filter((n) => !n.read).length
+  // Initialize from the persisted read-state so the badge agrees with the
+  // Notification Centre across mounts; re-sync when the feed loads.
+  const [readIds, setReadIds] = useState<Set<string>>(() => loadReadAnnouncementIds())
+  useEffect(() => {
+    setReadIds(loadReadAnnouncementIds())
+  }, [announcementsQ.data])
+  const announcements = announcementsQ.data?.announcements ?? []
+  const unread = announcements.filter((a) => !readIds.has(a.id)).length
+
+  function toggleRead(item: StaffAnnouncement) {
+    markAnnouncementRead(item.id)
+    setReadIds((prev) => new Set(prev).add(item.id))
+  }
+
   return (
     <div className="notif-anchor">
-      <button type="button" className="btn btn-sm" aria-label={`Notifications, ${unread} unread`} aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+      <button type="button" className="btn btn-sm" aria-label={`Announcements, ${unread} unread`} aria-expanded={open} onClick={() => setOpen((o) => !o)}>
         <BellIcon size={16} />
         {unread > 0 && <span className="badge-count">{unread}</span>}
       </button>
       {open && (
-        <div className="notif-panel" role="dialog" aria-label="Notifications">
+        <div className="notif-panel" role="dialog" aria-label="Announcements">
           <div className="panel-head">
-            <span className="overline-strong">Notifications</span>
-            <Button size="sm" onClick={() => markAllNotificationsRead()}>Mark all read</Button>
+            <span className="overline-strong">Announcements</span>
+            <Button
+              size="sm"
+              onClick={() => {
+                markAllAnnouncementsRead(announcements.map((a) => a.id))
+                setReadIds(new Set(announcements.map((a) => a.id)))
+              }}
+            >
+              Mark all read
+            </Button>
           </div>
-          {state.notifications.length === 0 && <div className="feed-item muted small">No notifications.</div>}
-          {state.notifications.slice(0, 30).map((n) => (
-            <div key={n.id} className={`feed-item ${n.read ? '' : 'unread'}`}>
+          {announcementsQ.isLoading && <div className="feed-item muted small">Loading announcements.</div>}
+          {announcementsQ.isError && <div className="feed-item muted small">Announcements are unavailable right now.</div>}
+          {announcementsQ.data && announcements.length === 0 && <div className="feed-item muted small">No announcements published yet.</div>}
+          {announcements.slice(0, 30).map((a) => (
+            <div key={a.id} className={`feed-item ${readIds.has(a.id) ? '' : 'unread'}`}>
               <button
                 type="button"
                 style={{ background: 'none', border: 0, padding: 0, textAlign: 'left', color: 'inherit', font: 'inherit', cursor: 'pointer' }}
-                onClick={() => { markNotificationRead(n.id); if (n.link) { onNavigate(n.link); setOpen(false) } }}
+                onClick={() => toggleRead(a)}
               >
-                <span className="feed-meta">{n.kind.replaceAll('_', ' ')} {'·'} {new Date(n.timestamp).toLocaleTimeString()}</span>
-                <span style={{ display: 'block', fontWeight: 600 }}>{n.title}</span>
-                <span className="muted small" style={{ display: 'block' }}>{n.body}</span>
+                <span className="feed-meta">
+                  {a.severity} {'·'} {fmtDateTime(a.created_at)} {'·'} {a.audience}
+                </span>
+                <span style={{ display: 'block', fontWeight: 600 }}>{a.author}</span>
+                <span className="muted small" style={{ display: 'block' }}>{a.body}</span>
               </button>
             </div>
           ))}
@@ -82,12 +125,37 @@ function NotificationsCentre({ onNavigate }: { onNavigate: (link: string) => voi
 }
 
 function ShellInner({ children }: { children: ReactNode }) {
-  const { state } = useAdmin()
   const { user, logout } = useAuth()
   const navigate = useNavigate()
   const [navOpen, setNavOpen] = useState(false)
-  const eventTone = EVENT_TONE[state.event.eventStatus] ?? 'muted'
-  const openIncidents = state.incidents.filter((i) => i.status === 'new' || i.status === 'under_review').length
+
+  useEffect(purgeLegacyWorkspace, [])
+
+  // Header context comes from the shared selected event (F2): the chip, the
+  // name and the incident badge all follow the event the organizer picked on
+  // Malpractice/Scoreboard (or in the sidebar picker below), defaulting to
+  // the live event instead of "the first seeded event". The badge (F3) never
+  // counts a newest-100 window: the server counts each open status across the
+  // whole event and the shell sums the two totals. Everything degrades
+  // silently so the shell stays usable while a query is loading or failing.
+  const { events, event, eventId, setEventId, isLoading: eventsLoading } = useSelectedEvent()
+  const newIncidentsQ = useQuery({
+    queryKey: ['admin-shell-open-incidents', eventId, 'new'],
+    queryFn: () => api<{ total: number }>(`/v1/admin/events/${eventId}/incidents?status=new&limit=1&offset=0`),
+    enabled: !!eventId,
+    refetchInterval: 30_000,
+    retry: false,
+  })
+  const reviewIncidentsQ = useQuery({
+    queryKey: ['admin-shell-open-incidents', eventId, 'under_review'],
+    queryFn: () => api<{ total: number }>(`/v1/admin/events/${eventId}/incidents?status=under_review&limit=1&offset=0`),
+    enabled: !!eventId,
+    refetchInterval: 30_000,
+    retry: false,
+  })
+  const openIncidents = (newIncidentsQ.data?.total ?? 0) + (reviewIncidentsQ.data?.total ?? 0)
+
+  const eventTone = event ? EVENT_TONE[event.status] ?? 'muted' : 'muted'
 
   async function signOut() {
     await logout()
@@ -102,8 +170,21 @@ function ShellInner({ children }: { children: ReactNode }) {
         </div>
         <div style={{ padding: '4px 8px 8px' }}>
           <span className="overline" style={{ display: 'block', marginBottom: 6 }}>Event</span>
-          <span className={`chip chip-tone-${eventTone}`} title="Overall competition status">{state.event.eventStatus}</span>
-          <div className="muted small" style={{ marginTop: 6 }}>{state.event.eventName} {'·'} SDC</div>
+          {event ? (
+            <>
+              <span className={`chip chip-tone-${eventTone}`} title="Overall competition status">{event.status}</span>
+              <div className="muted small" style={{ marginTop: 6 }}>{event.name} {'·'} {event.slug}</div>
+              {events.length > 1 && (
+                <div className="select-wrap" style={{ marginTop: 8 }}>
+                  <select className="select" aria-label="Select event for this console" value={eventId} onChange={(e) => setEventId(e.target.value)}>
+                    {events.map((e) => <option key={e.id} value={e.id}>{e.name} ({e.status})</option>)}
+                  </select>
+                </div>
+              )}
+            </>
+          ) : (
+            <span className="muted small">{eventsLoading ? 'Loading' : 'No event yet'}</span>
+          )}
         </div>
         <nav className="admin-nav" aria-label="Sections">
           <span className="admin-nav-section">Control</span>
@@ -145,9 +226,9 @@ function ShellInner({ children }: { children: ReactNode }) {
             <span className="overline-strong">Bug Hunt CTF {'·'} Admin</span>
           </span>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <Chip tone={eventTone === 'ok' ? 'ok' : eventTone === 'signal' ? 'signal' : eventTone === 'warn' ? 'warn' : eventTone === 'danger' ? 'danger' : eventTone === 'info' ? 'info' : 'muted'} size="lg">{state.event.eventStatus}</Chip>
-            <NotificationsCentre onNavigate={(link) => navigate(link)} />
-            <Link to="/admin/event-config" className="btn btn-sm"><GearIcon size={14} /> Config</Link>
+            {event && <Chip tone={eventTone} size="lg">{event.status}</Chip>}
+            <NotificationsBell />
+            <Link to="/admin/event-config" className="btn btn-sm"><GearIcon size={14} /> Setup</Link>
           </span>
         </header>
         <main className="admin-content" id="main">{children}</main>
@@ -158,10 +239,10 @@ function ShellInner({ children }: { children: ReactNode }) {
 
 export function AdminShell({ children }: { children: ReactNode }) {
   return (
-    <AdminProvider>
-      <ToastProvider>
+    <ToastProvider>
+      <SelectedEventProvider>
         <ShellInner>{children}</ShellInner>
-      </ToastProvider>
-    </AdminProvider>
+      </SelectedEventProvider>
+    </ToastProvider>
   )
 }

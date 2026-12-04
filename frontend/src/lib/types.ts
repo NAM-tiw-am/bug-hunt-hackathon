@@ -301,7 +301,12 @@ export interface LiveOps {
   teams: number
   participants_online_estimate: number
   submission_counts: Record<string, number>
-  job_queue: { oldest_queued_age_s: number; dead_letters: number }
+  job_queue: {
+    oldest_queued_age_s: number
+    dead_letters: number
+    /** Latest dead-lettered jobs (verified in admin.py live ops); read-only surface. */
+    dead_letter_jobs?: { id: string; kind: string; last_error: string; updated_at: string | null }[]
+  }
   review_backlog: number
   stages: LiveStage[]
   health: { database_app: string; database_gt: string; clock: string | null }
@@ -322,7 +327,7 @@ export interface AuditEntry {
   actor_role: string
   action: string
   entity_type: string
-  entity_id: string
+  entity_id: string | null
   request_id: string
   details: Record<string, unknown> | string | null
 }
@@ -356,6 +361,10 @@ export interface SystemHealth {
   runner_enabled: boolean
   ai_assessment_enabled: boolean
   feature_flags?: Record<string, boolean>
+  /** Verified extras of GET /v1/admin/system/health (admin.py). */
+  outbox?: { depth: number; oldest_undelivered_age_s: number }
+  review_backlog?: number
+  open_disputes?: number
 }
 
 /** REM-036: one row of GET /v1/ops/flags. */

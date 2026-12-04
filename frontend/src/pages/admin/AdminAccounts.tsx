@@ -1,50 +1,146 @@
 import { useState } from 'react'
-import { Panel, Button, Field, Chip, EmptyState, StatusChip } from '../../ui/components'
+import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
+import { api, ApiRequestError } from '../../lib/api'
 import { fmtDateTime } from '../../lib/format'
-import { useAdmin } from '../../admin/store'
-import { Modal, ConfirmDialog, useToast } from '../../admin/ui'
-import { PlusIcon } from '../../admin/icons'
-import { api } from '../../lib/api'
-import type { AdminAccount, AdminRole, AdminStatus } from '../../admin/types'
+import { Panel, Button, Field, Chip, EmptyState, ErrorBanner, LoadingShell } from '../../ui/components'
+import { ConfirmDialog } from '../../admin/ui'
+import { useAuth } from '../../lib/auth'
+import { adminErrorText, needsStepUp, StepUpGateHint, StepUpPanel, useStepUpWindow } from '../../components/StepUp'
 
-const ROLES: AdminRole[] = ['super_admin', 'admin', 'organizer', 'viewer']
-const STATUSES: AdminStatus[] = ['active', 'pending', 'suspended', 'revoked']
+interface StaffSession {
+  id: string
+  created_at: string
+  last_seen_at: string
+  device: string
+}
 
+interface StaffUser {
+  id: string
+  email: string
+  name: string
+  role: string
+  created_at: string
+  last_login_at: string | null
+  active_sessions: number
+  sessions: StaffSession[]
+}
+
+type StaffRole = 'reviewer' | 'organizer' | 'admin'
+
+/**
+ * Staff directory on the real GET /v1/admin/users endpoint. Staff registration
+ * moved here from the Participants page (it is staff administration, not
+ * roster work); password resets reuse the admin password-reset endpoint with
+ * its step-up gate; session revocation uses the admin session-revoke endpoint.
+ */
 export default function AdminAccounts() {
-  const { state, addAdmin, updateAdmin, revokeAdmin, revokeSession } = useAdmin()
-  const toast = useToast()
-  const [adding, setAdding] = useState(false)
-  const [editing, setEditing] = useState<AdminAccount | null>(null)
-  const [revoking, setRevoking] = useState<AdminAccount | null>(null)
-  const [resetFor, setResetFor] = useState<AdminAccount | null>(null)
-  const [issuedToken, setIssuedToken] = useState<string | null>(null)
-  const [deliveredOutOfBand, setDeliveredOutOfBand] = useState<AdminAccount | null>(null)
+  const { user } = useAuth()
+  const queryClient = useQueryClient()
+  const isAdmin = user?.role === 'admin'
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [stepUpUntil, setStepUpUntil] = useState<number | null>(null)
+  const { nowMs, elevated } = useStepUpWindow(stepUpUntil)
 
-  async function issueReset(acct: AdminAccount) {
-    setResetFor(acct)
+  const [staffForm, setStaffForm] = useState<{ email: string; name: string; role: StaffRole; password: string }>({
+    email: '',
+    name: '',
+    role: 'reviewer',
+    password: '',
+  })
+  const [resetFor, setResetFor] = useState<StaffUser | null>(null)
+  const [resetPasswordValue, setResetPasswordValue] = useState('')
+  const [revokeSession, setRevokeSession] = useState<StaffSession | null>(null)
+
+  // Directory pagination (F6 review): walk the offset pages with "load more"
+  // instead of a hardcoded limit=200, so a directory bigger than one page
+  // stays reachable. Polling refetches the loaded pages (console scale).
+  const usersQ = useInfiniteQuery({
+    queryKey: ['admin-users', 'staff'],
+    queryFn: ({ pageParam }) =>
+      api<{ users: StaffUser[]; total: number }>(`/v1/admin/users?role=staff&limit=50&offset=${pageParam}`),
+    initialPageParam: 0,
+    getNextPageParam: (last, allPages) => {
+      const loaded = allPages.reduce((n, p) => n + p.users.length, 0)
+      return loaded < last.total ? loaded : undefined
+    },
+    refetchInterval: 30_000,
+    retry: false,
+  })
+  const staff = usersQ.data?.pages.flatMap((p) => p.users) ?? []
+  const staffTotal = usersQ.data?.pages[usersQ.data.pages.length - 1]?.total ?? 0
+  // The API returns each account's 10 newest sessions with the true
+  // active_sessions count; surface accounts whose older sessions are not listed.
+  const sessionTruncated = staff.filter((u) => u.active_sessions > u.sessions.length)
+
+  function clearMessages() {
+    setError(null)
+    setNotice(null)
+  }
+
+  function showError(err: unknown) {
+    if (needsStepUp(err)) setStepUpUntil(null)
+    setError(err instanceof ApiRequestError ? adminErrorText(err) : 'The operation failed. Please retry.')
+  }
+
+  async function registerStaff(e: React.FormEvent) {
+    e.preventDefault()
+    if (!isAdmin || !elevated) return
+    setBusy(true)
+    clearMessages()
     try {
-      const result = await api<{ ok: boolean; token?: string }>('/v1/auth/password/reset-request', {
+      await api('/v1/auth/register', {
         method: 'POST',
-        body: { email: acct.email },
+        body: {
+          email: staffForm.email.trim().toLowerCase(),
+          name: staffForm.name.trim(),
+          role: staffForm.role,
+          password: staffForm.password,
+        },
       })
-      if (result?.token) {
-        setIssuedToken(result.token)
-        toast.push({ kind: 'info', title: 'Reset requested', body: 'Single-use token shown once. Hand it to the admin securely.' })
-      } else {
-        // The API accepted the request but did not return the token: it is
-        // delivered out of band. Never render a locally fabricated value in a
-        // security-sensitive flow - the server has never seen it.
-        setResetFor(null)
-        setDeliveredOutOfBand(acct)
-        toast.push({ kind: 'info', title: 'Reset requested', body: 'The platform delivered the one-time token out of band.' })
-      }
-    } catch {
+      setNotice(`Registered ${staffForm.role} account for ${staffForm.email.trim().toLowerCase()}. Deliver the administrator-assigned password privately.`)
+      setStaffForm({ email: '', name: '', role: 'reviewer', password: '' })
+      await queryClient.invalidateQueries({ queryKey: ['admin-users'] })
+    } catch (err) {
+      showError(err)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function resetPassword() {
+    if (!resetFor || resetPasswordValue.length < 12) return
+    setBusy(true)
+    clearMessages()
+    try {
+      await api(`/v1/admin/users/${resetFor.id}/password-reset`, { method: 'POST', body: { password: resetPasswordValue } })
+      setNotice(
+        `Password reset for ${resetFor.email}. All previous sessions and refresh tokens were revoked. Deliver the new password in person or through an organization-approved authenticated one-to-one channel, never in email or a public/team chat.`,
+      )
       setResetFor(null)
-      toast.push({
-        kind: 'critical',
-        title: 'Reset request failed',
-        body: 'The platform API did not accept the request. No token was issued; try again.',
-      })
+      setResetPasswordValue('')
+      await queryClient.invalidateQueries({ queryKey: ['admin-users'] })
+    } catch (err) {
+      showError(err)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function revoke() {
+    if (!revokeSession) return
+    setBusy(true)
+    clearMessages()
+    try {
+      await api(`/v1/admin/sessions/${revokeSession.id}/revoke`, { method: 'POST' })
+      setNotice(`Revoked the session of ${revokeSession.device ? `${revokeSession.device.slice(0, 40)} at ` : ''}${fmtDateTime(revokeSession.last_seen_at)}.`)
+      setRevokeSession(null)
+      await queryClient.invalidateQueries({ queryKey: ['admin-users'] })
+    } catch (err) {
+      showError(err)
+    } finally {
+      setBusy(false)
     }
   }
 
@@ -53,115 +149,176 @@ export default function AdminAccounts() {
       <div className="admin-page-head">
         <div>
           <span className="exhibit-num">ACCESS</span>
-          <h1 className="display admin-page-title">Admin Accounts</h1>
+          <h1 className="display admin-page-title">Staff Accounts</h1>
           <p className="muted small" style={{ marginTop: 6, maxWidth: '74ch' }}>
-            Single shared admin login; individual identities. Role-based permissions, protected routes, session management,
-            login-attempt monitoring, admin-initiated password reset (no email), forced change after reset, and revocation.
-            Sample local directory; real credentials live in the platform backend.
+            Real staff directory from the platform: reviewer, organizer and admin accounts with their last login and
+            active sessions. Only administrators can register staff, reset passwords (which revokes every session) or
+            revoke a lost session; each action requires a fresh password confirmation.
           </p>
         </div>
-        <Button variant="primary" onClick={() => setAdding(true)}><PlusIcon size={15} /> Register admin</Button>
       </div>
 
-      <Panel title="Administrators">
-        <div className="table-scroll">
-          <table className="table">
-            <caption className="sr-only">Admin accounts</caption>
-            <thead><tr><th scope="col">Name</th><th scope="col">Email</th><th scope="col">Role</th><th scope="col">Status</th><th scope="col">Last login</th><th scope="col">Reset</th><th scope="col">Actions</th></tr></thead>
-            <tbody>
-              {state.admins.map((a) => (
-                <tr key={a.id}>
-                  <td style={{ fontWeight: 600 }}>{a.name}</td>
-                  <td className="small">{a.email}</td>
-                  <td><Chip tone="info">{a.role.replaceAll('_', ' ')}</Chip></td>
-                  <td><StatusChip value={a.status} /></td>
-                  <td className="mono small">{a.lastLoginAt ? fmtDateTime(a.lastLoginAt) : 'never'}</td>
-                  <td>{a.resetRequired ? <Chip tone="warn">change required</Chip> : <span className="muted small">-</span>}</td>
-                  <td><span style={{ display: 'inline-flex', gap: 6, flexWrap: 'wrap' }}>
-                    <Button size="sm" onClick={() => setEditing(a)}>Edit</Button>
-                    <Button size="sm" onClick={() => issueReset(a)}>Reset password</Button>
-                    {a.status !== 'revoked' && <Button size="sm" variant="danger" onClick={() => setRevoking(a)}>Revoke</Button>}
-                  </span></td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        {state.admins.length === 0 && <EmptyState title="No admins" note="Register an admin." />}
-      </Panel>
-
-      <div className="grid-split">
-        <Panel title="Login attempt monitoring">
-          <div className="ruled" style={{ maxHeight: 280, overflowY: 'auto' }}>
-            {state.loginAttempts.map((l) => (
-              <div key={l.id} className="kv-row">
-                <span className="small"><span className="mono">{l.email}</span><span className="muted small" style={{ display: 'block' }}>{l.reason}</span></span>
-                <span className="mono small muted">{fmtDateTime(l.timestamp)} {'·'} <Chip tone={l.success ? 'ok' : 'danger'}>{l.success ? 'success' : 'failed'}</Chip></span>
-              </div>
-            ))}
-            {state.loginAttempts.length === 0 && <p className="muted small">No attempts recorded.</p>}
-          </div>
-        </Panel>
-        <Panel title="Active sessions">
-          <div className="ruled" style={{ maxHeight: 280, overflowY: 'auto' }}>
-            {state.sessions.map((s) => (
-              <div key={s.id} className="kv-row" style={{ alignItems: 'center' }}>
-                <span className="small"><span style={{ fontWeight: 600 }}>{s.adminName}</span><span className="muted small mono" style={{ display: 'block' }}>{fmtDateTime(s.lastSeenAt)}</span></span>
-                {s.revoked ? <Chip tone="muted">revoked</Chip> : <Button size="sm" variant="danger" onClick={() => { revokeSession(s.id, 'admin'); toast.push({ kind: 'warning', title: 'Session revoked' }) }}>Revoke</Button>}
-              </div>
-            ))}
-            {state.sessions.length === 0 && <p className="muted small">No sessions.</p>}
-          </div>
-        </Panel>
-      </div>
-
-      {adding && <AdminForm onClose={() => setAdding(false)} onSubmit={(data) => { addAdmin(data); toast.push({ kind: 'success', title: 'Admin registered', body: data.email }); setAdding(false) }} />}
-      {editing && <AdminForm initial={editing} onClose={() => setEditing(null)} onSubmit={(data) => { updateAdmin(editing.id, data); toast.push({ kind: 'success', title: 'Admin updated' }); setEditing(null) }} />}
-      {revoking && <ConfirmDialog title="Revoke admin access" danger confirmLabel="Revoke" message={`Revoke ${revoking.name}? Sessions are terminated and the account can no longer access administration. Recorded in the activity log.`} onCancel={() => setRevoking(null)} onConfirm={() => { revokeAdmin(revoking.id, 'admin'); toast.push({ kind: 'warning', title: 'Access revoked', body: revoking.name }); setRevoking(null) }} />}
-
-      {resetFor && issuedToken && (
-        <Modal title="Password reset token" onClose={() => { setResetFor(null); setIssuedToken(null) }} actions={<Button onClick={() => { setResetFor(null); setIssuedToken(null) }}>Done</Button>}>
-          <p className="muted small" style={{ marginTop: 0 }}>No email is sent. Hand this one-time token to {resetFor.name} securely. They complete reset at the password reset page; a password change is forced after reset. Shown once.</p>
-          <div className="panel-2" style={{ padding: 12 }}>
-            <span className="overline">One-time token</span>
-            <div className="mono" style={{ fontSize: 18, wordBreak: 'break-all', marginTop: 6, color: 'var(--signal)' }}>{issuedToken}</div>
-            <div className="muted small mono" style={{ marginTop: 6 }}>account id: {resetFor.id}</div>
-          </div>
-          <p className="muted small">Reset link: <span className="mono">/admin/admins/reset?id={resetFor.id}&token={issuedToken}</span></p>
-        </Modal>
+      {isAdmin ? (
+        <StepUpPanel
+          stepUpUntil={stepUpUntil}
+          onStepUp={setStepUpUntil}
+          nowMs={nowMs}
+          note="Staff registration, password resets and session revocation require a fresh admin password confirmation, valid for five minutes."
+        />
+      ) : (
+        <p className="muted small">The directory is read-only for organizers; mutations are admin-only.</p>
       )}
 
-      {deliveredOutOfBand && (
-        <Modal
-          title="Reset requested"
-          onClose={() => setDeliveredOutOfBand(null)}
-          actions={<Button onClick={() => setDeliveredOutOfBand(null)}>Done</Button>}
-        >
-          <p className="muted small" style={{ marginTop: 0 }}>
-            A password reset was requested for {deliveredOutOfBand.name} ({deliveredOutOfBand.email}). The platform
-            delivered the single-use token out of band; this console never displays or fabricates it. A password
-            change is forced after the reset is completed.
+      {error && <div className="banner banner-tone-danger" role="alert">{error}</div>}
+      {notice && <div className="banner banner-tone-ok" role="status">{notice}</div>}
+
+      {isAdmin && (
+        <Panel exhibit="01" title="Register staff account" actions={!elevated ? <StepUpGateHint /> : undefined}>
+          <form onSubmit={registerStaff} className="grid-2">
+            <Field label="Email address" htmlFor="staff-email" required>
+              <input id="staff-email" className="input" type="email" autoComplete="off" required value={staffForm.email} onChange={(e) => setStaffForm({ ...staffForm, email: e.target.value })} />
+            </Field>
+            <Field label="Name" htmlFor="staff-name" required>
+              <input id="staff-name" className="input" minLength={2} maxLength={160} required value={staffForm.name} onChange={(e) => setStaffForm({ ...staffForm, name: e.target.value })} />
+            </Field>
+            <Field label="Role" htmlFor="staff-role" required>
+              <select id="staff-role" className="select" value={staffForm.role} onChange={(e) => setStaffForm({ ...staffForm, role: e.target.value as StaffRole })}>
+                <option value="reviewer">Reviewer</option>
+                <option value="organizer">Organizer</option>
+                <option value="admin">Administrator</option>
+              </select>
+            </Field>
+            <Field label="Initial password" htmlFor="staff-password" required>
+              <input id="staff-password" className="input" type="password" autoComplete="new-password" minLength={12} maxLength={200} required value={staffForm.password} onChange={(e) => setStaffForm({ ...staffForm, password: e.target.value })} />
+            </Field>
+            <div className="stack" style={{ gridColumn: '1 / -1' }}>
+              <Button type="submit" variant="primary" disabled={busy || !elevated || staffForm.name.trim().length < 2 || staffForm.password.length < 12 || !staffForm.email}>
+                Register staff account
+              </Button>
+              <p className="muted small">Only administrators can create reviewer, organizer and admin accounts. The password is assigned here and cannot be claimed by the account holder.</p>
+            </div>
+          </form>
+        </Panel>
+      )}
+
+      <Panel exhibit="02" title="Directory">
+        {usersQ.isLoading && <LoadingShell label="Loading staff directory" />}
+        {usersQ.isError && <ErrorBanner error={usersQ.error} onRetry={() => void usersQ.refetch()} />}
+        {usersQ.data && staff.length === 0 && <EmptyState title="No staff accounts" note="Register the first reviewer or organizer above." />}
+        {usersQ.data && staff.length > 0 && (
+          <div className="table-scroll">
+            <table className="table">
+              <caption className="sr-only">Staff accounts, {staffTotal} total</caption>
+              <thead><tr><th scope="col">Name</th><th scope="col">Email</th><th scope="col">Role</th><th scope="col">Created</th><th scope="col">Last login</th><th scope="col">Actions</th></tr></thead>
+              <tbody>
+                {staff.map((a) => (
+                  <tr key={a.id}>
+                    <td style={{ fontWeight: 600 }}>{a.name}</td>
+                    <td className="small">{a.email}</td>
+                    <td><Chip tone="info">{a.role}</Chip></td>
+                    <td className="mono small">{fmtDateTime(a.created_at)}</td>
+                    <td className="mono small">{a.last_login_at ? fmtDateTime(a.last_login_at) : 'never'}</td>
+                    <td>
+                      {isAdmin && (
+                        <Button size="sm" disabled={!elevated || busy} onClick={() => { setResetFor(a); setResetPasswordValue('') }}>
+                          Reset password
+                        </Button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {usersQ.data && (
+          <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+            <p className="muted small" style={{ margin: 0 }}>
+              {staff.length} of {staffTotal} staff account{staffTotal === 1 ? '' : 's'}. Participants are managed on the
+              Participants page, not here.
+            </p>
+            {usersQ.hasNextPage && (
+              <Button size="sm" disabled={usersQ.isFetchingNextPage} onClick={() => void usersQ.fetchNextPage()}>
+                {usersQ.isFetchingNextPage ? 'Loading' : 'Load more staff accounts'}
+              </Button>
+            )}
+          </div>
+        )}
+      </Panel>
+
+      {staff.some((u) => u.sessions.length > 0) && (
+        <Panel exhibit="03" title="Active staff sessions">
+          <div className="ruled" style={{ maxHeight: 320, overflowY: 'auto' }}>
+            {staff.flatMap((u) =>
+              u.sessions.map((s) => (
+                <div key={s.id} className="kv-row" style={{ alignItems: 'center' }}>
+                  <span className="small">
+                    <span style={{ fontWeight: 600 }}>{u.name}</span>
+                    <span className="muted small mono" style={{ display: 'block' }}>
+                      {s.device || 'unknown device'} {'·'} seen {fmtDateTime(s.last_seen_at)}
+                    </span>
+                  </span>
+                  {isAdmin ? (
+                    <Button size="sm" variant="danger" disabled={!elevated || busy} onClick={() => setRevokeSession(s)}>
+                      Revoke
+                    </Button>
+                  ) : (
+                    <Chip tone="muted">admin-only action</Chip>
+                  )}
+                </div>
+              )),
+            )}
+          </div>
+          <p className="muted small" style={{ marginTop: 8 }}>
+            Revoking a session kills its access token and refresh-token family; the account itself stays active. The
+            action is audited. Each account shows its 10 newest sessions.
+            {sessionTruncated.length > 0 && (
+              <>
+                {' '}
+                {sessionTruncated.map((u) => `${u.name} (+${u.active_sessions - u.sessions.length} older)`).join(', ')}{' '}
+                {sessionTruncated.length === 1 ? 'has' : 'have'} more active sessions than listed; a password reset
+                revokes every session at once.
+              </>
+            )}
           </p>
-        </Modal>
+        </Panel>
+      )}
+
+      {resetFor && (
+        <ConfirmDialog
+          title={`Reset password for ${resetFor.email}`}
+          danger
+          confirmLabel="Apply reset"
+          message="Set a new password now. All of the account's sessions and refresh tokens are revoked immediately."
+          onCancel={() => setResetFor(null)}
+          onConfirm={() => void resetPassword()}
+        >
+          <div className="field" style={{ marginTop: 10 }}>
+            <label className="field-label" htmlFor="staff-reset-pw">New password (12+ characters)</label>
+            <input
+              id="staff-reset-pw"
+              className="input mono-input"
+              type="password"
+              autoComplete="new-password"
+              minLength={12}
+              maxLength={200}
+              value={resetPasswordValue}
+              onChange={(e) => setResetPasswordValue(e.target.value)}
+            />
+          </div>
+        </ConfirmDialog>
+      )}
+
+      {revokeSession && (
+        <ConfirmDialog
+          title="Revoke staff session"
+          danger
+          confirmLabel="Revoke session"
+          message={`Revoke the session last seen ${fmtDateTime(revokeSession.last_seen_at)} (${revokeSession.device || 'unknown device'})? The holder must sign in again.`}
+          onCancel={() => setRevokeSession(null)}
+          onConfirm={() => void revoke()}
+        />
       )}
     </div>
   )
-}
-
-function AdminForm({ initial, onClose, onSubmit }: { initial?: AdminAccount; onClose: () => void; onSubmit: (data: Partial<AdminAccount> & { name: string; email: string }) => void }) {
-  const [form, setForm] = useState({ name: initial?.name ?? '', email: initial?.email ?? '', role: initial?.role ?? 'organizer', status: initial?.status ?? 'pending' })
-  return (
-    <Modal title={initial ? 'Edit admin' : 'Register admin'} onClose={onClose} actions={<><Button onClick={onClose}>Cancel</Button><Button variant="primary" onClick={submit}>{initial ? 'Save' : 'Register'}</Button></>}>
-      <form onSubmit={(e) => { e.preventDefault(); submit() }} className="stack" style={{ gap: 12 }}>
-        <Field label="Name" htmlFor="adm-name" required><input id="adm-name" className="input" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} required /></Field>
-        <Field label="Email" htmlFor="adm-email" required><input id="adm-email" className="input" type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} required /></Field>
-        <div className="grid-split">
-          <Field label="Role" htmlFor="adm-role"><div className="select-wrap"><select id="adm-role" className="select" value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value as AdminRole })}>{ROLES.map((r) => <option key={r} value={r}>{r.replaceAll('_', ' ')}</option>)}</select></div></Field>
-          <Field label="Status" htmlFor="adm-status"><div className="select-wrap"><select id="adm-status" className="select" value={form.status} onChange={(e) => setForm({ ...form, status: e.target.value as AdminStatus })}>{STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}</select></div></Field>
-        </div>
-        <p className="muted small">A password is set during secure reset; no password is collected here. Only an admin can register admin or organizer accounts.</p>
-      </form>
-    </Modal>
-  )
-  function submit() { onSubmit({ name: form.name.trim(), email: form.email.trim(), role: form.role, status: form.status }) }
 }
