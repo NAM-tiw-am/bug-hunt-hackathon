@@ -516,3 +516,67 @@ jobs:
         run: python scripts/flag_hygiene_lint.py
       - name: Participant docs consistency (AUD-007 / DEC-3)
         run: python scripts/docs_consistency_lint.py
+
+  # -------------------------------------------------------- container smoke ---
+  # PR #84 review follow-up (TODO section 4): the container path used to be
+  # validated statically only (`docker compose config`) because /health's
+  # probe is a bare SELECT clock_timestamp() that stays green through a
+  # bootstrap/grant failure. This job builds the image, boots the full
+  # compose stack with the dev-placeholder secrets overridden, waits for the
+  # one-shot db-init and the healthy api/worker, and then proves a real
+  # app-table SELECT through the app_api role: a bad-credential login must
+  # answer the structured 401 envelope (never a 500, which is what a
+  # bootstrap/grant failure would produce on the first DB-backed route).
+  container-smoke:
+    name: Container smoke (compose up --wait, health + DB-backed read)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # Dev-placeholder overrides: proves the secret-override path the
+      # compose file documents, on a runner with no real secrets.
+      POSTGRES_PASSWORD: smoke-postgres-password
+      APP_API_PASSWORD: smoke-app-api-password
+      GT_ADMIN_PASSWORD: smoke-gt-admin-password
+      SCHEDULER_PASSWORD: smoke-scheduler-password
+      JWT_SECRET: smoke-jwt-secret-0123456789abcdef0123456789abcdef
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (actions/checkout)
+      - name: Build the backend image
+        run: docker compose build
+      - name: Boot the stack and wait for db-init + healthy api/worker
+        run: docker compose up --wait --wait-timeout 300
+      - name: Health check and database-backed endpoint read
+        run: |
+          set -euo pipefail
+          # /health must report the app database UP (it runs a trivial probe
+          # only; the real proof is the login read below).
+          curl -fsS http://127.0.0.1:8100/health | python3 -c '
+            import json, sys
+            body = json.load(sys.stdin)
+            assert body["status"] == "ok", body
+            assert body["database_app"] == "up", body
+            print("health:", body["status"], body["database_app"])
+          '
+          # Database-backed read through the app_api role (app.users): a
+          # wrong-credential login on the unseeded smoke database must return
+          # the structured 401 envelope. A 500 here means bootstrap or grant
+          # failure - exactly the failure /health cannot see. The password
+          # must clear Pydantic's 12-character minimum so the request reaches
+          # the credential check (a short one would 422 at validation).
+          login_code=$(curl -sS -o /tmp/login.json -w "%{http_code}" \
+            -H "Content-Type: application/json" \
+            -d '{"email": "nobody@example.com", "password": "wrong-password-for-smoke"}' \
+            http://127.0.0.1:8100/v1/auth/login)
+          echo "login status: $login_code"; cat /tmp/login.json
+          test "$login_code" = "401"
+          python3 -c '
+            import json
+            body = json.load(open("/tmp/login.json"))
+            assert body["error"]["code"] == "AUTH_INVALID_CREDENTIALS", body
+          '
+      - name: Dump stack logs on failure
+        if: failure()
+        run: docker compose logs --no-color
+      - name: Tear the stack down
+        if: always()
+        run: docker compose down -v
