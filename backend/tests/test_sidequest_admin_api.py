@@ -594,3 +594,52 @@ def test_missing_required_field_is_rejected(client, field):
         json={"content": content, "reason": f"missing {field}"},
     )
     assert response.status_code == 422, response.text
+
+class TestPackageImport:
+    """The versioned content-package import path (owner recommendation on
+    file): a prepared document enters the console as a VALIDATED draft with
+    source='imported'; import never bypasses validation and never publishes."""
+
+    def test_import_creates_a_validated_imported_draft(self, client):
+        organizer = _organizer(client)
+        event_id = bootstrap_event(organizer)
+        response = organizer.post(
+            f"/v1/admin/events/{event_id}/sidequest/import",
+            json={"content": API_CONTENT, "reason": "import the prepared package"},
+        )
+        assert response.status_code == 201, response.text
+        assert response.json()["version_no"] == 1
+        listed = organizer.get(f"/v1/admin/events/{event_id}/sidequest/revisions").json()
+        assert listed["revisions"][0]["source"] == "imported"
+        assert listed["revisions"][0]["status"] == "draft"
+        actions = audit_rows(event_id)
+        assert "sidequest.revision_imported" in actions
+
+    def test_import_validates_the_document_and_never_publishes(self, client):
+        organizer = _organizer(client)
+        event_id = bootstrap_event(organizer)
+        response = organizer.post(
+            f"/v1/admin/events/{event_id}/sidequest/import",
+            json={"content": {**API_CONTENT, "evaluation_mode": "automated"}, "reason": "invalid package"},
+        )
+        assert response.status_code == 422, response.text
+        listed = organizer.get(f"/v1/admin/events/{event_id}/sidequest/revisions").json()
+        assert listed["revisions"] == [], "a rejected import stores nothing"
+        assert listed["live_version"] is None
+
+    def test_import_respects_the_single_open_draft_rule(self, client):
+        organizer = _organizer(client)
+        event_id = bootstrap_event(organizer)
+        assert (
+            organizer.post(
+                f"/v1/admin/events/{event_id}/sidequest/import",
+                json={"content": API_CONTENT, "reason": "first package"},
+            ).status_code
+            == 201
+        )
+        second = organizer.post(
+            f"/v1/admin/events/{event_id}/sidequest/import",
+            json={"content": API_CONTENT, "reason": "second package"},
+        )
+        assert second.status_code == 422, second.text
+        assert "already open" in second.json()["error"]["details"]["draft"]

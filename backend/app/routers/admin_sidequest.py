@@ -174,6 +174,99 @@ def create_sidequest_revision(
     return {"ok": True, "revision_id": revision_id, "version_no": int(version_no), "content_fingerprint": fingerprint}
 
 
+class SidequestImportIn(BaseModel):
+    """A prepared versioned content package (the same validated document the
+    editor produces). Import never bypasses schema validation and never
+    publishes: the imported revision lands as a draft the organizer previews
+    and publishes through the standard flow."""
+
+    content: SidequestContent
+    reason: str = Field(min_length=4, max_length=500)
+
+
+@router.post("/admin/events/{event_id}/sidequest/import", status_code=201)
+def import_sidequest_package(
+    event_id: str, body: SidequestImportIn, request: Request, p: Principal = Depends(require_organizer)
+):
+    """Import a prepared content package as a new DRAFT side-quest revision.
+
+    Owner recommendation on file: a validated versioned content-package import
+    path alongside the in-console editor. The document is validated by the same
+    SidequestContent model, fingerprinted server-side and recorded with
+    source='imported' so the audit trail distinguishes console authoring from
+    package import. One open draft at a time; publishing stays the separate,
+    audited freeze action.
+    """
+    p = step_up_verified(request, p)
+    with app_session() as s:
+        require_event_in_tenant(s, event_id, p.tenant_id)  # REM-001 tenant scope
+        stage = _level3_stage_for_event(s, event_id)
+        open_draft = s.execute(
+            text(
+                "SELECT version_no FROM app.sidequest_revisions "
+                "WHERE stage_id = CAST(:s AS uuid) AND status = 'draft'"
+            ),
+            {"s": str(stage["id"])},
+        ).first()
+        if open_draft is not None:
+            raise ApiError(
+                "VALIDATION_ERROR",
+                details={
+                    "draft": (
+                        f"revision {int(open_draft[0])} is already open for this side quest; "
+                        "edit it or publish it before importing another"
+                    )
+                },
+            )
+        version_no = (
+            s.execute(
+                text(
+                    "SELECT COALESCE(MAX(version_no), 0) + 1 FROM app.sidequest_revisions "
+                    "WHERE stage_id = CAST(:s AS uuid)"
+                ),
+                {"s": str(stage["id"])},
+            ).scalar_one()
+        )
+        content = body.content.model_dump(mode="json")
+        fingerprint = content_fingerprint(content)
+        revision_id = str(uuid7())
+        s.execute(
+            text(
+                "INSERT INTO app.sidequest_revisions "
+                "(id, tenant_id, event_id, stage_id, version_no, status, content, content_fingerprint, "
+                "source, reason, created_by) "
+                "VALUES (CAST(:id AS uuid), CAST(:t AS uuid), CAST(:e AS uuid), CAST(:s AS uuid), :v, "
+                "'draft', CAST(:c AS jsonb), :fp, 'imported', :reason, CAST(:u AS uuid))"
+            ),
+            {
+                "id": revision_id,
+                "t": p.tenant_id,
+                "e": event_id,
+                "s": str(stage["id"]),
+                "v": int(version_no),
+                "c": canonical_content(content),
+                "fp": fingerprint,
+                "reason": body.reason,
+                "u": p.id,
+            },
+        )
+        audit_write(
+            s,
+            actor_id=p.id,
+            actor_role=p.role,
+            action="sidequest.revision_imported",
+            entity_type="sidequest_revision",
+            entity_id=revision_id,
+            request_id=request.state.request_id,
+            event_scope=f"event:{event_id}",
+            details={"version_no": int(version_no), "content_fingerprint": fingerprint, "reason": body.reason},
+        )
+    return {"ok": True, "revision_id": revision_id, "version_no": int(version_no), "content_fingerprint": fingerprint}
+
+
+@router.get("/admin/events/{event_id}/sidequest/revisions")
+
+
 @router.get("/admin/events/{event_id}/sidequest/revisions")
 def list_sidequest_revisions(event_id: str, p: Principal = Depends(require_organizer)):
     """Revision metadata plus which revision the frozen stage config carries."""
