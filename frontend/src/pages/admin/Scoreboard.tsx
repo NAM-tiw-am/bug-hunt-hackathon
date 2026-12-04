@@ -73,7 +73,7 @@ export default function AdminScoreboard() {
   // event the shell chip and the sidebar picker show. The provider owns the
   // events list query and R4-M2's default (persisted id, then the live event,
   // then the newest); a deliberate pick here is pinned and persisted there.
-  const { events, eventId, setEventId, isLoading: eventsLoading } = useSelectedEvent()
+  const { events, eventId, setEventId, isLoading: eventsLoading, isError: eventsError } = useSelectedEvent()
 
   return (
     <div className="stack-lg">
@@ -100,10 +100,7 @@ export default function AdminScoreboard() {
         </div>
       </div>
       {eventsLoading && <LoadingShell label="Loading events" />}
-      {!eventsLoading && events.length === 0 && (
-        // The shared events query exposes no error state (the shell degrades
-        // silently on a failed fetch too), so a failed fetch surfaces here as
-        // the empty list instead of its own error banner.
+      {!eventsLoading && !eventsError && events.length === 0 && (
         <EmptyState title="No events yet" note="Create an event under live operations before scoring." />
       )}
 

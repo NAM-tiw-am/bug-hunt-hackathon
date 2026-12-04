@@ -126,7 +126,7 @@ export default function AdminMalpractice() {
   // id, then the live event, then the newest), so this page, the AdminShell
   // header chip and the other admin pages all follow one event instead of
   // each resolving a private default from its own events query.
-  const { events, eventId, setEventId, isLoading: eventsLoading } = useSelectedEvent()
+  const { events, eventId, setEventId, isLoading: eventsLoading, isError: eventsError } = useSelectedEvent()
   const [tab, setTab] = useState<'incidents' | 'audit'>('incidents')
 
   return (
@@ -154,11 +154,7 @@ export default function AdminMalpractice() {
         </div>
       </div>
       {eventsLoading && <LoadingShell label="Loading events" />}
-      {/* The shared events query degrades silently on failure (the shell
-          shows "No event yet" the same way), so a failed load surfaces as
-          the empty state; every other query on this page keeps its own
-          ErrorBanner. */}
-      {!eventsLoading && events.length === 0 && (
+      {!eventsLoading && !eventsError && events.length === 0 && (
         <EmptyState title="No events yet" note="Create an event under live operations before reviewing incidents." />
       )}
 

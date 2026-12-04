@@ -1,15 +1,9 @@
-import { createContext, useContext, useEffect, useMemo, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { api } from '../lib/api'
 import type { AdminEvent } from '../lib/types'
-
-// F2 review fix: one shared selected event for the shell and every admin
-// page that surfaces an event selector, so the header chip and the
-// open-incident badge always reflect the event the organizer is actually
-// working on (not "the first seeded event"). The choice persists per browser
-// and defaults to the persisted id, then the live event, then the seeded
-// first event. All event-scoped admin pages consume this context.
+import { ErrorBanner } from '../ui/components'
 
 const SELECTED_EVENT_KEY = 'bhctf.admin.selectedEvent.v1'
 
@@ -17,9 +11,14 @@ function loadPersistedEventId(): string {
   try {
     return window.localStorage.getItem(SELECTED_EVENT_KEY) ?? ''
   } catch {
-    // storage unavailable: the selection stays in-memory for this session
     return ''
   }
+}
+
+interface PendingCreatedSelection {
+  id: string
+  /** Highest events-list request already started when the create response arrived. */
+  afterRequestId: number
 }
 
 interface SelectedEventContextValue {
@@ -27,7 +26,11 @@ interface SelectedEventContextValue {
   event: AdminEvent | null
   eventId: string
   setEventId: (id: string) => void
+  selectCreatedEvent: (id: string) => void
   isLoading: boolean
+  isError: boolean
+  error: unknown
+  refetch: () => Promise<unknown>
 }
 
 const SelectedEventContext = createContext<SelectedEventContextValue>({
@@ -35,59 +38,76 @@ const SelectedEventContext = createContext<SelectedEventContextValue>({
   event: null,
   eventId: '',
   setEventId: () => {},
+  selectCreatedEvent: () => {},
   isLoading: false,
+  isError: false,
+  error: null,
+  refetch: async () => undefined,
 })
 
 const EMPTY_EVENTS: AdminEvent[] = []
 
 export function SelectedEventProvider({ children }: { children: ReactNode }) {
+  // Track request start order. Completion timestamps cannot distinguish a
+  // stale pre-create response that happens to finish after the create POST.
+  const eventsRequestId = useRef(0)
   const eventsQ = useQuery({
     queryKey: ['admin-events'],
-    queryFn: () => api<{ events: AdminEvent[] }>('/v1/admin/events'),
+    queryFn: async () => {
+      const requestId = ++eventsRequestId.current
+      const result = await api<{ events: AdminEvent[] }>('/v1/admin/events')
+      return { ...result, requestId }
+    },
     staleTime: 30_000,
   })
   const [eventId, setEventIdState] = useState('')
-  // Lazy init, not a mount effect: the auto-select effect below runs in the
-  // same commit as the first render, so a separately-loaded persistedId would
-  // still be '' there and a warm react-query cache would silently fall back
-  // to the live/first event instead of the operator's persisted choice.
   const [persistedId, setPersistedId] = useState(() => loadPersistedEventId())
-  // Date.now() of the last deliberate setEventId. The re-resolution effect
-  // below refuses to override a selection that is newer than the events
-  // fetch it can see, so Dashboard's create flow (onCreated fires before the
-  // ['admin-events'] refetch lands) is never snapped away from.
-  const [selectedAt, setSelectedAt] = useState(0)
-
+  const [pendingCreated, setPendingCreated] = useState<PendingCreatedSelection | null>(null)
   const events = eventsQ.data?.events ?? EMPTY_EVENTS
 
-  useEffect(() => {
-    if (events.length === 0) return
-    // The selection is present in the list: nothing to resolve.
-    if (eventId && events.some((e) => e.id === eventId)) return
-    // The selection is newer than the fetched list (create-event window):
-    // wait for the next fetch instead of snapping away from it.
-    if (eventId && eventsQ.dataUpdatedAt <= selectedAt) return
-    // No selection yet, or the selected event vanished from the list
-    // (removed outside this browser): resolve persisted -> live -> first,
-    // the same order the shell has always used, instead of pinning a dead id.
-    const persisted = events.find((e) => e.id === persistedId)
-    const live = events.find((e) => e.status === 'live')
-    setEventIdState((persisted ?? live ?? events[0]).id)
-  }, [events, eventId, persistedId, selectedAt, eventsQ.dataUpdatedAt])
-
-  function setEventId(id: string) {
-    setSelectedAt(Date.now())
+  const persistSelection = useCallback((id: string) => {
     setEventIdState(id)
-    // Keep the in-memory persisted choice in lockstep with localStorage so a
-    // later re-resolution falls back to the latest deliberate pick, not the
-    // mount-time one.
     setPersistedId(id)
     try {
       window.localStorage.setItem(SELECTED_EVENT_KEY, id)
     } catch {
-      // storage unavailable: nothing to persist
+      // storage unavailable: the selection remains in-memory for this session
     }
-  }
+  }, [])
+
+  const setEventId = useCallback((id: string) => {
+    setPendingCreated(null)
+    persistSelection(id)
+  }, [persistSelection])
+
+  const selectCreatedEvent = useCallback((id: string) => {
+    setPendingCreated({ id, afterRequestId: eventsRequestId.current })
+    persistSelection(id)
+  }, [persistSelection])
+
+  useEffect(() => {
+    // A failed fetch is not evidence that the event disappeared. Keep the
+    // current selection and let the shell expose a retryable error instead.
+    if (!eventsQ.data || eventsQ.isError || events.length === 0) return
+
+    if (eventId && events.some((e) => e.id === eventId)) {
+      if (pendingCreated?.id === eventId) setPendingCreated(null)
+      return
+    }
+
+    // Hold the create response's id until a list request started afterwards
+    // has completed. Older in-flight data must not roll the selection back.
+    if (eventId && pendingCreated?.id === eventId) {
+      if ((eventsQ.data.requestId ?? 0) <= pendingCreated.afterRequestId) return
+      setPendingCreated(null)
+    }
+
+    // No selection yet, or a selected event vanished from a successful list
+    // refresh. Resolve persisted -> live -> first rather than pinning a dead id.
+    const persisted = events.find((e) => e.id === persistedId)
+    const live = events.find((e) => e.status === 'live')
+    persistSelection((persisted ?? live ?? events[0]).id)
+  }, [events, eventId, persistedId, pendingCreated, eventsQ.data, eventsQ.isError, persistSelection])
 
   const value = useMemo<SelectedEventContextValue>(
     () => ({
@@ -95,12 +115,23 @@ export function SelectedEventProvider({ children }: { children: ReactNode }) {
       event: events.find((e) => e.id === eventId) ?? null,
       eventId,
       setEventId,
+      selectCreatedEvent,
       isLoading: eventsQ.isLoading,
+      isError: eventsQ.isError,
+      error: eventsQ.error,
+      refetch: eventsQ.refetch,
     }),
-    [events, eventId, eventsQ.isLoading],
+    [events, eventId, setEventId, selectCreatedEvent, eventsQ.isLoading, eventsQ.isError, eventsQ.error, eventsQ.refetch],
   )
 
   return <SelectedEventContext.Provider value={value}>{children}</SelectedEventContext.Provider>
+}
+
+/** Shared error surface used once in the admin shell rather than duplicated on every page. */
+export function SelectedEventErrorBanner() {
+  const { isError, error, refetch } = useSelectedEvent()
+  if (!isError) return null
+  return <ErrorBanner error={error} title="Could not load events" onRetry={() => void refetch()} />
 }
 
 export function useSelectedEvent(): SelectedEventContextValue {

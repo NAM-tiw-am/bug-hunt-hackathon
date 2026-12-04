@@ -5,9 +5,9 @@
 // branches:
 //   - LOADING: the events query has no data, so the "Loading events" shell
 //     renders and no event-scoped panel mounts;
-//   - ERROR + RETRY: the events fetch is REJECTED outright (the harness
-//     throws on unmatched routes); the page renders the connection banner
-//     with the NETWORK code and its Retry control;
+//   - ERROR: the events fetch is REJECTED outright (the harness throws on
+//     unmatched routes); the page stays fail-closed. The retryable shared
+//     error banner is rendered by AdminShell and is covered in the client tier;
 //   - EMPTY: the events list answers an empty array; only the selector
 //     placeholder renders and no roster/registration panels appear;
 //   - ROLE: the admin-only staff registration panel renders for an
@@ -132,13 +132,14 @@ test('the Participants page renders its loading shell before the events list res
   }
 })
 
-test('a rejected events fetch degrades the page fail-closed (the provider owns the fetch)', async () => {
+test('a rejected events fetch keeps Participants fail-closed while AdminShell owns recovery UI', async () => {
   const harness = await startHarness()
   try {
     // No route matches /v1/admin/events: the harness rejects the fetch, which
     // api() normalizes to a NETWORK ApiRequestError. The fetch lives in the
-    // SelectedEvent provider (issue #106), so the page tier degrades quietly
-    // to the empty picker instead of rendering its own events error banner.
+    // SelectedEvent provider (issue #106). The page has no retry banner of its
+    // own; AdminShell renders the shared retryable error surface, tested in
+    // selected_event_provider.test.mjs.
     const calls = mockFetch([])
     const { html } = await renderPage(harness, {
       queries: [{ key: ['admin-events'], path: '/v1/admin/events', reject: true }],
@@ -146,7 +147,7 @@ test('a rejected events fetch degrades the page fail-closed (the provider owns t
     assert.ok(html.includes('id="participants-event"'), 'the event selector still renders')
     assert.ok(html.includes('Select event'), 'the selector placeholder renders')
     assert.ok(!html.includes('Loading events'), 'the loading shell is replaced by the degraded state')
-    assert.ok(!html.includes('Connection problem'), 'the events fetch error degrades quietly at the page tier')
+    // The shell error banner is intentionally outside this page-only SSR render.
     // The error path must not leak a half-loaded roster or selector data:
     // the selector keeps only its placeholder option.
     assert.ok(!html.includes('Register participant'), 'no registration panel renders on error')

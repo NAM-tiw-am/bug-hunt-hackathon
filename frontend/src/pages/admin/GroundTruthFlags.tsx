@@ -72,7 +72,7 @@ export default function GroundTruthFlags() {
   // (persisted, then live, then first) instead of keeping its own events query
   // and defaulting to events[0], so the picker below and the header chip can
   // never disagree about which event is being edited.
-  const { events, eventId, setEventId, isLoading: eventsLoading } = useSelectedEvent()
+  const { events, eventId, setEventId, isLoading: eventsLoading, isError: eventsError } = useSelectedEvent()
   const [challengeId, setChallengeId] = useState('')
   const [stepUpUntil, setStepUpUntil] = useState<number | null>(null)
   const { nowMs, elevated } = useStepUpWindow(stepUpUntil)
@@ -183,7 +183,7 @@ export default function GroundTruthFlags() {
       </header>
 
       {eventsLoading && <LoadingShell label="Loading events" />}
-      {!eventsLoading && events.length === 0 && (
+      {!eventsLoading && !eventsError && events.length === 0 && (
         <EmptyState title="No events available" note="Create an event under Live Operations before adding ground-truth flags." />
       )}
 

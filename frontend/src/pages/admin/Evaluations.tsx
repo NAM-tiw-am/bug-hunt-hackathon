@@ -44,7 +44,7 @@ export default function AdminEvaluations() {
   // page-local default. The provider owns the ['admin-events'] query and
   // the persisted -> live -> first resolution (the old pickDefaultEvent
   // effect), so a deliberate selection stays pinned across pages.
-  const { events, eventId, setEventId, isLoading: eventsLoading } = useSelectedEvent()
+  const { events, eventId, setEventId, isLoading: eventsLoading, isError: eventsError } = useSelectedEvent()
 
   return (
     <div className="stack-lg">
@@ -73,7 +73,7 @@ export default function AdminEvaluations() {
         </div>
       </div>
       {eventsLoading && <LoadingShell label="Loading events" />}
-      {!eventsLoading && events.length === 0 && (
+      {!eventsLoading && !eventsError && events.length === 0 && (
         <EmptyState title="No events yet" note="Create an event under live operations to see its pipeline state." />
       )}
 

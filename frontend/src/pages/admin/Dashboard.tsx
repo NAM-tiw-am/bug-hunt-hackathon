@@ -89,7 +89,7 @@ function EventsSection({
   // Event context (F2): the provider owns the events list query, so this
   // section's lifecycle table and the shell header chip always describe the
   // same event set. The invalidations below still refresh the shared cache.
-  const { events, isLoading: eventsLoading } = useSelectedEvent()
+  const { events, isLoading: eventsLoading, isError: eventsError } = useSelectedEvent()
   const [error, setError] = useState<string | null>(null)
   const [busyId, setBusyId] = useState<string | null>(null)
   const [creating, setCreating] = useState(false)
@@ -148,6 +148,9 @@ function EventsSection({
       setShowCreate(false)
       // Select the event that was just created so the operator does not have
       // to hunt for it in the picker (R4-M2).
+      // A pending pre-create list request can otherwise be reused by
+      // invalidateQueries. Cancel it first so the next result is post-create.
+      await queryClient.cancelQueries({ queryKey: ['admin-events'] })
       onCreated(created.event_id)
       await queryClient.invalidateQueries({ queryKey: ['admin-events'] })
     } catch (err) {
@@ -162,7 +165,7 @@ function EventsSection({
       exhibit="EX-01"
       title="Events and lifecycle"
       actions={
-        <Button size="sm" onClick={() => setShowCreate((s) => !s)}>
+        <Button size="sm" disabled={eventsError} onClick={() => setShowCreate((s) => !s)}>
           {showCreate ? 'Close form' : 'New event'}
         </Button>
       }
@@ -190,7 +193,7 @@ function EventsSection({
         </div>
       )}
       {eventsLoading && <LoadingShell label="Loading events" />}
-      {!eventsLoading && events.length === 0 && (
+      {!eventsLoading && !eventsError && events.length === 0 && (
         <EmptyState title="No events yet" note="Create the event record first; stages and teams attach to it." />
       )}
       {events.length > 0 && (
@@ -1721,7 +1724,7 @@ export default function AdminDashboard() {
   // picker and every event-scoped section. The provider owns the persisted
   // -> live -> first default, so there is no page-local pickDefaultEvent
   // effect; onCreated below still selects the just-created event (R4-M2).
-  const { events, event: selected, eventId, setEventId, isLoading: eventsLoading } = useSelectedEvent()
+  const { events, event: selected, eventId, selectCreatedEvent, setEventId, isLoading: eventsLoading, isError: eventsError } = useSelectedEvent()
 
   return (
     <div className="stack-lg">
@@ -1747,12 +1750,12 @@ export default function AdminDashboard() {
             )}
           </div>
         )}
-        {!eventsLoading && events.length === 0 && (
+        {!eventsLoading && !eventsError && events.length === 0 && (
           <p className="muted small">No events exist yet. Create one below to unlock the rest of the console.</p>
         )}
       </header>
 
-      <EventsSection selectedId={eventId} onCreated={(createdId) => setEventId(createdId)} />
+      <EventsSection selectedId={eventId} onCreated={selectCreatedEvent} />
 
       {eventId ? (
         <>
@@ -1761,7 +1764,7 @@ export default function AdminDashboard() {
           <ReadinessSection eventId={eventId} />
           <ExportsSection eventId={eventId} />
         </>
-      ) : !eventsLoading ? (
+      ) : !eventsLoading && !eventsError ? (
         <EmptyState title="Select or create an event" note="Live ops, readiness and exports operate on one event at a time." />
       ) : null}
 

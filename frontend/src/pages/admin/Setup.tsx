@@ -57,7 +57,7 @@ export default function AdminSetup() {
   // selector, the shell header chip and the sidebar picker write one persisted
   // choice; every query below then works on the event the organizer actually
   // picked instead of a page-local first-event default.
-  const { events, event, eventId, setEventId, isLoading: eventsLoading } = useSelectedEvent()
+  const { events, event, eventId, setEventId, isLoading: eventsLoading, isError: eventsError } = useSelectedEvent()
   const [stageId, setStageId] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -304,7 +304,7 @@ export default function AdminSetup() {
       {eventsLoading && <LoadingShell label="Loading events" />}
       {error && <div className="banner banner-tone-danger" role="alert">{error}</div>}
       {notice && <div className="banner banner-tone-ok" role="status">{notice}</div>}
-      {!eventId && !eventsLoading && <EmptyState title="Select an event" note="Create an event in Operations before setting up its stages and teams." />}
+      {!eventId && !eventsLoading && !eventsError && <EmptyState title="Select an event" note="Create an event in Operations before setting up its stages and teams." />}
 
       {eventId && (
         <>

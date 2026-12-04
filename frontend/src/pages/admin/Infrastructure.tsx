@@ -52,7 +52,7 @@ interface IntegrityReport {
 export default function Infrastructure() {
   const { user } = useAuth()
   const isAdmin = user?.role === 'admin'
-  const { eventId } = useSelectedEvent()
+  const { eventId, isError: eventsError } = useSelectedEvent()
 
   const healthQ = useQuery({ queryKey: ['admin-health'], queryFn: () => api<SystemHealth>('/v1/admin/system/health'), refetchInterval: 10_000, retry: false })
   const liveQ = useQuery({ queryKey: ['admin-live', eventId], queryFn: () => api<LiveOps>(`/v1/admin/events/${eventId}/live`), enabled: !!eventId, refetchInterval: 10_000, retry: false })
@@ -131,7 +131,7 @@ export default function Infrastructure() {
       </Panel>
 
       <Panel title="Job queue (live ops)">
-        {!eventId && <p className="muted small">No event exists yet.</p>}
+        {!eventId && !eventsError && <p className="muted small">No event exists yet.</p>}
         {eventId && liveQ.isLoading && <LoadingShell label="Loading live ops" />}
         {eventId && liveQ.isError && <p className="muted small">Live ops is unreachable right now.</p>}
         {jobQueue && (

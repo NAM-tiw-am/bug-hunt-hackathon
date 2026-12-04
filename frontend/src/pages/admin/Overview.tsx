@@ -31,7 +31,7 @@ export default function Overview() {
   // Event context (F2): the header chip and every event-scoped tile follow
   // the same selected event as the shell and the sidebar picker, instead of
   // implicitly reading "the first event returned".
-  const { event, eventId, events, isLoading: eventsLoading } = useSelectedEvent()
+  const { event, eventId, events, isLoading: eventsLoading, isError: eventsError } = useSelectedEvent()
 
   const liveQ = useQuery({
     queryKey: ['admin-live', eventId],
@@ -176,7 +176,7 @@ export default function Overview() {
         </div>
       </div>
 
-      {!event && !eventsLoading && events.length === 0 && (
+      {!event && !eventsLoading && !eventsError && events.length === 0 && (
         <EmptyState title="No event yet" note="Create the event record under Live Operations; every other console section operates on one event." />
       )}
     </div>
