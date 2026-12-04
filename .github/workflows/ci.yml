@@ -575,11 +575,43 @@ jobs:
       GT_ADMIN_PASSWORD: smoke-gt-admin-password
       SCHEDULER_PASSWORD: smoke-scheduler-password
       JWT_SECRET: smoke-jwt-secret-0123456789abcdef0123456789abcdef
+      # Split-stack compose requirements, carried from slice 4 (the backend
+      # split, PR #128) so the two slices never drift: docker-compose.yml on
+      # THIS branch already marks these required via ${VAR:?} interpolation
+      # (api + staff-api + worker), so this job must provide dev-marked
+      # values or every compose subcommand fails at interpolation time.
+      # Values are character-for-character identical to PR #128's
+      # container-smoke env block.
+      # VERIFICATION_SECRET (PR #71 review / D-005): the receipt/flag/
+      # audit-chain key root shared by all three runtime services; same dev
+      # marker the e2e job uses, and the production gate refuses this
+      # spelling by rule.
+      VERIFICATION_SECRET: smoke-verification-secret-not-for-production-0123456789abcdef
+      # JWT_SECRET_STAFF (REM-002): the staff-api service requires its own
+      # signing root (${VAR:?}); dev-marked like the participant root above.
+      JWT_SECRET_STAFF: smoke-jwt-secret-staff-not-for-production-0123456789abcdef
+      # STAFF_FRONTEND_ORIGIN (REM-002 Wave 4): the staff-api's CORS origin
+      # for the staff SPA; the compose staff-frontend service serves it on
+      # :5174.
+      STAFF_FRONTEND_ORIGIN: http://localhost:5174
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (actions/checkout)
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0 (actions/setup-node)
         with:
           node-version: '22'
+      # Cross-PR stack review (P1): the slice-ordering deferral gate below
+      # protects the BUILD/BOOT steps, but it must NEVER hide a dropped
+      # compose variable — interpolation requirements fail HERE, on every
+      # branch state, so a branch that drops a ${VAR:?} requirement from its
+      # env block goes red immediately instead of only after slice 4 lands
+      # and the deferral stops activating (exactly the regression this step
+      # backstops: this branch dropped VERIFICATION_SECRET/JWT_SECRET_STAFF/
+      # STAFF_FRONTEND_ORIGIN and stayed green behind the gate).
+      # `docker compose config --quiet` interpolates and validates the file
+      # client-side — no image build and no daemon-side boot needed, the same
+      # subcommand the compose header documents for daemonless validation.
+      - name: Validate compose interpolation (split-stack requirements, runs regardless of the slice-4 deferral)
+        run: docker compose config --quiet
       - name: Build the frontend artifacts (nginx bind-mount roots)
         run: |
           # The frontend/staff-frontend services bind-mount
@@ -596,15 +628,18 @@ jobs:
       # and app.staff_app (staff-api), which the backend split (slice 4)
       # introduces; it bind-mounts deploy/nginx-participant.conf and
       # deploy/nginx-staff.conf (also slice 4) and requires VERIFICATION_SECRET,
-      # JWT_SECRET_STAFF and STAFF_FRONTEND_ORIGIN via ${VAR:?} (slice 4's env
-      # additions provide them). Until slice 4 lands, every compose subcommand
-      # fails at interpolation time and api/staff-api cannot boot at all, so
-      # each compose-dependent step below checks for the split backend's marker
-      # module (backend/app/participant_app.py) and DEFERS (exit 0, green) when
-      # it is absent. The gate is self-removing: once slice 4 merges and this
-      # branch is updated, the file exists and every step runs exactly as
-      # designed. The frontend artifact build above stays UNGATED on purpose:
-      # it proves the frontend split builds on this branch.
+      # JWT_SECRET_STAFF and STAFF_FRONTEND_ORIGIN via ${VAR:?} (provided in
+      # this job's env block above, identical to PR #128's, so the slices
+      # never drift — interpolation itself is proven by the UNGATED validation
+      # step above). What still cannot run before slice 4 lands is the BUILD/
+      # BOOT path: the image's entrypoint modules and the bind-mounted nginx
+      # confs do not exist on this tree, so api/staff-api cannot boot at all,
+      # and each compose-dependent step below checks for the split backend's
+      # marker module (backend/app/participant_app.py) and DEFERS (exit 0,
+      # green) when it is absent. The gate is self-removing: once slice 4
+      # merges and this branch is updated, the file exists and every step runs
+      # exactly as designed. The frontend artifact build above stays UNGATED on
+      # purpose: it proves the frontend split builds on this branch.
       - name: Build the backend image
         run: |
           if [ ! -f backend/app/participant_app.py ]; then
