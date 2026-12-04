@@ -14,7 +14,7 @@ import { completionStatus, startCompletion } from '@codemirror/autocomplete'
 test('the editor factory includes the completion extension (v3.6 section 5.1)', async () => {
   const server = await createServer({
     configFile: './vite.config.ts',
-    server: { middlewareMode: true },
+    server: { middlewareMode: true, ws: false },
     appType: 'custom',
     logLevel: 'error',
   })
