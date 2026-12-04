@@ -62,6 +62,10 @@ AUD-031 dead exports (`fetchRepoTree` at `api-levels.ts:333` has no callers; `Pr
 | AUD-029 | Missed-level recovery endpoint landed (F-B-02; DEC-7 approved) |
 | AUD-030 | Frontend UX batch: session-restore retry, distinct conflict-dialog states, `team-points` key fix, submit flush check (commits `7b625d4`, `0b3ff25`, `526599a`) |
 | AUD-036 | Deadline-writable drafts and armed-stage submissions closed (F-B-09/F-C-03) |
+| AUD-031 | Dead frontend exports removed: fetchRepoTree/RepoTreeResponse (api-levels.ts) and the unused default PreFlightCheck wrapper (PreFlightCheck.tsx); PreFlightCheckCard kept (commit c571fcb) |
+| AUD-032 | Stale "migration 0016" comments corrected to cite 0017_workspace_tables.sql (workspace_submissions.py docstring, seed.py reset comment; commit 25a99bb) |
+| AUD-033 | load_test.py docstring now states stdout-only results with manual operator recording, docstring-only fix (commit c33837b) |
+| AUD-034 | run_dev.sh bounded verified wait_for_api health loop (curl -fsS + JSON status check, exit 1 on timeout) with scripts/tests/test_run_dev_health.sh in CI (commit 18cb8bd) |
 
 External-audit claims closed without adoption (verified fixed/moot/refuted at HEAD, 2026-12-02): round-1 audit Bugs 2, 3, 5, 6, 7, 8, 9, 10 and both review findings (fixed — several were this round's AUD-012/018/023/024/025/028); the sha-f96eb5ca sweep's 25 fixed / 10 moot (old planted-defect challenge app) / 1 false positive (F-I-02) / 2 documented-intended; marina-wave1 M1..M35, fully adjudicated 2026-11-29 (26 fixed, 3 partial-fixed, 6 refuted/intentional; fixes live in `challenge-app/`, `npm test` 63/63); the F-A-06 unkeyed-SHA-256 chain remainder (new audit rows now use the keyed HMAC chain, `audit.py:70`); F-D-01 process supervision (container + systemd artifacts in commit `43125f`); F-D-06's reset guard (see AUD-011).
 
