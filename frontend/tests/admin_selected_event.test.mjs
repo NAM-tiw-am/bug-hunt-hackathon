@@ -155,3 +155,14 @@ test('admin pages do not own a duplicate events-list query or GET', async () => 
   assert.deepEqual(duplicateQueries, [], \`admin pages must not declare duplicate ['admin-events'] query keys: \${duplicateQueries.join(', ')}\`)
   assert.deepEqual(directListGets, [], \`admin pages must not fetch the events list directly: \${directListGets.join(', ')}\`)
 })
+
+ 
+test('Infrastructure does not show its no-event empty state while events are loading', async () => {
+  const src = await readPage('Infrastructure.tsx')
+  assert.ok(src.includes('isLoading: eventsLoading'), 'Infrastructure reads the shared provider loading state')
+  assert.ok(
+    src.includes('!eventId && !eventsLoading && !eventsError'),
+    'the no-event state is gated on a completed, successful events request',
+  )
+  assert.ok(src.includes('No event exists yet.'), 'the empty-state message remains available after a successful empty response')
+})
