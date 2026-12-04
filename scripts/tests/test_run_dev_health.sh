@@ -177,6 +177,7 @@ export CURL_STUB_BODY=''
 reset_stub
 wait_for_api >/dev/null 2>&1; rc=$?
 assert_rc "case4b_http_503_rejected" 1 "$rc"
+assert_calls "case4b_http_503_rejected" 3
 # 4c: HTTP 200 with a non-JSON body (proxy error page) -> also rejected:
 # the JSON status field is verified, not just curl's exit code.
 export CURL_STUB_EXIT=0
@@ -184,6 +185,7 @@ export CURL_STUB_BODY='<html>502 Bad Gateway</html>'
 reset_stub
 wait_for_api >/dev/null 2>&1; rc=$?
 assert_rc "case4c_non_json_body_rejected" 1 "$rc"
+assert_calls "case4c_non_json_body_rejected" 3
 # 4d: the failure print caps the last body to its first line / 200 chars -
 # a 500-char body must not leak past the cap into the error line.
 export RUN_DEV_HEALTH_ATTEMPTS=2
