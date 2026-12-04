@@ -23,10 +23,10 @@ NOT a post-commit side effect:
     COMMIT
 
 The shell row keeps the standard submission identity (UUID, idempotency key,
-received_at) so migration 0016 is purely additive. Materialization of the
-artifact bytes (§7.3 steps 4-7) is a separate component; it consumes
-:func:`mark_submission_frozen` below and the reconstruction helper in
-:mod:`app.workspace`.
+received_at) so migration 0017_workspace_tables.sql is purely additive.
+Materialization of the artifact bytes (§7.3 steps 4-7) is a separate
+component; it consumes :func:`mark_submission_frozen` below and the
+reconstruction helper in :mod:`app.workspace`.
 """
 
 from __future__ import annotations

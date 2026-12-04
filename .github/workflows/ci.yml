@@ -287,13 +287,17 @@ jobs:
 
   # ------------------------------------------------------------- backend e2e ---
   # NOTE: this job's name is the branch-protection required check
-  # "Backend e2e journey (46 checks against the live stack)" on main, and
-  # required checks are matched by exact string. The name is FROZEN: renaming
-  # it requires updating branch protection FIRST, and the hardcoded count will
-  # drift as checks are added (docs say to trust the script summary). Put
-  # dynamic check counts in step names or script summaries, never here.
+  # "Backend e2e journey (live stack)" on main, and required checks are
+  # matched by exact string. The name is capability-based since 2026-12-04:
+  # it was renamed from the old hardcoded-count name to this label because
+  # hardcoded counts drift as checks are added (the old count went stale as
+  # soon as the four-level journey landed). The required-check string was
+  # flipped to this name via the API on 2026-12-04: the granular
+  # required_status_checks/contexts endpoints accepted the add/remove even
+  # though the full-protection PATCH/PUT shapes return 404 on this repo.
+  # Dynamic check counts stay in step names or script summaries, never here.
   backend-e2e:
-    name: Backend e2e journey (46 checks against the live stack)
+    name: Backend e2e journey (live stack)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
@@ -397,6 +401,8 @@ jobs:
         run: tail -n 100 /tmp/worker.log 2>/dev/null || true
       - name: Drain-logic regression test (stubbed HTTP, no stack needed)
         run: python scripts/tests/test_drain_logic.py
+      - name: run_dev health-wait logic test (stubbed curl, no stack needed)
+        run: bash scripts/tests/test_run_dev_health.sh
 
   # ---------------------------------------------------------- frontend ----
   frontend-quality:
