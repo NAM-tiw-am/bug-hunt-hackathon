@@ -28,7 +28,7 @@ const LEASE_PAYLOAD = () => ({
 async function withLeaseModules(run) {
   const server = await createServer({
     configFile: './vite.config.ts',
-    server: { middlewareMode: true },
+    server: { middlewareMode: true, ws: false },
     appType: 'custom',
     logLevel: 'error',
   })
