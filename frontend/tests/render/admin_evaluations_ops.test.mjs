@@ -1,5 +1,5 @@
 // Render tests for the W4-D evaluations rewire (pages/admin/Evaluations.tsx)
-// and the Setup.tsx removal decision:
+// and the event-config page decision (merged with main's admin-panel pass):
 //
 //   - The old page edited fake rounds, evaluations, questions and repositories
 //     in the local demo store. No backend endpoints exist for those objects,
@@ -7,9 +7,10 @@
 //     evaluation state: the review queue (GET /v1/review/queue, monitor view
 //     per the review.view role-matrix action) and the stage pipeline state
 //     (GET /v1/admin/events/{id}/live).
-//   - pages/admin/Setup.tsx is deleted: it was orphaned on this branch (no
-//     importer, no route in App.tsx, no sidebar entry in AdminShell), and its
-//     event-day score operation now lives on the wired scoreboard page.
+//   - /admin/event-config serves the real-API Setup page (main's admin-panel
+//     rewiring, PR #104). The mock twin EventConfig.tsx is deleted and nothing
+//     may reference it; PR #97's branch-local deletion of Setup.tsx was
+//     superseded when main made Setup the routed real page.
 //
 // SSR tier: prefetch is test-owned; the query-contract test below pins the
 // component's real queryFn (exact queryKey literals and request-URL
@@ -242,15 +243,16 @@ test('the evaluations page mounts fail-closed until the session role and event a
   }
 })
 
-test('the orphaned Setup page is removed and nothing references it', async () => {
-  // Setup.tsx was orphaned on this branch: no importer, no route in App.tsx
-  // and no AdminShell sidebar entry. It is deleted so no dead real-API twin
-  // lingers next to the wired pages.
-  assert.ok(!existsSync(join(SRC_ROOT, 'pages/admin/Setup.tsx')), 'the orphaned Setup page must be deleted')
-  const refs = await grepSrc(['admin/Setup', 'AdminSetup'])
-  assert.deepEqual(refs, [], 'no source file may reference the removed Setup page')
+test('the mock EventConfig twin is removed and Setup serves event-config', async () => {
+  // After merging main's admin-panel pass, /admin/event-config serves the
+  // real-API Setup page; the mock twin EventConfig.tsx must stay deleted and
+  // nothing may reference it.
+  assert.ok(existsSync(join(SRC_ROOT, 'pages/admin/Setup.tsx')), 'the real Setup page is routed and must exist')
+  assert.ok(!existsSync(join(SRC_ROOT, 'pages/admin/EventConfig.tsx')), 'the mock EventConfig twin must be deleted')
+  const refs = await grepSrc(['admin/EventConfig', 'AdminEventConfig'])
+  assert.deepEqual(refs, [], 'no source file may reference the removed EventConfig twin')
   const appSrc = await readFile(APP_SRC, 'utf8')
-  assert.ok(!appSrc.includes('/admin/setup'), 'App.tsx must not route the removed page')
+  assert.ok(appSrc.includes("path=\"event-config\" element={<AdminSetup />}"), 'App.tsx must route event-config to the real Setup page')
 })
 
 test('the rewired pages no longer import the demo store', async () => {

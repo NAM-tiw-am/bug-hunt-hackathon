@@ -29,4 +29,4 @@ max-points values.
 
 Cross-reference: implementation details live in
 `docs/DEVANSH_IMPLEMENTATION_SPEC.md` §6.4-6.8 and the scoring model doc; the
-per-ticket results schema is migration `0026_level_ticket_results.sql`.
+per-ticket results schema is migration `0029_level_ticket_results.sql`.

@@ -24,7 +24,6 @@ import Account from './pages/participant/Account'
 import ReviewQueue from './pages/review/Queue'
 import ReviewItem from './pages/review/ItemDetail'
 import AdminDashboard from './pages/admin/Dashboard'
-import AdminChallenges from './pages/admin/Challenges'
 import { AdminShell } from './admin/AdminShell'
 import AdminOverview from './pages/admin/Overview'
 import AdminParticipants from './pages/admin/Participants'
@@ -32,9 +31,10 @@ import AdminEvaluations from './pages/admin/Evaluations'
 import AdminScoreboard from './pages/admin/Scoreboard'
 import AdminMalpractice from './pages/admin/Malpractice'
 import AdminInfrastructure from './pages/admin/Infrastructure'
-import AdminEventConfig from './pages/admin/EventConfig'
+import AdminSetup from './pages/admin/Setup'
 import AdminAccounts from './pages/admin/AdminAccounts'
 import AdminNotificationCentre from './pages/admin/NotificationCentre'
+import AdminChallengeTools from './pages/admin/ChallengesTabs'
 import AdminLogin from './pages/admin/AdminLogin'
 import Dashboard from './pages/participant/Dashboard'
 
@@ -144,9 +144,7 @@ export default function App() {
         }
       />
 
-      {/* Admin authentication: single shared admin login entry point. Password
-          resets have no self-service page: an authorized admin resets another
-          admin from the step-up-protected roster operation (AUD-001). */}
+      {/* Admin authentication: single shared admin login entry point */}
       <Route path="/admin/login" element={<AdminLogin />} />
 
       {/* Organizer / admin console with persistent sidebar */}
@@ -161,16 +159,21 @@ export default function App() {
         }
       >
         <Route index element={<AdminOverview />} />
+        {/* Route paths are stable so notification deep-links keep working:
+            /admin/participants serves the real roster page and /admin/event-config
+            the real setup page. */}
         <Route path="participants" element={<AdminParticipants />} />
+        {/* PR #97 keeps the real-API evaluations console as its own page; the
+            route path is stable so existing deep links keep working. */}
         <Route path="evaluations" element={<AdminEvaluations />} />
         <Route path="scoreboard" element={<AdminScoreboard />} />
         <Route path="malpractice" element={<AdminMalpractice />} />
         <Route path="infrastructure" element={<AdminInfrastructure />} />
-        <Route path="event-config" element={<AdminEventConfig />} />
+        <Route path="event-config" element={<AdminSetup />} />
         <Route path="admins" element={<AdminAccounts />} />
         <Route path="notifications" element={<AdminNotificationCentre />} />
         <Route path="operations" element={<AdminDashboard />} />
-        <Route path="challenges" element={<AdminChallenges />} />
+        <Route path="challenges" element={<AdminChallengeTools />} />
       </Route>
 
       <Route path="*" element={<NotFound />} />

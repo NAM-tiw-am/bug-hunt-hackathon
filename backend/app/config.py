@@ -11,7 +11,7 @@ import ipaddress
 from functools import lru_cache
 from urllib.parse import unquote, urlsplit
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 JWT_SECRET_MIN_BYTES = 32
@@ -201,6 +201,21 @@ class Settings(BaseSettings):
     # Post-event compaction (spec 6.5) is OFF on the required path; this setting
     # is the fail-closed environment ceiling for the runtime flag overlay.
     workspace_compaction_enabled: bool = False
+
+    @field_validator("workspace_autosave_idle_s")
+    @classmethod
+    def _workspace_autosave_idle_s_positive(cls, v: float) -> float:
+        if v <= 0:
+            raise ValueError("workspace_autosave_idle_s must be > 0: the per-client bucket refill derives 1.0 / idle_s")
+        return v
+
+    @field_validator("workspace_burst_per_client")
+    @classmethod
+    def _workspace_burst_per_client_at_least_one(cls, v: int) -> int:
+        if v < 1:
+            raise ValueError("workspace_burst_per_client must be >= 1: a zero/negative burst admits nothing")
+        return v
+
     # Development-only fault injection for the durability harness (spec 20).
     # MUST stay False outside development; the endpoint 403s unless this is
     # True AND environment != production.
