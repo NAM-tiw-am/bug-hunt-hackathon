@@ -468,8 +468,8 @@ jobs:
 
   # --------------------------------------------------------- source hygiene ----
   # Em dashes are banned in frontend UI copy (design-system rule).
-  # The placeholder ban covers platform code only: the challenge-app is a
-  # separate vendor product (Papyrus) and keeps its own documented TODO.
+  # The placeholder ban covers platform code only: the challenge-app is
+  # participant-facing challenge material, not platform code.
   source-hygiene:
     name: Source hygiene (frontend em dash ban, placeholder ban)
     runs-on: ubuntu-latest

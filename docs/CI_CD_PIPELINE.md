@@ -57,7 +57,7 @@ Node 22: `npm ci`, `npm audit --audit-level=high`, `npm run lint`, `npm test` an
 
 ### Job 7: source-hygiene
 
-Greps for em dashes in frontend source and for TODO/Lorem/XXX in platform code. The placeholder ban deliberately excludes the challenge-app vendor product, which keeps its documented TODO.
+Greps for em dashes in frontend source and for TODO/Lorem/XXX in platform code. The placeholder ban deliberately excludes the challenge-app, which is participant-facing challenge material rather than platform code.
 
 ### E2E journey gate
 
