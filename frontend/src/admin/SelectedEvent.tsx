@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { api } from '../lib/api'
@@ -67,14 +67,14 @@ export function SelectedEventProvider({ children }: { children: ReactNode }) {
     setEventIdState((persisted ?? live ?? events[0]).id)
   }, [events, eventId, persistedId])
 
-  function setEventId(id: string) {
+  const setEventId = useCallback((id: string) => {
     setEventIdState(id)
     try {
       window.localStorage.setItem(SELECTED_EVENT_KEY, id)
     } catch {
       // storage unavailable: nothing to persist
     }
-  }
+  }, [])
 
   const value = useMemo<SelectedEventContextValue>(
     () => ({
@@ -86,7 +86,7 @@ export function SelectedEventProvider({ children }: { children: ReactNode }) {
       error: eventsQ.error,
       refetch: eventsQ.refetch,
     }),
-    [events, eventId, eventsQ.isLoading, eventsQ.error, eventsQ.refetch],
+    [events, eventId, eventsQ.isLoading, eventsQ.error, eventsQ.refetch, setEventId],
   )
 
   return <SelectedEventContext.Provider value={value}>{children}</SelectedEventContext.Provider>
