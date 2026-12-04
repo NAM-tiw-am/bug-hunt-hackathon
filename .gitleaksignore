@@ -22,3 +22,12 @@ ad202e0f180cf6af28cdeb0f504b7852c16af144:organizer/sidequest-flags.json:generic-
 # "tok-journey-1234567890" is an obviously fake bearer token in a render
 # test fixture (the harness mocks fetch; no server or secret involved).
 6444612b88a8910fa9f23e51c69ea5af4e127e08:frontend/tests/render/auth_provider.test.mjs:generic-api-key:24
+#
+# .github/workflows/ci.yml - the matched value is the container-smoke job's
+#   JWT_SECRET env for `docker compose up --wait`, an obvious dev-placeholder
+#   ("smoke-..." prefix) set on a throwaway runner. docker-compose.yml's own
+#   header documents these as dev-only placeholders, and production boots with
+#   dev secrets are refused by validate_production_config (REM-025), so the
+#   value cannot authenticate anything real. Same class as the auth_provider
+#   fixture token below: no server or secret involved.
+9f9ffae8d6ac814e012944b9dc536ba62fbf5f02:.github/workflows/ci.yml:generic-api-key:511
