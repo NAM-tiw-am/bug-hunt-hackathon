@@ -81,7 +81,7 @@ def staff_served_paths() -> set[str]:
         # iter_route_signatures import first, a pre-split tree would raise a
         # plain ImportError "cannot import name" that is indistinguishable
         # from a genuine post-split breakage.)
-        from app.staff_app import create_staff_app
+        from app.staff_app import create_staff_app  # noqa: I001 - staff_app MUST import first, see the comment above
         from app.config import iter_route_signatures
     except ModuleNotFoundError as exc:
         if exc.name in ("app", "app.staff_app"):
