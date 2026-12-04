@@ -45,7 +45,10 @@ def test_chunked_body_over_global_cap_is_rejected_early(client):
 
     assert r.status_code == 413, r.text
     body = r.json()["error"]
-    assert body["code"] == "SUBMISSION_INVALID"
+    # Same code the declared transport gets for this route (_body_size_error_code):
+    # the streamed transport used to hardcode SUBMISSION_INVALID here, the exact
+    # declared/chunked code split the review's F1 calls out.
+    assert body["code"] == "PAYLOAD_TOO_LARGE"
     assert body["request_id"]
     assert r.headers["X-Request-Id"] == body["request_id"]
 
@@ -69,6 +72,24 @@ def test_chunked_admin_upload_over_cap_is_rejected_before_buffering(client):
         f"/v1/admin/challenges/{uuid.uuid4()}/files",
         _chunked_multipart(b"a" * (2 * 1024 * 1024)),
         "multipart/form-data; boundary=bhctf-boundary-test",
+    )
+
+    assert r.status_code == 413, r.text
+    assert r.json()["error"]["code"] == "PAYLOAD_TOO_LARGE"
+
+
+def test_chunked_workspace_patch_over_cap_keeps_submission_invalid(client):
+    """The workspace route keeps its submission-contract code on the streamed
+    transport too: _body_size_error_code's special case must hold whichever
+    guard sheds the body (review F1). The declared transport already answers
+    SUBMISSION_INVALID here via the HTTP guard; this pins the chunked path."""
+    from app.config import settings
+
+    chunks = (b"x" * (64 * 1024) for _ in range(settings.workspace_max_bytes // (64 * 1024) + 1))
+    r = client.patch(
+        "/v1/workspaces/00000000-0000-0000-0000-000000000000/changes",
+        content=chunks,
+        headers={"Content-Type": "application/json"},
     )
 
     assert r.status_code == 413, r.text

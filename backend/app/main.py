@@ -54,8 +54,8 @@ def _header_value(headers, name: bytes) -> str | None:
 def _body_size_limit(method: str, path: str) -> int:
     """Route-aware request-body cap (architecture 7.3, §6.6).
 
-    Delegates to ``_route_body_limit`` so the HTTP guard (early Content-Length
-    check plus streaming counter) and the ASGI guard count against the SAME
+    Delegates to ``_route_body_limit`` so the HTTP guard's early Content-Length
+    check and the ASGI guards' streaming counters count against the SAME
     number: two independent route tables had drifted, and a declared-length
     admin challenge-file upload at the endpoint's documented 512 KiB cap was
     rejected by the outer guard (global cap, no multipart headroom) before the
@@ -65,8 +65,9 @@ def _body_size_limit(method: str, path: str) -> int:
     cap so that window is actually reachable over the wire -- the service's
     32 KiB normal-admission check stays authoritative for non-recovery
     bodies; POST admin challenge-file uploads get ``max_admin_file_body_bytes``
-    (640 KiB multipart headroom) so the route's 512 KiB per-file cap stays
-    authoritative; everything else uses the global request cap.
+    (512 KiB file cap + 128 KiB multipart headroom) so the route's 512 KiB
+    per-file cap stays authoritative; everything else uses the global request
+    cap.
     """
     return _route_body_limit(path, method)
 
@@ -243,8 +244,11 @@ class BodyLimitMiddleware:
     Content-Length header used to bypass the early check and be buffered in
     full by the endpoint before its own size check ran.
 
-    Registered first so it sits directly inside the HTTP middleware: the 413
-    response still flows through the outer layers, keeping the uniform
+    Added before CORS and BodySizeLimitMiddleware, so it sits innermost, two
+    layers deep inside the HTTP middleware: its own counter below can only
+    fire as defense-in-depth (the outer BodySizeLimitMiddleware counts the
+    same chunks against the same route-aware cap and sheds first), and its
+    413 response still flows through the outer layers, keeping the uniform
     security headers and the standard error envelope (request id included).
     """
 
@@ -256,6 +260,15 @@ class BodyLimitMiddleware:
             await self.app(scope, receive, send)
             return
         limit = _route_body_limit(scope.get("path", ""), scope.get("method", ""))
+        # Same route-aware error code the HTTP guard and
+        # BodySizeLimitMiddleware emit: one code per route regardless of
+        # which guard sheds the body or which transport carried it. The
+        # hardcoded SUBMISSION_INVALID this replaces answered SUBMISSION_INVALID
+        # for every streamed over-cap body while the same body with a declared
+        # Content-Length got PAYLOAD_TOO_LARGE (or SUBMISSION_INVALID only on
+        # the workspace route) -- the exact split the TODO's DB-7 pre-fix
+        # symptom text describes.
+        error_code = _body_size_error_code(scope.get("method", ""), scope.get("path", ""))
         received = 0
 
         async def counting_receive():
@@ -264,6 +277,10 @@ class BodyLimitMiddleware:
             if message["type"] == "http.request":
                 received += len(message.get("body") or b"")
                 if received > limit:
+                    # Defense-in-depth: unreachable in the wired stack (see
+                    # the class docstring) -- kept so this class stays a
+                    # complete standalone guard for any future stack where
+                    # nothing outer counts bodies.
                     raise _BodyTooLarge()
             return message
 
@@ -275,7 +292,7 @@ class BodyLimitMiddleware:
                 status_code=413,
                 content={
                     "error": {
-                        "code": "SUBMISSION_INVALID",
+                        "code": error_code,
                         "message": "Request body too large.",
                         "request_id": request_id,
                         "details": {},
