@@ -67,6 +67,7 @@ import { CodeViewer, FileTree } from '../../components/workspace/CodeViewer'
 import { WorkspaceEditor } from '../../components/workspace/editor/WorkspaceEditor'
 import { resolveClipboardPolicy, restrictiveClipboardPolicy } from '../../lib/workspace-sync/clipboard-policy'
 import type { LeaseSnapshot } from '../../lib/workspace-sync/clipboard-policy'
+import { reportMalpractice } from '../../lib/malpractice-reporter'
 import { useWorkspaceLease, workspaceFrozenFromView } from '../../lib/workspace-sync/useWorkspaceLease'
 import {
   convergeDraftSaveStatus,
@@ -530,6 +531,22 @@ export default function LevelWorkspace() {
   // restrictive policy applies; a tampered route cannot widen it, and the
   // route level is never used as a policy input.
   const policy = useMemo(() => (ws ? resolveClipboardPolicy(ws.level_no) : restrictiveClipboardPolicy()), [ws])
+
+  // Malpractice telemetry: a capture-phase keydown reports the devtools
+  // shortcut (Ctrl+Shift+I) inside the workspace. Blocked copy/cut/paste and
+  // drop telemetry rides the DOM policy listeners in useClipboardPolicyDom.
+  // Best-effort only: OS-level devtools, screenshots and other gaps stay
+  // invisible, exactly as the clipboard disclosure states.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey && (event.key === 'i' || event.key === 'I' || event.code === 'KeyI')) {
+        reportMalpractice('ctrl_shift_i', { detail: 'Devtools shortcut captured in the level workspace' })
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [])
+
   const wsLease = ws?.lease ?? null
   const fullFileMap = useMemo(() => ({ ...baseFiles, ...editedFiles }), [baseFiles, editedFiles])
 

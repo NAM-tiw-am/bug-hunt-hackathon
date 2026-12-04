@@ -243,6 +243,27 @@ export default function AdminSetup() {
     }
   }
 
+  async function bootstrapLevels() {
+    if (!eventId) return
+    setBusy(true)
+    clearMessages()
+    try {
+      const result = await api<{ ok: boolean; created: number }>(`/v1/admin/events/${eventId}/levels/bootstrap`, {
+        method: 'POST',
+      })
+      setNotice(
+        result.created > 0
+          ? `Created ${result.created} missing level stage${result.created === 1 ? '' : 's'} (Level 1 to 4 flow).`
+          : 'All four level stages already exist.',
+      )
+      await queryClient.invalidateQueries({ queryKey: ['admin-live', eventId] })
+    } catch (err) {
+      showError(err)
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function adjustScore(e: React.FormEvent) {
     e.preventDefault()
     if (!isAdmin || !elevated || !stageId || !scoreForm.team_id || !scoreForm.reason.trim() || !scoreForm.confirmed) return
@@ -305,7 +326,20 @@ export default function AdminSetup() {
           )}
 
           <div className="grid-2">
-            <Panel exhibit="01" title="Create stage">
+            <Panel
+              exhibit="01"
+              title="Create stage"
+              actions={(
+                <Button
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => void bootstrapLevels()}
+                  title="Creates the four level stages (Level 1 to 4) if they are missing"
+                >
+                  Bootstrap 4-level flow
+                </Button>
+              )}
+            >
               <form onSubmit={createStage} className="stack" style={{ gap: 12 }}>
                 <Field label="Stage name" htmlFor="stage-name" required>
                   <input id="stage-name" className="input" minLength={2} maxLength={120} required value={stageForm.name} onChange={(e) => setStageForm({ ...stageForm, name: e.target.value })} />

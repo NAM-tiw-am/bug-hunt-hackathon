@@ -1,31 +1,89 @@
-import { useMemo, useState } from 'react'
-import { useSearchParams } from 'react-router-dom'
-import { Panel, Button, Field, Chip, EmptyState } from '../../ui/components'
+import { useEffect, useMemo, useState } from 'react'
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
+import { api, ApiRequestError } from '../../lib/api'
+import type { LeaderboardResponse, LeaderboardRow, LiveOps } from '../../lib/types'
 import { fmtDateTime, fmtPoints } from '../../lib/format'
-import { useAdmin, penaltiesFor, manualPositiveFor, teamTotal } from '../../admin/store'
-import { Modal, Pagination, ConfirmDialog, useToast } from '../../admin/ui'
-import type { ScoreAdjustment } from '../../admin/types'
-import type { ScoreCategory } from '../../admin/store'
-import { participantsForTeam } from '../../admin/helpers'
+import { Panel, Button, Field, Chip, EmptyState, ErrorBanner, LoadingShell } from '../../ui/components'
+import { Modal, ConfirmDialog, useToast } from '../../admin/ui'
+import { useSelectedEvent } from '../../admin/SelectedEvent'
 import { useAuth } from '../../lib/auth'
+import { adminErrorText, needsStepUp, StepUpGateHint, StepUpPanel, useStepUpWindow } from '../../components/StepUp'
 
-const CATEGORIES: { value: ScoreCategory; label: string }[] = [
-  { value: 'malpractice', label: 'Malpractice' },
-  { value: 'penalty', label: 'Penalty' },
-  { value: 'scoring_error', label: 'Scoring error' },
-  { value: 'evaluation_correction', label: 'Evaluation correction' },
-  { value: 'administrative', label: 'Administrative decision' },
-]
+interface AdminTeam {
+  id: string
+  name: string
+  member_count: number
+}
+
+interface LedgerEntry {
+  id: string
+  stage_id: string
+  team_id: string
+  team_name: string
+  submission_id: string | null
+  component: string
+  kind: string
+  points: number
+  reason_code: string
+  category: string | null
+  note: string | null
+  incident_id: string | null
+  actor_id: string | null
+  created_at: string
+}
+
+const LEDGER_KINDS = ['award', 'bonus', 'penalty', 'adjustment', 'reversal'] as const
 
 export default function Scoreboard() {
-  const [params, setParams] = useSearchParams()
-  const [tab, setTab] = useState<'board' | 'adjustments'>('board')
-  const { state } = useAdmin()
-  const [adjustTeam, setAdjustTeam] = useState<string | null>(params.get('adjust') === '1' ? (state.teams[0]?.id ?? null) : null)
+  const { user } = useAuth()
+  const queryClient = useQueryClient()
+  const isAdmin = user?.role === 'admin'
 
-  const ranked = useMemo(() => {
-    return [...state.teams].sort((a, b) => teamTotal(b, state.adjustments) - teamTotal(a, state.adjustments))
-  }, [state])
+  // Shared selection (F2): the scoreboard picker reads and writes the
+  // console-wide event choice, so the shell follows the event being scored.
+  const { events, eventId, setEventId } = useSelectedEvent()
+  const [stageId, setStageId] = useState('')
+  const [tab, setTab] = useState<'board' | 'history'>('board')
+  const [adjustOpen, setAdjustOpen] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [stepUpUntil, setStepUpUntil] = useState<number | null>(null)
+  const { nowMs, elevated } = useStepUpWindow(stepUpUntil)
+
+  const liveQ = useQuery({
+    queryKey: ['admin-live', eventId],
+    queryFn: () => api<LiveOps>(`/v1/admin/events/${eventId}/live`),
+    enabled: !!eventId,
+  })
+  const stages = liveQ.data?.stages ?? []
+
+  const boardQ = useQuery({
+    queryKey: ['admin-leaderboard', stageId],
+    queryFn: () => api<LeaderboardResponse>(`/v1/leaderboard/${stageId}`),
+    enabled: !!stageId,
+    refetchInterval: 15_000,
+  })
+  const rows = boardQ.data?.snapshot?.rows ?? []
+
+  useEffect(() => {
+    if (!stageId || !stages.some((s) => s.id === stageId)) setStageId(stages[0]?.id ?? '')
+  }, [stages, stageId])
+
+  useEffect(() => {
+    setStageId('')
+    setError(null)
+  }, [eventId])
+
+  async function applyAdjustment(input: { stage_id: string; team_id: string; points: number; reason: string }) {
+    setError(null)
+    try {
+      await api<{ ok: boolean }>('/v1/admin/adjustments', { method: 'POST', body: input })
+      await queryClient.invalidateQueries({ queryKey: ['admin-leaderboard', stageId] })
+      await queryClient.invalidateQueries({ queryKey: ['admin-event-ledger', eventId] })
+    } catch (err) {
+      if (needsStepUp(err)) setStepUpUntil(null)
+      throw err instanceof ApiRequestError ? err : new ApiRequestError({ code: 'OPERATION', serverMessage: 'The adjustment failed.' })
+    }
+  }
 
   return (
     <div className="stack-lg">
@@ -33,161 +91,277 @@ export default function Scoreboard() {
         <div>
           <span className="exhibit-num">SCORING</span>
           <h1 className="display admin-page-title">Scoreboard</h1>
-          <p className="muted small" style={{ marginTop: 6 }}>Functional repair is primary. CTF bonus is separate and never outweighs the main competition. Append-only audit trail. This preview uses a local sample store; on the connected platform scores are authoritative server-side and adjustments write to the append-only ledger.</p>
+          <p className="muted small" style={{ marginTop: 6 }}>
+            Server-computed standings from the published leaderboard snapshot. Scores are authoritative server-side;
+            manual adjustments append to the score ledger and are audited.
+          </p>
         </div>
-        <Button variant="primary" onClick={() => setAdjustTeam(state.teams[0]?.id ?? null)}>Adjust team score</Button>
+        <span style={{ display: 'inline-flex', gap: 10, alignItems: 'center' }}>
+          {isAdmin && !elevated && <StepUpGateHint />}
+          <Button variant="primary" disabled={!isAdmin} onClick={() => setAdjustOpen(true)}>
+            Adjust team score
+          </Button>
+        </span>
+      </div>
+
+      {isAdmin && (
+        <StepUpPanel
+          stepUpUntil={stepUpUntil}
+          onStepUp={setStepUpUntil}
+          nowMs={nowMs}
+          note="Manual score adjustments require admin access and a fresh password confirmation, valid for five minutes."
+        />
+      )}
+      {!isAdmin && <p className="muted small">Adjustments are admin-only. Organizers can read the board and the ledger history.</p>}
+      {error && <ErrorBanner error={new ApiRequestError({ code: 'OPERATION', serverMessage: error })} />}
+
+      <div className="field" style={{ width: 440, maxWidth: '100%' }}>
+        <label className="field-label" htmlFor="sb-event">Event</label>
+        <div className="select-wrap">
+          <select id="sb-event" className="select" value={eventId} onChange={(e) => setEventId(e.target.value)}>
+            <option value="">Select event</option>
+            {(events ?? []).map((e) => <option key={e.id} value={e.id}>{e.name} ({e.status})</option>)}
+          </select>
+        </div>
+      </div>
+      <div className="field" style={{ width: 440, maxWidth: '100%' }}>
+        <label className="field-label" htmlFor="sb-stage">Stage</label>
+        <div className="select-wrap">
+          <select id="sb-stage" className="select" value={stageId} onChange={(e) => setStageId(e.target.value)}>
+            <option value="">Select stage</option>
+            {stages.map((s) => <option key={s.id} value={s.id}>{s.name} ({s.status})</option>)}
+          </select>
+        </div>
       </div>
 
       <div className="tabs" role="tablist">
         <button role="tab" aria-selected={tab === 'board'} className={`tab ${tab === 'board' ? 'active' : ''}`} onClick={() => setTab('board')}>Live rankings</button>
-        <button role="tab" aria-selected={tab === 'adjustments'} className={`tab ${tab === 'adjustments' ? 'active' : ''}`} onClick={() => setTab('adjustments')}>Adjustment history ({state.adjustments.length})</button>
+        <button role="tab" aria-selected={tab === 'history'} className={`tab ${tab === 'history' ? 'active' : ''}`} onClick={() => setTab('history')}>Adjustment history</button>
       </div>
 
       {tab === 'board' && (
-        <Panel title="Team rankings">
-          {ranked.length === 0 ? <EmptyState title="No teams" note="Create teams to see rankings." /> : (
+        <Panel title="Team rankings" actions={<Chip tone="signal" size="lg">auto-refresh 15s</Chip>}>
+          {!stageId && eventId && <EmptyState title="No stages configured" note="Create a stage under Setup, then publish results to see standings." />}
+          {stageId && boardQ.isLoading && <LoadingShell label="Loading leaderboard" />}
+          {stageId && boardQ.isError && <ErrorBanner error={boardQ.error} onRetry={() => void boardQ.refetch()} />}
+          {stageId && boardQ.data && !boardQ.data.visible && (
+            <EmptyState title="Leaderboard hidden" note={boardQ.data.message ?? 'Results have not been released for this stage yet.'} />
+          )}
+          {stageId && boardQ.data?.visible && !boardQ.data.snapshot && (
+            <EmptyState title="No results published yet" note={boardQ.data.message ?? 'The standings appear once a snapshot is published for this stage.'} />
+          )}
+          {stageId && boardQ.data?.snapshot && rows.length === 0 && (
+            <EmptyState title="Snapshot has no rows" note={`Generated ${boardQ.data.snapshot.generated_at ? fmtDateTime(boardQ.data.snapshot.generated_at) : ''}. No team scored yet.`} />
+          )}
+          {stageId && rows.length > 0 && (
             <div className="table-scroll">
               <table className="table">
-                <caption className="sr-only">Team rankings</caption>
-                <thead><tr><th scope="col" className="num">Rank</th><th scope="col">Team</th><th scope="col">Members</th><th scope="col" className="num">Functional repair</th><th scope="col" className="num">Evaluation</th><th scope="col" className="num">CTF bonus</th><th scope="col" className="num">Penalties</th><th scope="col" className="num">Adjustments</th><th scope="col" className="num">Total</th><th scope="col">Actions</th></tr></thead>
+                <caption className="sr-only">Team rankings from the published snapshot</caption>
+                <thead><tr><th scope="col" className="num">Rank</th><th scope="col">Team</th><th scope="col" className="num">Score</th><th scope="col" className="num">Invalid reports</th><th scope="col">Last accepted</th></tr></thead>
                 <tbody>
-                  {ranked.map((t, i) => {
-                    const members = participantsForTeam(t.id, state.participants)
-                    const penalties = penaltiesFor(t, state.adjustments)
-                    const additional = manualPositiveFor(t.id, state.adjustments)
-                    return (
-                      <tr key={t.id}>
-                        <td className="num mono" style={{ fontWeight: 600 }}>{i + 1}</td>
-                        <td style={{ fontWeight: 600 }}>{t.name}</td>
-                        <td className="small">{members.length}</td>
-                        <td className="num mono" style={{ fontSize: 16, fontWeight: 600, color: 'var(--paper)' }}>{fmtPoints(t.functionalScore)}</td>
-                        <td className="num mono">{fmtPoints(t.evaluationScore)}</td>
-                        <td className="num mono" style={{ color: 'var(--signal)' }}>{fmtPoints(t.ctfBonus)}</td>
-                        <td className="num mono" style={{ color: penalties > 0 ? 'var(--danger)' : 'var(--muted)' }}>-{fmtPoints(penalties)}</td>
-                        <td className="num mono" style={{ color: additional !== 0 ? 'var(--warn)' : 'var(--muted)' }}>{additional > 0 ? '+' : ''}{fmtPoints(additional)}</td>
-                        <td className="num mono" style={{ fontSize: 17, fontWeight: 700 }}>{fmtPoints(teamTotal(t, state.adjustments))}</td>
-                        <td><Button size="sm" onClick={() => setAdjustTeam(t.id)}>Adjust</Button></td>
-                      </tr>
-                    )
-                  })}
+                  {rows.map((r: LeaderboardRow) => (
+                    <tr key={r.team_id}>
+                      <td className="num mono" style={{ fontWeight: 600 }}>{r.rank}</td>
+                      <td style={{ fontWeight: 600 }}>{r.team_name}</td>
+                      <td className="num mono" style={{ fontSize: 16, fontWeight: 600, color: 'var(--paper)' }}>{fmtPoints(r.score)}</td>
+                      <td className="num mono" style={{ color: r.invalid_reports > 0 ? 'var(--warn)' : 'var(--muted)' }}>{r.invalid_reports}</td>
+                      <td className="mono small">{r.last_accepted_at ? fmtDateTime(r.last_accepted_at) : '-'}</td>
+                    </tr>
+                  ))}
                 </tbody>
               </table>
             </div>
           )}
-          <p className="muted small" style={{ marginTop: 10 }}>Total = functional + evaluation + CTF bonus - penalties + additional adjustments. Penalties include applied malpractice. Scores are never silently overwritten; every change appends an audit record.</p>
+          {boardQ.data?.snapshot && (
+            <p className="muted small" style={{ marginTop: 10 }}>
+              Snapshot generated {fmtDateTime(boardQ.data.snapshot.generated_at)}. The server recomputes totals from the
+              append-only score ledger; this console never adjusts scores in place.
+            </p>
+          )}
         </Panel>
       )}
 
-      {tab === 'adjustments' && <AdjustmentHistory />}
+      {tab === 'history' && eventId && <LedgerHistory key={eventId} eventId={eventId} />}
 
-      {adjustTeam && <AdjustScoreModal teamId={adjustTeam} onClose={() => { setAdjustTeam(null); setParams((p) => { p.delete('adjust'); return p }) }} />}
+      {adjustOpen && eventId && (
+        <AdjustScoreModal
+          key={eventId}
+          eventId={eventId}
+          stageId={stageId}
+          stages={stages}
+          elevated={elevated}
+          onApplied={() => setAdjustOpen(false)}
+          onClose={() => setAdjustOpen(false)}
+          onApply={applyAdjustment}
+        />
+      )}
     </div>
   )
 }
 
-function AdjustScoreModal({ teamId, onClose }: { teamId: string; onClose: () => void }) {
-  const { state, applyAdjustment } = useAdmin()
-  const { user } = useAuth()
+function AdjustScoreModal({
+  eventId,
+  stageId,
+  stages,
+  elevated,
+  onApplied,
+  onClose,
+  onApply,
+}: {
+  eventId: string
+  stageId: string
+  stages: LiveOps['stages']
+  elevated: boolean
+  onApplied: () => void
+  onClose: () => void
+  onApply: (input: { stage_id: string; team_id: string; points: number; reason: string }) => Promise<void>
+}) {
   const toast = useToast()
-  const [selected, setSelected] = useState(teamId)
-  const [amount, setAmount] = useState('')
-  const [reason, setReason] = useState('')
-  const [category, setCategory] = useState<ScoreCategory>('administrative')
+  const [form, setForm] = useState({ stage_id: stageId, team_id: '', points: '', reason: '' })
   const [confirming, setConfirming] = useState(false)
-  const [nowLabel] = useState(() => fmtDateTime(new Date().toISOString()))
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const teamsQ = useQuery({
+    queryKey: ['admin-teams', eventId],
+    queryFn: () => api<{ teams: AdminTeam[] }>(`/v1/admin/events/${eventId}/teams`),
+  })
 
-  const team = state.teams.find((t) => t.id === selected)
-  const current = team ? teamTotal(team, state.adjustments) : 0
-  const amt = Number(amount)
-  const valid = !!team && amount.trim() !== '' && !Number.isNaN(amt) && amt !== 0 && reason.trim().length > 0
-  const updated = current + (Number.isNaN(amt) ? 0 : amt)
-  const adminIdentity = user?.name || user?.email || 'admin'
+  const amt = Number(form.points)
+  const team = (teamsQ.data?.teams ?? []).find((t) => t.id === form.team_id)
+  const valid =
+    !!form.stage_id &&
+    !!team &&
+    form.points.trim() !== '' &&
+    !Number.isNaN(amt) &&
+    amt !== 0 &&
+    Math.abs(amt) <= 10000 &&
+    form.reason.trim().length >= 3 &&
+    form.reason.trim().length <= 1000
 
-  function apply() {
-    if (!valid || !team) return
-    applyAdjustment({ teamId: selected, amount: amt, reason: reason.trim(), category, adminIdentity })
-    toast.push({ kind: 'warning', title: 'Score adjusted', body: `${team.name}: ${amt >= 0 ? '+' : ''}${amt}` })
-    setConfirming(false)
-    onClose()
+  async function apply() {
+    if (!valid) return
+    setBusy(true)
+    setError(null)
+    try {
+      await onApply({ stage_id: form.stage_id, team_id: form.team_id, points: amt, reason: form.reason.trim() })
+      toast.push({ kind: 'warning', title: 'Score adjusted', body: `${team?.name ?? 'team'}: ${amt >= 0 ? '+' : ''}${amt}` })
+      setConfirming(false)
+      onApplied()
+    } catch (err) {
+      setError(adminErrorText(err))
+    } finally {
+      setBusy(false)
+    }
   }
 
   return (
-    <Modal title="Manual score adjustment" onClose={onClose} wide actions={<><Button onClick={onClose}>Cancel</Button><Button variant="primary" disabled={!valid} onClick={() => setConfirming(true)}>Review change</Button></>}>
+    <Modal title="Manual score adjustment" onClose={onClose} wide actions={<><Button onClick={onClose}>Cancel</Button><Button variant="primary" disabled={!valid || !elevated || busy} onClick={() => setConfirming(true)}>Review change</Button></>}>
+      <p className="muted small" style={{ marginTop: 0 }}>
+        Appends an adjustment entry to the append-only score ledger for the chosen stage and team. The board reflects it
+        after the next snapshot refresh.
+      </p>
       <div className="stack" style={{ gap: 12 }}>
-        <Field label="Team" htmlFor="adj-team" required>
-          <div className="select-wrap"><select id="adj-team" className="select" value={selected} onChange={(e) => setSelected(e.target.value)}>{state.teams.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}</select></div>
-        </Field>
+        {!elevated && <div className="banner banner-tone-warn"><div className="small">Confirm your identity in the step-up panel above to enable the adjustment.</div></div>}
+        {error && <div className="field-error" role="alert">{error}</div>}
         <div className="grid-split">
-          <Field label="Adjustment amount" htmlFor="adj-amount" required hint="Positive adds, negative subtracts. Non-zero."><input id="adj-amount" className="input mono" type="number" step="0.5" value={amount} onChange={(e) => setAmount(e.target.value)} required /></Field>
-          <Field label="Category" htmlFor="adj-cat"><div className="select-wrap"><select id="adj-cat" className="select" value={category} onChange={(e) => setCategory(e.target.value as ScoreCategory)}>{CATEGORIES.map((c) => <option key={c.value} value={c.value}>{c.label}</option>)}</select></div></Field>
+          <Field label="Stage" htmlFor="adj-stage" required hint="The ledger entry is attached to this stage.">
+            <div className="select-wrap"><select id="adj-stage" className="select" value={form.stage_id} onChange={(e) => setForm({ ...form, stage_id: e.target.value })}><option value="">Select stage</option>{stages.map((s) => <option key={s.id} value={s.id}>{s.name} ({s.status})</option>)}</select></div>
+          </Field>
+          <Field label="Team" htmlFor="adj-team" required>
+            <div className="select-wrap"><select id="adj-team" className="select" value={form.team_id} onChange={(e) => setForm({ ...form, team_id: e.target.value })}><option value="">Select team</option>{(teamsQ.data?.teams ?? []).map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}</select></div>
+          </Field>
         </div>
-        <Field label="Reason" htmlFor="adj-reason" required hint="Recorded permanently in the audit trail."><textarea id="adj-reason" className="textarea" value={reason} onChange={(e) => setReason(e.target.value)} required /></Field>
+        <div className="grid-split">
+          <Field label="Adjustment amount" htmlFor="adj-amount" required hint="Positive adds, negative subtracts. Non-zero, within +/-10000.">
+            <input id="adj-amount" className="input mono" type="number" step="0.5" value={form.points} onChange={(e) => setForm({ ...form, points: e.target.value })} />
+          </Field>
+          <Field label="Audit reason" htmlFor="adj-reason" required hint={`${form.reason.trim().length}/1000 (3 to 1000 characters)`}>
+            <textarea id="adj-reason" className="textarea" maxLength={1000} value={form.reason} onChange={(e) => setForm({ ...form, reason: e.target.value })} />
+          </Field>
+        </div>
         <div className="panel-2" style={{ padding: 12 }}>
-          <div className="kv-row"><span className="kv-key">Admin identity</span><span className="kv-val">{adminIdentity}</span></div>
-          <div className="kv-row"><span className="kv-key">Timestamp</span><span className="kv-val">{nowLabel}</span></div>
-          <div className="kv-row"><span className="kv-key">Previous score</span><span className="kv-val">{fmtPoints(current)}</span></div>
-          <div className="kv-row"><span className="kv-key">Updated score</span><span className="kv-val" style={{ color: valid ? 'var(--signal)' : 'var(--muted)' }}>{fmtPoints(updated)}</span></div>
+          <div className="kv-row"><span className="kv-key">Action</span><span className="kv-val mono">POST /v1/admin/adjustments (audited as scoring.manual_adjustment)</span></div>
+          <div className="kv-row"><span className="kv-key">Stage</span><span className="kv-val">{stages.find((s) => s.id === form.stage_id)?.name ?? 'not selected'}</span></div>
+          <div className="kv-row"><span className="kv-key">Team</span><span className="kv-val">{team?.name ?? 'not selected'}</span></div>
         </div>
       </div>
-      {confirming && (
+      {confirming && valid && (
         <ConfirmDialog
           title="Confirm score adjustment"
           danger={amt < 0}
           confirmLabel="Apply adjustment"
-          message={`Apply ${amt >= 0 ? '+' : ''}${amt} to ${team?.name}? Previous ${fmtPoints(current)} -> updated ${fmtPoints(updated)}. This appends a permanent audit record and cannot be silently overwritten.`}
+          message={`Apply ${amt >= 0 ? '+' : ''}${amt} to ${team?.name}? This appends a permanent score-ledger entry and an audit record; it is never silently overwritten.`}
           onCancel={() => setConfirming(false)}
-          onConfirm={apply}
+          onConfirm={() => void apply()}
         />
       )}
     </Modal>
   )
 }
 
-function AdjustmentHistory() {
-  const { state } = useAdmin()
+function LedgerHistory({ eventId }: { eventId: string }) {
+  const teamsQ = useQuery({
+    queryKey: ['admin-teams', eventId],
+    queryFn: () => api<{ teams: AdminTeam[] }>(`/v1/admin/events/${eventId}/teams`),
+  })
   const [teamFilter, setTeamFilter] = useState('')
-  const [categoryFilter, setCategoryFilter] = useState('')
-  const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState(25)
-
-  const rows = useMemo(() => {
-    let r = [...state.adjustments].sort((a, b) => b.timestamp.localeCompare(a.timestamp))
-    if (teamFilter) r = r.filter((a) => a.teamId === teamFilter)
-    if (categoryFilter) r = r.filter((a) => a.category === categoryFilter)
-    return r
-  }, [state.adjustments, teamFilter, categoryFilter])
-
-  const pageRows = rows.slice((page - 1) * pageSize, page * pageSize)
+  const [kindFilter, setKindFilter] = useState('')
+  const pageSize = 50
+  const q = useInfiniteQuery({
+    queryKey: ['admin-event-ledger', eventId, teamFilter, kindFilter],
+    queryFn: ({ pageParam }) =>
+      api<{ entries: LedgerEntry[]; total: number; limit: number; offset: number }>(
+        `/v1/admin/events/${eventId}/ledger?limit=${pageSize}&offset=${pageParam}` +
+          (teamFilter ? `&team_id=${encodeURIComponent(teamFilter)}` : '') +
+          (kindFilter ? `&kind=${encodeURIComponent(kindFilter)}` : ''),
+      ),
+    initialPageParam: 0,
+    getNextPageParam: (lastPage) =>
+      lastPage.offset + lastPage.entries.length < lastPage.total ? lastPage.offset + lastPage.entries.length : undefined,
+    refetchInterval: 30_000,
+  })
+  const entries = useMemo(() => q.data?.pages.flatMap((p) => p.entries) ?? [], [q.data])
+  const total = q.data?.pages[0]?.total ?? 0
 
   return (
-    <Panel title="Adjustment history" actions={<Chip tone="muted">append-only</Chip>}>
+    <Panel title="Score ledger (append-only)" actions={<Chip tone="muted">server read</Chip>}>
       <div className="admin-toolbar">
-        <div className="select-wrap"><select className="select" aria-label="Filter by team" value={teamFilter} onChange={(e) => { setTeamFilter(e.target.value); setPage(1) }}><option value="">All teams</option>{state.teams.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}</select></div>
-        <div className="select-wrap"><select className="select" aria-label="Filter by category" value={categoryFilter} onChange={(e) => { setCategoryFilter(e.target.value); setPage(1) }}><option value="">All categories</option>{CATEGORIES.map((c) => <option key={c.value} value={c.value}>{c.label}</option>)}<option value="malpractice_reversal">Malpractice reversal</option></select></div>
+        <div className="select-wrap"><select className="select" aria-label="Filter by team" value={teamFilter} onChange={(e) => setTeamFilter(e.target.value)}><option value="">All teams</option>{(teamsQ.data?.teams ?? []).map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}</select></div>
+        <div className="select-wrap"><select className="select" aria-label="Filter by entry kind" value={kindFilter} onChange={(e) => setKindFilter(e.target.value)}><option value="">All kinds</option>{LEDGER_KINDS.map((k) => <option key={k} value={k}>{k}</option>)}</select></div>
       </div>
-      {pageRows.length === 0 ? <EmptyState title="No adjustments" note="Manual score changes and malpractice penalties appear here." /> : (
+      {q.isLoading && <LoadingShell label="Loading ledger" />}
+      {q.isError && <ErrorBanner error={q.error} onRetry={() => void q.refetch()} />}
+      {q.data && entries.length === 0 && (
+        <EmptyState title="No ledger entries" note="Awards, bonuses, penalties and manual adjustments appear here once recorded." />
+      )}
+      {entries.length > 0 && (
         <div className="table-scroll">
           <table className="table">
-            <caption className="sr-only">Score adjustments</caption>
-            <thead><tr><th scope="col">Time</th><th scope="col">Team</th><th scope="col" className="num">Amount</th><th scope="col">Category</th><th scope="col">Reason</th><th scope="col">Admin</th><th scope="col" className="num">Previous</th><th scope="col" className="num">Updated</th></tr></thead>
+            <caption className="sr-only">Score ledger entries, newest first, showing {entries.length} of {total}</caption>
+            <thead><tr><th scope="col">Time</th><th scope="col">Team</th><th scope="col">Kind</th><th scope="col" className="num">Points</th><th scope="col">Reason</th><th scope="col">Component</th><th scope="col">Incident</th></tr></thead>
             <tbody>
-              {pageRows.map((a: ScoreAdjustment) => (
-                <tr key={a.id}>
-                  <td className="mono small">{fmtDateTime(a.timestamp)}</td>
-                  <td className="small">{a.teamName}</td>
-                  <td className="num mono" style={{ color: a.amount < 0 ? 'var(--danger)' : 'var(--ok)' }}>{a.amount >= 0 ? '+' : ''}{fmtPoints(a.amount)}</td>
-                  <td><Chip tone="muted">{a.category.replaceAll('_', ' ')}</Chip></td>
-                  <td className="small">{a.reason}</td>
-                  <td className="small mono">{a.adminIdentity}</td>
-                  <td className="num mono">{fmtPoints(a.previousScore)}</td>
-                  <td className="num mono">{fmtPoints(a.updatedScore)}</td>
+              {entries.map((e) => (
+                <tr key={e.id}>
+                  <td className="mono small">{fmtDateTime(e.created_at)}</td>
+                  <td className="small">{e.team_name}</td>
+                  <td><Chip tone={e.kind === 'penalty' ? 'danger' : e.kind === 'adjustment' ? 'warn' : 'muted'}>{e.kind}</Chip></td>
+                  <td className="num mono" style={{ color: e.points < 0 ? 'var(--danger)' : 'var(--ok)' }}>{e.points >= 0 ? '+' : ''}{fmtPoints(e.points)}</td>
+                  <td className="small">{e.note ?? e.reason_code}</td>
+                  <td className="mono small">{e.component}</td>
+                  <td className="mono small">{e.incident_id ? e.incident_id.slice(0, 8) : '-'}</td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
       )}
-      <Pagination page={page} pageSize={pageSize} total={rows.length} onPage={setPage} onPageSize={(n) => { setPageSize(n); setPage(1) }} />
+      {q.hasNextPage && (
+        <div style={{ marginTop: 10 }}>
+          <Button size="sm" disabled={q.isFetchingNextPage} onClick={() => void q.fetchNextPage()}>
+            {q.isFetchingNextPage ? 'Loading' : `Load more (${entries.length} of ${total})`}
+          </Button>
+        </div>
+      )}
     </Panel>
   )
 }

@@ -14,7 +14,7 @@ import pytest
 from app.config import settings
 from app.errors import ApiError
 from app.security import sha256_hex
-from app.workspace import create_workspace, encode_document, reset_admission_state
+from app.workspace import _TokenBucket, create_workspace, encode_document, reset_admission_state
 from conftest import STAFF_PW
 from fastapi.testclient import TestClient
 from flow_helpers import TEAM1, TEAM2, advance_team, db_exec, enter_workspace, flow_client, go_live, open_level_window
@@ -1021,3 +1021,103 @@ def test_drill_endpoints_reject_non_uuid_workspace_id(client, monkeypatch):
     pc, _data = _ready_level3_workspace(client)
     r = pc.post("/v1/testing/lease", json={"workspace_id": "not-a-uuid", "ttl_s": 60})
     assert r.status_code == 422 and r.json()["error"]["code"] == "VALIDATION_ERROR", r.text
+
+
+# --- unit: _TokenBucket admission math (spec 6.6 cadence/burst buckets) ---
+
+
+def test_token_bucket_continuous_refill_uses_elapsed_time():
+    """Continuous discipline: every take credits elapsed * refill_per_s, a
+    denied take preserves both the accrued credit and the refill clock (the
+    d31c0d6 fix), and an earned take restarts the clock."""
+    bucket = _TokenBucket(4, 2.0, now=0.0)
+    # burst = capacity: drain the full bucket at t=0
+    for _ in range(4):
+        assert bucket.take(now=0.0) == 0.0
+    # 0.25 s at 2/s credits 0.5 tokens: still below the 1-token cost, refused
+    # with a retry delay of max(1.0, int(deficit / refill_per_s) + 1) == 1.0
+    # for deficit 0.5
+    assert bucket.take(now=0.25) == 1.0
+    # a denied take must not reset `updated`: the refill clock keeps running
+    # from the last earned take at t=0
+    assert bucket.updated == 0.0
+    # at t=1.5 the preserved 0.5 plus 1.5 s * 2/s of credit admits the take,
+    # and the earned take restarts the refill clock at 1.5
+    assert bucket.take(now=1.5) == 0.0
+    assert bucket.updated == 1.5
+
+
+def test_token_bucket_without_refill_returns_60s_fallback_forever():
+    """Continuous discipline with refill_per_s == 0: a drained bucket never
+    refills and always reports the 60 s fallback retry delay."""
+    bucket = _TokenBucket(1, 0.0, now=0.0)
+    assert bucket.take(now=0.0) == 0.0
+    assert bucket.take(now=1.0) == 60.0
+    assert bucket.take(now=100.0) == 60.0
+
+
+def test_token_bucket_idle_refill_burst_is_exactly_capacity():
+    """Idle-gated discipline: a rapid burst gets exactly the capacity, and no
+    take below one full interval since the last EARNED take ever succeeds, so
+    slow request processing must never mint a mid-burst token."""
+    interval = 1.5
+    bucket = _TokenBucket(3, 1 / interval, now=0.0, idle_refill=True)
+    assert bucket.take(now=0.0) == 0.0
+    assert bucket.take(now=0.1) == 0.0
+    assert bucket.take(now=0.2) == 0.0
+    # drained at t=0.2; 0.1 s into the interval: denied
+    assert bucket.take(now=0.3) > 0
+    # 0.8 s and 1.2 s since the last earned take are both below the 1.5 s
+    # idle interval, so neither ever earns a token
+    assert bucket.take(now=1.0) > 0
+    assert bucket.take(now=1.4) > 0
+    # denied takes preserve the refill clock instead of pushing it forward
+    assert bucket.updated == 0.2
+
+
+def test_token_bucket_idle_refill_earns_one_change_per_full_interval():
+    """Idle-gated discipline: one whole change is credited only after one full
+    interval since the last earned take, and the next refill needs another
+    full interval counted from that new earned take."""
+    interval = 1.5
+    bucket = _TokenBucket(1, 1 / interval, now=0.0, idle_refill=True)
+    assert bucket.take(now=0.0) == 0.0
+    # exactly one full interval counts (>=): the boundary take succeeds
+    assert bucket.take(now=interval) == 0.0
+    # the refill clock restarted at the earned take: 1.4 s later is not enough
+    assert bucket.take(now=2.9) > 0
+    assert bucket.take(now=3.0) == 0.0
+
+
+def test_token_bucket_denied_take_does_not_restart_refill_clock():
+    """R4-8 regression: a client firing faster than the autosave cadence used
+    to push `updated` forward on every denied take and then starve forever,
+    because each refusal measured elapsed time from the previous refusal. The
+    refill clock now restarts only on an earned take, so a sub-cadence client
+    still gets admitted on the full-interval grid."""
+    interval = 1.5
+    bucket = _TokenBucket(1, 1 / interval, now=0.0, idle_refill=True)
+    assert bucket.take(now=0.0) == 0.0
+    # the old bug: a denial at 1.499 s reset `updated` to 1.499, so the next
+    # attempt at 2.998 s (elapsed 1.499 < 1.5) was denied again, cycling below
+    # the cadence forever
+    assert bucket.take(now=1.499) > 0
+    assert bucket.updated == 0.0
+    # elapsed 2.998 s since the last earned take: admitted exactly on cadence
+    assert bucket.take(now=2.998) == 0.0
+    # the burst bound survives the fix: 0.502 s after the earned take, denied
+    assert bucket.take(now=3.5) > 0
+    # the sub-cadence client keeps firing every 1.499 s and still lands on the
+    # 2.998 s grid, never below the cadence
+    assert bucket.take(now=4.497) > 0
+    assert bucket.take(now=5.996) == 0.0
+
+
+def test_token_bucket_idle_retry_delay_shape():
+    """The denied-take retry delay is int(deficit / refill_per_s) + 1 floored
+    at 1.0: cost 1.0 with 0 tokens over the 1.5 s autosave interval gives
+    deficit 1.0 / (1 / 1.5) == 1.5, so int() == 1, +1 == 2, max(1.0, 2) == 2.0."""
+    interval = 1.5
+    bucket = _TokenBucket(1, 1 / interval, now=0.0, idle_refill=True)
+    assert bucket.take(now=0.0) == 0.0
+    assert bucket.take(now=0.5) == 2.0
