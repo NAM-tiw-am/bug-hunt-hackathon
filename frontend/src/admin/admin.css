@@ -293,20 +293,7 @@
 .toast.info .toast-title { color: var(--info); }
 .toast.success .toast-title { color: var(--ok); }
 
-.notif-panel {
-  position: absolute;
-  right: 12px;
-  top: calc(100% + 6px);
-  width: min(380px, calc(100vw - 24px));
-  max-height: 460px;
-  overflow-y: auto;
-  background: var(--panel);
-  border: 1px solid var(--line-strong);
-  border-radius: var(--radius);
-  z-index: 130;
-}
 
-.notif-anchor { position: relative; }
 
 .feed-item {
   display: grid;

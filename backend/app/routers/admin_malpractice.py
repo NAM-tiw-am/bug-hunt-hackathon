@@ -559,6 +559,13 @@ def apply_penalty(incident_id: str, body: PenaltyIn, request: Request, p: Princi
                 "actor": p.id,
             },
         )
+        # AUD-021: a penalty appended after publication must refresh the public
+        # snapshot, exactly like manual_adjustment and resolve_dispute. The job
+        # row is enqueued in the SAME transaction as the ledger append above, so
+        # the worker can only run the refresh after the penalty commits; the
+        # helper dedupes against a queued/running public refresh and never
+        # touches snapshots for unpublished stages (returns False).
+        refresh_queued = refresh_public_snapshot_if_published(s, str(row["stage_id"]))
         audit_write(
             s,
             actor_id=p.id,
@@ -567,20 +574,19 @@ def apply_penalty(incident_id: str, body: PenaltyIn, request: Request, p: Princi
             entity_type="incident",
             entity_id=incident_id,
             request_id=request.state.request_id,
-            details={"points": float(points), "reason": reason},
+            details={
+                "points": float(points),
+                "reason": reason,
+                "snapshot_refresh_queued": bool(refresh_queued),
+            },
             event_scope=f"event:{row['event_id']}",
         )
-        # AUD-021: a post-publication penalty must refresh the public
-        # leaderboard snapshot with the same canonical helper used by dispute
-        # resolution and manual adjustment (app/snapshot.py). Enqueued inside
-        # this transaction, so the refresh job commits with the penalty row
-        # and only ever runs after the ledger change is durable; the helper
-        # keeps its published-only guard and dedupe, and the incident-level
-        # IDEMPOTENCY_CONFLICT above makes duplicate delivery a no-op.
-        refresh_queued = refresh_public_snapshot_if_published(s, str(row["stage_id"]))
+    # PDF-Q9: always carry the boolean so operators can tell "no refresh
+    # needed" (False) from "a public refresh is already queued/running"
+    # (False) and "freshly queued" (True); absence was ambiguous.
     return {
         "ok": True,
         "penalty_points": float(points),
         "status": "action_taken",
-        **({"snapshot_refresh_queued": True} if refresh_queued else {}),
+        "snapshot_refresh_queued": bool(refresh_queued),
     }

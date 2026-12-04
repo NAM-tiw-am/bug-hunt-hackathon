@@ -24,6 +24,7 @@ from app import (
     artifact_lifecycle,
     artifacts,
     auto_submit,
+    deps,  # noqa: F401  (DEC-6: validates role_matrix.json at worker boot too; no role-gated routes run here)
     evaluator,  # noqa: F401  (registers all handlers)
     evaluator_level,  # noqa: F401  (registers the level evaluation handler)
     jobs,

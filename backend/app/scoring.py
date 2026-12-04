@@ -18,7 +18,9 @@ existing rows are never modified (architecture 8.3, DAT-01/05).
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, datetime
+from types import MappingProxyType
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -206,8 +208,27 @@ def claim_award_unit(
     return claimed_id is not None
 
 
+# Frozen default component weights (docs/SCORING_MODEL.md §2): the split of
+# one award unit across functional_test / code_review / evidence_report when
+# the event config does not override scoring.weights. Provisional per the
+# decision packet (Q2, owner ratification pending); single source so a
+# ratification change is one edit.
+DEFAULT_COMPONENT_WEIGHTS: Mapping[str, float] = MappingProxyType(
+    {"functional_test": 0.5, "code_review": 0.3, "evidence_report": 0.2}
+)
+# Read-only by construction: the shared default cannot be mutated in place
+# (a plain dict would let one import site silently rebalance every other
+# consumer). Serialize with dict(DEFAULT_COMPONENT_WEIGHTS) when a JSON write
+# is needed (see routers/admin.py event-preset write).
+
+
 def compute_award_points(
-    bug_points: float, weights: dict, *, test_fraction: float, review_quality: float, evidence_quality: float
+    bug_points: float,
+    weights: Mapping[str, float],
+    *,
+    test_fraction: float,
+    review_quality: float,
+    evidence_quality: float,
 ) -> dict:
     """Split one award unit into component points per the frozen weights."""
     w_func = float(weights.get("functional_test", 0.5))
@@ -319,12 +340,21 @@ def finalize_submission_score(
 ) -> None:
     """Record a member's submission score and apply L3/L4 best-member aggregation.
 
-    For L3/L4 (kind='level_artifact'), only the best-scoring member's ledger
-    entries count toward the team total. When a new submission beats the current
-    best for (stage_id, team_id), reversal entries are appended for the previous
-    best member's ledger rows and the new submission becomes team best. Ties are
-    broken by earliest submissions.received_at, then submissions.id ascending;
-    the earlier submission keeps the active award (no churn/reversal on tie).
+    For L3/L4 (kind='level_artifact'), award units are claimed FIRST-COME per
+    (stage_id, team_id, award_unit_id): the first accepted artifact of a team
+    claims the whole pool and holds it; a later member's accepted artifact
+    claims nothing and totals 0, so it cannot displace the holder through the
+    sequential path (the accept handler serializes same-team accepts on the
+    team row, so concurrent accepts converge to the same outcome). The
+    best-member reversal below is therefore an invariant guard, not the
+    operating rule: if a future code path ever re-attributes or releases
+    claims so that two submissions of one team both hold paid units, the
+    higher-scoring holder becomes team best and the previous best's ledger
+    rows are reversed, keeping the team total equal to ONE holder's pool.
+
+    Ties are broken by earliest submissions.received_at, then submissions.id
+    ascending; the earlier submission keeps the active award (no
+    churn/reversal on tie).
 
     For L1/L2 (kind='level_report'), claim_award_unit already enforces
     UNIQUE(stage_id, team_id, award_unit_id); this function only records the
@@ -403,9 +433,9 @@ def finalize_submission_score(
             should_be_best = True
         elif total == current_total:
             # Tie-break: earlier received_at, then earlier submission id.
-            if str(current_best["submission_id"]) == submission_id:
-                should_be_best = True
-            elif current_best["received_at"] is not None and received_at is not None:
+            # (The current_best lookup excludes this submission, so a
+            # submission_id equality check here can never fire; PDF-NIT-1.)
+            if current_best["received_at"] is not None and received_at is not None:
                 if received_at < current_best["received_at"] or (
                     received_at == current_best["received_at"] and submission_id < str(current_best["submission_id"])
                 ):

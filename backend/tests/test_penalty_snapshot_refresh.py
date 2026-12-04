@@ -236,7 +236,11 @@ def test_unpublished_stage_gets_no_snapshot_mutation(client):
     applied = _apply_penalty(admin, incident_id)
 
     assert applied.status_code == 200, applied.text
-    assert "snapshot_refresh_queued" not in applied.json(), applied.text
+    # PDF-Q9: the flag is now always present on apply_penalty; False here
+    # means the stage is unpublished, so no public refresh was queued (the
+    # pre-Q9 contract was field absence). The behavioral pins below carry
+    # the real no-snapshot-mutation invariant.
+    assert applied.json()["snapshot_refresh_queued"] is False, applied.text
     worker_drain()
     # penalty landed, but no public snapshot exists and none was built
     assert len(_penalty_rows(incident_id)) == 1

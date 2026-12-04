@@ -326,7 +326,7 @@ def test_late_mutations_refused_after_publication(client):
 
     claim = reviewer.post(f"/v1/review/items/{fixture['item_id']}/claim")
     assert claim.status_code == 422, claim.text
-    assert claim.json()["error"]["details"]["decision"] == "Results have already been published for this stage."
+    assert claim.json()["error"]["details"]["claim"] == "Results have already been published for this stage."
 
     decision = reviewer.post(
         f"/v1/review/items/{fixture['item_id']}/decision",
@@ -492,3 +492,72 @@ def test_release_blocked_by_pending_auto_submit_until_scanner_drains(client):
         )
     assert marker is not None
     assert missed == expected_pending
+
+
+def test_dead_level_ticket_convergence_job_blocks_release_until_requeued(client):
+    """PDF-MIN-23: apply_level_test_results is a release blocker too.
+
+    The barrier query in app.jobs.stage_release_blockers counts
+    queued/running/dead apply_level_test_results jobs for the stage's
+    submissions; this test pins that arm end to end with a real dead-lettered
+    convergence job (the same dead-letter convention the release_feedback
+    barrier test above uses): release is refused with the pending-jobs
+    reason, the step-up requeue endpoint is the recovery path, and once the
+    requeued job is drained the publication proceeds."""
+    from app.db import app_session
+    from app.jobs import enqueue
+    from fastapi.testclient import TestClient
+
+    pc = participant_client(client, "p1.team1@example.com")
+    stage_id = pc._stage_id
+    token = login(client, "organizer@example.com")["access_token"]
+    organizer = TestClient(client.app)
+    organizer.headers.update({"Authorization": f"Bearer {token}"})
+    step_up = organizer.post("/v1/auth/step-up", json={"password": STAFF_PW})
+    assert step_up.status_code == 200, step_up.text
+
+    # A received (not needs_review/in_review) submission with no review item,
+    # so the ONLY release blocker is the dead convergence job itself.
+    fixture = _insert_review_fixture(stage_id, status="received", with_item=False)
+    _set_stage(stage_id, status="released", published=False)
+    with app_session() as s:
+        job_id = enqueue(s, "apply_level_test_results", {"submission_id": fixture["submission_id"]})
+        s.execute(text("UPDATE app.jobs SET status='dead' WHERE id = CAST(:id AS uuid)"), {"id": job_id})
+
+    blocked = organizer.post(
+        f"/v1/admin/stages/{stage_id}/release", json={"action": "release", "reason": "Publish results"}
+    )
+    assert blocked.status_code == 422, blocked.text
+    blockers = blocked.json()["error"]["details"]["release_blocked"]
+    assert blockers["pending_scoring_jobs"] == 1, blockers
+    assert blockers["unresolved_submissions"] == 0, blockers
+    assert blockers["open_review_items"] == 0, blockers
+
+    # Recovery path: the dead convergence job is requeued through the
+    # step-up endpoint (kind surfaced in the response), drained to done,
+    # and only then does publication proceed.
+    requeued = organizer.post(f"/v1/admin/jobs/{job_id}/requeue")
+    assert requeued.status_code == 200, requeued.text
+    assert requeued.json() == {"ok": True, "kind": "apply_level_test_results"}
+
+    worker_drain()  # the requeued convergence job must finish
+
+    accepted = organizer.post(
+        f"/v1/admin/stages/{stage_id}/release", json={"action": "release", "reason": "Publish results"}
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["release_pending"] is True
+
+    worker_drain()
+
+    with app_session() as s:
+        marker = s.execute(
+            text("SELECT results_published_at FROM app.stages WHERE id = CAST(:s AS uuid)"),
+            {"s": stage_id},
+        ).scalar_one()
+        job_status = s.execute(
+            text("SELECT status FROM app.jobs WHERE id = CAST(:j AS uuid)"),
+            {"j": job_id},
+        ).scalar_one()
+    assert marker is not None
+    assert job_status == "done"

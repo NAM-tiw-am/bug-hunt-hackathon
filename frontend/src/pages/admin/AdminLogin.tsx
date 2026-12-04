@@ -56,7 +56,7 @@ export default function AdminLogin() {
           </form>
         </Panel>
 
-        <p className="muted small">Forgot your password? An administrator can reset it for you from the Staff Accounts page; the reset revokes all existing sessions. No email infrastructure is required.</p>
+        <p className="muted small">Forgot your password? Another authorized administrator must reset it for you from the admin console; self-service reset is not available.</p>
         <p className="muted small">{status === 'authed' && user ? `Currently signed in as ${user.email}.` : 'Participant sign-in is separate at /login.'}</p>
       </div>
     </div>

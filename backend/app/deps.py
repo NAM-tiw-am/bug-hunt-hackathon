@@ -7,11 +7,12 @@ and again in the service queries (SEC-02 / IDOR defense in depth).
 
 from __future__ import annotations
 
+import json
 import logging
+import pathlib
 import threading
 import time
 import uuid
-from datetime import UTC
 
 import jwt
 from fastapi import Depends, Request
@@ -23,7 +24,7 @@ from starlette.websockets import WebSocket
 
 from . import security
 from .config import cors_origins
-from .db import app_session
+from .db import app_session, db_now
 from .errors import ApiError
 
 log = logging.getLogger(__name__)
@@ -253,6 +254,122 @@ def require_organizer(p: Principal = Depends(get_principal)) -> Principal:
     return p
 
 
+# --- DEC-6: data-driven role matrix ----------------------------------------
+#
+# Per DEC-6 the matrix in role_matrix.json next to this file governs the
+# review-queue actions ONLY (review.claim/decide/release/view). Other
+# privileged routes use the dedicated dependencies above (require_organizer,
+# admin_step_up_verified, require_staff); the JSON format itself carries no
+# comment syntax, so the scope note lives here. The file is
+# read and validated exactly once, at module import - i.e. at process boot -
+# and a malformed matrix (bad JSON, duplicate action, unknown role, empty
+# action list) raises RoleMatrixError and refuses to boot the process instead
+# of silently widening access (fail closed).
+#
+# Reload behaviour (required to be documented by DEC-6): permissions are NOT
+# live-editable. Change role_matrix.json, then restart the API (and any
+# worker) processes; every process re-validates the file at its own boot.
+
+KNOWN_ROLES = ("participant", "reviewer", "organizer", "admin")
+ROLE_MATRIX_PATH = pathlib.Path(__file__).resolve().parent / "role_matrix.json"
+
+
+class RoleMatrixError(RuntimeError):
+    """Boot-time validation failure of role_matrix.json (DEC-6: fail closed)."""
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict:
+    # json.load normally lets a duplicate object key silently win, which would
+    # hide a matrix edit conflict; DEC-6 requires duplicates to fail closed.
+    seen: dict = {}
+    for key, value in pairs:
+        if key in seen:
+            raise RoleMatrixError(f"role matrix: duplicate key {key!r}.")
+        seen[key] = value
+    return seen
+
+
+def validate_role_matrix(raw: object) -> dict[str, tuple[str, ...]]:
+    """Validate a parsed role matrix; return action -> ordered roles.
+
+    Fails closed (RoleMatrixError) on: non-object payload, unknown
+    top-level keys, missing/empty "actions" object, empty or non-string
+    action names, non-list role sets, empty role sets, duplicate roles
+    within an action, unknown or non-string roles.
+    """
+    if not isinstance(raw, dict):
+        raise RoleMatrixError("role matrix: top level must be a JSON object.")
+    unknown_top = sorted(set(raw) - {"actions"})
+    if unknown_top:
+        # Review fix (wave 3, cycle 2): a typo like "action" or "role" must
+        # fail closed, not silently produce a matrix with no entries.
+        raise RoleMatrixError(f"role matrix: unknown top-level keys {unknown_top}; expected only 'actions'.")
+    actions = raw.get("actions")
+    if not isinstance(actions, dict) or not actions:
+        raise RoleMatrixError('role matrix: "actions" must be a non-empty JSON object.')
+    matrix: dict[str, tuple[str, ...]] = {}
+    for action, roles in actions.items():
+        if not isinstance(action, str) or not action.strip():
+            raise RoleMatrixError("role matrix: every action name must be a non-empty string.")
+        if not isinstance(roles, list) or not roles:
+            raise RoleMatrixError(f"role matrix: action {action!r} must list at least one role.")
+        # Review fix (wave 3, cycle 2): validate each element is a known role
+        # BEFORE the set-based duplicate check, so an unhashable element (e.g.
+        # a nested list) raises the documented RoleMatrixError instead of a
+        # raw TypeError (both fail closed, only one is the documented error).
+        for role in roles:
+            if not isinstance(role, str) or role not in KNOWN_ROLES:
+                raise RoleMatrixError(
+                    f"role matrix: action {action!r} lists unknown role {role!r}; "
+                    f"known roles: {', '.join(KNOWN_ROLES)}."
+                )
+        if len(set(roles)) != len(roles):
+            raise RoleMatrixError(f"role matrix: action {action!r} lists a duplicate role.")
+        matrix[action] = tuple(roles)
+    return matrix
+
+
+def load_role_matrix(path: pathlib.Path) -> dict[str, frozenset[str]]:
+    """Read and validate the role matrix from ``path`` (DEC-6)."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh, object_pairs_hook=_reject_duplicate_keys)
+    except OSError as err:
+        raise RoleMatrixError(f"role matrix: cannot read {path}: {err}.") from err
+    except json.JSONDecodeError as err:
+        raise RoleMatrixError(f"role matrix: {path} is not valid JSON: {err}.") from err
+    except UnicodeDecodeError as err:
+        # Review fix (wave 3, cycle 1): a non-UTF-8 matrix file must surface
+        # as the documented boot error, not an unrelated codec traceback.
+        raise RoleMatrixError(f"role matrix: {path} is not valid UTF-8: {err}.") from err
+    return {action: frozenset(roles) for action, roles in validate_role_matrix(raw).items()}
+
+
+# Loaded and validated once at import (process boot); restart to reload.
+ROLE_MATRIX: dict[str, frozenset[str]] = load_role_matrix(ROLE_MATRIX_PATH)
+
+
+def require_matrix_action(action: str):
+    """FastAPI dependency factory: allow only the matrix roles for ``action``.
+
+    The action is resolved against the boot-loaded matrix when the factory
+    runs (route registration / module import), so code requiring an action the
+    matrix does not define fails at startup instead of silently allowing
+    every authenticated caller. The per-request check only trusts the
+    server-resolved Principal role, never request input.
+    """
+    if action not in ROLE_MATRIX:
+        raise RoleMatrixError(f"role matrix: code requires action {action!r}, which role_matrix.json does not define.")
+    allowed = ROLE_MATRIX[action]
+
+    def checker(p: Principal = Depends(get_principal)) -> Principal:
+        if p.role not in allowed:
+            raise ApiError("AUTH_FORBIDDEN", message="Your role is not permitted to perform this action.")
+        return p
+
+    return checker
+
+
 def require_rules_accepted(p: Principal) -> None:
     """Blocking rules gate (AUTH-04): participants must accept the current rules version.
 
@@ -308,7 +425,7 @@ def step_up_verified(request: Request, p: Principal = Depends(get_principal)) ->
     """
     if p.role not in ("organizer", "admin"):
         raise ApiError("AUTH_FORBIDDEN")
-    from datetime import datetime, timedelta
+    from datetime import timedelta
 
     with app_session() as s:
         row = s.execute(
@@ -316,7 +433,10 @@ def step_up_verified(request: Request, p: Principal = Depends(get_principal)) ->
             {"sid": p.session_id},
         ).first()
         step_up_at = row[0] if row else None
-    now = datetime.now(UTC)
+        # PDF-Q5: step_up_at is written by PostgreSQL now(); compare it against
+        # the DB clock (TIM-01/02) so app/DB skew cannot widen the step-up
+        # window. Same alignment as review.claim_item's claim-freshness check.
+        now = db_now(s)
     if step_up_at is None or step_up_at < now - timedelta(seconds=STEP_UP_WINDOW_S):
         raise ApiError("ADMIN_STEP_UP_REQUIRED")
     return p

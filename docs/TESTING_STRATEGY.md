@@ -6,8 +6,15 @@ The pyramid as actually implemented:
 
 - A pytest integration-heavy suite against real PostgreSQL.
 - Pure-function unit tests for the deterministic matcher and scoring math.
-- One end-to-end journey script against a running stack.
-- Frontend type-check, build, lint, and server-rendered security regression tests.
+- End-to-end journey scripts against a running stack: the legacy v1 loop and
+  the four-level flow (`scripts/e2e_journey.py` carries both sections;
+  `scripts/four_level_journey.py` walks the four-level flow standalone with
+  per-ticket L3/L4 scoring assertions).
+- Frontend type-check, build, lint, the lib-level `node --test` suites, and
+  the zero-dependency `renderToString` render-test harness under
+  `frontend/tests/render/` (real pages/components through the app's `api()`
+  with a mocked `fetch`: loading, error/retry, role and empty states; no
+  jsdom or Testing Library by repo decision).
 - The gt-isolation tests that assert the database boundary itself.
 
 The required workflow is `.github/workflows/ci.yml`. The advisory CodeQL workflow at `.github/workflows/codeql.yml` publishes code scanning feedback and is not a required check.
@@ -24,6 +31,7 @@ Layout: `backend/tests/`, driven by `pytest.ini` (`testpaths = tests`, 120 s tim
 - Clears the in-process rate-limit bucket between tests.
 - Serves the app through Starlette's `TestClient` (no sockets).
 - `worker_drain()` runs pending jobs synchronously so evaluation paths are tested without the worker process.
+- `scripts/tests/test_drain_logic.py` pins the drain logic of both journey scripts (bounded polling of `GET /v1/admin/system/health` until queued==0 and running==0, timeout diagnostics with dead-letter dump, dead-at-quiet guard) with stubbed HTTP and no live stack. CI runs it directly as `python scripts/tests/test_drain_logic.py` from the repo root in the backend-e2e job (`.github/workflows/ci.yml`, right after the four-level journey); run it the same way locally.
 
 Behavioral coverage:
 
@@ -99,7 +107,15 @@ bash scripts/run_dev.sh && python scripts/e2e_journey.py   # pass --base for a r
 Automated:
 
 - `npm run lint` (oxlint, config in `.oxlintrc.json`).
-- `npm test` (Node's built-in test runner; renders the actual submission payload component through React SSR and verifies hostile markup is escaped).
+- `npm test` (Node's built-in test runner). This is the full frontend suite:
+  the lib-level suites (auth broadcast, guards, persistence, diff, workspace
+  sync/lease/conflict) plus the zero-dependency render harness in
+  `tests/render/`, which loads the real components through Vite SSR and
+  asserts their rendered states with `react-dom/server`'s `renderToString`
+  (providers, route guards, LevelWorkspace, the real Participants/Operations
+  pages; loading, error/retry, role and empty states) against a mocked fetch.
+  The submission-payload security regression (hostile markup is escaped)
+  lives in this suite as well.
 - `npm run build` (runs `tsc -b && vite build`).
 - These are targeted rendering regression tests, not a full browser/component E2E suite.
 
@@ -158,9 +174,9 @@ All of these must be green before the event goes live. They map to the seeded `a
 Per-suite gates for every code change:
 
 - pytest suite.
-- e2e journey.
+- e2e journey (legacy and four-level scripts).
 - frontend build clean.
-- frontend SSR rendering regression test clean.
+- frontend `npm test` suite green (lib-level + renderToString harness).
 - oxlint clean.
 
 

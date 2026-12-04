@@ -111,6 +111,22 @@ def error_response(code: str, request_id: str, details: dict | None = None, mess
     return JSONResponse(status_code=status, content=body, headers={"X-Request-Id": request_id})
 
 
+def require_reason(value: str | None, *, field: str = "reason") -> str:
+    """REM-005 shared reason guard for lifecycle mutations.
+
+    Single source for admin._require_reason and the review release route
+    (PDF-NIT-7): a blank/whitespace reason is ``REASON_REQUIRED``; a reason
+    outside 3..500 characters after strip is ``REASON_REQUIRED`` with a
+    bounded-length detail. Returns the stripped reason.
+    """
+    if value is None or not value.strip():
+        raise ApiError("REASON_REQUIRED")
+    value = value.strip()
+    if len(value) < 3 or len(value) > 500:
+        raise ApiError("REASON_REQUIRED", details={field: "Reason must be 3..500 characters."})
+    return value
+
+
 class ApiError(Exception):
     def __init__(self, code: str, details: dict | None = None, message: str | None = None):
         status, default = CATALOG.get(code, (400, "Request failed."))

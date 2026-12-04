@@ -31,10 +31,9 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from . import jobs
-from .audit import audit_write
 from .db import app_session, gt_session
 from .matching import decide, decide_multi
-from .scoring import add_ledger_entry, claim_award_unit, compute_award_points
+from .scoring import DEFAULT_COMPONENT_WEIGHTS, add_ledger_entry, claim_award_unit, compute_award_points
 
 
 def _submission(session, submission_id: str):
@@ -105,122 +104,95 @@ def _candidates_for_version(gt_session_, challenge_version_id: str, level: int):
     return out
 
 
-def _claim_artifact_award_units(session, sub) -> None:
-    """Claim the level stage's repair-ticket award units for an artifact
-    submission (reopened AUD-002, expansion spec 6.1).
-
-    The award-unit plan is the stage config's ``repair_tickets`` (Levels 3/4
-    score the repair set); base points for one ticket are the SUM of the
-    gt.gt_bugs rows carrying that ticket for the submission's frozen challenge
-    version (resolved in the gt session: the app_api role cannot read gt).
-    Fail-closed rules (DEVANSH spec 6.3): a missing/empty unit plan, or a
-    ticket with no positive-base gt rows for this version, claims nothing for
-    that unit and appends an audit note instead — never a zero-point award.
-    Claims reuse the shared claim_award_unit uniqueness path, so duplicate job
-    delivery is a no-op: existing claims for (stage, team, unit) are pre-read
-    exactly like the level_report path, and a losing concurrent claimer simply
-    sees False from the ON CONFLICT insert (REM-053).
-
-    Points are NOT paid here: the functional_test component is paid by
-    apply_test_results from per-ticket results, code_review/evidence_report by
-    the accepted-review path. This handler only secures the claims.
-    """
-    submission_id = str(sub["id"])
-    stage_id = str(sub["stage_id"])
-    team_id = str(sub["team_id"])
-    event_id = str(sub["event_id"])
-    challenge_version_id = str(sub["challenge_version_id"])
-    unit_plan = (sub["stage_config"] or {}).get("repair_tickets") or []
-    if not unit_plan:
-        # Fail closed: the review still decides acceptance, but no award unit
-        # can be claimed from an unplanned stage, so nothing can score yet.
-        audit_write(
-            session,
-            actor_id=None,
-            actor_role="system",
-            action="scoring.artifact_unit_plan_missing",
-            entity_type="submission",
-            entity_id=submission_id,
-            request_id="evaluator",
-            details={
-                "stage_id": stage_id,
-                "reason": "stage config carries no repair_tickets award-unit plan",
-            },
-            event_scope=f"event:{event_id}",
-        )
-        return
-    resolvable: set[str] = set()
-    unknown: list[str] = []
-    from .evaluator import _ticket_base_points
-
-    with gt_session() as gts:
-        for ticket in unit_plan:
-            pts = _ticket_base_points(gts, challenge_version_id, str(ticket))
-            # unknown (zero rows) or zero-base unit: fail closed for this unit
-            # only — claiming it would strand an award that can never produce
-            # a non-zero ledger row.
-            if pts is not None and pts > 0:
-                resolvable.add(str(ticket))
-            else:
-                unknown.append(str(ticket))
-    if unknown:
-        audit_write(
-            session,
-            actor_id=None,
-            actor_role="system",
-            action="scoring.artifact_unit_unresolvable",
-            entity_type="submission",
-            entity_id=submission_id,
-            request_id="evaluator",
-            details={
-                "stage_id": stage_id,
-                "units": unknown,
-                "reason": "no gt.gt_bugs rows with positive base points for this challenge version",
-            },
-            event_scope=f"event:{event_id}",
-        )
-    awarded = {
-        r[0]
-        for r in session.execute(
-            text(
-                "SELECT award_unit_id FROM app.award_claims WHERE stage_id = CAST(:s AS uuid) "
-                "AND team_id = CAST(:t AS uuid)"
-            ),
-            {"s": stage_id, "t": team_id},
-        ).all()
-    }
-    for ticket in sorted(resolvable):
-        if ticket in awarded:
-            # duplicate job delivery (or a teammate's artifact) already holds
-            # the unit: UNIQUE (stage, team, award_unit) makes re-claiming a no-op
-            continue
-        try:
-            with session.begin_nested():
-                claim_award_unit(
-                    session,
-                    event_id=event_id,
-                    stage_id=stage_id,
-                    team_id=team_id,
-                    award_unit_id=ticket,
-                    submission_id=submission_id,
-                )
-        except IntegrityError:
-            # Savepoint rolled back; a concurrent duplicate evaluation job won
-            # the claim between the pre-read and the insert (REM-053). The
-            # delivery stays a harmless retry, never a crashed job.
-            continue
-
-
 @jobs.handler("evaluate_level_submission")
 def evaluate_level_submission(payload: dict) -> None:
+    # NOTE: the job payload's `level_no` field is intentionally ignored (the
+    # enqueue sites still populate it for older-worker compatibility). AUD-022:
+    # the level is derived from the submission's persisted stage row
+    # (kind + ordinal) below, never from the payload.
     submission_id = payload["submission_id"]
     with app_session() as session:
+        # --- tx1: read-only phase. NO locks are taken here (R4-H4): this
+        # transaction commits before the claim transaction (tx2) opens, so a
+        # team FOR UPDATE taken here would be released before any claim
+        # happens and serialize nothing. All score-affecting writes and locks
+        # live in tx2 below.
         sub = _submission(session, submission_id)
         if sub is None:
             raise ValueError(f"submission {submission_id} not found")
         if sub["kind"] not in ("level_artifact", "level_report"):
             # Unsupported kind: do not touch evaluation_state.
             return
+        if sub["kind"] == "level_report":
+            # Publication pre-gate (plain read, no lock): a published stage is
+            # a no-op for this handler EVEN BEFORE the AUD-022 stage-kind
+            # validation below, matching the pre-restructure ordering -
+            # publication wins over dead-lettering, so a published stage can
+            # never be disturbed by a stray evaluation job. The authoritative
+            # FOR SHARE gate still runs in tx2 under the lock.
+            published = session.execute(
+                text("SELECT results_published_at FROM app.stages WHERE id = CAST(:s AS uuid)"),
+                {"s": str(sub["stage_id"])},
+            ).scalar_one_or_none()
+            if published is not None:
+                return
+            team_id = str(sub["team_id"])
+            stage_id = str(sub["stage_id"])
+            event_id = str(sub["event_id"])
+            challenge_version_id = str(sub["challenge_version_id"])
+            stage_cfg = sub["stage_config"] or {}
+            rule_set = {
+                "max_span": stage_cfg.get("max_span", 25),
+                "location_tolerance_lines": stage_cfg.get("location_tolerance_lines", 2),
+                "min_description_chars": 20,
+            }
+            payload_data = sub["payload"] or {}
+            flags = payload_data.get("flags") or []
+            # AUD-022: the level ordinal is server-owned. It comes from the
+            # persisted stage row (stage kind + ordinal), never from the
+            # mutable submission payload or the job payload: a forged payload
+            # must not choose which ground-truth level is searched. A
+            # submission not attached to a valid level stage fails closed
+            # (ValueError -> dead-letter) instead of falling back to Level 1.
+            if sub["stage_kind"] != "level" or sub["stage_ordinal"] is None:
+                raise ValueError(
+                    f"submission {submission_id} is not attached to a level stage "
+                    f"(stage_kind={sub['stage_kind']!r}, stage_ordinal={sub['stage_ordinal']!r}); "
+                    "refusing to derive a level from payload data (AUD-022)"
+                )
+            try:
+                level_no = int(sub["stage_ordinal"])
+            except (TypeError, ValueError) as err:
+                raise ValueError(
+                    f"submission {submission_id} is attached to a level stage with an invalid "
+                    f"ordinal {sub['stage_ordinal']!r} (AUD-022)"
+                ) from err
+            if level_no < 1:
+                raise ValueError(
+                    f"submission {submission_id} is attached to a level stage with an out-of-range "
+                    f"ordinal {level_no} (AUD-022)"
+                )
+
+    if sub["kind"] == "level_report":
+        # The gt read stays OUTSIDE every app transaction: gt_session is a
+        # separate engine/session, and ground-truth reads must never hold app
+        # locks (REM-002 trust boundary; a gt read inside the claim
+        # transaction would also hold the team lock across a second database
+        # round trip for no benefit).
+        with gt_session() as gts:
+            candidates = _candidates_for_version(gts, challenge_version_id, level_no)
+
+    outcomes: list[str] = []
+    first_matched_code: str | None = None
+    with app_session() as session:
+        # --- tx2: the ONLY write transaction (R4-H4). The publication gate
+        # (stage FOR SHARE) and the per-team FOR UPDATE both live HERE, in
+        # the same transaction as the claim loop, so the team lock is held
+        # while claims run. The previous shape took the team lock in tx1,
+        # which committed before this transaction opened - the lock
+        # serialized nothing while its comment claimed it did. Lock order
+        # matches every other team locker: stage FOR SHARE first, then teams
+        # FOR UPDATE.
         stage_gate = session.execute(
             text("SELECT results_published_at FROM app.stages WHERE id = CAST(:s AS uuid) FOR SHARE"),
             {"s": str(sub["stage_id"])},
@@ -230,11 +202,17 @@ def evaluate_level_submission(payload: dict) -> None:
             # serializes on the stage row. A legacy released stage with a NULL
             # marker stays workable so its release blockers can clear.
             return
-        session.execute(
-            text("UPDATE app.submissions SET evaluation_state = 'EVALUATING' WHERE id = CAST(:sid AS uuid)"),
-            {"sid": submission_id},
-        )
         if sub["kind"] == "level_artifact":
+            # Artifacts park for human review (ADR-019); their claiming and
+            # payment happen in apply_review_outcome / apply_level_test_results,
+            # which take their own locks. The team row is locked here so the
+            # review-item exists-check + insert stays serialized against a
+            # concurrent duplicate delivery of this same job (same order as
+            # every other locker: stage already FOR SHARE above).
+            session.execute(
+                text("SELECT id FROM app.teams WHERE id = CAST(:tid AS uuid) FOR UPDATE"),
+                {"tid": str(sub["team_id"])},
+            )
             existing = session.execute(
                 text("SELECT 1 FROM app.review_items WHERE submission_id = CAST(:sid AS uuid) AND status <> 'decided'"),
                 {"sid": submission_id},
@@ -247,28 +225,37 @@ def evaluate_level_submission(payload: dict) -> None:
                     ),
                     {"id": str(uuid.uuid4()), "sid": submission_id},
                 )
-            # AUD-002: claim the stage's repair-ticket award units so the
-            # accepted-review and test-results paths have something to pay.
-            # Fail-closed plans keep NEEDS_REVIEW with zero claims (see
-            # _claim_artifact_award_units); review still decides acceptance.
-            _claim_artifact_award_units(session, sub)
+            # R4-M6: only park when not already SCORED. A redelivered
+            # evaluation job for an artifact whose review accept already
+            # scored and finalized it must not flip evaluation_state back to
+            # NEEDS_REVIEW (accepted artifacts would look unfinished forever).
             session.execute(
-                text("UPDATE app.submissions SET evaluation_state = 'NEEDS_REVIEW' WHERE id = CAST(:sid AS uuid)"),
+                text(
+                    "UPDATE app.submissions SET evaluation_state = 'NEEDS_REVIEW' "
+                    "WHERE id = CAST(:sid AS uuid) AND evaluation_state <> 'SCORED'"
+                ),
                 {"sid": submission_id},
             )
             return
-        team_id = str(sub["team_id"])
-        stage_id = str(sub["stage_id"])
-        event_id = str(sub["event_id"])
-        challenge_version_id = str(sub["challenge_version_id"])
-        stage_cfg = sub["stage_config"] or {}
-        rule_set = {
-            "max_span": stage_cfg.get("max_span", 25),
-            "location_tolerance_lines": stage_cfg.get("location_tolerance_lines", 2),
-            "min_description_chars": 20,
-        }
-        payload_data = sub["payload"] or {}
-        flags = payload_data.get("flags") or []
+        # R4-H4 (M1 lock parity): serialize the per-team claim loop like
+        # _apply_level_artifact_accept does. Two same-team report submissions
+        # whose flag lists name overlapping GT bug codes in different orders
+        # can otherwise interleave their per-unit claims and deadlock
+        # (REM-053's savepoint catches IntegrityError, not DeadlockDetected;
+        # the job retries to convergence, so ledger integrity holds - this
+        # lock removes the churn and makes first-come deterministic).
+        session.execute(
+            text("SELECT id FROM app.teams WHERE id = CAST(:tid AS uuid) FOR UPDATE"),
+            {"tid": team_id},
+        )
+        session.execute(
+            text("UPDATE app.submissions SET evaluation_state = 'EVALUATING' WHERE id = CAST(:sid AS uuid)"),
+            {"sid": submission_id},
+        )
+        # Re-read the mutable inputs INSIDE the lock: the pre-claimed award
+        # set and any previously recorded flag results may have changed since
+        # the read phase (a concurrent same-team evaluation could have
+        # committed claims between the two transactions).
         awarded = {
             r[0]
             for r in session.execute(
@@ -290,37 +277,6 @@ def evaluate_level_submission(payload: dict) -> None:
             .mappings()
             .all()
         }
-        # AUD-022: the level ordinal is server-owned. It comes from the
-        # persisted stage row (stage kind + ordinal), never from the mutable
-        # submission payload or the job payload: a forged payload must not
-        # choose which ground-truth level is searched. A submission not
-        # attached to a valid level stage fails closed (ValueError ->
-        # dead-letter) instead of falling back to Level 1.
-        if sub["stage_kind"] != "level" or sub["stage_ordinal"] is None:
-            raise ValueError(
-                f"submission {submission_id} is not attached to a level stage "
-                f"(stage_kind={sub['stage_kind']!r}, stage_ordinal={sub['stage_ordinal']!r}); "
-                "refusing to derive a level from payload data (AUD-022)"
-            )
-        try:
-            level_no = int(sub["stage_ordinal"])
-        except (TypeError, ValueError) as err:
-            raise ValueError(
-                f"submission {submission_id} is attached to a level stage with an invalid "
-                f"ordinal {sub['stage_ordinal']!r} (AUD-022)"
-            ) from err
-        if level_no < 1:
-            raise ValueError(
-                f"submission {submission_id} is attached to a level stage with an out-of-range "
-                f"ordinal {level_no} (AUD-022)"
-            )
-
-    with gt_session() as gts:
-        candidates = _candidates_for_version(gts, challenge_version_id, level_no)
-
-    outcomes: list[str] = []
-    first_matched_code: str | None = None
-    with app_session() as session:
         for idx, flag in enumerate(flags):
             if idx in existing_flags:
                 prev = existing_flags[idx]
@@ -404,11 +360,7 @@ def evaluate_level_submission(payload: dict) -> None:
                     awarded.add(bug.code)
                     if first_matched_code is None:
                         first_matched_code = bug.code
-                    weights = (
-                        (sub["event_config"] or {})
-                        .get("scoring", {})
-                        .get("weights", {"functional_test": 0.5, "code_review": 0.3, "evidence_report": 0.2})
-                    )
+                    weights = (sub["event_config"] or {}).get("scoring", {}).get("weights", DEFAULT_COMPONENT_WEIGHTS)
                     points = compute_award_points(
                         float(bug.points),
                         weights,

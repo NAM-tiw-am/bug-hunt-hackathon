@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import uuid
 from datetime import timedelta
 
@@ -1023,6 +1024,29 @@ def test_audit_list_filters_and_verify_reports_an_intact_chain(client):
     assert verified.json()["scope"] == "all"
     assert verified.json()["intact"] is True
     assert verified.json()["broken_at"] is None
+
+
+def test_audit_list_limit_bound_matches_admin_viewer_clamp(client):
+    """Review round 3 (M2): the admin audit viewer (Dashboard AuditSection)
+    pages in +100 steps up to a 500 clamp, so the endpoint must accept
+    limit=500 - the previous le=200 returned 422 on the second Load-more
+    click, breaking a visible control. limit=501 must stay 422 (fail loud,
+    not silently clamped)."""
+    organizer = _staff(client)
+    ok = organizer.get("/v1/admin/audit", params={"limit": 500})
+    assert ok.status_code == 200, ok.text
+    # PDF-NIT-26: `entries is not None` passed vacuously (any JSON value is
+    # not-None). Pin the real shape: a list payload on the boundary page.
+    assert isinstance(ok.json()["entries"], list), ok.json()
+    over = organizer.get("/v1/admin/audit", params={"limit": 501})
+    assert over.status_code == 422, over.text
+    assert over.json()["error"]["code"] == "VALIDATION_ERROR", over.text
+
+
+def test_audit_verify_recomputes_the_full_log(client):
+    organizer = _staff(client)
+    verified = organizer.get("/v1/admin/audit/verify")
+    assert verified.status_code == 200, verified.text
     assert verified.json()["scopes_checked"] >= 1
     assert verified.json()["entries"] == verified.json()["verified"]
 
@@ -1176,6 +1200,169 @@ def test_extend_requires_an_active_stage_and_a_deadline(client):
     assert no_deadline.json()["error"]["details"]["ends_at"] == "This stage has no deadline to extend."
 
 
+def test_level_bootstrap_blocked_after_go_live(client):
+    """PDF-MIN-9: bootstrap may run only before go-live; afterwards it would
+    mint level stages that never passed the live-transition content gate."""
+    organizer = _staff(client, step_up=True)
+    event_id = _create_event(organizer)
+    for status in ("configured", "ready"):
+        response = organizer.post(
+            f"/v1/admin/events/{event_id}/status", json={"status": status, "reason": f"ADM-BOOT {status}"}
+        )
+        assert response.status_code == 200, response.text
+    boot_ready = organizer.post(f"/v1/admin/events/{event_id}/levels/bootstrap")
+    assert boot_ready.status_code == 200, boot_ready.text
+    assert boot_ready.json() == {"ok": True, "created": 4}
+
+    from app.db import app_session
+
+    with app_session() as session:
+        session.execute(
+            text("UPDATE app.events SET status = 'live' WHERE id = CAST(:event AS uuid)"), {"event": event_id}
+        )
+    blocked = organizer.post(f"/v1/admin/events/{event_id}/levels/bootstrap")
+    assert blocked.status_code == 422, blocked.text
+    detail = blocked.json()["error"]["details"]["status"]
+    assert "go-live" in detail and "content readiness" in detail
+    with app_session() as session:
+        levels = int(
+            session.execute(
+                text("SELECT count(*) FROM app.stages WHERE event_id = CAST(:event AS uuid) AND kind = 'level'"),
+                {"event": event_id},
+            ).scalar_one()
+        )
+    assert levels == 4
+
+
+def test_live_transition_names_malformed_sidequest_config_as_blocker(client):
+    """R4-M1: a sidequest config that is present but not an object must surface
+    as a named content blocker on the live transition (clean 422), not an
+    AttributeError 500 inside _level_content_readiness_blockers."""
+    organizer = _staff(client, step_up=True)
+    event_id = _create_event(organizer)
+    for status in ("configured", "ready"):
+        response = organizer.post(
+            f"/v1/admin/events/{event_id}/status", json={"status": status, "reason": f"ADM-SQ {status}"}
+        )
+        assert response.status_code == 200, response.text
+    assert organizer.post(f"/v1/admin/events/{event_id}/levels/bootstrap").status_code == 200
+
+    frozen = organizer.post(
+        f"/v1/admin/events/{event_id}/config",
+        json={"config": {"sidequest": "notes"}, "reason": "ADM-SQ malformed sidequest", "freeze": True},
+    )
+    from app.db import app_session
+
+    with app_session() as session:
+        stored = session.execute(
+            text("SELECT config ->> 'sidequest' FROM app.events WHERE id = CAST(:event AS uuid)"),
+            {"event": event_id},
+        ).scalar_one()
+        if stored != "notes":
+            assert frozen.status_code == 422, frozen.text
+            session.execute(
+                text(
+                    "UPDATE app.events SET config = jsonb_set(COALESCE(config, '{}'::jsonb), "
+                    "'{sidequest}', to_jsonb('notes'::text)) WHERE id = CAST(:event AS uuid)"
+                ),
+                {"event": event_id},
+            )
+
+    response = organizer.post(
+        f"/v1/admin/events/{event_id}/status", json={"status": "live", "reason": "ADM-SQ live attempt"}
+    )
+    assert response.status_code == 422, response.text
+    blockers = response.json()["error"]["details"]["level_content"]
+    assert "event config: sidequest config must be an object" in blockers
+    with app_session() as session:
+        assert (
+            session.execute(
+                text("SELECT status FROM app.events WHERE id = CAST(:event AS uuid)"), {"event": event_id}
+            ).scalar_one()
+            == "ready"
+        )
+
+
+def test_concurrent_duplicate_ticket_recording_serializes_to_one_rowset(client):
+    """MAJ-2 verification pin: two barrier-synchronized organizer requests
+    recording the SAME per-ticket payload serialize on the stage-row FOR
+    UPDATE; the loser sees the winner rows and gets the already_recorded 422.
+    Exactly one row set and one audit row may exist afterwards."""
+    from conftest import worker_drain
+    from flow_helpers import TEAM1, advance_team, enter_workspace, flow_client, go_live, open_level_window
+
+    go_live(client)
+    advance_team(client, TEAM1, upto_level=2)
+    open_level_window(3)
+    pc = flow_client(client, TEAM1[0])
+    assert enter_workspace(pc, 3).status_code == 200
+    diff = (
+        b"--- a/http/routes/notes.js\n"
+        b"+++ b/http/routes/notes.js\n"
+        b"@@ -40,7 +40,7 @@\n"
+        b"-    db.q.deleteNote.run(note.author_id)\n"
+        b"+    db.q.deleteNote.run(note.id)\n"
+    )
+    up = pc.post("/v1/uploads", params={"level": 3}, files={"file": ("level3.diff", diff)})
+    assert up.status_code == 200, up.text
+    submitted = pc.post(
+        "/v1/levels/3/submit",
+        json={"artifact_id": up.json()["artifact_id"]},
+        headers={"Idempotency-Key": f"race-{uuid.uuid4()}"},
+    )
+    assert submitted.status_code == 202, submitted.text
+    worker_drain()
+    submission_id = submitted.json()["submission_id"]
+
+    from app.db import app_session
+
+    with app_session() as s:
+        challenge_id = str(s.execute(text("SELECT id FROM app.challenge_versions WHERE slug = 'papyrus'")).scalar_one())
+    organizer = _staff(client, step_up=True)
+    payload = {
+        "submission_id": submission_id,
+        "tickets": [{"ticket_id": "P1-04", "tests_passed": 2, "tests_total": 2}],
+    }
+    token = organizer.headers["Authorization"]
+    barrier = threading.Barrier(2)
+    results: list[int] = []
+
+    def worker() -> None:
+        from fastapi.testclient import TestClient
+
+        c = TestClient(client.app)
+        c.headers.update({"Authorization": token})
+        barrier.wait(timeout=30)
+        response = c.post(f"/v1/admin/challenges/{challenge_id}/ground-truth/test-results", json=payload)
+        results.append(response.status_code)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+
+    assert sorted(results) == [200, 422], results
+    with app_session() as s:
+        rows = int(
+            s.execute(
+                text("SELECT count(*) FROM app.level_ticket_results WHERE submission_id = CAST(:s AS uuid)"),
+                {"s": submission_id},
+            ).scalar_one()
+        )
+        audits = int(
+            s.execute(
+                text(
+                    "SELECT count(*) FROM audit.entries WHERE action = 'scoring.level_ticket_results_recorded' "
+                    "AND entity_id = :s"
+                ),
+                {"s": submission_id},
+            ).scalar_one()
+        )
+    assert rows == 1
+    assert audits == 1
+
+
 def test_audit_list_action_prefix_filter(client):
     organizer = _staff(client)
     response = organizer.post(
@@ -1261,3 +1448,33 @@ def test_roster_cursor_emitted_on_first_page(client):
     second_email = second_body["participants"][0]["email"]
     assert second_email != first_email
     assert {first_email, second_email} == {"cursor-0@example.com", "cursor-1@example.com"}
+
+
+def test_stage_start_stamps_starts_at_for_the_content_gate(client):
+    """REM-014 regression (e2e journey): the repo-content gate treats a NULL
+    starts_at as a closed gate even while the stage is active. A manual start
+    IS the moment the round begins, so the start action must stamp starts_at
+    (alongside started_at) instead of leaving the gate shut behind it. This
+    keeps the fail-closed gate intact for armed/never-started stages."""
+    organizer = _staff(client, step_up=True)
+    event_id = _create_event(organizer)
+    stage_id = _create_stage(organizer, event_id)
+    for action in ("seal", "arm", "start"):
+        _control(organizer, stage_id, action)
+
+    from app.db import app_session
+
+    with app_session() as session:
+        row = (
+            session.execute(
+                text("SELECT status, starts_at, started_at, ends_at FROM app.stages WHERE id = CAST(:s AS uuid)"),
+                {"s": stage_id},
+            )
+            .mappings()
+            .one()
+        )
+    assert row["status"] == "active"
+    assert row["starts_at"] is not None, "a manually started round must record its start time"
+    assert row["started_at"] is not None
+    assert row["ends_at"] is not None
+    assert row["ends_at"] > row["starts_at"]

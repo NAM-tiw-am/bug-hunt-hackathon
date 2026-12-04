@@ -76,6 +76,13 @@ const STATUS_TONES: Record<string, Tone> = {
   in_review: 'info',
   needs_review: 'warn',
   matched_auto: 'ok',
+  // Incident lifecycle (Malpractice / admin_malpractice STATUS_TRANSITIONS);
+  // previously all rendered muted (round 3, nit 12).
+  new: 'warn',
+  under_review: 'info',
+  confirmed: 'danger',
+  dismissed: 'muted',
+  action_taken: 'ok',
 }
 
 export function StatusChip({ value, size = 'sm' }: { value: string | null | undefined; size?: 'sm' | 'lg' }) {

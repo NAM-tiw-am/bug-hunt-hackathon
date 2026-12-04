@@ -27,6 +27,7 @@ import AdminDashboard from './pages/admin/Dashboard'
 import { AdminShell } from './admin/AdminShell'
 import AdminOverview from './pages/admin/Overview'
 import AdminParticipants from './pages/admin/Participants'
+import AdminEvaluations from './pages/admin/Evaluations'
 import AdminScoreboard from './pages/admin/Scoreboard'
 import AdminMalpractice from './pages/admin/Malpractice'
 import AdminInfrastructure from './pages/admin/Infrastructure'
@@ -162,6 +163,9 @@ export default function App() {
             /admin/participants serves the real roster page and /admin/event-config
             the real setup page. */}
         <Route path="participants" element={<AdminParticipants />} />
+        {/* PR #97 keeps the real-API evaluations console as its own page; the
+            route path is stable so existing deep links keep working. */}
+        <Route path="evaluations" element={<AdminEvaluations />} />
         <Route path="scoreboard" element={<AdminScoreboard />} />
         <Route path="malpractice" element={<AdminMalpractice />} />
         <Route path="infrastructure" element={<AdminInfrastructure />} />

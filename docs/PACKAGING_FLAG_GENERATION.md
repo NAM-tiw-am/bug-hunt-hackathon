@@ -101,6 +101,13 @@ and the e2e seed.
 
 ## Known limits
 
+- `organizer/sidequest-flags.json` was briefly committed in the PR #97
+  history before main untracked it. The file is gitignored and untracked
+  today, and the historical commits are covered by the `.gitleaksignore`
+  fingerprints. A history rewrite is intentionally not planned (AGENTS.md
+  forbids one); the committed content is the hash manifest (baked HMAC
+  hashes plus the public secret fingerprint, no plaintexts), and the
+  pre-event rotation in the runbook above retires the build-time values.
 - Git history and historical audit records still contain the values that were
   committed before this change. Removing them would require a history rewrite,
   which this repository forbids. Those values are inert for scoring once an

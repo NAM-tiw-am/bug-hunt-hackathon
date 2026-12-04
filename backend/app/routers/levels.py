@@ -43,6 +43,7 @@ from ..jobs import enqueue
 from ..level_submission import (  # AUD-017/REM-050: flag contract + draft/diff helpers live in the domain module
     MAX_LOCATIONS,
     FlagIn,
+    FlagLocation,  # noqa: F401 -- deliberate re-export, pinned by test_level_submission_helpers_live_in_the_domain_module
     _compute_diff_from_draft,
     _stage_computed_diff,
     _validate_flag,

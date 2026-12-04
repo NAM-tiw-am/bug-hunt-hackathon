@@ -7,15 +7,18 @@ anonymous (401) and participant (403) cases, organizer-to-penalty (403),
 cross-tenant isolation (404), malformed UUID path parameters (422, not 500),
 non-finite telemetry metadata (422), penalty validation and status-transition
 rules, and coalescing/severity-escalation assertions against a single incident
-row.
+row. AUD-021 adds the post-publication snapshot propagation pair: a penalty on
+a published stage queues the public leaderboard refresh, while an unpublished
+stage keeps the exact pre-existing response and never touches snapshots.
 """
 
 from __future__ import annotations
 
 import uuid as uuidlib
 
+from app import evaluator
 from app.db import app_session
-from conftest import STAFF_PW, login, participant_client
+from conftest import STAFF_PW, login, participant_client, worker_drain
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
@@ -267,7 +270,12 @@ def test_warning_and_confirmed_penalty_write_audited_ledger_entry(client: TestCl
         json={"amount": 10, "reason": "Confirmed misconduct", "confirm": True},
     )
     assert applied.status_code == 200, applied.text
-    assert applied.json() == {"ok": True, "penalty_points": -10.0, "status": "action_taken"}
+    assert applied.json() == {
+        "ok": True,
+        "penalty_points": -10.0,
+        "status": "action_taken",
+        "snapshot_refresh_queued": False,
+    }
     duplicate = admin.post(
         f"/v1/admin/incidents/{incident_id}/penalty",
         json={"amount": 10, "reason": "Confirmed misconduct", "confirm": True},
@@ -301,6 +309,223 @@ def test_warning_and_confirmed_penalty_write_audited_ledger_entry(client: TestCl
     # The warning, the investigation and the penalty are all in the audit trail.
     assert "incident.warning_issued" in _audit_actions(incident_id)
     assert "malpractice.penalty_applied" in _audit_actions(incident_id)
+
+
+def _confirmed_incident(client: TestClient, participant: TestClient) -> dict:
+    """Drive one ctrl_shift_i incident to ``confirmed``; return its summary.
+
+    Setup shared by the AUD-021 propagation pair: telemetry from the given
+    participant, then the organizer moves the incident through under_review to
+    confirmed (the only legal path to a penalty).
+    """
+    organizer = _staff(client)
+    event_id = _seeded_event_id(organizer)
+    participant_name = participant.get("/v1/me").json()["name"]
+    incident = _our_incident(organizer, event_id, type="ctrl_shift_i", participant_name=participant_name)
+    organizer.patch(f"/v1/admin/incidents/{incident['id']}/status", json={"status": "under_review"}).raise_for_status()
+    organizer.patch(f"/v1/admin/incidents/{incident['id']}/status", json={"status": "confirmed"}).raise_for_status()
+    return incident
+
+
+def _newest_snapshot(stage_id: str) -> dict | None:
+    with app_session() as s:
+        return (
+            s.execute(
+                text(
+                    "SELECT version, visibility, payload FROM app.leaderboard_snapshots "
+                    "WHERE stage_id = CAST(:s AS uuid) ORDER BY version DESC LIMIT 1"
+                ),
+                {"s": stage_id},
+            )
+            .mappings()
+            .first()
+        )
+
+
+def _penalty_audit_details(incident_id: str) -> dict:
+    with app_session() as s:
+        return (
+            s.execute(
+                text(
+                    "SELECT details FROM audit.entries WHERE entity_type = 'incident' "
+                    "AND entity_id = :i AND action = 'malpractice.penalty_applied'"
+                ),
+                {"i": incident_id},
+            )
+            .mappings()
+            .one()["details"]
+        )
+
+
+def _stepped_up_admin(client: TestClient) -> TestClient:
+    admin = _staff(client, "admin@example.com")
+    admin.post("/v1/auth/step-up", json={"password": STAFF_PW}).raise_for_status()
+    return admin
+
+
+def test_published_stage_penalty_refreshes_public_leaderboard_snapshot(client: TestClient):
+    """AUD-021: a penalty on a published stage queues the public refresh.
+
+    The refresh job is enqueued in the penalty transaction (so it can only run
+    after the ledger append commits); after the drain the newest public
+    snapshot, the results endpoint and the participant leaderboard all carry
+    the penalized ledger total — the propagation manual_adjustment and
+    resolve_dispute already guarantee.
+    """
+    participant = participant_client(client, "p1.team1@example.com")
+    assert participant.post("/v1/malpractice/events", json={"type": "ctrl_shift_i"}).status_code == 200
+    incident = _confirmed_incident(client, participant)
+    incident_id = incident["id"]
+    stage_id = incident["roundId"]  # the active stage telemetry attached to
+    team_id = incident["teamId"]
+    assert stage_id is not None
+
+    # Publish the stage and seed the baseline public snapshot the refresh must
+    # supersede: pre-penalty the team has no ledger rows, so the baseline is 0.
+    with app_session() as s:
+        s.execute(
+            text("UPDATE app.stages SET status = 'released', results_published_at = now() WHERE id = CAST(:s AS uuid)"),
+            {"s": stage_id},
+        )
+    evaluator.refresh_leaderboard({"stage_id": stage_id, "visibility": "public"})
+    baseline = _newest_snapshot(stage_id)
+    assert baseline is not None and baseline["visibility"] == "public"
+    baseline_row = next(r for r in baseline["payload"]["rows"] if r["team_id"] == team_id)
+    assert baseline_row["score"] == 0.0
+
+    admin = _stepped_up_admin(client)
+    applied = admin.post(
+        f"/v1/admin/incidents/{incident_id}/penalty",
+        json={"amount": 10, "reason": "Confirmed misconduct", "confirm": True},
+    )
+    assert applied.status_code == 200, applied.text
+    assert applied.json() == {
+        "ok": True,
+        "penalty_points": -10.0,
+        "status": "action_taken",
+        "snapshot_refresh_queued": True,
+    }
+
+    # The refresh is durably queued (and the audit row records it) before the drain.
+    with app_session() as s:
+        job = s.execute(
+            text(
+                "SELECT 1 FROM app.jobs WHERE kind = 'refresh_leaderboard' "
+                "AND payload ->> 'stage_id' = :s AND payload ->> 'visibility' = 'public' "
+                "AND status IN ('queued', 'running')"
+            ),
+            {"s": stage_id},
+        ).first()
+    assert job is not None
+    assert _penalty_audit_details(incident_id)["snapshot_refresh_queued"] is True
+
+    worker_drain()
+
+    with app_session() as s:
+        ledger_sum = float(
+            s.execute(
+                text(
+                    "SELECT COALESCE(SUM(points), 0) FROM app.score_ledger_entries "
+                    "WHERE stage_id = CAST(:s AS uuid) AND team_id = CAST(:t AS uuid)"
+                ),
+                {"s": stage_id, "t": team_id},
+            ).scalar_one()
+        )
+        penalty_points = [
+            float(r.points)
+            for r in s.execute(
+                text("SELECT points FROM app.score_ledger_entries WHERE incident_id = CAST(:i AS uuid)"),
+                {"i": incident_id},
+            ).all()
+        ]
+    snap = _newest_snapshot(stage_id)
+    # The ledger row is intact: exactly one -10 penalty entry, no other rows.
+    assert penalty_points == [-10.0]
+    assert ledger_sum == -10.0
+    # The drained refresh produced a NEW public snapshot with the penalized total.
+    assert snap["visibility"] == "public"
+    assert int(snap["version"]) > int(baseline["version"])
+    snapshot_row = next(r for r in snap["payload"]["rows"] if r["team_id"] == team_id)
+    assert snapshot_row["score"] == ledger_sum
+
+    # Acceptance check: ledger, results endpoint and participant leaderboard agree.
+    results = participant.get(f"/v1/results/{stage_id}")
+    assert results.status_code == 200, results.text
+    assert results.json()["total"] == ledger_sum
+    assert results.json()["penalties"] == -10.0
+    board = participant.get(f"/v1/leaderboard/{stage_id}")
+    assert board.status_code == 200, board.text
+    assert board.json()["visible"] is True
+    board_row = next(r for r in board.json()["snapshot"]["rows"] if r["team_id"] == team_id)
+    assert board_row["score"] == ledger_sum
+
+
+def test_unpublished_stage_penalty_does_not_queue_public_refresh(client: TestClient):
+    """AUD-021: unpublished stages keep the exact pre-existing behaviour.
+
+    No snapshot_refresh_queued key in the response or audit details, no public
+    refresh job, no public snapshot after the drain, and the penalty ledger row
+    is still written (unpublished snapshots are never touched).
+    """
+    participant = participant_client(client, "p1.team1@example.com")
+    assert participant.post("/v1/malpractice/events", json={"type": "ctrl_shift_i"}).status_code == 200
+    incident = _confirmed_incident(client, participant)
+    incident_id = incident["id"]
+    stage_id = incident["roundId"]
+    assert stage_id is not None
+    with app_session() as s:
+        published_at = s.execute(
+            text("SELECT results_published_at FROM app.stages WHERE id = CAST(:s AS uuid)"),
+            {"s": stage_id},
+        ).scalar_one()
+    assert published_at is None  # the seeded stage is still unpublished
+
+    admin = _stepped_up_admin(client)
+    applied = admin.post(
+        f"/v1/admin/incidents/{incident_id}/penalty",
+        json={"amount": 10, "reason": "Confirmed misconduct", "confirm": True},
+    )
+    assert applied.status_code == 200, applied.text
+    # The exact pre-AUD-021 response shape is pinned: no extra key.
+    assert applied.json() == {
+        "ok": True,
+        "penalty_points": -10.0,
+        "status": "action_taken",
+        "snapshot_refresh_queued": False,
+    }
+
+    with app_session() as s:
+        public_jobs = s.execute(
+            text(
+                "SELECT count(*) FROM app.jobs WHERE kind = 'refresh_leaderboard' "
+                "AND payload ->> 'stage_id' = :s AND payload ->> 'visibility' = 'public'"
+            ),
+            {"s": stage_id},
+        ).scalar_one()
+    assert int(public_jobs) == 0
+    assert _penalty_audit_details(incident_id)["snapshot_refresh_queued"] is False
+
+    worker_drain()
+
+    snap = _newest_snapshot(stage_id)
+    assert snap is None or snap["visibility"] != "public"  # no public snapshot materialized
+    with app_session() as s:
+        ledger = (
+            s.execute(
+                text("SELECT points, category FROM app.score_ledger_entries WHERE incident_id = CAST(:i AS uuid)"),
+                {"i": incident_id},
+            )
+            .mappings()
+            .one()
+        )
+        row = s.execute(
+            text("SELECT status, penalty_applied FROM app.incidents WHERE id = CAST(:i AS uuid)"),
+            {"i": incident_id},
+        ).one()
+    assert float(ledger["points"]) == -10.0  # the penalty itself still lands
+    assert ledger["category"] == "malpractice"
+    assert row.status == "action_taken"
+    assert row.penalty_applied is True
 
 
 def test_penalty_validation_negatives(client: TestClient):
@@ -522,3 +747,44 @@ def test_incident_routes_are_tenant_scoped(client: TestClient):
             {"id": incident_id},
         ).scalar_one()
     assert (int(notes), int(warnings), int(ledger)) == (0, 0, 0)
+
+
+def test_published_stage_penalty_reports_false_when_refresh_already_queued(client: TestClient):
+    """PDF-Q9: the response ALWAYS carries snapshot_refresh_queued so operators
+    can tell "no refresh needed" (unpublished stage, False) from "a public
+    refresh is already queued/running" (dedupe, False) and "freshly queued"
+    (True); the key used to be omitted entirely in the dedupe case."""
+    participant = participant_client(client, "p1.team1@example.com")
+    assert participant.post("/v1/malpractice/events", json={"type": "ctrl_shift_i"}).status_code == 200
+    incident = _confirmed_incident(client, participant)
+    incident_id = incident["id"]
+    stage_id = incident["roundId"]
+    assert stage_id is not None
+    with app_session() as s:
+        s.execute(
+            text("UPDATE app.stages SET status = 'released', results_published_at = now() WHERE id = CAST(:s AS uuid)"),
+            {"s": stage_id},
+        )
+        from app.jobs import enqueue as _enqueue
+
+        _enqueue(s, "refresh_leaderboard", {"stage_id": stage_id, "visibility": "public"})
+
+    admin = _stepped_up_admin(client)
+    applied = admin.post(
+        f"/v1/admin/incidents/{incident_id}/penalty",
+        json={"amount": 10, "reason": "Confirmed misconduct", "confirm": True},
+    )
+    assert applied.status_code == 200, applied.text
+    assert applied.json()["snapshot_refresh_queued"] is False
+    assert _penalty_audit_details(incident_id)["snapshot_refresh_queued"] is False
+    with app_session() as s:
+        queued = int(
+            s.execute(
+                text(
+                    "SELECT count(*) FROM app.jobs WHERE kind = 'refresh_leaderboard' "
+                    "AND payload ->> 'stage_id' = :s AND payload ->> 'visibility' = 'public'"
+                ),
+                {"s": stage_id},
+            ).scalar_one()
+        )
+    assert queued == 1  # the pre-existing job only: the dedupe queued nothing

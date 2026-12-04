@@ -2,23 +2,28 @@
 // /app/workspace redirect (F-G-17): the page markup states (loading, error
 // surface, empty, populated table) and the dead-end fix that forwards the
 // legacy workspace URL to the level the server says the caller is on.
+//
+// SSR tier: prefetch is test-owned; the query-contract test below pins the
+// pages' real queryFns (exact queryKey literals and request-URL fragments
+// read from the page source) so key/URL drift fails this suite (PDF-MAJ-4).
+// Real fetching and event-driven flows are covered by the client tier in
+// tests/render/client/.
 
 import { test } from 'node:test'
+import { readFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
 import { createElement } from 'react'
 import { Navigate } from 'react-router-dom'
-import { startHarness, mockFetch, unmockFetch, renderWithQueries, assert } from './harness.mjs'
+import { startHarness, mockFetch, unmockFetch, renderWithQueries, hasText, assertQueryContract, assert } from './harness.mjs'
+
+const SUBMISSIONS_SRC = fileURLToPath(new URL('../../src/pages/participant/Submissions.tsx', import.meta.url))
+const REDIRECT_SRC = fileURLToPath(new URL('../../src/pages/participant/WorkspaceRedirect.tsx', import.meta.url))
 
 /**
  * react-dom/server emits `2<!-- --> total` for the `{rows.length} total`
  * chip (text-expression adjacency), so match chip text with a
  * separator-insensitive pattern instead of plain includes().
  */
-function hasText(html, text) {
-  const re = new RegExp(
-    text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ /g, '(?:\\s*<!--\\s*-->\\s*|\\s+)'),
-  )
-  return re.test(html)
-}
 
 test('Submissions renders the populated table with receipt codes and counts', async () => {
   const { load, stop } = await startHarness()
@@ -164,4 +169,22 @@ test('WorkspaceRedirect sends pointerless callers to the dashboard (F-G-17)', as
     unmockFetch()
     await stop()
   }
+})
+
+test("query contract: the prefetched keys and URLs appear in the pages' real queryFns (PDF-MAJ-4)", async () => {
+  // The SSR prefetch is test-owned; the fixtures above are aligned to the
+  // components, and this pin reads the real source so future key/URL drift
+  // fails here instead of rendering green from the prefetched cache.
+  const submissionsSrc = await readFile(SUBMISSIONS_SRC, 'utf8')
+  assertQueryContract(
+    submissionsSrc,
+    [{ key: "['submissions']", url: "'/v1/submissions'" }],
+    'src/pages/participant/Submissions.tsx',
+  )
+  const redirectSrc = await readFile(REDIRECT_SRC, 'utf8')
+  assertQueryContract(
+    redirectSrc,
+    [{ key: "['levels']", url: "'/v1/levels'" }],
+    'src/pages/participant/WorkspaceRedirect.tsx',
+  )
 })

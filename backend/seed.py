@@ -138,12 +138,92 @@ PARTICIPANT_FILES = _load_participant_files(CHALLENGE_DIR)
 # both stay text-only. Production challenge packages are organizer deliverables.
 PARTICIPANT_FILES_B = _load_participant_files(CHALLENGE_DIR_B)
 
+
+def _load_sidequest_flags() -> list[dict]:
+    """Side quest codes live in plaintext in untracked organizer-restricted
+    storage generated at packaging time; seed derives the runtime HMAC so
+    verification matches whatever JWT_SECRET the deployment runs under.
+    organizer/sidequest-flags.json keeps baked hashes plus a secret fingerprint
+    for ops verification."""
+    path = ORGANIZER_DIR / "sidequest-flags.json"
+    if not path.exists():
+        raise SystemExit(
+            "organizer/sidequest-flags.json is missing; run python scripts/build_marina_challenge.py --flags-only first"
+        )
+    # Seeding derives the HMAC from plaintext at runtime (untracked
+    # organizer-restricted storage produced by the packaging step), so side
+    # quest verification matches whatever JWT_SECRET the deployment runs
+    # under. organizer/sidequest-flags.json keeps the baked hashes plus a
+    # secret fingerprint for ops verification only.
+    plaintext_path = ORGANIZER_DIR / "sidequest-plaintext.json"
+    if not plaintext_path.exists():
+        raise SystemExit(
+            "organizer/sidequest-plaintext.json is missing; "
+            "run python scripts/build_marina_challenge.py --flags-only first"
+        )
+    data = json.loads(plaintext_path.read_text())
+    return [
+        {
+            "flag_key": f["flag_key"],
+            "plaintext": f["plaintext"],
+            "points": int(f["points"]),
+            "max_awards": int(f["max_awards"]),
+            "position_label": f["position_label"],
+        }
+        for f in data["flags"]
+    ]
+
+
+def _sidequest_material_fingerprint() -> str:
+    """Version fingerprint over the frozen side-quest content package (AUD-002 side task).
+
+    Backlog §3 (Level 3 side-quest content) requires the side-quest rubric /
+    answer material to be present, versioned and organizer-only in the frozen
+    package. The material already exists in RESTRICTED organizer storage
+    (SIDEQUESTS_ROUND3.md = the SQ-1..SQ-8 rubric/answer reference;
+    sidequest-plaintext.json = the seeded codes; l3-workspace-brief.md = the
+    gate-delivered brief). This fingerprint hashes the exact bytes that were
+    seeded so the event config records WHICH revision of the material an
+    event ran with: rotating the pack produces a new fingerprint and an
+    auditable config revision, which is the versioning the gap asked for
+    short of a full authoring UI (owner decision on file: packaged content
+    first, admin authoring later). No plaintext ever enters the fingerprint
+    or the app schema."""
+    parts = []
+    for name in ("SIDEQUESTS_ROUND3.md", "sidequest-plaintext.json", "l3-workspace-brief.md"):
+        path = ORGANIZER_DIR / name
+        if not path.exists():
+            raise SystemExit(f"organizer/{name} is missing; run python scripts/build_marina_challenge.py first")
+        parts.append(f"{name}:{hashlib.sha256(path.read_bytes()).hexdigest()}")
+    digest = hashlib.sha256("|".join(parts).encode()).hexdigest()
+    return f"sha256:{digest}"
+
+
+# Side-quest material fingerprint for the event config (Backlog §3 Level 3
+# side-quest content item); see _sidequest_material_fingerprint.
+SIDEQUEST_MATERIAL_FINGERPRINT = _sidequest_material_fingerprint()
+# Award mapping for SQ-1..SQ-8 (organizer/sidequest-plaintext.json), kept
+# beside the fingerprint so the config records the exact unit/points the
+# event ran with. Dev points stay labeled provisional.
+SIDEQUEST_AWARD_UNITS = {f["flag_key"]: int(f["points"]) for f in _load_sidequest_flags()}
+
 EVENT_CONFIG = {
     "features": {"runner_enabled": False, "ai_assessment_enabled": False, "telemetry_enabled": False},
     "scoring": {
         "weights": {"functional_test": 0.5, "code_review": 0.3, "evidence_report": 0.2},
         "ctf_bonus_cap_points": 100,
         "default_review_quality": 0.8,
+    },
+    # Side-quest award mapping + cap, versioned with the frozen material
+    # (Backlog §3 side-quest content item; SCORING_MODEL.md §4 documents the
+    # 100-pt per-team per-stage cap enforced at verify_flag). The
+    # fingerprint records which revision of the organizer-only rubric/answer
+    # pack the event ran with; keys/points mirror what seed writes to
+    # gt.gt_flags. Dev points stay labeled provisional.
+    "sidequest": {
+        "award_units": SIDEQUEST_AWARD_UNITS,
+        "cap_points_per_team_per_stage": 100,
+        "material_fingerprint": SIDEQUEST_MATERIAL_FINGERPRINT,
     },
     "schedule": [
         {"phase": "Registration and Technical Setup", "duration_minutes": 15},
@@ -235,41 +315,6 @@ def _level3_workspace_brief() -> str:
     return brief.read_text(encoding="utf-8")
 
 
-def _load_sidequest_flags() -> list[dict]:
-    """Side quest codes live in plaintext in untracked organizer-restricted
-    storage generated at packaging time; seed derives the runtime HMAC so
-    verification matches whatever JWT_SECRET the deployment runs under.
-    organizer/sidequest-flags.json keeps baked hashes plus a secret fingerprint
-    for ops verification."""
-    path = ORGANIZER_DIR / "sidequest-flags.json"
-    if not path.exists():
-        raise SystemExit(
-            "organizer/sidequest-flags.json is missing; run python scripts/build_marina_challenge.py --flags-only first"
-        )
-    # Seeding derives the HMAC from plaintext at runtime (untracked
-    # organizer-restricted storage produced by the packaging step), so side
-    # quest verification matches whatever JWT_SECRET the deployment runs
-    # under. organizer/sidequest-flags.json keeps the baked hashes plus a
-    # secret fingerprint for ops verification only.
-    plaintext_path = ORGANIZER_DIR / "sidequest-plaintext.json"
-    if not plaintext_path.exists():
-        raise SystemExit(
-            "organizer/sidequest-plaintext.json is missing; "
-            "run python scripts/build_marina_challenge.py --flags-only first"
-        )
-    data = json.loads(plaintext_path.read_text())
-    return [
-        {
-            "flag_key": f["flag_key"],
-            "plaintext": f["plaintext"],
-            "points": int(f["points"]),
-            "max_awards": int(f["max_awards"]),
-            "position_label": f["position_label"],
-        }
-        for f in data["flags"]
-    ]
-
-
 def _load_flag1() -> tuple[str, str, int, int, str]:
     """FLAG-1 (admin corner, broken access control) is generated at packaging
     time into the untracked organizer-only manifest; it is never hardcoded
@@ -329,6 +374,19 @@ def _catalog_level_points(bugs: list[dict], level_no: int) -> int:
         return sum(b["points"] for b in bugs if b["level"] == level_no)
     ticket_points = {b["ticket"]: b["points"] for b in bugs}
     return sum(ticket_points[t] for t in REPAIR_SET_TICKETS)
+
+
+def _repair_ticket_points() -> dict[str, int]:
+    """Ticket -> base points for the L3/L4 repair set (AUD-002).
+
+    The same manifest derivation ``_level_max_points`` sums for levels 3 and
+    4, kept as a mapping so the stage config can freeze the per-ticket award
+    units the evaluator and the admin test-results router resolve at runtime
+    (app.award_units). Sum over the values equals the seeded stage
+    max_points for both levels by construction; dev values stay labeled
+    provisional (production points are an organizer approval item)."""
+    ticket_points = {b["ticket"]: b["points"] for b in GT_BUGS}
+    return {t: ticket_points[t] for t in REPAIR_SET_TICKETS}
 
 
 def _level_max_points(level_no: int) -> int:
@@ -662,6 +720,9 @@ def main(reset: bool) -> None:
                 "('python312', 'python312', 'x86_64', 'fallback-vm', 'draft', '') "
                 "ON CONFLICT (toolchain_profile_id) DO NOTHING",
                 "DELETE FROM app.submission_artifacts",
+                # AUD-002: per-ticket L3/L4 test outcomes reference
+                # submissions/teams/stages and must clear before them.
+                "DELETE FROM app.level_ticket_results",
                 "DELETE FROM app.level_drafts",
                 "DELETE FROM app.participant_progress",
                 "DELETE FROM app.participant_pointers",
@@ -896,15 +957,14 @@ def main(reset: bool) -> None:
                 # sum their own award units; levels 3 and 4 score the repair set
                 # (expansion spec 8.5). CTF bonuses accumulate outside this score.
                 "max_points": _level_max_points(n),
+                # AUD-002: levels 3 and 4 freeze the per-ticket award units
+                # (ticket -> base points) into the stage config. This is the
+                # runtime source of truth for app.award_units (the gt schema
+                # carries no ticket column); the mapping sums to max_points.
+                "repair_tickets": _repair_ticket_points() if n in (3, 4) else None,
                 "feedback_mode": "hidden",
                 "leaderboard_mode": "hidden",
             }
-            if n in (3, 4):
-                # AUD-002: the repair set is the artifact award-unit plan. The
-                # level evaluator claims one award unit per ticket (expansion
-                # spec 6.1); rule_set_hash is computed from cfg below, so it
-                # covers this plan automatically.
-                cfg["repair_tickets"] = list(REPAIR_SET_TICKETS)
             starts = now + timedelta(minutes=start_off) if start_off is not None else None
             ends = (starts + timedelta(minutes=dur)) if dur is not None and starts is not None else None
             lid = str(uuid7())

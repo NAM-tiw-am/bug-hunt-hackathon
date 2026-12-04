@@ -85,6 +85,9 @@ jobs:
   # its own PostgreSQL service (and therefore its own bughunt_test database),
   # so the slow work happens at the same time without cross-shard interference.
   # The shard paths below are literals defined in this file, not user input.
+  # PDF-Q13: THIS matrix block is the shard map reviewers should check PR-body
+  # test-count claims against; it is the single source of truth for which
+  # files run in which job.
   backend-test-shards:
     name: Backend tests (${{ matrix.group }})
     runs-on: ubuntu-latest
@@ -110,6 +113,7 @@ jobs:
               tests/test_security_dependencies.py tests/test_evaluator_handlers.py tests/test_evaluator_level_selection.py
               tests/test_results_release.py tests/test_evaluator_matching.py tests/test_matching.py
               tests/test_rate_limit_eviction.py tests/test_release_barrier_and_late_mutations.py
+              tests/test_review_decision_mapping.py
           - group: participant
             tests: >-
               tests/test_participant_challenges.py
@@ -117,6 +121,7 @@ jobs:
               tests/test_participant_public_state.py
               tests/test_participant_review_announcements.py
               tests/test_participant_submission_responses.py
+              tests/test_role_matrix.py
               tests/test_review_second_review.py tests/test_error_http.py
               tests/test_authorization.py tests/test_malpractice.py
               tests/test_hidden_test_route.py
@@ -145,11 +150,18 @@ jobs:
               tests/test_execution_judging.py tests/test_execution_practice.py
               tests/test_execution_queue.py tests/test_artifacts_pipeline.py
               tests/test_advisory_governance.py tests/test_v36_fixes.py tests/test_level_artifact_scoring.py
+          # Round 3, nit 15: test_malpractice.py (participant shard) and
+          # test_virtual_paths.py (auth shard) previously ran here too -
+          # duplicated shards, wasted CI minutes. Upstream's newer matrix
+          # registrations (test_level_artifact_scoring, test_import_boundaries,
+          # test_review_claim_release) are kept in their chosen shards; each
+          # test file runs in exactly one shard.
           - group: v3.6-workspace
             tests: >-
-              tests/test_architecture_harnesses.py tests/test_malpractice.py
-              tests/test_submission_fence.py tests/test_import_boundaries.py tests/test_virtual_paths.py
-              tests/test_workspace_service.py tests/test_review_claim_release.py tests/test_body_size_limits.py
+              tests/test_architecture_harnesses.py
+              tests/test_submission_fence.py tests/test_import_boundaries.py
+              tests/test_workspace_service.py tests/test_review_claim_release.py
+              tests/test_body_size_limits.py
               tests/test_body_size_limit.py
     env:
       CI_DB: bughunt_test
@@ -268,12 +280,18 @@ jobs:
           pattern: coverage.*
           path: coverage-data
           merge-multiple: true
-      - name: Combine coverage and enforce the 65% gate
+      - name: Combine coverage and enforce the 80% gate
         run: |
           python -m coverage combine coverage-data
           python -m coverage report --fail-under=80
 
   # ------------------------------------------------------------- backend e2e ---
+  # NOTE: this job's name is the branch-protection required check
+  # "Backend e2e journey (46 checks against the live stack)" on main, and
+  # required checks are matched by exact string. The name is FROZEN: renaming
+  # it requires updating branch protection FIRST, and the hardcoded count will
+  # drift as checks are added (docs say to trust the script summary). Put
+  # dynamic check counts in step names or script summaries, never here.
   backend-e2e:
     name: Backend e2e journey (46 checks against the live stack)
     runs-on: ubuntu-latest
@@ -355,6 +373,30 @@ jobs:
       - name: Run e2e journey (exits nonzero on any failure, see docstring in scripts/e2e_journey.py)
         run: python scripts/e2e_journey.py
         # the journey script itself exits nonzero on failure
+      # The four-level journey (scripts/four_level_journey.py) is contracted to
+      # run against a freshly seeded database: it drives event -> ready -> live
+      # and performs first-time repo-lock / L1 submit transitions, all of which
+      # 422/409 against the state the first journey leaves behind. Re-seed on
+      # the privileged admin connection (API and worker stay up; both are
+      # stateless across a truncate apart from short-TTL caches) so each
+      # journey gets the clean slate its docstring promises.
+      - name: Re-seed fresh state for the four-level journey
+        run: |
+          cd backend
+          python seed.py --reset
+      - name: Run four-level journey with per-ticket L3/L4 scoring assertions
+        run: python scripts/four_level_journey.py
+      # PDF-NIT-35: a hung or failing journey used to leave no server-side
+      # diagnostics (the health step above tails /tmp/api.log only on the boot
+      # path). Dump the last 100 log lines whenever any earlier step failed.
+      - name: Dump API log tail (on failure)
+        if: failure()
+        run: tail -n 100 /tmp/api.log 2>/dev/null || true
+      - name: Dump worker log tail (on failure)
+        if: failure()
+        run: tail -n 100 /tmp/worker.log 2>/dev/null || true
+      - name: Drain-logic regression test (stubbed HTTP, no stack needed)
+        run: python scripts/tests/test_drain_logic.py
 
   # ---------------------------------------------------------- frontend ----
   frontend-quality:

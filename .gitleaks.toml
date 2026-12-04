@@ -1,15 +1,43 @@
 # Idempotency keys are protocol semantics (client-generated dedupe ids sent in
 # Idempotency-Key headers and idempotency_key kwargs), not secrets. The default
 # generic-api-key rule false-positives on their test fixtures. This allowlist is
-# scoped to that shape only; every other generic-api-key match still fails the scan.
+# scoped to those shapes only; every other generic-api-key match still fails the scan.
 # The bughunt-rekey-v1 literal is the same story: a public HKDF info label for the
 # versioned family keys (F-A-02 / DB-8), not a secret; the rule false-positives on
 # the constant name containing "key". Scoped to that exact literal only.
+# The tok-journey-1234567890 literal is a synthetic bearer token in a frontend
+# render-test fixture (frontend/tests/render/auth_provider.test.mjs); there is no
+# real credential, so only that exact literal is allowlisted here in addition to
+# the .gitleaksignore fingerprint (fingerprints are commit-bound; a future edit
+# of that fixture line would mint a new fingerprint, this literal scope keeps
+# the check green).
+# The organizer/sidequest-flags.json path is frozen event content (AUD-041):
+# baked HMAC flag hashes and a public sha256 fingerprint of the build-time JWT
+# secret, with plaintexts generated at packaging time and kept untracked. The
+# path scope (anchored to the single tracked file at the repo root) is
+# intentional; a real key in any other file, or under any other rule, still fails.
 [extend]
 useDefault = true
 
 [[rules]]
 id = "generic-api-key"
-[rules.allowlist]
+# PDF-MIN-30: a single OR allowlist mixing match regexes with a path scope lets
+# any one condition allow any finding. Each intent below is its own allowlist
+# entry carrying exactly one scoping dimension, so a match-text allowance can
+# never ride on the path allowance or vice versa; the effective union (what is
+# allowed) is unchanged.
+[[rules.allowlists]]
+condition = "OR"
 regexTarget = "match"
-regexes = ['(?i)idempotency[-_]?key', 'bughunt-rekey-v1']
+regexes = ['(?i)idempotency[-_]?key']
+[[rules.allowlists]]
+condition = "OR"
+regexTarget = "match"
+regexes = ['bughunt-rekey-v1']
+[[rules.allowlists]]
+condition = "OR"
+regexTarget = "match"
+regexes = ['tok-journey-1234567890']
+[[rules.allowlists]]
+condition = "OR"
+paths = ['^organizer/sidequest-flags\.json$']

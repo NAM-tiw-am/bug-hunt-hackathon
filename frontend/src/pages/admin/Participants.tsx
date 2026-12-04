@@ -14,6 +14,7 @@ import {
   ConfirmButton,
 } from '../../ui/components'
 import { adminErrorText, needsStepUp, StepUpGateHint, StepUpPanel, useStepUpWindow } from '../../components/StepUp'
+import { pickDefaultEvent } from '../../admin/helpers'
 
 interface Team {
   id: string
@@ -42,6 +43,8 @@ interface ParticipantsPage {
 const PAGE_SIZE = 100
 
 const EMPTY_TEAMS: Team[] = []
+
+type StaffRole = 'reviewer' | 'organizer' | 'admin'
 
 export default function AdminParticipants() {
   const { user } = useAuth()
@@ -92,12 +95,21 @@ export default function AdminParticipants() {
   const [teamChoices, setTeamChoices] = useState<Record<string, string>>({})
   const [resetTarget, setResetTarget] = useState<string | null>(null)
   const [resetPasswordValue, setResetPasswordValue] = useState('')
+  const [staffForm, setStaffForm] = useState<{ email: string; name: string; role: StaffRole; password: string }>({
+    email: '',
+    name: '',
+    role: 'reviewer',
+    password: '',
+  })
   const resetInputRef = useRef<HTMLInputElement | null>(null)
   const resetTriggerRefs = useRef<Record<string, HTMLButtonElement | null>>({})
   const previousResetTarget = useRef<string | null>(null)
 
   useEffect(() => {
-    if (!eventId && eventsQ.data?.events.length) setEventId(eventsQ.data.events[0].id)
+    // R4-M2: shell-preferred default (live event, else newest) instead of
+    // blind events[0]; a deliberate selection stays pinned while present.
+    const next = pickDefaultEvent(eventsQ.data?.events ?? [], eventId || null)
+    if (next && next.id !== eventId) setEventId(next.id)
   }, [eventsQ.data, eventId])
 
   useEffect(() => {
@@ -153,6 +165,30 @@ export default function AdminParticipants() {
   function showError(err: unknown) {
     if (needsStepUp(err)) setStepUpUntil(null)
     setError(err instanceof ApiRequestError ? adminErrorText(err) : 'The operation failed. Please retry.')
+  }
+
+  async function registerStaff(e: React.FormEvent) {
+    e.preventDefault()
+    if (!isAdmin || !elevated) return
+    setBusy(true)
+    clearMessages()
+    try {
+      await api('/v1/auth/register', {
+        method: 'POST',
+        body: {
+          email: staffForm.email.trim().toLowerCase(),
+          name: staffForm.name.trim(),
+          role: staffForm.role,
+          password: staffForm.password,
+        },
+      })
+      setNotice(`Registered ${staffForm.role} account for ${staffForm.email.trim().toLowerCase()}. Deliver the administrator-assigned password privately.`)
+      setStaffForm({ email: '', name: '', role: 'reviewer', password: '' })
+    } catch (err) {
+      showError(err)
+    } finally {
+      setBusy(false)
+    }
   }
 
   async function registerParticipant(e: React.FormEvent) {
@@ -285,6 +321,35 @@ Participants without a password choose one at first sign-in. Staff receive an ad
         />
       )}
 
+      {isAdmin && (
+        <Panel exhibit="01" title="Register staff account" actions={!elevated ? <StepUpGateHint /> : undefined}>
+          <form onSubmit={registerStaff} className="grid-2">
+            <Field label="Email address" htmlFor="staff-email" required>
+              <input id="staff-email" className="input" type="email" autoComplete="off" required value={staffForm.email} onChange={(e) => setStaffForm({ ...staffForm, email: e.target.value })} />
+            </Field>
+            <Field label="Name" htmlFor="staff-name" required>
+              <input id="staff-name" className="input" minLength={2} maxLength={160} required value={staffForm.name} onChange={(e) => setStaffForm({ ...staffForm, name: e.target.value })} />
+            </Field>
+            <Field label="Role" htmlFor="staff-role" required>
+              <select id="staff-role" className="select" value={staffForm.role} onChange={(e) => setStaffForm({ ...staffForm, role: e.target.value as StaffRole })}>
+                <option value="reviewer">Reviewer</option>
+                <option value="organizer">Organizer</option>
+                <option value="admin">Administrator</option>
+              </select>
+            </Field>
+            <Field label="Initial password" htmlFor="staff-password" required>
+              <input id="staff-password" className="input" type="password" autoComplete="new-password" minLength={12} maxLength={200} required value={staffForm.password} onChange={(e) => setStaffForm({ ...staffForm, password: e.target.value })} />
+            </Field>
+            <div className="stack" style={{ gridColumn: '1 / -1' }}>
+              <Button type="submit" variant="primary" disabled={busy || !elevated || staffForm.name.trim().length < 2 || staffForm.password.length < 12 || !staffForm.email}>
+                Register staff account
+              </Button>
+              <p className="muted small">Only administrators can create reviewer, organizer and admin accounts. The password is assigned here and cannot be claimed by the account holder.</p>
+            </div>
+          </form>
+        </Panel>
+      )}
+
       {eventId && (
         <>
           <div className="grid-2">
@@ -324,7 +389,7 @@ Participants without a password choose one at first sign-in. Staff receive an ad
                   <span className="muted small">{team.member_count} members</span>
                 </div>
               ))}
-              {teamsQ.data && teams.length === 0 && <EmptyState title="No teams" note="Create a team from the operations console before registering participants." />}
+              {teamsQ.data && teams.length === 0 && <EmptyState title="No teams" note="No teams exist yet. Team creation is an API operation (POST /v1/admin/events/{event_id}/teams) until a later wave adds a console flow." />}
             </Panel>
           </div>
 

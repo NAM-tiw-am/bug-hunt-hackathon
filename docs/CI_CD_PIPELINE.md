@@ -47,7 +47,9 @@ This job keeps the original `Backend tests (pytest + coverage)` check name so br
 
 ### Job 5: backend-e2e
 
-PostgreSQL 17 service on port 5433, the shared `scripts/ci_bootstrap_db.sh` for roles and schemas and `scripts/migrate.sh` for migrations as in the shard runners (same cached virtualenv), `python seed.py --reset`, API on `127.0.0.1:8100` and `worker.py`, a health wait loop, then `python scripts/e2e_journey.py`. The script exits nonzero when a check fails. The job is active, not a future item.
+Like Job 4, this job's name is a frozen branch-protection required check: `Backend e2e journey (46 checks against the live stack)` on `main`, matched by exact string (see the `NOTE` above the job in `.github/workflows/ci.yml`). The name must stay stable; dynamic check counts belong in step names or script summaries, never in the job name.
+
+PostgreSQL 17 service on port 5433, the shared `scripts/ci_bootstrap_db.sh` for roles and schemas and `scripts/migrate.sh` for migrations as in the shard runners (same cached virtualenv), `python seed.py --reset`, API on `127.0.0.1:8100` and `worker.py`, a health wait loop, then `python scripts/e2e_journey.py`, then a `python seed.py --reset` re-seed step and `python scripts/four_level_journey.py` (each journey is contracted to run against the freshly seeded demo dataset; the legacy journey leaves the event live with levels submitted, so the four-level journey would otherwise start from a dirty database). Both scripts exit nonzero when a check fails. The job is active, not a future item.
 
 ### Job 6: frontend-quality
 
@@ -59,7 +61,7 @@ Greps for em dashes in frontend source and for TODO/Lorem/XXX in platform code. 
 
 ### E2E journey gate
 
-The e2e journey needs the API, worker and a seeded database; Job 5 provides them. Treat its 46 checks as a required gate before event readiness. It currently exercises the v1 journey; the four-level flow is not yet in the journey script.
+The e2e journey needs the API, worker and a seeded database; Job 5 provides them. Treat its checks as a required gate before event readiness (the script prints the checks-passed summary; the count grows with each wave's coverage, so trust the summary, not a fixed number here). It exercises the legacy v1 journey plus the four-level flow (repo lock, level gates, L1-L4 submissions, artifacts, publication). `scripts/four_level_journey.py` walks the same four-level flow standalone with per-ticket L3/L4 scoring assertions and runs as the final journey step of Job 5, after the re-seed described above (only the stubbed drain-logic test follows it).
 
 ### Advisory CodeQL workflow: `.github/workflows/codeql.yml`
 

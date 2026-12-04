@@ -375,3 +375,229 @@ def test_state_and_config_require_authentication(client):
         response = client.get(path)
         assert response.status_code == 401
         assert response.json()["error"]["code"] == "AUTH_TOKEN_EXPIRED"
+
+
+# --- AUD-009: level-only events -------------------------------------------------
+
+
+def _level_only_event(client: TestClient) -> tuple[str, dict[int, str]]:
+    """Provision a pure four-level event (no classic stage) and open Level 1.
+
+    Created exactly like the platform does it — an organizer creates the event
+    through the admin API and bootstraps the four level stages — then the
+    event is published and the Level 1 window opened by direct stage update
+    (the same pattern the rest of this file uses for window control). The
+    seeded event stays 'configured' (not publishable), so the tenant really
+    has no classic stage: this is the shape that used to get ``round: null``
+    from /v1/state and a 404 from /v1/config.
+
+    Returns (event_id, {ordinal: stage_id}).
+    """
+    organizer = _authenticated_client(client, "organizer@example.com")
+    created = organizer.post(
+        "/v1/admin/events",
+        json={
+            "name": "Pure Four Level Event",
+            "slug": f"pure-levels-{uuid.uuid4().hex[:12]}",
+            "duration_minutes": 120,
+            "max_teams": 4,
+        },
+    )
+    assert created.status_code == 201, created.text
+    event_id = created.json()["event_id"]
+    bootstrapped = organizer.post(f"/v1/admin/events/{event_id}/levels/bootstrap")
+    assert bootstrapped.status_code == 200, bootstrapped.text
+    assert bootstrapped.json() == {"ok": True, "created": 4}
+    with app_session() as s:
+        s.execute(
+            text("UPDATE app.events SET status = 'live' WHERE id = CAST(:e AS uuid)"),
+            {"e": event_id},
+        )
+        # Open the Level 1 window (30 min in, 60 min left), arm Level 2 and
+        # publish a participant-safe limits block plus level-gate material
+        # that must NOT leak through /v1/config's allowlist.
+        s.execute(
+            text(
+                "UPDATE app.stages SET status = 'active', starts_at = now() - interval '30 minutes', "
+                "ends_at = now() + interval '60 minutes', config = CAST(:c AS jsonb) "
+                "WHERE event_id = CAST(:e AS uuid) AND ordinal = 1"
+            ),
+            {
+                "e": event_id,
+                "c": json.dumps(
+                    {
+                        "max_span": 25,
+                        "feedback_mode": "hidden",
+                        "leaderboard_mode": "hidden",
+                        "workspace_brief_md": "PRIVATE-LEVEL-GATE-SENTINEL",
+                    }
+                ),
+            },
+        )
+        s.execute(
+            text("UPDATE app.stages SET status = 'armed' WHERE event_id = CAST(:e AS uuid) AND ordinal = 2"),
+            {"e": event_id},
+        )
+        rows = s.execute(
+            text("SELECT ordinal, id FROM app.stages WHERE event_id = CAST(:e AS uuid)"),
+            {"e": event_id},
+        ).all()
+    return event_id, {ordinal: str(stage_id) for ordinal, stage_id in rows}
+
+
+def test_state_and_config_select_the_current_level_stage_on_a_level_only_event(client):
+    pc = _authenticated_client(client, "p1.team1@example.com")
+    _event_id, level_ids = _level_only_event(client)
+
+    response = pc.get("/v1/state")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert set(body) == {
+        "server_time",
+        "round",
+        "rules_version",
+        "announcements_version",
+        "leaderboard_version",
+        "leaderboard_visibility",
+    }
+    assert set(body["round"]) == ROUND_KEYS
+    round_body = body["round"]
+    assert round_body["id"] == level_ids[1]
+    assert round_body["name"] == "Level 1: Find the Bugs"
+    assert round_body["kind"] == "level"
+    assert round_body["status"] == "active"
+    assert round_body["event_status"] == "live"
+    assert round_body["grace_seconds"] == 3
+    assert round_body["paused"] is False
+    starts = datetime.fromisoformat(round_body["starts_at"])
+    ends = datetime.fromisoformat(round_body["ends_at_effective"])
+    assert ends - starts == timedelta(minutes=90)  # no time adjustments on this stage
+    assert starts < datetime.fromisoformat(body["server_time"]) < ends
+    assert body["rules_version"] == 1
+    assert body["announcements_version"] == 0
+    assert body["leaderboard_version"] == 0
+    assert body["leaderboard_visibility"] == "hidden"
+
+    # LevelWorkspace.tsx reads runner_enabled from /v1/config; the read must
+    # stop 404ing and report the SAME level stage /v1/state selected.
+    config = pc.get("/v1/config")
+    assert config.status_code == 200, config.text
+    assert config.json() == {
+        "stage_id": level_ids[1],
+        "grace_seconds": 3,
+        "runner_enabled": False,
+        "ai_assessment_enabled": False,
+        "scoring_weights": {"functional_test": 0.5, "code_review": 0.3, "evidence_report": 0.2},
+        "ctf_bonus_cap_points": 100,
+        "limits": {"max_span": 25, "feedback_mode": "hidden", "leaderboard_mode": "hidden"},
+        "schedule": [],
+    }
+    assert "PRIVATE-LEVEL-GATE-SENTINEL" not in config.text
+
+
+def test_level_fallback_prefers_the_lowest_in_play_level_then_the_latest_finished_one(client):
+    pc = _authenticated_client(client, "p1.team1@example.com")
+    event_id, level_ids = _level_only_event(client)
+
+    def round_id() -> str:
+        round_body = pc.get("/v1/state").json()["round"]
+        assert round_body is not None
+        return round_body["id"]
+
+    with app_session() as s:
+        # Two levels in play at once: the LOWEST in-play ordinal is current.
+        s.execute(
+            text(
+                "UPDATE app.stages SET status = 'active', starts_at = now() - interval '5 minutes', "
+                "ends_at = now() + interval '55 minutes' "
+                "WHERE event_id = CAST(:e AS uuid) AND ordinal = 2"
+            ),
+            {"e": event_id},
+        )
+    assert round_id() == level_ids[1]
+
+    with app_session() as s:
+        # Level 1 goes terminal: Level 2 becomes the current level.
+        s.execute(
+            text(
+                "UPDATE app.stages SET status = 'ended', ends_at = now() - interval '1 minute' "
+                "WHERE event_id = CAST(:e AS uuid) AND ordinal = 1"
+            ),
+            {"e": event_id},
+        )
+    assert round_id() == level_ids[2]
+
+    with app_session() as s:
+        # Every level terminal: the HIGHEST ordinal (the most recent level),
+        # mirroring the classic selector's latest-stage tie-break.
+        s.execute(
+            text("UPDATE app.stages SET status = 'final' WHERE event_id = CAST(:e AS uuid)"),
+            {"e": event_id},
+        )
+    assert round_id() == level_ids[4]
+    assert pc.get("/v1/config").json()["stage_id"] == level_ids[4]  # both selectors agree
+
+
+def test_a_classic_stage_still_wins_over_level_stages_in_the_same_tenant(client):
+    pc = _authenticated_client(client, "p1.team1@example.com")
+    _event_id, level_ids = _level_only_event(client)
+    assert pc.get("/v1/state").json()["round"]["id"] == level_ids[1]  # the fallback drove the read
+
+    # The seeded classic event (a 'main' stage) becomes publishable: the
+    # classic selector must keep winning exactly as before, so the fallback
+    # never fires while a classic stage exists for the tenant.
+    with app_session() as s:
+        s.execute(text("UPDATE app.events SET status = 'live' WHERE slug = 'fall-back-2026'"))
+    main = _main_stage()
+    state = pc.get("/v1/state").json()
+    assert state["round"]["id"] == str(main["id"])
+    assert state["round"]["kind"] == "main"
+    assert state["round"]["name"] == "Fall Back Main Challenge"
+    assert pc.get("/v1/config").json()["stage_id"] == str(main["id"])
+
+
+def test_level_fallback_keeps_the_tenant_clause(client):
+    pc = _authenticated_client(client, "p1.team1@example.com")
+    # A foreign tenant runs a live event with BOTH an active classic stage and
+    # an active Level 1 that ties our ordinal and wins the created_at
+    # tie-break (it is inserted first). Dropping the tenant clause from
+    # either selector would surface the foreign stage in the reads below.
+    with app_session() as s:
+        foreign_tenant = str(uuid.uuid4())
+        s.execute(
+            text("INSERT INTO app.tenants (id, name, slug) VALUES (CAST(:i AS uuid), :n, :sl)"),
+            {"i": foreign_tenant, "n": "Foreign Club", "sl": f"foreign-{uuid.uuid4().hex[:8]}"},
+        )
+        foreign_event = str(uuid.uuid4())
+        s.execute(
+            text(
+                "INSERT INTO app.events (id, tenant_id, slug, name, timezone, status) "
+                "VALUES (CAST(:i AS uuid), CAST(:t AS uuid), :sl, :n, 'UTC', 'live')"
+            ),
+            {
+                "i": foreign_event,
+                "t": foreign_tenant,
+                "sl": f"foreign-event-{uuid.uuid4().hex[:8]}",
+                "n": "Foreign Event",
+            },
+        )
+        for name, kind, ordinal in (
+            ("Foreign Main", "main", 9),
+            ("Foreign Level 1", "level", 1),
+        ):
+            s.execute(
+                text(
+                    "INSERT INTO app.stages (id, event_id, name, kind, ordinal, status, starts_at, ends_at) "
+                    "VALUES (CAST(:i AS uuid), CAST(:e AS uuid), :n, :k, :o, 'active', "
+                    "now() - interval '30 minutes', now() + interval '60 minutes')"
+                ),
+                {"i": str(uuid.uuid4()), "e": foreign_event, "n": name, "k": kind, "o": ordinal},
+            )
+    _event_id, level_ids = _level_only_event(client)
+
+    state = pc.get("/v1/state").json()
+    assert state["round"]["id"] == level_ids[1]
+    assert state["round"]["name"] == "Level 1: Find the Bugs"
+    config = pc.get("/v1/config")
+    assert config.status_code == 200, config.text
+    assert config.json()["stage_id"] == level_ids[1]

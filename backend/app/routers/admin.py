@@ -20,6 +20,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
 from pydantic import BaseModel, EmailStr, Field, field_validator
@@ -31,10 +32,10 @@ from ..audit import audit_verify, audit_write
 from ..config import settings
 from ..db import app_engine, app_session, gt_session, health_probe, uuid7
 from ..deps import Principal, require_organizer, step_up_verified
-from ..errors import ApiError
+from ..errors import ApiError, require_reason
 from ..jobs import enqueue, stage_release_blockers
 from ..paths import normalize_virtual_path
-from ..scoring import add_ledger_entry
+from ..scoring import DEFAULT_COMPONENT_WEIGHTS, add_ledger_entry
 from ..snapshot import refresh_public_snapshot_if_published
 from ..tenancy import (
     require_challenge_in_tenant,
@@ -59,15 +60,11 @@ router = APIRouter(tags=["admin"])
 def _require_reason(reason: str | None) -> str:
     """Non-empty reason helper for lifecycle mutations (REM-005).
 
-    A blank reason is rejected with ``REASON_REQUIRED``. Length is bounded so a
-    reason is meaningful but not a free-form essay.
+    Thin wrapper over the single shared guard in app.errors.require_reason
+    (PDF-NIT-7): a blank reason is rejected with ``REASON_REQUIRED``; length
+    is bounded so a reason is meaningful but not a free-form essay.
     """
-    if reason is None or not reason.strip():
-        raise ApiError("REASON_REQUIRED")
-    reason = reason.strip()
-    if len(reason) < 3 or len(reason) > 500:
-        raise ApiError("REASON_REQUIRED", details={"reason": "Reason must be 3..500 characters."})
-    return reason
+    return require_reason(reason)
 
 
 def _finalize_preflight(session, event_id: str) -> tuple[bool, list[str]]:
@@ -107,6 +104,71 @@ def _finalize_preflight(session, event_id: str) -> tuple[bool, list[str]]:
     if not verify.get("intact", True):
         blockers.append("audit chain verification failed")
     return (len(blockers) == 0, blockers)
+
+
+def _level_content_readiness_blockers(session, event_id: str) -> list[str]:
+    """Fail-closed L3/L4 content gate for the event -> live transition.
+
+    Backlog §3 (Level 3 side-quest content item + ADM-GAP-06 content
+    readiness): an event whose level stages exist but carry no frozen
+    content package must NOT go live. For every Level 3/4 stage of the event
+    this checks, inside one query, the three materials the scoring flow
+    depends on:
+
+    - the L3 workspace brief (workspace_brief_md in stage config), delivered
+      only by the gate-checked workspace entry;
+    - the frozen repair-ticket mapping (repair_tickets), the AUD-002 award
+      unit source app.award_units resolves (missing mapping = artifacts
+      cannot score);
+    - the side-quest award material in the event config (sidequest.award_units
+      + cap), which SCORING_MODEL.md §4 documents and verify_flag enforces.
+
+    Events WITHOUT level stages (a classic single-stage event) are not
+    gated: the check applies only when the four-level flow was provisioned.
+    Returns human-readable blockers for the error details so the operator
+    sees exactly which stage and which material is missing (never a silent
+    pass).
+    """
+    from ..award_units import REPAIR_TICKETS_CONFIG_KEY
+
+    rows = (
+        session.execute(
+            text(
+                "SELECT ordinal, name, config, "
+                "(SELECT config FROM app.events WHERE id = CAST(:e AS uuid)) AS event_config "
+                "FROM app.stages WHERE event_id = CAST(:e AS uuid) AND kind = 'level' AND ordinal IN (3, 4)"
+            ),
+            {"e": event_id},
+        )
+        .mappings()
+        .all()
+    )
+    blockers: list[str] = []
+    for row in rows:
+        cfg = row["config"] or {}
+        label = f"Level {int(row['ordinal'])} stage ({row['name']})"
+        if int(row["ordinal"]) == 3 and not (cfg.get("workspace_brief_md") or "").strip():
+            blockers.append(f"{label}: missing the Level 3 workspace brief (workspace_brief_md)")
+        if not (isinstance(cfg.get(REPAIR_TICKETS_CONFIG_KEY), dict) and cfg[REPAIR_TICKETS_CONFIG_KEY]):
+            blockers.append(f"{label}: missing the frozen repair-ticket mapping (repair_tickets)")
+    if rows:
+        ev_cfg = rows[0]["event_config"] or {}
+        sidequest = ev_cfg.get("sidequest")
+        # R4-M1: a present-but-non-object sidequest config previously fell
+        # through `or {}`-style truthiness and AttributeError'd below; fail
+        # with a named blocker instead of a 500 (mirrors the repair_tickets
+        # isinstance guard).
+        if sidequest is not None and not isinstance(sidequest, dict):
+            blockers.append("event config: sidequest config must be an object")
+        if not isinstance(sidequest, dict):
+            sidequest = {}
+        if not (isinstance(sidequest.get("award_units"), dict) and sidequest["award_units"]):
+            blockers.append("event config: missing the side-quest award mapping (sidequest.award_units)")
+        if not sidequest.get("cap_points_per_team_per_stage"):
+            blockers.append("event config: missing the side-quest bonus cap (sidequest.cap_points_per_team_per_stage)")
+        if not sidequest.get("material_fingerprint"):
+            blockers.append("event config: missing the side-quest material fingerprint (versioned rubric pack)")
+    return blockers
 
 
 # --- shared input validation (F-C-06 / F-C-18) ----------------------------------
@@ -227,7 +289,10 @@ def create_event(body: EventIn, request: Request, p: Principal = Depends(require
                             "max_team_members": settings.max_team_members,
                         },
                         "scoring": {
-                            "weights": {"functional_test": 0.5, "code_review": 0.3, "evidence_report": 0.2},
+                            # dict() copy: MappingProxyType is not JSON
+                            # serializable, and the stored config must be a
+                            # plain object anyway.
+                            "weights": dict(DEFAULT_COMPONENT_WEIGHTS),
                             "ctf_bonus_cap_points": 100,
                         },
                         "public_summary": {},
@@ -297,6 +362,16 @@ def set_event_status(
             ).scalar_one()
             if int(pending) > 0:
                 raise ApiError("VALIDATION_ERROR", details={"readiness": f"{pending} readiness items are unchecked."})
+            # Content readiness gate (Backlog §3 side-quest item / ADM-GAP-06):
+            # level stages without their frozen content package (brief, ticket
+            # mapping, side-quest material) must fail closed with operator
+            # diagnostics, never go live silently unscorable.
+            content_blockers = _level_content_readiness_blockers(s, event_id)
+            if content_blockers:
+                raise ApiError(
+                    "VALIDATION_ERROR",
+                    details={"readiness": "Level content package incomplete.", "level_content": content_blockers},
+                )
             s.execute(
                 text(
                     "UPDATE app.events SET starts_at = COALESCE(starts_at, now()), ends_at = now() + make_interval(mins => duration_minutes) WHERE id = CAST(:e AS uuid)"
@@ -714,7 +789,7 @@ def control_stage(
                 )
             s.execute(
                 text(
-                    "UPDATE app.stages SET status='active', started_at=:now, "
+                    "UPDATE app.stages SET status='active', starts_at=:now, started_at=:now, "
                     "ends_at=:now + make_interval(mins => COALESCE(app.stages.duration_minutes, e.duration_minutes)) "
                     "FROM app.events e WHERE app.stages.id = CAST(:s AS uuid) AND e.id = app.stages.event_id"
                 ),
@@ -2078,28 +2153,32 @@ def update_ground_truth_flag(
 
 
 class TicketResultIn(BaseModel):
-    """One per-ticket functional-test result (Level 3 artifacts, AUD-002).
+    """One ticket's functional-test outcome for an L3/L4 artifact (AUD-002).
 
-    Magnitude bounds mirror the storage CHECKs (migration 0027) and the
-    hidden-test scale a ticket fraction can credibly carry; the endpoint
-    still validates passed <= total against the stage plan.
+    The tests_total upper bound mirrors the storage-scale bound upstream
+    introduced with migration 0027; the endpoint still validates
+    passed <= total against the stage's frozen repair-ticket plan.
     """
 
-    ticket: str = Field(min_length=1, max_length=40)
+    ticket_id: str = Field(min_length=1, max_length=64)
     tests_passed: int = Field(ge=0)
     tests_total: int = Field(gt=0, le=10_000)
 
 
 class TestResultsIn(BaseModel):
     submission_id: str
-    # Aggregate fraction: required for bug_report/level_report, ignored for
-    # level_artifact (which carries per-ticket results instead).
+    # AUD-002: the aggregate counts stay required-by-default for the v1
+    # bug-report/level-report contract; the Level 3/4 artifact contract
+    # carries the per-ticket payload instead, so the aggregate fields relax
+    # to optional defaults ONLY when `tickets` is provided (validated below:
+    # an aggregate request without counts is still a 422).
     tests_passed: int | None = Field(default=None, ge=0)
     tests_total: int | None = Field(default=None, gt=0, le=10_000)
-    # A stage's repair-ticket plan is a handful of units (seed plan: 10); the
-    # endpoint rejects anything not in the plan, the bound only stops an
-    # oversized body from reaching that loop.
-    tickets: list[TicketResultIn] = Field(default_factory=list, max_length=32)
+    # Review fix (round 3, nit 6): TicketResultIn is defined above, so this
+    # resolves at class-creation time instead of relying on pydantic's
+    # deferred model-rebuild (fragile under refactors that import only one
+    # of the two models).
+    tickets: list[TicketResultIn] | None = None
 
 
 @router.post("/admin/challenges/{challenge_id}/ground-truth/test-results")
@@ -2109,17 +2188,47 @@ def record_test_results(
     """Organizer records offline functional-test results per submission (ADR-019):
     {submission_id, tests_passed, tests_total} -> enqueues ledger application.
 
-    Level 3/4 artifacts (kind='level_artifact', AUD-002) carry per-ticket
-    results instead: {submission_id, tickets: [{ticket, tests_passed,
-    tests_total}, ...]}. Every ticket must belong to the submission stage's
-    repair_tickets award-unit plan, appear once, and satisfy
-    tests_passed <= tests_total; the aggregate fields are ignored for artifacts.
+    Level 3/4 artifact submissions (kind='level_artifact') take a per-ticket
+    payload instead: {submission_id, tickets: [{ticket_id, tests_passed,
+    tests_total}]}. One contract per request: the per-ticket payload and the
+    aggregate counts cannot be combined (422), and the per-ticket shape
+    applies ONLY to level_artifact submissions (a tickets payload for an
+    aggregate kind is a 422; aggregate counts on an artifact request are a
+    422). Every ticket is validated against the stage's frozen
+    repair-ticket mapping (unknown/duplicate ticket -> 422 with the expected
+    vocabulary, never a silent zero) and inserted into
+    app.level_ticket_results with FIRST-OUTCOME-FINAL semantics: if a
+    (stage, team, ticket, level) row already exists the request is REJECTED
+    and the operator is directed to the manual ledger adjustment path for
+    corrections (an upsert would re-open already-paid components; v1 keeps
+    the first recorded outcome final per ticket). After the insert the
+    apply_level_test_results job pays the functional_test component for
+    tickets whose units were already claimed by an accepted review (to the
+    claim-holder submission), so both orderings (results before or after the
+    review decision) converge to the same totals.
 
     F-C-12: the submission reference is validated BEFORE anything is recorded
     or enqueued: submissions belonging to a different challenge or event,
     unsupported kinds (no award claims to pay) and submissions without a team
     are rejected here instead of dead-lettering in the worker.
     """
+    ticket_payload = [t.model_dump() for t in (body.tickets or [])]
+    if not ticket_payload:
+        # v1 aggregate contract: both counts are required together
+        if body.tests_passed is None or body.tests_total is None:
+            raise ApiError("VALIDATION_ERROR", details={"tests": "tests_passed and tests_total are required."})
+        if body.tests_passed > body.tests_total:
+            raise ApiError("VALIDATION_ERROR", details={"tests": "tests_passed cannot exceed tests_total."})
+    elif body.tests_passed is not None or body.tests_total is not None:
+        # Review fix (wave 1, cycle 2): one contract per request. Carrying BOTH
+        # the per-ticket list and aggregate counts is ambiguous - one of the
+        # two would be silently ignored (aggregate counts on a level_artifact
+        # request were exactly that). Reject instead; each shape is validated
+        # fully on its own path below.
+        raise ApiError(
+            "VALIDATION_ERROR",
+            details={"tests": "Send either the per-ticket payload or the aggregate counts, not both."},
+        )
     if not _is_uuid(body.submission_id):
         # F-C-12: malformed ids must fail as validation, not as a DB cast error
         raise ApiError("VALIDATION_ERROR", details={"submission_id": "A valid submission id is required."})
@@ -2153,7 +2262,25 @@ def record_test_results(
                 raise ApiError(
                     "VALIDATION_ERROR", details={"submission_id": "Submission team does not belong to this event."}
                 )
-        if sub["kind"] not in ("bug_report", "level_report", "level_artifact"):
+        if sub["kind"] == "level_artifact":
+            return _record_level_ticket_results(s, sub, ticket_payload, request, p)
+        if ticket_payload:
+            # Review fix (wave 1, cycle 1): the per-ticket contract applies
+            # ONLY to level_artifact submissions. A tickets payload for an
+            # aggregate-kind submission must fail closed here; falling through
+            # to the aggregate enqueue would record a bogus 0/1 aggregate
+            # (tests_passed/tests_total are None in that shape) while the
+            # operator believes their per-ticket data was stored.
+            raise ApiError(
+                "VALIDATION_ERROR",
+                details={
+                    "tickets": (
+                        "Per-ticket functional-test results apply only to level_artifact "
+                        "submissions; send tests_passed/tests_total for this submission kind."
+                    )
+                },
+            )
+        if sub["kind"] not in ("bug_report", "level_report"):
             raise ApiError(
                 "VALIDATION_ERROR",
                 details={
@@ -2189,63 +2316,23 @@ def record_test_results(
                 "VALIDATION_ERROR",
                 details={"tests": "Functional-test results can be recorded only during or after an active stage."},
             )
-
-        if sub["kind"] == "level_artifact":
-            # AUD-002 per-ticket contract: the aggregate fields are ignored;
-            # every ticket must be one of the stage's repair-ticket award
-            # units, appear exactly once, and satisfy passed <= total. A
-            # cross-version ticket simply is not in this stage's plan and
-            # fails as unknown here — the worker never claims new units.
-            repair = (stage_state["config"] or {}).get("repair_tickets") or []
-            if not body.tickets:
-                raise ApiError(
-                    "VALIDATION_ERROR",
-                    details={"tickets": "Level artifact test results require per-ticket results."},
-                )
-            if not repair:
-                raise ApiError(
-                    "VALIDATION_ERROR",
-                    details={"tickets": "This stage has no repair-ticket award-unit plan to validate against."},
-                )
-            seen_tickets: set[str] = set()
-            for tr in body.tickets:
-                if tr.ticket not in repair:
-                    raise ApiError(
-                        "VALIDATION_ERROR", details={"tickets": f"Unknown ticket {tr.ticket} for this stage."}
-                    )
-                if tr.ticket in seen_tickets:
-                    raise ApiError("VALIDATION_ERROR", details={"tickets": f"Duplicate ticket {tr.ticket}."})
-                if tr.tests_passed > tr.tests_total:
-                    raise ApiError(
-                        "VALIDATION_ERROR",
-                        details={"tickets": f"tests_passed cannot exceed tests_total for ticket {tr.ticket}."},
-                    )
-                seen_tickets.add(tr.ticket)
-            job_tickets = [
-                {"ticket": tr.ticket, "tests_passed": tr.tests_passed, "tests_total": tr.tests_total}
-                for tr in body.tickets
-            ]
-            job_payload = {
-                "submission_id": body.submission_id,
-                "tickets": job_tickets,
-                "actor_id": p.id,
-            }
-            audit_details = {"tickets": job_tickets}
-        else:
-            if body.tests_passed is None or body.tests_total is None:
-                raise ApiError(
-                    "VALIDATION_ERROR",
-                    details={"tests": "tests_passed and tests_total are required for this submission kind."},
-                )
-            if body.tests_passed > body.tests_total:
-                raise ApiError("VALIDATION_ERROR", details={"tests": "tests_passed cannot exceed tests_total."})
-            job_payload = {
-                "submission_id": body.submission_id,
-                "tests_passed": body.tests_passed,
-                "tests_total": body.tests_total,
-                "actor_id": p.id,
-            }
-            audit_details = {"passed": body.tests_passed, "total": body.tests_total}
+        if body.tests_passed is None or body.tests_total is None:
+            raise ApiError(
+                "VALIDATION_ERROR",
+                details={"tests": "tests_passed and tests_total are required for this submission kind."},
+            )
+        if body.tests_passed > body.tests_total:
+            raise ApiError("VALIDATION_ERROR", details={"tests": "tests_passed cannot exceed tests_total."})
+        job_payload = {
+            "submission_id": body.submission_id,
+            # the aggregate contract requires both counts; per-ticket requests
+            # for aggregate kinds were rejected above, and level_artifact
+            # submissions were dispatched to _record_level_ticket_results
+            "tests_passed": int(body.tests_passed),
+            "tests_total": int(body.tests_total),
+            "actor_id": p.id,
+        }
+        audit_details = {"passed": body.tests_passed, "total": body.tests_total}
 
         enqueue(s, "apply_test_results", job_payload)
         audit_write(
@@ -2260,6 +2347,172 @@ def record_test_results(
             event_scope=f"event:{cv['event_id']}",
         )
     return {"ok": True}
+
+
+def _record_level_ticket_results(s, sub, ticket_payload: list[dict], request: Request, p: Principal) -> dict:
+    """Per-ticket L3/L4 branch of record_test_results (AUD-002).
+
+    Validates every ticket id against the stage's frozen repair set, applies
+    first-outcome-final upserts into app.level_ticket_results and enqueues
+    the convergence job. The publication gate and the lock order match the
+    aggregate branch (stage row FOR UPDATE inside this same transaction).
+    """
+    from ..award_units import resolve_stage_tickets, validate_ticket_ids
+
+    if not ticket_payload:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            details={
+                "tickets": (
+                    "Level artifact submissions require a per-ticket payload: "
+                    "tickets: [{ticket_id, tests_passed, tests_total}]."
+                )
+            },
+        )
+    for t in ticket_payload:
+        if t["tests_passed"] > t["tests_total"]:
+            raise ApiError(
+                "VALIDATION_ERROR",
+                details={
+                    "tickets": {"ticket_id": t["ticket_id"], "message": "tests_passed cannot exceed tests_total."}
+                },
+            )
+    if sub["team_id"] is None:
+        raise ApiError("VALIDATION_ERROR", details={"submission_id": "Submission has no team to score."})
+
+    stage_state = (
+        s.execute(
+            text(
+                "SELECT status, results_published_at, kind, ordinal FROM app.stages WHERE id = CAST(:s AS uuid) FOR UPDATE"
+            ),
+            {"s": str(sub["stage_id"])},
+        )
+        .mappings()
+        .first()
+    )
+    if stage_state is None:
+        raise ApiError("NOT_FOUND")
+    if stage_state["results_published_at"] is not None:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            details={"tests": "Functional-test results cannot be added after publication."},
+        )
+    if stage_state["status"] not in ("active", "paused", "ended", "evaluating", "released", "final"):
+        raise ApiError(
+            "VALIDATION_ERROR",
+            details={"tests": "Functional-test results can be recorded only during or after an active stage."},
+        )
+
+    # Fail closed on unknown/duplicate tickets BEFORE any row is written
+    # (spec 6.4.2); the resolver also rejects non-L3/L4 stages.
+    units = resolve_stage_tickets(s, str(sub["stage_id"]))
+    validate_ticket_ids(units, [t["ticket_id"] for t in ticket_payload])
+    level_no = int(stage_state["ordinal"])
+
+    # First-outcome-final: an existing (stage, team, ticket, level) row is a
+    # recorded outcome, not a draft; corrections must go through the audited
+    # manual adjustment path so paid components never silently change.
+    existing = {
+        row[0]
+        for row in s.execute(
+            text(
+                "SELECT ticket_id FROM app.level_ticket_results "
+                "WHERE stage_id = CAST(:s AS uuid) AND team_id = CAST(:t AS uuid) AND level_no = :lvl "
+                "AND ticket_id = ANY(:tix)",
+            ),
+            {
+                "s": str(sub["stage_id"]),
+                "t": str(sub["team_id"]),
+                "lvl": level_no,
+                "tix": [t["ticket_id"] for t in ticket_payload],
+            },
+        ).all()
+    }
+    if existing:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            details={
+                "tickets": {
+                    "already_recorded": sorted(existing),
+                    "message": (
+                        "Per-ticket outcomes are first-record-final. Use the manual ledger "
+                        "adjustment path (POST /v1/admin/adjustments) for corrections."
+                    ),
+                }
+            },
+        )
+
+    # Belt and braces (MAJ-2 audit): the pre-check above already 422s on
+    # existing rows AFTER the stage row is locked FOR UPDATE, so concurrent
+    # duplicate requests serialize and the ON CONFLICT branch is unreachable
+    # in practice (pinned by the barrier test in test_admin_event_operations).
+    # Compare the RETURNING ids to the payload anyway: if a row ever fails to
+    # insert (out-of-band writer, legacy queue delivery), fail with the SAME
+    # already_recorded 422 instead of a success response that wrote zero rows.
+    inserted_ids: set[str] = set()
+    for t in ticket_payload:
+        inserted = s.execute(
+            text(
+                "INSERT INTO app.level_ticket_results "
+                "(id, tenant_id, event_id, stage_id, team_id, submission_id, level_no, ticket_id, "
+                "tests_passed, tests_total, recorded_by) "
+                "VALUES (CAST(:id AS uuid), CAST(:tenant AS uuid), CAST(:event AS uuid), CAST(:stage AS uuid), "
+                "CAST(:team AS uuid), CAST(:sub AS uuid), :lvl, :ticket, :passed, :total, CAST(:actor AS uuid)) "
+                "ON CONFLICT (stage_id, team_id, ticket_id, level_no) DO NOTHING RETURNING ticket_id"
+            ),
+            {
+                "id": str(uuid7()),
+                "tenant": str(sub["tenant_id"]),
+                "event": str(sub["event_id"]),
+                "stage": str(sub["stage_id"]),
+                "team": str(sub["team_id"]),
+                "sub": str(sub["id"]),
+                "lvl": level_no,
+                "ticket": t["ticket_id"],
+                "passed": t["tests_passed"],
+                "total": t["tests_total"],
+                "actor": p.id,
+            },
+        ).first()
+        if inserted is not None:
+            inserted_ids.add(str(inserted[0]))
+    not_inserted = sorted({t["ticket_id"] for t in ticket_payload} - inserted_ids)
+    if not_inserted:
+        # The transaction rolls back with this raise, so no partial row set.
+        raise ApiError(
+            "VALIDATION_ERROR",
+            details={
+                "tickets": {
+                    "already_recorded": not_inserted,
+                    "message": (
+                        "Per-ticket outcomes are first-record-final. Use the manual ledger "
+                        "adjustment path (POST /v1/admin/adjustments) for corrections."
+                    ),
+                }
+            },
+        )
+    enqueue(
+        s,
+        "apply_level_test_results",
+        {"submission_id": str(sub["id"]), "actor_id": p.id},
+    )
+    audit_write(
+        s,
+        actor_id=p.id,
+        actor_role=p.role,
+        action="scoring.level_ticket_results_recorded",
+        entity_type="submission",
+        entity_id=str(sub["id"]),
+        request_id=request.state.request_id,
+        details={
+            "level_no": level_no,
+            "tickets": {
+                t["ticket_id"]: {"passed": t["tests_passed"], "total": t["tests_total"]} for t in ticket_payload
+            },
+        },
+        event_scope=f"event:{sub['event_id']}",
+    )
+    return {"ok": True, "level_no": level_no, "tickets_recorded": len(ticket_payload)}
 
 
 # Submissions that are past the live evaluation pipeline and may be re-run by
@@ -2346,6 +2599,13 @@ def rescore_submission(submission_id: str, body: RescoreIn, request: Request, p:
 
 class AnnouncementIn(BaseModel):
     severity: str = Field(default="info", pattern="^(info|warning|critical)$")
+    # AUD-008: the vocabulary must match the read-side SQL filter in
+    # routers/announcements.py exactly ('all' | 'participants' | 'staff');
+    # the app.announcements.audience column (migrations/0001_init.sql) is
+    # NOT NULL DEFAULT 'all', so callers that omit the field keep today's
+    # visible-to-every-role behavior. An unknown value fails FastAPI
+    # validation as 422 VALIDATION_ERROR before any row is written.
+    audience: Literal["all", "participants", "staff"] = "all"
     body: str = Field(min_length=3, max_length=1000)
 
 
@@ -2357,9 +2617,17 @@ def create_announcement(
         require_event_in_tenant(s, event_id, p.tenant_id)  # REM-001 tenant scope
         s.execute(
             text(
-                "INSERT INTO app.announcements (id, event_id, severity, body, created_by) VALUES (CAST(:id AS uuid), CAST(:e AS uuid), :sev, :b, CAST(:u AS uuid))"
+                "INSERT INTO app.announcements (id, event_id, severity, audience, body, created_by) "
+                "VALUES (CAST(:id AS uuid), CAST(:e AS uuid), :sev, :aud, :b, CAST(:u AS uuid))"
             ),
-            {"id": str(uuid7()), "e": event_id, "sev": body.severity, "b": body.body, "u": p.id},
+            {
+                "id": str(uuid7()),
+                "e": event_id,
+                "sev": body.severity,
+                "aud": body.audience,
+                "b": body.body,
+                "u": p.id,
+            },
         )
         audit_write(
             s,
@@ -2370,7 +2638,7 @@ def create_announcement(
             entity_id=event_id,
             request_id=request.state.request_id,
             event_scope=f"event:{event_id}",
-            details={"severity": body.severity},
+            details={"severity": body.severity, "audience": body.audience},
         )
     return {"ok": True}
 
@@ -2593,10 +2861,17 @@ def audit_chain_verify(p: Principal = Depends(require_organizer)):
     return result
 
 
+# F-C-23 pattern: listings document their page bound as a named constant.
+# The admin audit viewer pages in +100 steps up to 500 (Dashboard.tsx
+# "Load more"); 1..500 keeps the API and the UI clamp aligned (review
+# round 3, M2 - the previous le=200 made the second Load-more click 422).
+MAX_AUDIT_PAGE_SIZE = 500
+
+
 @router.get("/admin/audit")
 def audit_log(
     p: Principal = Depends(require_organizer),
-    limit: int = Query(default=100, ge=1, le=200),
+    limit: int = Query(default=100, ge=1, le=MAX_AUDIT_PAGE_SIZE),
     cursor: str | None = None,
     action: str | None = None,
     action_prefix: str | None = Query(default=None, max_length=60),
@@ -2810,7 +3085,7 @@ def export_csv(event_id: str, kind: str, request: Request, p: Principal = Depend
 
 
 # F-C-23: the organizer disputes list is bounded like every other listing
-# (announcements use 1..100; the audit viewer 1..500).
+# (announcements use 1..100; the audit viewer 1..MAX_AUDIT_PAGE_SIZE).
 MAX_DISPUTES_PAGE_SIZE = 100
 
 
@@ -2916,15 +3191,6 @@ class DisputeResolveIn(BaseModel):
         return value
 
 
-def _refresh_public_snapshot_if_published(s, stage_id: str) -> bool:
-    """AUD-021: thin alias for the canonical snapshot refresh in app/snapshot.py.
-
-    The helper moved verbatim to the domain module so the malpractice penalty
-    path can reuse it; both admin call sites below are untouched.
-    """
-    return refresh_public_snapshot_if_published(s, stage_id)
-
-
 @router.post("/admin/disputes/{dispute_id}/resolve")
 def resolve_dispute(
     dispute_id: str,
@@ -2997,7 +3263,7 @@ def resolve_dispute(
                 actor_id=p.id,
                 note=f"Dispute {dispute_id[:8]} upheld: {body.resolution[:200]}",
             )
-            refresh_queued = _refresh_public_snapshot_if_published(s, stage_id)
+            refresh_queued = refresh_public_snapshot_if_published(s, stage_id)
         audit_write(
             s,
             actor_id=p.id,
@@ -3063,7 +3329,7 @@ def manual_adjustment(body: ManualAdjustmentIn, request: Request, p: Principal =
             actor_id=p.id,
             note=body.reason,
         )
-        refresh_queued = _refresh_public_snapshot_if_published(s, body.stage_id)
+        refresh_queued = refresh_public_snapshot_if_published(s, body.stage_id)
         audit_write(
             s,
             actor_id=p.id,

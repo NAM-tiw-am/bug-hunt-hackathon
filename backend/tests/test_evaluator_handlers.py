@@ -30,6 +30,8 @@ def evaluation_case(seeded_db):
                     " AND st1.kind = 'level' AND st1.ordinal = 1 LIMIT 1) AS stage_id, "
                     "(SELECT st2.id FROM app.stages st2 WHERE st2.event_id = t.event_id "
                     " AND st2.kind = 'level' AND st2.ordinal = 2 LIMIT 1) AS level2_stage_id, "
+                    "(SELECT stm.id FROM app.stages stm WHERE stm.event_id = t.event_id "
+                    " AND stm.kind = 'main' LIMIT 1) AS main_stage_id, "
                     "a.challenge_version_id FROM app.teams t JOIN app.events e ON e.id = t.event_id "
                     "JOIN app.team_members tm ON tm.team_id = t.id JOIN app.users u ON u.id = tm.user_id "
                     "JOIN app.assignments a ON a.stage_id = (SELECT stm.id FROM app.stages stm "
@@ -62,16 +64,77 @@ def evaluation_case(seeded_db):
     return {**{key: str(value) for key, value in case.items()}, "reviewer_id": str(reviewer_id)}
 
 
-def _insert_bug(case: dict, *, points: float = 100, category: str = "logic") -> str:
+def _level_case(ordinal: int) -> dict:
+    """The evaluation case pinned to the event's level stage of the given
+    ordinal (kind='level'), so the evaluator derives the level from the stage
+    row (AUD-022). Assignments live on the main stage, so the challenge
+    version join stays anchored there."""
+    with app_session() as session:
+        case = (
+            session.execute(
+                text(
+                    "SELECT t.id AS team_id, t.event_id, e.tenant_id, tm.user_id, lst.id AS stage_id, "
+                    "a.challenge_version_id FROM app.teams t JOIN app.events e ON e.id = t.event_id "
+                    "JOIN app.team_members tm ON tm.team_id = t.id JOIN app.users u ON u.id = tm.user_id "
+                    "JOIN app.stages st ON st.event_id = t.event_id AND st.kind = 'main' "
+                    "JOIN app.assignments a ON a.stage_id = st.id "
+                    "JOIN app.stages lst ON lst.event_id = t.event_id AND lst.kind = 'level' AND lst.ordinal = :ordinal "
+                    "WHERE u.email = 'p1.team1@example.com' LIMIT 1"
+                ),
+                {"ordinal": ordinal},
+            )
+            .mappings()
+            .one()
+        )
+        reviewer_id = session.execute(text("SELECT id FROM app.users WHERE role = 'reviewer' LIMIT 1")).scalar_one()
+    return {**{key: str(value) for key, value in case.items()}, "reviewer_id": str(reviewer_id)}
+
+
+@pytest.fixture()
+def level_case(seeded_db):
+    return _level_case(1)
+
+
+def _register_stage_version(case: dict) -> None:
+    """Register the challenge version on the case's stage.
+
+    The seed only assigns the challenge version to the main stage; stage-scoped
+    release math (penalty cap, release defaults) resolves the version through
+    app.assignments, so give a level stage the same registration the main
+    stage has before exercising release handlers on it."""
+    with app_session() as session:
+        session.execute(
+            text(
+                "INSERT INTO app.assignments (id, event_id, stage_id, challenge_version_id) "
+                "VALUES (CAST(:id AS uuid), CAST(:event AS uuid), CAST(:stage AS uuid), CAST(:version AS uuid))"
+            ),
+            {
+                "id": str(uuid.uuid4()),
+                "event": case["event_id"],
+                "stage": case["stage_id"],
+                "version": case["challenge_version_id"],
+            },
+        )
+
+
+def _insert_bug(
+    case: dict,
+    *,
+    points: float = 100,
+    category: str = "logic",
+    level: int | None = None,
+    alias: str = "wrong row",
+    file_path: str = "routes/notes.js",
+) -> str:
     code = f"TEST-BUG-{uuid.uuid4().hex[:8]}"
     bug_id = uuid.uuid4()
     with gt_session() as session:
         session.execute(
             text(
                 "INSERT INTO gt.gt_bugs "
-                "(id, challenge_version_id, code, title, severity, category, points, root_cause_group, explanation) "
+                "(id, challenge_version_id, code, title, severity, category, points, root_cause_group, explanation, level) "
                 "VALUES (CAST(:id AS uuid), CAST(:version AS uuid), :code, :title, 'high', :category, :points, "
-                ":root_cause, 'Synthetic evaluator fixture.')"
+                ":root_cause, 'Synthetic evaluator fixture.', :level)"
             ),
             {
                 "id": str(bug_id),
@@ -81,21 +144,22 @@ def _insert_bug(case: dict, *, points: float = 100, category: str = "logic") -> 
                 "category": category,
                 "points": points,
                 "root_cause": f"root-{code}",
+                "level": level,
             },
         )
         session.execute(
             text(
                 "INSERT INTO gt.gt_aliases (id, bug_id, keyword, weight) "
-                "VALUES (CAST(:id AS uuid), CAST(:bug AS uuid), 'wrong row', 1.0)"
+                "VALUES (CAST(:id AS uuid), CAST(:bug AS uuid), :alias, 1.0)"
             ),
-            {"id": str(uuid.uuid4()), "bug": str(bug_id)},
+            {"id": str(uuid.uuid4()), "bug": str(bug_id), "alias": alias},
         )
         session.execute(
             text(
                 "INSERT INTO gt.gt_locations (id, bug_id, file_path, line_start, line_end, is_primary) "
-                "VALUES (CAST(:id AS uuid), CAST(:bug AS uuid), 'routes/notes.js', 10, 12, true)"
+                "VALUES (CAST(:id AS uuid), CAST(:bug AS uuid), :fp, 10, 12, true)"
             ),
-            {"id": str(uuid.uuid4()), "bug": str(bug_id)},
+            {"id": str(uuid.uuid4()), "bug": str(bug_id), "fp": file_path},
         )
     return code
 
@@ -136,10 +200,13 @@ def _insert_submission(
     user_id = user_id or case["user_id"]
     # AUD-022: level_report submissions are attached to the level stage their
     # payload claims (level 2 fixtures go to the Level 2 stage), so the
-    # evaluator's server-owned stage ordinal matches the test intent.
+    # evaluator's server-owned stage ordinal matches the test intent. The
+    # ordinal-parameterized _level_case already pins case["stage_id"] to the
+    # requested level stage, so it falls back to it when the case carries no
+    # explicit level2_stage_id.
     stage_id = case["stage_id"]
     if kind == "level_report" and int(payload.get("level_no") or 1) == 2:
-        stage_id = case["level2_stage_id"]
+        stage_id = case.get("level2_stage_id") or case["stage_id"]
     with app_session() as session:
         session.execute(
             text(
@@ -436,11 +503,11 @@ def test_persisted_rejection_overrides_queue_payload_and_remains_invalid(evaluat
     assert _ledger(submission_id) == []
 
 
-def test_review_and_test_results_score_every_claimed_unit(evaluation_case):
-    logic_bug = _insert_bug(evaluation_case, category="logic")
-    data_bug = _insert_bug(evaluation_case, category="data_handling")
+def test_review_and_test_results_score_every_claimed_unit(level_case):
+    logic_bug = _insert_bug(level_case, category="logic")
+    data_bug = _insert_bug(level_case, category="data_handling")
     submission_id = _insert_submission(
-        evaluation_case,
+        level_case,
         "level_report",
         {
             "level_no": 1,
@@ -459,7 +526,7 @@ def test_review_and_test_results_score_every_claimed_unit(evaluation_case):
             {
                 "id": str(review_id),
                 "submission": submission_id,
-                "reviewer": evaluation_case["reviewer_id"],
+                "reviewer": level_case["reviewer_id"],
                 "rubric": json.dumps({"code_quality": 1.0, "root_cause": 1.0}),
             },
         )
@@ -552,10 +619,10 @@ def _level_flag(*, category: str = "logic", file_path: str = "routes/notes.js", 
     }
 
 
-def test_level_full_match_persists_one_claim_evidence_entry_and_review_job(evaluation_case):
-    bug_code = _insert_bug(evaluation_case)
+def test_level_full_match_persists_one_claim_evidence_entry_and_review_job(level_case):
+    bug_code = _insert_bug(level_case)
     submission_id = _insert_submission(
-        evaluation_case,
+        level_case,
         "level_report",
         {"level_no": 1, "flags": [_level_flag()]},
     )
@@ -574,11 +641,11 @@ def test_level_full_match_persists_one_claim_evidence_entry_and_review_job(evalu
     assert jobs[0]["payload"]["reason"] == "auto_accept_confirm"
 
 
-def test_level_duplicate_submission_stays_duplicate_without_another_award(evaluation_case):
-    bug_code = _insert_bug(evaluation_case)
+def test_level_duplicate_submission_stays_duplicate_without_another_award(level_case):
+    bug_code = _insert_bug(level_case)
     payload = {"level_no": 1, "flags": [_level_flag()]}
-    first = _insert_submission(evaluation_case, "level_report", payload)
-    second = _insert_submission(evaluation_case, "level_report", payload)
+    first = _insert_submission(level_case, "level_report", payload)
+    second = _insert_submission(level_case, "level_report", payload)
 
     evaluator_level.evaluate_level_submission({"submission_id": first, "level_no": 1})
     evaluator_level.evaluate_level_submission({"submission_id": second, "level_no": 1})
@@ -593,13 +660,13 @@ def test_level_duplicate_submission_stays_duplicate_without_another_award(evalua
     assert claims == 1
 
 
-def test_level_partial_match_routes_to_confirmation_without_scoring(evaluation_case):
+def test_level_partial_match_routes_to_confirmation_without_scoring(level_case):
     """Location-aligned, category outside the family, no alias evidence:
     decide() routes it for confirmation (accept_partial branch) and nothing
     scores before a reviewer confirms."""
-    _insert_bug(evaluation_case, category="data_handling")
+    _insert_bug(level_case, category="data_handling")
     submission_id = _insert_submission(
-        evaluation_case,
+        level_case,
         "level_report",
         {"level_no": 1, "flags": [_level_flag(category="injection", alias_free=True)]},
     )
@@ -614,13 +681,13 @@ def test_level_partial_match_routes_to_confirmation_without_scoring(evaluation_c
     assert jobs[0]["payload"]["reason"] == "level1_accept_partial"
 
 
-def test_level_same_family_match_routes_to_review_without_scoring(evaluation_case):
+def test_level_same_family_match_routes_to_review_without_scoring(level_case):
     """Location-aligned, category in the same taxonomy family (error_handling
     family includes logic, so C=0.6), still no alias evidence: borderline
     match routed to human review, never scored."""
-    _insert_bug(evaluation_case)
+    _insert_bug(level_case)
     submission_id = _insert_submission(
-        evaluation_case,
+        level_case,
         "level_report",
         {"level_no": 1, "flags": [_level_flag(category="error_handling", alias_free=True)]},
     )
@@ -634,14 +701,15 @@ def test_level_same_family_match_routes_to_review_without_scoring(evaluation_cas
     assert jobs[0]["payload"]["reason"] == "level1_needs_review"
 
 
-def test_level2_decoy_site_report_cannot_auto_accept_the_chain(evaluation_case):
+def test_level2_decoy_site_report_cannot_auto_accept_the_chain(seeded_db):
     """The coverage gate is the anti-symptom mechanism: a one-location report
     at a Level 2 unit's breadcrumb site with alias-bearing text must never
     auto-accept the full chain award (expansion spec 5.1)."""
+    case = _level_case(2)
     manifest_bug = gt_bug("BUG-16")
     decoy = next(loc for loc in manifest_bug["locations"] if not loc["primary"])
     submission_id = _insert_submission(
-        evaluation_case,
+        case,
         "level_report",
         {
             "level_no": 2,
@@ -669,10 +737,10 @@ def test_level2_decoy_site_report_cannot_auto_accept_the_chain(evaluation_case):
     assert _ledger(submission_id) == []
 
 
-def test_level_invalid_report_is_rejected_without_review_or_score(evaluation_case):
-    _insert_bug(evaluation_case)
+def test_level_invalid_report_is_rejected_without_review_or_score(level_case):
+    _insert_bug(level_case)
     submission_id = _insert_submission(
-        evaluation_case,
+        level_case,
         "level_report",
         {"level_no": 1, "flags": [_level_flag(file_path="")]},
     )
@@ -681,6 +749,136 @@ def test_level_invalid_report_is_rejected_without_review_or_score(evaluation_cas
 
     assert _submission_row(submission_id)["status"] == "rejected_auto"
     assert _ledger(submission_id) == []
+    assert _jobs() == []
+
+
+def test_forged_payload_level_no_cannot_override_stage_level(level_case):
+    """AUD-022: the ground-truth level searched by the evaluator follows the
+    server-owned stage row only. The submission payload forges level_no=2 and
+    the job payload forges level_no=3, both distinct from the stage's level 1:
+    the level-1 control flag still claims the level-1 bug, and the flag
+    crafted for the level-2 bug matches nothing (the level-2 unit is not in
+    the candidate set)."""
+    l1_code = _insert_bug(level_case, level=1)
+    l2_code = _insert_bug(
+        level_case,
+        level=2,
+        alias="skips outbox rows",
+        file_path="routes/digest.js",
+    )
+    forged_flag = {
+        "title": "Forged level-2 report",
+        "category": "logic",
+        # Crafted for the level-2 unit (alias + location): it would auto-accept
+        # if a payload level were believed; at level 1 it matches nothing.
+        "description": "skips outbox rows",
+        "evidence": "",
+        "locations": [{"file_path": "routes/digest.js", "line_start": 10, "line_end": 12}],
+    }
+    submission_id = _insert_submission(
+        level_case,
+        "level_report",
+        {"level_no": 2, "flags": [forged_flag, _level_flag()]},
+    )
+
+    evaluator_level.evaluate_level_submission({"submission_id": submission_id, "level_no": 3})
+
+    assert _submission_row(submission_id)["status"] == "matched_auto"
+    with app_session() as session:
+        flag_rows = (
+            session.execute(
+                text(
+                    "SELECT flag_index, outcome, matched_bug_code FROM app.submission_flag_results "
+                    "WHERE submission_id = CAST(:id AS uuid) ORDER BY flag_index"
+                ),
+                {"id": submission_id},
+            )
+            .mappings()
+            .all()
+        )
+        claimed = (
+            session.execute(
+                text("SELECT award_unit_id FROM app.award_claims WHERE submission_id = CAST(:id AS uuid)"),
+                {"id": submission_id},
+            )
+            .scalars()
+            .all()
+        )
+    assert [row["outcome"] for row in flag_rows] == ["reject_invalid", "accept_full"]
+    assert [row["matched_bug_code"] for row in flag_rows] == [None, l1_code]
+    assert set(claimed) == {l1_code}
+    assert [row["award_unit_id"] for row in _ledger(submission_id) if row["component"] == "evidence_report"] == [
+        l1_code
+    ]
+    with app_session() as session:
+        assert (
+            session.execute(
+                text("SELECT count(*) FROM app.award_claims WHERE award_unit_id = :code"), {"code": l2_code}
+            ).scalar_one()
+            == 0
+        )
+        assert (
+            session.execute(
+                text("SELECT count(*) FROM app.score_ledger_entries WHERE award_unit_id = :code"), {"code": l2_code}
+            ).scalar_one()
+            == 0
+        )
+
+
+def test_level_submission_on_non_level_stage_fails_closed(evaluation_case):
+    """AUD-022: a level_report attached to a non-level stage is a data
+    integrity failure. The handler must fail closed (the job retries, then
+    dead-letters) and leave no partial state: the EVALUATING transition rolls
+    back with the transaction."""
+    case = {**evaluation_case, "stage_id": evaluation_case["main_stage_id"]}
+    submission_id = _insert_submission(
+        case,
+        "level_report",
+        {"level_no": 1, "flags": [_level_flag()]},
+    )
+
+    with pytest.raises(ValueError, match="refusing to derive a level from payload data"):
+        evaluator_level.evaluate_level_submission({"submission_id": submission_id, "level_no": 1})
+
+    with app_session() as session:
+        state = (
+            session.execute(
+                text("SELECT status, evaluation_state FROM app.submissions WHERE id = CAST(:id AS uuid)"),
+                {"id": submission_id},
+            )
+            .mappings()
+            .one()
+        )
+        assert state["status"] == "received"
+        assert state["evaluation_state"] == "RECEIVED"
+        assert (
+            session.execute(
+                text("SELECT count(*) FROM app.submission_flag_results WHERE submission_id = CAST(:id AS uuid)"),
+                {"id": submission_id},
+            ).scalar_one()
+            == 0
+        )
+        assert (
+            session.execute(
+                text("SELECT count(*) FROM app.score_ledger_entries WHERE submission_id = CAST(:id AS uuid)"),
+                {"id": submission_id},
+            ).scalar_one()
+            == 0
+        )
+        assert (
+            session.execute(
+                text("SELECT count(*) FROM app.review_items WHERE submission_id = CAST(:id AS uuid)"),
+                {"id": submission_id},
+            ).scalar_one()
+            == 0
+        )
+        assert (
+            session.execute(
+                text("SELECT count(*) FROM app.award_claims WHERE submission_id = CAST(:id AS uuid)"),
+                {"id": submission_id},
+            ).scalar_one()
+            == 0
+        )
     assert _jobs() == []
 
 
@@ -713,15 +911,15 @@ def test_level_artifact_opens_only_one_review_item_across_sequential_delivery(ev
 
 
 @pytest.mark.parametrize("released_status", ["released", "final"])
-def test_release_scores_once_keeps_feedback_hidden_until_release_and_populates_points(evaluation_case, released_status):
-    _insert_bug(evaluation_case, points=100)
+def test_release_scores_once_keeps_feedback_hidden_until_release_and_populates_points(level_case, released_status):
+    _insert_bug(level_case, points=100)
     accepted = _insert_submission(
-        evaluation_case,
+        level_case,
         "level_report",
         {"level_no": 1, "flags": [_level_flag()]},
     )
     evaluator_level.evaluate_level_submission({"submission_id": accepted, "level_no": 1})
-    rejected = _insert_submission(evaluation_case, "bug_report", {})
+    rejected = _insert_submission(level_case, "bug_report", {})
     with app_session() as session:
         session.execute(
             text("UPDATE app.submissions SET status = 'rejected_auto' WHERE id = CAST(:id AS uuid)"),
@@ -729,10 +927,11 @@ def test_release_scores_once_keeps_feedback_hidden_until_release_and_populates_p
         )
         session.execute(
             text("UPDATE app.stages SET status = 'evaluating' WHERE id = CAST(:id AS uuid)"),
-            {"id": evaluation_case["stage_id"]},
+            {"id": level_case["stage_id"]},
         )
+    _register_stage_version(level_case)
 
-    evaluator.release_feedback({"stage_id": evaluation_case["stage_id"], "publish": False})
+    evaluator.release_feedback({"stage_id": level_case["stage_id"], "publish": False})
 
     assert _submission_row(accepted)["feedback_released"] is False
     assert _submission_row(rejected)["feedback_released"] is False
@@ -743,15 +942,15 @@ def test_release_scores_once_keeps_feedback_hidden_until_release_and_populates_p
                 "SELECT count(*) FROM app.score_ledger_entries WHERE stage_id = CAST(:stage AS uuid) "
                 "AND reason_code = 'INVALID_REPORT_PENALTY'"
             ),
-            {"stage": evaluation_case["stage_id"]},
+            {"stage": level_case["stage_id"]},
         ).scalar_one()
         session.execute(
             text("UPDATE app.stages SET status = :status WHERE id = CAST(:id AS uuid)"),
-            {"status": released_status, "id": evaluation_case["stage_id"]},
+            {"status": released_status, "id": level_case["stage_id"]},
         )
     assert penalties == 0
 
-    evaluator.release_feedback({"stage_id": evaluation_case["stage_id"], "publish": True})
+    evaluator.release_feedback({"stage_id": level_case["stage_id"], "publish": True})
 
     assert _submission_row(accepted)["feedback_released"] is True
     assert _submission_row(rejected)["feedback_released"] is True
@@ -762,7 +961,7 @@ def test_release_scores_once_keeps_feedback_hidden_until_release_and_populates_p
                 "SELECT count(*) FROM app.score_ledger_entries WHERE stage_id = CAST(:stage AS uuid) "
                 "AND reason_code = 'INVALID_REPORT_PENALTY'"
             ),
-            {"stage": evaluation_case["stage_id"]},
+            {"stage": level_case["stage_id"]},
         ).scalar_one()
         points = (
             session.execute(
@@ -778,15 +977,15 @@ def test_release_scores_once_keeps_feedback_hidden_until_release_and_populates_p
     assert {str(row["id"]): float(row["points_visible"]) for row in points} == {accepted: 44.0, rejected: 0.0}
 
 
-def test_leaderboard_refresh_finalizes_release_before_taking_snapshot(evaluation_case):
-    _insert_bug(evaluation_case, points=100)
+def test_leaderboard_refresh_finalizes_release_before_taking_snapshot(level_case):
+    _insert_bug(level_case, points=100)
     accepted = _insert_submission(
-        evaluation_case,
+        level_case,
         "level_report",
         {"level_no": 1, "flags": [_level_flag()]},
     )
     evaluator_level.evaluate_level_submission({"submission_id": accepted, "level_no": 1})
-    rejected = _insert_submission(evaluation_case, "bug_report", {})
+    rejected = _insert_submission(level_case, "bug_report", {})
     with app_session() as session:
         session.execute(
             text("UPDATE app.submissions SET status = 'rejected_auto' WHERE id = CAST(:id AS uuid)"),
@@ -794,23 +993,24 @@ def test_leaderboard_refresh_finalizes_release_before_taking_snapshot(evaluation
         )
         session.execute(
             text("UPDATE app.stages SET status = 'released', results_published_at = NULL WHERE id = CAST(:id AS uuid)"),
-            {"id": evaluation_case["stage_id"]},
+            {"id": level_case["stage_id"]},
         )
+    _register_stage_version(level_case)
 
     # Snapshot refresh is not allowed to finalize scores or publish an unpublished stage.
-    evaluator.refresh_leaderboard({"stage_id": evaluation_case["stage_id"], "visibility": "public"})
+    evaluator.refresh_leaderboard({"stage_id": level_case["stage_id"], "visibility": "public"})
     assert _submission_row(accepted)["feedback_released"] is False
     with app_session() as session:
         assert (
             session.execute(
                 text("SELECT count(*) FROM app.leaderboard_snapshots WHERE stage_id = CAST(:stage AS uuid)"),
-                {"stage": evaluation_case["stage_id"]},
+                {"stage": level_case["stage_id"]},
             ).scalar_one()
             == 0
         )
 
-    evaluator.release_feedback({"stage_id": evaluation_case["stage_id"], "publish": True})
-    evaluator.refresh_leaderboard({"stage_id": evaluation_case["stage_id"], "visibility": "public"})
+    evaluator.release_feedback({"stage_id": level_case["stage_id"], "publish": True})
+    evaluator.refresh_leaderboard({"stage_id": level_case["stage_id"], "visibility": "public"})
 
     assert _submission_row(accepted)["feedback_released"] is True
     assert len([row for row in _ledger(accepted) if row["component"] == "code_review"]) == 1
@@ -820,16 +1020,16 @@ def test_leaderboard_refresh_finalizes_release_before_taking_snapshot(evaluation
                 "SELECT payload FROM app.leaderboard_snapshots WHERE stage_id = CAST(:stage AS uuid) "
                 "ORDER BY version DESC LIMIT 1"
             ),
-            {"stage": evaluation_case["stage_id"]},
+            {"stage": level_case["stage_id"]},
         ).scalar_one()
         penalty_count = session.execute(
             text(
                 "SELECT count(*) FROM app.score_ledger_entries WHERE stage_id = CAST(:stage AS uuid) "
                 "AND reason_code = 'INVALID_REPORT_PENALTY'"
             ),
-            {"stage": evaluation_case["stage_id"]},
+            {"stage": level_case["stage_id"]},
         ).scalar_one()
-    row = next(row for row in snapshot["rows"] if row["team_id"] == evaluation_case["team_id"])
+    row = next(row for row in snapshot["rows"] if row["team_id"] == level_case["team_id"])
     assert row["score"] == 41.5
     assert penalty_count == 1
 

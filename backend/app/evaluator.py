@@ -15,16 +15,30 @@ Score components per award unit (weights frozen in event config):
 from __future__ import annotations
 
 import json
-import uuid
 
 from sqlalchemy import text
 
 from . import jobs
 from .audit import audit_write
 from .db import app_session, gt_session
+from .errors import ApiError
 from .matching import GtBugView, GtLocation, decide
-from .review_decisions import REVIEW_DECISION_OUTCOMES
-from .scoring import add_ledger_entry, build_leaderboard, claim_award_unit, compute_award_points, save_snapshot
+from .review_decisions import REVIEW_DECISION_OUTCOMES, REVIEW_ITEM_DECIDED_STATUS, requeues_second_review
+from .scoring import (
+    DEFAULT_COMPONENT_WEIGHTS,
+    add_ledger_entry,
+    build_leaderboard,
+    claim_award_unit,
+    compute_award_points,
+    save_snapshot,
+)
+
+
+def _rubric_review_quality(rubric: dict) -> float:
+    """Raw rubric review quality (decision packet Q2, provisional): code_quality
+    x 0.4 + root_cause x 0.6. Callers apply their own floors/penalties on top;
+    hoisted so a ratification change to the two axes is one edit."""
+    return float(rubric.get("code_quality", 0)) * 0.4 + float(rubric.get("root_cause", 0)) * 0.6
 
 
 def _submission(session, submission_id: str):
@@ -33,7 +47,8 @@ def _submission(session, submission_id: str):
             text(
                 "SELECT s.id, s.kind, s.payload, s.status, s.stage_id, s.event_id, s.team_id, s.author_id, "
                 "s.challenge_version_id, s.flag_code, s.received_at, e.tenant_id, st.config AS stage_config, "
-                "st.rule_set_hash, e.config AS event_config "
+                "st.rule_set_hash, st.kind AS stage_kind, st.ordinal AS stage_ordinal, "
+                "e.config AS event_config "
                 "FROM app.submissions s JOIN app.stages st ON st.id = s.stage_id "
                 "JOIN app.events e ON e.id = s.event_id WHERE s.id = CAST(:sid AS uuid)"
             ),
@@ -115,65 +130,6 @@ def _has_component(
     return session.execute(text(query), params).first() is not None
 
 
-def _ticket_base_points(gts, challenge_version_id: str, ticket: str) -> float | None:
-    """Base points of one repair-ticket award unit (Levels 3/4, AUD-002): the
-    SUM of the gt.gt_bugs rows carrying that ticket for the submission's frozen
-    challenge version. GT reads go through the gt_admin session (AGENTS.md
-    trust boundary; app_api cannot read gt at all).
-
-    Returns None when the ticket has no rows for the version (unknown unit):
-    callers fail closed for that unit instead of paying a zero-point award.
-    """
-    row = (
-        gts.execute(
-            text(
-                "SELECT count(*) AS n, COALESCE(SUM(points), 0) AS pts FROM gt.gt_bugs "
-                "WHERE challenge_version_id = CAST(:v AS uuid) AND ticket = :t"
-            ),
-            {"v": challenge_version_id, "t": ticket},
-        )
-        .mappings()
-        .first()
-    )
-    if int(row["n"]) == 0:
-        return None
-    return float(row["pts"])
-
-
-def _artifact_review_qualities(rubric: dict) -> tuple[float, float]:
-    """Map the five-axis review rubric onto artifact review/evidence qualities.
-
-    provisional artifact rubric mapping; owner ratification pending (DEVANSH
-    spec Q2). The recorded rubric (routers/review.py RubricScores) carries
-    functionality, root_cause, code_quality, testing and evidence, each already
-    normalized to 0..1 at the API boundary; direct rubric rows are clamped here
-    so the ledger can never hold an out-of-range factor.
-
-      review_quality   = mean of the available axes among (functionality,
-                         root_cause, code_quality, testing)
-      evidence_quality = the evidence axis, floored at 0.0 (the unplanned_valid
-                         max(..., 0.6) floor deliberately does NOT apply)
-
-    accept_full applies no extra floor and accept_partial halves only the
-    review quality (mirroring the legacy behavior); the caller owns both
-    decision rules. The kind='bug_report'/'level_report' formula
-    (code_quality*0.4 + root_cause*0.6 with its 0.5 floor) is untouched, and no
-    scoring weight is changed by this mapping.
-    """
-
-    def _norm(value) -> float:
-        try:
-            return max(0.0, min(1.0, float(value)))
-        except (TypeError, ValueError):
-            return 0.0
-
-    review_axes = ("functionality", "root_cause", "code_quality", "testing")
-    available = [_norm(rubric[axis]) for axis in review_axes if rubric.get(axis) is not None]
-    review_quality = sum(available) / len(available) if available else 0.0
-    return review_quality, _norm(rubric.get("evidence"))
-
-
-# MANUAL-REVALIDATION (REM-013): auto-accept thresholds need a measured blind-validation precision gate before production trust; decide/decide_multi are deterministic but uncalibrated.
 @jobs.handler("evaluate_submission")
 def evaluate_submission(payload: dict) -> None:
     submission_id = payload["submission_id"]
@@ -184,11 +140,7 @@ def evaluate_submission(payload: dict) -> None:
         if sub["kind"] == "ctf_flag":
             jobs.enqueue(session, "verify_flag", {"submission_id": submission_id})
             return
-        weights = (
-            (sub["event_config"] or {})
-            .get("scoring", {})
-            .get("weights", {"functional_test": 0.5, "code_review": 0.3, "evidence_report": 0.2})
-        )
+        weights = (sub["event_config"] or {}).get("scoring", {}).get("weights", DEFAULT_COMPONENT_WEIGHTS)
         stage_cfg = sub["stage_config"] or {}
         rule_set = {
             "max_span": stage_cfg.get("max_span", 25),
@@ -449,17 +401,23 @@ ARTIFACT_EVALUABLE_STATUSES = ("received", "needs_review", "in_review")
 
 
 def _requeue_artifact_claim_attempts(session, rejected_sub) -> int:
-    """AUD-002 stranding recovery: re-run award-unit claiming for teammates.
+    """AUD-002 stranding recovery: re-park sibling artifacts for review (R4-M6).
 
-    The first-evaluated artifact of a team claims the stage's entire
-    repair-ticket set; when that submission is later rejected, its claims are
-    released, but artifacts teammates submitted in the meantime were evaluated
-    against the full claim set and hold nothing — the freed units would stay
-    stranded (rescore refuses non-bug_report kinds). After a rejected artifact
-    releases its claims, every OTHER still-evaluable artifact submission of the
-    same stage and team re-runs evaluate_level_submission, which is idempotent
-    (existing claims are pre-read, the review-item insert is deduped) and
-    re-claims the freed units.
+    The first-evaluated artifact of a team parks for review holding no
+    claims; when a reviewer ACCEPTS it, it claims the stage's entire
+    repair-ticket set. If that submission is later rejected (or the accept is
+    superseded), its claims are released - but sibling artifacts of the same
+    team were evaluated against the full claim set and hold nothing, so the
+    freed units would stay stranded: after the merge that removed eval-time
+    claiming, an evaluate_level_submission job for a sibling CANNOT re-claim
+    anything by itself (its handler only parks the artifact for review).
+
+    What this requeue actually does: it re-PARKS every other still-evaluable
+    artifact submission of the same stage and team (a fresh review item via
+    evaluate_level_submission, which is idempotent: existing claims are
+    pre-read, the review-item insert is deduped). Recovery of the freed
+    units therefore relies on a sibling's later review ACCEPT - an accepted
+    sibling claims the now-free units through _apply_level_artifact_accept.
 
     Returns the number of submissions a job was enqueued for.
     """
@@ -508,7 +466,11 @@ def _requeue_artifact_claim_attempts(session, rejected_sub) -> int:
                 "stage_id": stage_id,
                 "team_id": team_id,
                 "requeued_submissions": requeued,
-                "reason": "rejected artifact released award-unit claims; sibling artifacts re-run their claim attempt",
+                "reason": (
+                    "rejected artifact released award-unit claims; sibling artifacts "
+                    "re-parked for review (a sibling's later review accept claims the "
+                    "freed units; eval-time claiming no longer exists)"
+                ),
             },
             event_scope=f"event:{rejected_sub['event_id']}",
         )
@@ -516,6 +478,239 @@ def _requeue_artifact_claim_attempts(session, rejected_sub) -> int:
 
 
 # ANSWER-PACK (REM-007): rescore re-runs this deterministic evaluator via the admin-triggered rescore endpoint; the full answer-pack/candidate-bug escalation pipeline is deferred (owner decision).
+
+
+def _apply_level_artifact_accept(session, sub, decision: str, rubric: dict) -> None:
+    """Claim and pay every ticket unit for an accepted L3/L4 artifact (AUD-002).
+
+    Called from apply_review_outcome only for accept_full/accept_partial
+    decisions (a reject keeps the existing no-claims/no-payment path). The
+    flow per decision-packet Q1/Q2/Q4 (provisional, owner-ratification
+    pending, documented in docs/SCORING_MODEL.md):
+
+    - resolve the stage's frozen ticket units (app.award_units; fail closed
+      when the stage carries no ticket mapping) and claim each with the
+      idempotent claim_award_unit primitive;
+    - code_review: base x w_cr x review_quality with the SAME formula and
+      floors as bug-report accepts (accept_full floor 0.5,
+      accept_partial x0.5; root_cause 0.6 + code_quality 0.4);
+    - evidence_report: base x w_er x max(rubric evidence axis, 0.6) — the
+      same treatment the unplanned_valid branch gives the evidence axis;
+      artifacts have no alias evidence, and the evidence axis is FLOORED at
+      0.6 (a missing axis is scored as the 0.6 default, a higher axis wins
+      as-is), so the component is never silently dropped;
+    - functional_test: paid here only for tickets whose per-ticket results
+      already exist (results-before-review ordering); passed=0 pays nothing.
+      The results-after-review ordering is converged by the
+      apply_level_test_results handler; both write through the same
+      dedupe_award ledger primitive, so either ordering converges to the
+      same totals and a re-run of either job cannot double-pay.
+
+    Weights come from the event config exactly like every other component
+    path (no hardcoded values). The publication-marker gate was already
+    checked by the caller.
+    """
+    from .award_units import resolve_stage_tickets
+    from .scoring import finalize_submission_score
+
+    # Race hardening (review round 3, M1): serialize per-team artifact
+    # accepts END-TO-END, not just the finalize step. Without this lock,
+    # two concurrent apply_review_outcome workers for the same team relied
+    # on ON CONFLICT row-lock arbitration: the loser's INSERT stalls on the
+    # winner's uncommitted claim until the winner commits (convergent no-op
+    # for the loser), and divergent unit iteration order produced
+    # DeadlockDetected aborts - the job then retries and converges, so
+    # ledger integrity held, but the outcome was nondeterministic (which
+    # submission holds the pool depended on the deadlock victim) and the
+    # retry churn is operator noise. Taking the team row here, BEFORE the
+    # claim loop, makes the outcome deterministic first-come: worker A's
+    # claim+pay+finalize commits first; worker B then claims nothing, pays
+    # nothing, and finalizes a 0-point submission without reversing - no
+    # deadlock, no retry. The lock is re-taken inside
+    # finalize_submission_score by the SAME transaction - a no-op.
+    session.execute(
+        text("SELECT id FROM app.teams WHERE id = CAST(:tid AS uuid) FOR UPDATE"),
+        {"tid": str(sub["team_id"])},
+    )
+    submission_id = str(sub["id"])
+    # R4-H3: re-read the submission status UNDER the lock. A concurrent
+    # reject of this same submission (or of a sibling whose claims were
+    # released and re-judged) may have committed a terminal rejection
+    # between the caller's read and this lock; claiming and paying tickets
+    # for an already-rejected submission would leave award claims and ledger
+    # rows the reject path can no longer reverse (it already ran). Skip the
+    # claim/payment entirely in that case - the job still completes, so
+    # at-least-once delivery stays safe - but still finalize so the
+    # submission's score row reflects the (zero) ledger truth.
+    current_status = session.execute(
+        text("SELECT status FROM app.submissions WHERE id = CAST(:sid AS uuid)"),
+        {"sid": submission_id},
+    ).scalar_one_or_none()
+    if current_status in ("rejected_auto", "rejected"):
+        # Terminal reject statuses: REVIEW_DECISION_OUTCOMES maps
+        # reject_invalid to 'rejected_auto'; 'rejected' is kept in the guard
+        # for any future manual-reject status so this skip stays correct.
+        # Still enqueue the convergence job (deduped like the accept path) so
+        # any per-ticket results recorded before the reject are converged by
+        # the holder-aware payment loop under its own locks - it sees no
+        # claims (the reject released them) and pays nothing.
+        pending_convergence = session.execute(
+            text(
+                "SELECT 1 FROM app.jobs WHERE kind = 'apply_level_test_results' "
+                "AND payload ->> 'submission_id' = :sid AND status IN ('queued', 'running') LIMIT 1"
+            ),
+            {"sid": submission_id},
+        ).first()
+        if not pending_convergence:
+            jobs.enqueue(session, "apply_level_test_results", {"submission_id": submission_id})
+        finalize_submission_score(
+            session,
+            submission_id=submission_id,
+            stage_id=str(sub["stage_id"]),
+            team_id=str(sub["team_id"]),
+            event_id=str(sub["event_id"]),
+            author_id=str(sub["author_id"]),
+            tenant_id=str(sub["tenant_id"]),
+            received_at=sub["received_at"],
+            kind=sub["kind"],
+        )
+        return
+    stage_id = str(sub["stage_id"])
+    units = resolve_stage_tickets(session, stage_id)
+    weights = (sub["event_config"] or {}).get("scoring", {}).get("weights", DEFAULT_COMPONENT_WEIGHTS)
+    review_quality = _rubric_review_quality(rubric)
+    if decision == "accept_full":
+        review_quality = max(review_quality, 0.5)
+    if decision == "accept_partial":
+        review_quality *= 0.5
+    # Q2 disposition: artifacts have no alias evidence, so the evidence axis
+    # (0..1) floors at the 0.6 default the unplanned-valid branch already
+    # uses; `testing`/`functionality` stay recorded-but-not-scored in v1.
+    evidence_quality = max(float(rubric.get("evidence", 0) or 0), 0.6)
+    submission_id = str(sub["id"])
+    # per-ticket results recorded before the review accept (either ordering
+    # must converge): fraction applies to that ticket's unit ONLY.
+    recorded: dict[str, tuple[int, int]] = {
+        row["ticket_id"]: (int(row["tests_passed"]), int(row["tests_total"]))
+        for row in session.execute(
+            text(
+                "SELECT ticket_id, tests_passed, tests_total FROM app.level_ticket_results "
+                "WHERE stage_id = CAST(:s AS uuid) AND team_id = CAST(:t AS uuid) AND level_no = :lvl"
+            ),
+            {"s": stage_id, "t": str(sub["team_id"]), "lvl": int(sub["stage_ordinal"])},
+        )
+        .mappings()
+        .all()
+    }
+    for unit in units:
+        claimed = claim_award_unit(
+            session,
+            event_id=str(sub["event_id"]),
+            stage_id=stage_id,
+            team_id=str(sub["team_id"]),
+            award_unit_id=unit.award_unit_id,
+            submission_id=submission_id,
+        )
+        if not claimed:
+            # Another submission of this team already holds the unit (e.g. a
+            # re-run after a second member's artifact was accepted first);
+            # ledger dedupe would no-op anyway - skip before computing points.
+            continue
+        pts = compute_award_points(
+            unit.base_points,
+            weights,
+            test_fraction=0.0,
+            review_quality=review_quality,
+            evidence_quality=evidence_quality,
+        )
+        add_ledger_entry(
+            session,
+            tenant_id=str(sub["tenant_id"]),
+            event_id=str(sub["event_id"]),
+            stage_id=stage_id,
+            team_id=str(sub["team_id"]),
+            submission_id=submission_id,
+            award_unit_id=unit.award_unit_id,
+            component="code_review",
+            kind="award",
+            points=pts["code_review"],
+            reason_code=decision.upper(),
+            note=f"ticket={unit.ticket_id} rubric={json.dumps(rubric, default=str)[:300]}",
+            dedupe_award=True,
+        )
+        add_ledger_entry(
+            session,
+            tenant_id=str(sub["tenant_id"]),
+            event_id=str(sub["event_id"]),
+            stage_id=stage_id,
+            team_id=str(sub["team_id"]),
+            submission_id=submission_id,
+            award_unit_id=unit.award_unit_id,
+            component="evidence_report",
+            kind="award",
+            points=pts["evidence_report"],
+            reason_code=decision.upper(),
+            note=f"ticket={unit.ticket_id} evidence_quality={evidence_quality:.2f} (max(axis, 0.6), Q2 provisional)",
+            dedupe_award=True,
+        )
+        passed_total = recorded.get(unit.ticket_id)
+        if passed_total is not None and passed_total[0] >= 1:
+            passed, total = passed_total
+            func_pts = compute_award_points(
+                unit.base_points,
+                weights,
+                test_fraction=passed / total,
+                review_quality=0.0,
+                evidence_quality=0.0,
+            )
+            add_ledger_entry(
+                session,
+                tenant_id=str(sub["tenant_id"]),
+                event_id=str(sub["event_id"]),
+                stage_id=stage_id,
+                team_id=str(sub["team_id"]),
+                submission_id=submission_id,
+                award_unit_id=unit.award_unit_id,
+                component="functional_test",
+                kind="award",
+                points=func_pts["functional_test"],
+                reason_code="TEST_RESULTS",
+                note=f"ticket={unit.ticket_id} passed {passed}/{total}",
+                dedupe_award=True,
+            )
+    # Review fix (wave 1, cycle 2): self-enqueue the convergence job from the
+    # accept transaction. If apply_level_test_results already ran while this
+    # transaction was in flight (results recorded before the review decision),
+    # it saw no claims and paid nothing; this job runs strictly after THIS
+    # commit, sees the claims, and pays any missing functional_test component.
+    # Re-runs are exactly-once (dedupe_award + _has_component), so double
+    # enqueue with the router's job cannot double-pay. R4: the enqueue is
+    # deduped against a queued/running job for the same submission (the same
+    # NOT-EXISTS guard _requeue_artifact_claim_attempts uses), so repeated
+    # at-least-once redelivery of the accept cannot stack unbounded no-op
+    # convergence jobs behind the release barrier.
+    pending_convergence = session.execute(
+        text(
+            "SELECT 1 FROM app.jobs WHERE kind = 'apply_level_test_results' "
+            "AND payload ->> 'submission_id' = :sid AND status IN ('queued', 'running') LIMIT 1"
+        ),
+        {"sid": submission_id},
+    ).first()
+    if not pending_convergence:
+        jobs.enqueue(session, "apply_level_test_results", {"submission_id": submission_id})
+    finalize_submission_score(
+        session,
+        submission_id=submission_id,
+        stage_id=stage_id,
+        team_id=str(sub["team_id"]),
+        event_id=str(sub["event_id"]),
+        author_id=str(sub["author_id"]),
+        tenant_id=str(sub["tenant_id"]),
+        received_at=sub["received_at"],
+        kind=sub["kind"],
+    )
+
+
 @jobs.handler("apply_review_outcome")
 def apply_review_outcome(payload: dict) -> None:
     """Apply the persisted reviewer decision to every claimed award unit."""
@@ -544,7 +739,51 @@ def apply_review_outcome(payload: dict) -> None:
             return
         decision = review["decision"]
         rubric = review["rubric"] or {}
+        # R4-H3: serialize every review-outcome branch on the team row. The
+        # reject branch reverses ledger rows and releases claims while the
+        # accept branches claim and pay, and apply_level_test_results /
+        # _apply_level_artifact_accept pay the same components: without this
+        # lock a reject can interleave with a late per-ticket payment and the
+        # rejected submission's ledger stops netting to zero. Lock order
+        # matches every other team locker: stage FOR SHARE above, then teams
+        # FOR UPDATE here, before any decision branch runs.
+        session.execute(
+            text("SELECT id FROM app.teams WHERE id = CAST(:tid AS uuid) FOR UPDATE"),
+            {"tid": str(sub["team_id"])},
+        )
         if decision in ("accept_full", "accept_partial"):
+            if sub["kind"] == "level_artifact":
+                # AUD-002: an accepted L3/L4 artifact claims and pays its own
+                # award units (previously the accept branch paid only units
+                # already claimed, so a level_artifact - which claims nothing
+                # at evaluation time - scored zero while looking decided).
+                # A review reject keeps the no-claims/no-payment path below.
+                # The early return skips the shared post-accept review-items
+                # update on purpose: record_decision already terminalized the
+                # review item in the same router transaction, so there is
+                # nothing left to converge here (the non-artifact accept
+                # branch below behaves identically for decided items).
+                _apply_level_artifact_accept(session, sub, decision, rubric)
+                # Review fix (round 3, nit 2): an accepted artifact's
+                # evaluation is terminal (claims paid, submission score
+                # finalized), so evaluation_state must leave NEEDS_REVIEW -
+                # the artifact evaluator parked it there while the review
+                # was pending. No consumer today, but admin filters keyed on
+                # evaluation_state would otherwise show accepted artifacts as
+                # unfinished forever. R4-H3: the status write is guarded so a
+                # redelivered accept cannot resurrect a submission that a
+                # later, terminal reject already moved to rejected_auto
+                # (_apply_level_artifact_accept skipped payment for exactly
+                # that reason; flipping the status back to 'decided' would
+                # hide the rejection from release-time accounting).
+                session.execute(
+                    text(
+                        "UPDATE app.submissions SET status=:st, evaluation_state='SCORED' "
+                        "WHERE id = CAST(:sid AS uuid) AND status <> 'rejected_auto'"
+                    ),
+                    {"st": REVIEW_DECISION_OUTCOMES[decision].submission_status, "sid": submission_id},
+                )
+                return
             claims = (
                 session.execute(
                     text("SELECT award_unit_id FROM app.award_claims WHERE submission_id = CAST(:sid AS uuid)"),
@@ -553,117 +792,45 @@ def apply_review_outcome(payload: dict) -> None:
                 .scalars()
                 .all()
             )
-            weights = (
-                (sub["event_config"] or {})
-                .get("scoring", {})
-                .get("weights", {"functional_test": 0.5, "code_review": 0.3, "evidence_report": 0.2})
+            weights = (sub["event_config"] or {}).get("scoring", {}).get("weights", DEFAULT_COMPONENT_WEIGHTS)
+            review_quality = _rubric_review_quality(rubric)
+            if decision == "accept_full":
+                review_quality = max(review_quality, 0.5)
+            if decision == "accept_partial":
+                review_quality *= 0.5
+            for unit_id in claims:
+                if _has_component(session, submission_id, "code_review", unit_id):
+                    continue
+                with gt_session() as gts:
+                    bug = gts.execute(
+                        text(
+                            "SELECT points FROM gt.gt_bugs WHERE code = :c AND challenge_version_id = CAST(:v AS uuid)"
+                        ),
+                        {"c": unit_id, "v": str(sub["challenge_version_id"])},
+                    ).first()
+                bug_points = float(bug[0]) if bug else 0.0
+                pts = compute_award_points(
+                    bug_points, weights, test_fraction=0.0, review_quality=review_quality, evidence_quality=0.0
+                )
+                add_ledger_entry(
+                    session,
+                    tenant_id=str(sub["tenant_id"]),
+                    event_id=str(sub["event_id"]),
+                    stage_id=str(sub["stage_id"]),
+                    team_id=str(sub["team_id"]),
+                    submission_id=submission_id,
+                    award_unit_id=unit_id,
+                    component="code_review",
+                    kind="award",
+                    points=pts["code_review"],
+                    reason_code=decision.upper(),
+                    note=f"rubric={json.dumps(rubric, default=str)[:300]}",
+                    dedupe_award=True,
+                )
+            session.execute(
+                text("UPDATE app.submissions SET status=:st WHERE id = CAST(:sid AS uuid)"),
+                {"st": REVIEW_DECISION_OUTCOMES[decision].submission_status, "sid": submission_id},
             )
-            if sub["kind"] == "level_artifact":
-                # AUD-002: artifact claims are repair-ticket units; pay the
-                # review and evidence components per claimed unit from the
-                # provisional rubric mapping (see _artifact_review_qualities).
-                # accept_full keeps review_quality as computed (no legacy 0.5
-                # floor); accept_partial halves it below. functional_test is
-                # NOT paid here: it comes from per-ticket test results.
-                review_quality, evidence_quality = _artifact_review_qualities(rubric)
-                if decision == "accept_partial":
-                    review_quality *= 0.5
-                for unit_id in sorted(str(u) for u in claims):
-                    with gt_session() as gts:
-                        bug_points = _ticket_base_points(gts, str(sub["challenge_version_id"]), unit_id)
-                    if bug_points is None or bug_points <= 0:
-                        # unknown/zero-base unit: nothing to pay, never a
-                        # zero-point award row (fail closed, spec 6.3)
-                        continue
-                    pts = compute_award_points(
-                        bug_points,
-                        weights,
-                        test_fraction=0.0,
-                        review_quality=review_quality,
-                        evidence_quality=evidence_quality,
-                    )
-                    if not _has_component(session, submission_id, "code_review", unit_id):
-                        add_ledger_entry(
-                            session,
-                            tenant_id=str(sub["tenant_id"]),
-                            event_id=str(sub["event_id"]),
-                            stage_id=str(sub["stage_id"]),
-                            team_id=str(sub["team_id"]),
-                            submission_id=submission_id,
-                            award_unit_id=unit_id,
-                            component="code_review",
-                            kind="award",
-                            points=pts["code_review"],
-                            reason_code=decision.upper(),
-                            note=f"artifact review_quality={review_quality:.2f} rubric={json.dumps(rubric, default=str)[:300]}",
-                            dedupe_award=True,
-                        )
-                    if not _has_component(session, submission_id, "evidence_report", unit_id):
-                        add_ledger_entry(
-                            session,
-                            tenant_id=str(sub["tenant_id"]),
-                            event_id=str(sub["event_id"]),
-                            stage_id=str(sub["stage_id"]),
-                            team_id=str(sub["team_id"]),
-                            submission_id=submission_id,
-                            award_unit_id=unit_id,
-                            component="evidence_report",
-                            kind="award",
-                            points=pts["evidence_report"],
-                            reason_code=decision.upper(),
-                            note=f"artifact evidence_quality={evidence_quality:.2f} rubric={json.dumps(rubric, default=str)[:300]}",
-                            dedupe_award=True,
-                        )
-                session.execute(
-                    text("UPDATE app.submissions SET status=:st WHERE id = CAST(:sid AS uuid)"),
-                    # AUD-017/REM-050: the accept decision's submission status
-                    # comes from the shared review_decisions mapping (same
-                    # source as the review router).
-                    {"st": REVIEW_DECISION_OUTCOMES[decision].submission_status, "sid": submission_id},
-                )
-            else:
-                # legacy bug_report/level_report formula (unchanged): the review
-                # quality is code_quality*0.4 + root_cause*0.6 with the floors
-                # below; only the code_review component is paid here.
-                review_quality = float(rubric.get("code_quality", 0)) * 0.4 + float(rubric.get("root_cause", 0)) * 0.6
-                if decision == "accept_full":
-                    review_quality = max(review_quality, 0.5)
-                if decision == "accept_partial":
-                    review_quality *= 0.5
-                for unit_id in claims:
-                    if _has_component(session, submission_id, "code_review", unit_id):
-                        continue
-                    with gt_session() as gts:
-                        bug = gts.execute(
-                            text(
-                                "SELECT points FROM gt.gt_bugs WHERE code = :c AND challenge_version_id = CAST(:v AS uuid)"
-                            ),
-                            {"c": unit_id, "v": str(sub["challenge_version_id"])},
-                        ).first()
-                    bug_points = float(bug[0]) if bug else 0.0
-                    pts = compute_award_points(
-                        bug_points, weights, test_fraction=0.0, review_quality=review_quality, evidence_quality=0.0
-                    )
-                    add_ledger_entry(
-                        session,
-                        tenant_id=str(sub["tenant_id"]),
-                        event_id=str(sub["event_id"]),
-                        stage_id=str(sub["stage_id"]),
-                        team_id=str(sub["team_id"]),
-                        submission_id=submission_id,
-                        award_unit_id=unit_id,
-                        component="code_review",
-                        kind="award",
-                        points=pts["code_review"],
-                        reason_code=decision.upper(),
-                        note=f"rubric={json.dumps(rubric, default=str)[:300]}",
-                        dedupe_award=True,
-                    )
-                session.execute(
-                    text("UPDATE app.submissions SET status=:st WHERE id = CAST(:sid AS uuid)"),
-                    # AUD-017/REM-050: shared decision mapping (decided).
-                    {"st": REVIEW_DECISION_OUTCOMES[decision].submission_status, "sid": submission_id},
-                )
         elif decision == "reject_invalid":
             # REM-011: a rejected report that was auto-awarded (evidence_report ledger
             # entry + award claim) must net to zero: append one reversal entry per
@@ -728,33 +895,41 @@ def apply_review_outcome(payload: dict) -> None:
                         "sid": submission_id,
                     },
                 )
+            # R4-M6: terminal reject must also mark the evaluation finished:
+            # without evaluation_state='SCORED' a rejected submission stays in
+            # its pre-review state (EVALUATING/NEEDS_REVIEW) forever and admin
+            # filters keyed on evaluation_state show decided work as pending.
             session.execute(
-                text("UPDATE app.submissions SET status=:st WHERE id = CAST(:sid AS uuid)"),
-                # AUD-017/REM-050: shared decision mapping (rejected_auto).
+                text("UPDATE app.submissions SET status=:st, evaluation_state='SCORED' WHERE id = CAST(:sid AS uuid)"),
                 {"st": REVIEW_DECISION_OUTCOMES[decision].submission_status, "sid": submission_id},
             )
             # AUD-002 stranding recovery: the released claims freed award
-            # units that sibling artifacts evaluated against the full claim
-            # set can never pick up on their own; give them a fresh
-            # evaluation so they re-claim against the now-free units.
+            # units that sibling artifacts cannot pick up on their own
+            # (eval-time claiming is gone); re-park them for review so a
+            # sibling's later accept claims the now-free units.
             if sub["kind"] == "level_artifact" and claim_rows:
                 _requeue_artifact_claim_attempts(session, sub)
+        elif decision == "duplicate":
+            # R4-M6: terminal duplicate must also mark the evaluation
+            # finished. The router already wrote the mapped status when the
+            # decision was recorded, but without this branch a redelivered
+            # worker delivery left evaluation_state stuck in its pre-review
+            # value (EVALUATING/NEEDS_REVIEW) forever, so admin filters keyed
+            # on evaluation_state showed decided work as pending.
+            session.execute(
+                text("UPDATE app.submissions SET status=:st, evaluation_state='SCORED' WHERE id = CAST(:sid AS uuid)"),
+                {"st": REVIEW_DECISION_OUTCOMES[decision].submission_status, "sid": submission_id},
+            )
         elif decision == "unplanned_valid":
             # REM-012: a valid-but-unkeyed defect is treated as an accept and scored on
             # the spot (code_review + evidence_report from the reviewer rubric); the
             # submission and its review item land in terminal 'decided' states. The old
             # path re-enqueued create_review_item for the same submission forever.
-            weights = (
-                (sub["event_config"] or {})
-                .get("scoring", {})
-                .get("weights", {"functional_test": 0.5, "code_review": 0.3, "evidence_report": 0.2})
-            )
+            weights = (sub["event_config"] or {}).get("scoring", {}).get("weights", DEFAULT_COMPONENT_WEIGHTS)
             severity_points = {"low": 10, "medium": 20, "high": 30, "critical": 50}
             report = sub["payload"] or {}
             bug_points = float(severity_points.get(str(report.get("claimed_severity") or "medium"), 20))
-            review_quality = max(
-                float(rubric.get("code_quality", 0)) * 0.4 + float(rubric.get("root_cause", 0)) * 0.6, 0.5
-            )
+            review_quality = max(_rubric_review_quality(rubric), 0.5)
             evidence_quality = max(float(rubric.get("evidence", 0)), 0.6)
             pts = compute_award_points(
                 bug_points, weights, test_fraction=0.0, review_quality=review_quality, evidence_quality=evidence_quality
@@ -807,7 +982,6 @@ def apply_review_outcome(payload: dict) -> None:
                     )
                 session.execute(
                     text("UPDATE app.submissions SET status=:st WHERE id = CAST(:sid AS uuid)"),
-                    # AUD-017/REM-050: shared decision mapping (decided).
                     {"st": REVIEW_DECISION_OUTCOMES[decision].submission_status, "sid": submission_id},
                 )
             else:
@@ -819,12 +993,12 @@ def apply_review_outcome(payload: dict) -> None:
             # REM-012: every decision ends with the review item decided
             session.execute(
                 text(
-                    "UPDATE app.review_items SET status='decided' "
-                    "WHERE submission_id = CAST(:sid AS uuid) AND status <> 'decided'"
+                    "UPDATE app.review_items SET status=:decided "
+                    "WHERE submission_id = CAST(:sid AS uuid) AND status <> :decided"
                 ),
-                {"sid": submission_id},
+                {"sid": submission_id, "decided": REVIEW_ITEM_DECIDED_STATUS},
             )
-        elif decision == "needs_second_review":
+        elif requeues_second_review(decision):
             # REM-012: requeue for the second review instead of dead-ending. The router
             # marked this item 'decided' and the queue only selects open/claimed rows,
             # so the submission sat in 'in_review' with no visible work left. Reopen the
@@ -841,35 +1015,37 @@ def apply_review_outcome(payload: dict) -> None:
 
 @jobs.handler("apply_test_results")
 def apply_test_results(payload: dict) -> None:
-    """Organizer-recorded functional test results for every claimed award unit.
-
-    bug_report / level_report keep the legacy aggregate contract: one
-    (tests_passed, tests_total) fraction pays every claimed unit. level_artifact
-    submissions (AUD-002) carry per-ticket results instead
-    (payload["tickets"] = [{ticket, tests_passed, tests_total}, ...]): each
-    claimed repair-ticket unit is paid from its own recorded fraction, the
-    aggregate fields are ignored, and unknown tickets are skipped with an audit
-    note (recording never claims new units here).
-
-    Append-only payment: the functional_test component for one (submission,
-    award unit) is paid at most once via the 0005 dedupe partial unique index
-    (dedupe_award=True), computed from the ticket fraction at FIRST payment.
-    Re-recording refreshes app.submission_ticket_results (ON CONFLICT DO
-    UPDATE) but never retro-changes or repeats an already-paid component.
-    Units with no recorded ticket, a zero fraction, or unknown/zero base points
-    pay no functional component at all (never a zero-point award row).
-    """
+    """Organizer-recorded functional test results for every claimed award unit."""
     submission_id = payload["submission_id"]
-    ticket_results = payload.get("tickets")
-    passed = total = None
-    if ticket_results is None:
-        # legacy aggregate contract (bug_report / level_report): parsed exactly
-        # as before so existing payloads behave byte-identically.
-        passed, total = int(payload["tests_passed"]), int(payload["tests_total"])
+    passed, total = int(payload["tests_passed"]), int(payload["tests_total"])
+    # PDF-Q1 (defense in depth): the router validates tests_total with
+    # Field(gt=0), but at-least-once delivery can replay a payload that
+    # bypassed or predated that validation; a zero total would divide by
+    # zero below. Fail closed with a readable error instead.
+    if total <= 0:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            message="tests_total must be a positive integer for aggregate test results.",
+            details={"tests_total": total},
+        )
     with app_session() as session:
         sub = _submission(session, submission_id)
         if sub is None:
             return
+        # R4 (defense in depth): the admin router dispatches level_artifact
+        # submissions to the per-ticket path (apply_level_test_results) and
+        # refuses the aggregate payload; a mis-routed or hand-crafted job must
+        # not fall through to the aggregate loop, whose single fraction would
+        # apply to every claimed ticket unit at once.
+        if sub["kind"] == "level_artifact":
+            raise ApiError(
+                "VALIDATION_ERROR",
+                message=(
+                    "Aggregate test results do not apply to level_artifact submissions; "
+                    "record per-ticket outcomes (apply_level_test_results) instead."
+                ),
+                details={"submission_id": submission_id, "kind": sub["kind"]},
+            )
         stage = session.execute(
             text("SELECT status, results_published_at FROM app.stages WHERE id = CAST(:s AS uuid) FOR SHARE"),
             {"s": str(sub["stage_id"])},
@@ -885,45 +1061,34 @@ def apply_test_results(payload: dict) -> None:
             .scalars()
             .all()
         )
-        weights = (
-            (sub["event_config"] or {})
-            .get("scoring", {})
-            .get("weights", {"functional_test": 0.5, "code_review": 0.3, "evidence_report": 0.2})
-        )
-        if sub["kind"] == "level_artifact":
-            _pay_artifact_test_results(
-                session, sub, claims, weights, ticket_results, recorded_by=payload.get("actor_id")
+        weights = (sub["event_config"] or {}).get("scoring", {}).get("weights", DEFAULT_COMPONENT_WEIGHTS)
+        for unit_id in claims:
+            if _has_component(session, submission_id, "functional_test", unit_id):
+                continue
+            with gt_session() as gts:
+                bug = gts.execute(
+                    text("SELECT points FROM gt.gt_bugs WHERE code = :c AND challenge_version_id = CAST(:v AS uuid)"),
+                    {"c": unit_id, "v": str(sub["challenge_version_id"])},
+                ).first()
+            bug_points = float(bug[0]) if bug else 0.0
+            pts = compute_award_points(
+                bug_points, weights, test_fraction=passed / total, review_quality=0.0, evidence_quality=0.0
             )
-        else:
-            for unit_id in claims:
-                if _has_component(session, submission_id, "functional_test", unit_id):
-                    continue
-                with gt_session() as gts:
-                    bug = gts.execute(
-                        text(
-                            "SELECT points FROM gt.gt_bugs WHERE code = :c AND challenge_version_id = CAST(:v AS uuid)"
-                        ),
-                        {"c": unit_id, "v": str(sub["challenge_version_id"])},
-                    ).first()
-                bug_points = float(bug[0]) if bug else 0.0
-                pts = compute_award_points(
-                    bug_points, weights, test_fraction=passed / total, review_quality=0.0, evidence_quality=0.0
-                )
-                add_ledger_entry(
-                    session,
-                    tenant_id=str(sub["tenant_id"]),
-                    event_id=str(sub["event_id"]),
-                    stage_id=str(sub["stage_id"]),
-                    team_id=str(sub["team_id"]),
-                    submission_id=submission_id,
-                    award_unit_id=unit_id,
-                    component="functional_test",
-                    kind="award",
-                    points=pts["functional_test"],
-                    reason_code="TEST_RESULTS",
-                    note=f"passed {passed}/{total}",
-                    dedupe_award=True,
-                )
+            add_ledger_entry(
+                session,
+                tenant_id=str(sub["tenant_id"]),
+                event_id=str(sub["event_id"]),
+                stage_id=str(sub["stage_id"]),
+                team_id=str(sub["team_id"]),
+                submission_id=submission_id,
+                award_unit_id=unit_id,
+                component="functional_test",
+                kind="award",
+                points=pts["functional_test"],
+                reason_code="TEST_RESULTS",
+                note=f"passed {passed}/{total}",
+                dedupe_award=True,
+            )
         from .scoring import finalize_submission_score
 
         finalize_submission_score(
@@ -939,116 +1104,159 @@ def apply_test_results(payload: dict) -> None:
         )
 
 
-def _pay_artifact_test_results(session, sub, claims, weights, ticket_results, *, recorded_by: str | None) -> None:
-    """Per-ticket functional_test payment for level_artifact submissions (AUD-002).
+@jobs.handler("apply_level_test_results")
+def apply_level_test_results(payload: dict) -> None:
+    """Converge L3/L4 functional_test payments after per-ticket results land.
 
-    Each claimed repair-ticket unit is paid once from its own recorded
-    fraction (see apply_test_results for the append-only payment contract).
+    Enqueued by the admin router after upserting app.level_ticket_results
+    rows (results-before-review ordering): for every ticket whose unit the
+    team already claimed (review accepted earlier) and whose recorded outcome
+    passed at least one test, pay the missing functional_test component for
+    the CLAIMING submission (dedupe_award keeps it exactly-once, and
+    re-delivery after the review job already paid is a no-op - both
+    orderings converge to identical totals).
+
+    Idempotent by construction: no row is created when the component exists
+    (ON CONFLICT DO NOTHING) and finalize_submission_score recomputes the
+    submission total from the ledger, so a re-run changes nothing.
     """
-    submission_id = str(sub["id"])
-    if not ticket_results:
-        # fail closed: the recording endpoint validates and passes per-ticket
-        # results, so a queue payload without them is a contract violation —
-        # dead-letter it instead of silently scoring the artifact zero.
-        raise ValueError(
-            f"apply_test_results for level_artifact submission {submission_id} requires per-ticket results"
-        )
-    # The recording endpoint validates every ticket against the stage's
-    # repair-ticket plan (DEVANSH spec 6.4 req. 2), so a queue payload naming
-    # a ticket outside that plan is a contract violation: dead-letter it
-    # loudly instead of silently dropping part of the recorded set. A ticket
-    # that IS in the plan but claimed by nobody keeps the audit-and-skip path
-    # below (a planned-but-unresolvable unit never claims, by design).
-    unit_plan = {str(t) for t in ((sub["stage_config"] or {}).get("repair_tickets") or [])}
-    claimed = {str(u) for u in claims}
-    fractions: dict[str, float] = {}
-    recorded: dict[str, tuple[int, int]] = {}
-    for result in ticket_results:
-        ticket = str(result.get("ticket") or "")
-        tests_passed, tests_total = int(result["tests_passed"]), int(result["tests_total"])
-        if tests_total < 1 or tests_passed < 0 or tests_passed > tests_total:
-            # the endpoint validates this; a malformed queue payload cannot be
-            # paid and must fail loudly rather than fabricate a fraction
-            raise ValueError(
-                f"invalid per-ticket test result for {ticket!r}: {tests_passed}/{tests_total} "
-                f"(submission {submission_id})"
-            )
-        if ticket not in unit_plan:
-            raise ValueError(
-                f"per-ticket test result names {ticket!r} which is not in the stage's "
-                f"repair-ticket plan (submission {submission_id})"
-            )
-        if ticket not in claimed:
-            # never claim new units here; an unknown ticket (not a claimed
-            # award unit of this submission) is skipped with an audit note so
-            # the operator can reconcile the plan (DEVANSH spec 6.4 req. 2)
-            audit_write(
-                session,
-                actor_id=None,
-                actor_role="system",
-                action="scoring.artifact_ticket_unknown",
-                entity_type="submission",
-                entity_id=submission_id,
-                request_id="evaluator",
-                details={"ticket": ticket, "reason": "ticket is not a claimed award unit of this submission"},
-                event_scope=f"event:{sub['event_id']}",
-            )
-            continue
-        fractions[ticket] = tests_passed / tests_total
-        recorded[ticket] = (tests_passed, tests_total)
-        # persist/refresh the deterministic per-ticket result record; the row
-        # is refreshable, the ledger payment above/below is not
+    from .award_units import resolve_stage_tickets
+    from .scoring import finalize_submission_score
+
+    submission_id = payload["submission_id"]
+    with app_session() as session:
+        sub = _submission(session, submission_id)
+        if sub is None:
+            return
+        stage = session.execute(
+            text("SELECT status, results_published_at FROM app.stages WHERE id = CAST(:s AS uuid) FOR SHARE"),
+            {"s": str(sub["stage_id"])},
+        ).first()
+        if stage is None or stage[1] is not None:
+            # Publication marker gate (legacy released stages stay workable).
+            return
+        if sub["kind"] != "level_artifact":
+            return
+        # R4-H3: serialize the payment loop on the team row, before any
+        # payment is made. This handler pays the same functional_test
+        # components the accept path (_apply_level_artifact_accept) and the
+        # reject path (apply_review_outcome's reversal branch) write; without
+        # the lock a late payment could interleave with a reject and leave a
+        # rejected submission's ledger not netting to zero. Lock order matches
+        # every other team locker: stage FOR SHARE above, then teams FOR
+        # UPDATE here.
         session.execute(
-            text(
-                "INSERT INTO app.submission_ticket_results "
-                "(id, submission_id, ticket, tests_passed, tests_total, recorded_by) "
-                "VALUES (CAST(:id AS uuid), CAST(:sid AS uuid), :ticket, :p, :t, CAST(:rb AS uuid)) "
-                "ON CONFLICT (submission_id, ticket) DO UPDATE SET "
-                "tests_passed = EXCLUDED.tests_passed, tests_total = EXCLUDED.tests_total, "
-                "recorded_by = EXCLUDED.recorded_by, recorded_at = now()"
-            ),
-            {
-                "id": str(uuid.uuid4()),
-                "sid": submission_id,
-                "ticket": ticket,
-                "p": tests_passed,
-                "t": tests_total,
-                "rb": recorded_by,
-            },
+            text("SELECT id FROM app.teams WHERE id = CAST(:tid AS uuid) FOR UPDATE"),
+            {"tid": str(sub["team_id"])},
         )
-    for unit_id in sorted(claimed):
-        if _has_component(session, submission_id, "functional_test", unit_id):
-            continue
-        fraction = fractions.get(unit_id)
-        if fraction is None or fraction <= 0:
-            # no recorded ticket (or a 0/N fraction) pays no functional
-            # component: a zero-point award row would misrepresent the unit
-            continue
-        with gt_session() as gts:
-            bug_points = _ticket_base_points(gts, str(sub["challenge_version_id"]), unit_id)
-        if bug_points is None or bug_points <= 0:
-            # unknown/zero-base unit: nothing to pay (claim-time fail-closed
-            # guard; never a zero-point award)
-            continue
-        tests_passed, tests_total = recorded[unit_id]
-        pts = compute_award_points(
-            bug_points, weights, test_fraction=fraction, review_quality=0.0, evidence_quality=0.0
+        units = resolve_stage_tickets(session, str(sub["stage_id"]))
+        unit_by_ticket = {u.ticket_id: u for u in units}
+        # ORDER BY ticket_id keeps the payment loop (and its ledger writes)
+        # deterministic under redelivery, mirroring the sorted iteration of
+        # every other claim/pay loop.
+        all_results = (
+            session.execute(
+                text(
+                    "SELECT ticket_id, tests_passed, tests_total FROM app.level_ticket_results "
+                    "WHERE stage_id = CAST(:s AS uuid) AND team_id = CAST(:t AS uuid) AND level_no = :lvl "
+                    "ORDER BY ticket_id"
+                ),
+                {"s": str(sub["stage_id"]), "t": str(sub["team_id"]), "lvl": int(sub["stage_ordinal"])},
+            )
+            .mappings()
+            .all()
         )
-        add_ledger_entry(
-            session,
-            tenant_id=str(sub["tenant_id"]),
-            event_id=str(sub["event_id"]),
-            stage_id=str(sub["stage_id"]),
-            team_id=str(sub["team_id"]),
-            submission_id=submission_id,
-            award_unit_id=unit_id,
-            component="functional_test",
-            kind="award",
-            points=pts["functional_test"],
-            reason_code="TEST_RESULTS",
-            note=f"ticket={unit_id} passed {tests_passed}/{tests_total}",
-            dedupe_award=True,
-        )
+        # Review fix (round 3, m4): the fail-closed resolvability check must
+        # cover EVERY recorded ticket id, not only the tests_passed >= 1
+        # rows the payment loop walks: a zero-pass ticket whose id left the
+        # frozen stage config used to be silently skipped (the exact
+        # silent-skip behaviour the adjacent comment forbids). Score impact
+        # is zero (0 passes pays nothing), but the operator diagnostic -
+        # stage config changed after recording - must fire for those too.
+        unknown_ids = sorted({str(r["ticket_id"]) for r in all_results if str(r["ticket_id"]) not in unit_by_ticket})
+        if unknown_ids:
+            raise ApiError(
+                "VALIDATION_ERROR",
+                message=f"Unresolvable ticket ids: {', '.join(unknown_ids)}",
+                details={
+                    "tickets": {
+                        "unresolvable": unknown_ids,
+                        "message": (
+                            "Recorded ticket ids are no longer in the stage's frozen "
+                            "repair-ticket set; the stage config changed after recording."
+                        ),
+                    }
+                },
+            )
+        results = [r for r in all_results if int(r["tests_passed"]) >= 1]
+        weights = (sub["event_config"] or {}).get("scoring", {}).get("weights", DEFAULT_COMPONENT_WEIGHTS)
+        paid_submissions: set[str] = set()
+        for row in results:
+            # The pre-validation above already failed closed on every
+            # unresolvable ticket id (including zero-pass rows), so every
+            # row here resolves; the historical in-loop duplicate of that
+            # raise was unreachable and is removed (PDF-NIT-3).
+            unit = unit_by_ticket[row["ticket_id"]]
+            # Review fix (wave 1, cycle 2): award payments attach to the
+            # submission that HOLDS the claim, regardless of which team
+            # submission the results were recorded against (result rows are
+            # team-keyed). The previous holder==payload check silently
+            # dropped the payment when an organizer recorded results against
+            # a non-holder submission (e.g. the best-member loser), and
+            # first-outcome-final made the loss permanent. No holder yet
+            # means no accepted artifact exists: nothing is payable here and
+            # the accept path pays functional when it runs.
+            holder = session.execute(
+                text(
+                    "SELECT submission_id FROM app.award_claims "
+                    "WHERE stage_id = CAST(:s AS uuid) AND team_id = CAST(:t AS uuid) AND award_unit_id = :u"
+                ),
+                {"s": str(sub["stage_id"]), "t": str(sub["team_id"]), "u": unit.award_unit_id},
+            ).first()
+            if holder is None:
+                continue
+            holder_id = str(holder[0])
+            if _has_component(session, holder_id, "functional_test", unit.award_unit_id):
+                continue
+            passed, total = int(row["tests_passed"]), int(row["tests_total"])
+            pts = compute_award_points(
+                unit.base_points, weights, test_fraction=passed / total, review_quality=0.0, evidence_quality=0.0
+            )
+            add_ledger_entry(
+                session,
+                tenant_id=str(sub["tenant_id"]),
+                event_id=str(sub["event_id"]),
+                stage_id=str(sub["stage_id"]),
+                team_id=str(sub["team_id"]),
+                submission_id=holder_id,
+                award_unit_id=unit.award_unit_id,
+                component="functional_test",
+                kind="award",
+                points=pts["functional_test"],
+                reason_code="TEST_RESULTS",
+                note=f"ticket={unit.ticket_id} passed {passed}/{total}",
+                dedupe_award=True,
+            )
+            paid_submissions.add(holder_id)
+        # Review fix (wave 1, cycle 2): finalize every submission that gained
+        # a payment (the holder may differ from the payload submission), plus
+        # the payload submission itself so its total stays fresh even when
+        # it gained nothing.
+        for sid in sorted(paid_submissions | {submission_id}):
+            fsub = _submission(session, sid)
+            if fsub is None:
+                continue
+            finalize_submission_score(
+                session,
+                submission_id=sid,
+                stage_id=str(fsub["stage_id"]),
+                team_id=str(fsub["team_id"]),
+                event_id=str(fsub["event_id"]),
+                author_id=str(fsub["author_id"]),
+                tenant_id=str(fsub["tenant_id"]),
+                received_at=fsub["received_at"],
+                kind=fsub["kind"],
+            )
 
 
 @jobs.handler("release_feedback")
@@ -1085,11 +1293,7 @@ def release_feedback(payload: dict) -> None:
             raise RuntimeError(f"stage release blocked by unfinished work: {blockers}")
 
         cfg = stage["config"] or {}
-        weights = (
-            (stage["event_config"] or {})
-            .get("scoring", {})
-            .get("weights", {"functional_test": 0.5, "code_review": 0.3, "evidence_report": 0.2})
-        )
+        weights = (stage["event_config"] or {}).get("scoring", {}).get("weights", DEFAULT_COMPONENT_WEIGHTS)
         default_review_quality = float(
             (stage["event_config"] or {}).get("scoring", {}).get("default_review_quality", 0.8)
         )

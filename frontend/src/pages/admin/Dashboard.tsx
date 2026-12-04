@@ -2,16 +2,20 @@ import { useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, ApiRequestError } from '../../lib/api'
+import { useAuth } from '../../lib/auth'
 import type {
   AdminEvent,
+  AdminProgressResponse,
+  AdminProgressTeam,
   AuditEntry,
   AuditVerifyResult,
+  ChallengeVersionRow,
   Dispute,
   ExportFile,
   FeatureFlag,
-  LiveOps,
   LiveStage,
   ReadinessItem,
+  Role,
   SystemHealth,
 } from '../../lib/types'
 import { fmtDateTime } from '../../lib/format'
@@ -27,7 +31,16 @@ import {
   StatusChip,
   KVRow,
 } from '../../ui/components'
-import { adminErrorText, downloadCsv, needsStepUp, StepUpGateHint, StepUpPanel, useStepUpWindow } from '../../components/StepUp'
+import {
+  adminErrorText,
+  downloadCsv,
+  needsStepUp,
+  StepUpGateHint,
+  StepUpPanel,
+  useStepUpWindow,
+} from '../../components/StepUp'
+import { PAGE_SIZES, pickDefaultEvent, pointsInputValid } from '../../admin/helpers'
+import { useAdminLive } from '../../admin/useAdminLive'
 
 /* event lifecycle transitions as implemented by the backend */
 const EVENT_TRANSITIONS: Record<string, string[]> = {
@@ -68,7 +81,8 @@ function EventsSection({
   onCreated,
 }: {
   selectedId: string | null
-  onCreated: () => void
+  /** Called with the created event id so the page can select it (R4-M2). */
+  onCreated: (eventId: string) => void
 }) {
   const queryClient = useQueryClient()
   const q = useQuery({
@@ -77,16 +91,35 @@ function EventsSection({
   })
   const [error, setError] = useState<string | null>(null)
   const [busyId, setBusyId] = useState<string | null>(null)
+  const [creating, setCreating] = useState(false)
   const [showCreate, setShowCreate] = useState(false)
   const [form, setForm] = useState({ name: '', slug: '', duration: '180', maxP: '50', maxT: '12' })
+  // Review fix (wave 4, cycle 2): the backend requires a documented reason
+  // (REM-005, 3..500) plus step-up for every lifecycle transition; the console
+  // previously sent neither, so every transition 422/403ed.
+  const [reason, setReason] = useState('')
+  const [stepUpUntil, setStepUpUntil] = useState<number | null>(null)
+  const { nowMs, elevated } = useStepUpWindow(stepUpUntil)
 
   async function transition(ev: AdminEvent, target: string) {
+    if (!elevated) {
+      setError('Confirm your password in the step-up panel before changing the event lifecycle.')
+      return
+    }
+    if (reason.trim().length < 3) {
+      setError('A transition reason of at least 3 characters is required.')
+      return
+    }
     setBusyId(ev.id)
     setError(null)
     try {
-      await api<{ ok: boolean }>(`/v1/admin/events/${ev.id}/status`, { method: 'POST', body: { status: target } })
+      await api<{ ok: boolean }>(`/v1/admin/events/${ev.id}/status`, {
+        method: 'POST',
+        body: { status: target, reason: reason.trim() },
+      })
       await queryClient.invalidateQueries({ queryKey: ['admin-events'] })
     } catch (err) {
+      if (needsStepUp(err)) setStepUpUntil(null)
       setError(adminErrorText(err))
     } finally {
       setBusyId(null)
@@ -95,9 +128,12 @@ function EventsSection({
 
   async function createEvent(e: React.FormEvent) {
     e.preventDefault()
+    // R4-M5: busy guard; a double click on Create event used to POST twice.
+    if (creating) return
+    setCreating(true)
     setError(null)
     try {
-      await api<{ event_id: string }>('/v1/admin/events', {
+      const created = await api<{ event_id: string }>('/v1/admin/events', {
         method: 'POST',
         body: {
           name: form.name.trim(),
@@ -109,10 +145,14 @@ function EventsSection({
       })
       setForm({ name: '', slug: '', duration: '180', maxP: '50', maxT: '12' })
       setShowCreate(false)
-      onCreated()
+      // Select the event that was just created so the operator does not have
+      // to hunt for it in the picker (R4-M2).
+      onCreated(created.event_id)
       await queryClient.invalidateQueries({ queryKey: ['admin-events'] })
     } catch (err) {
       setError(adminErrorText(err))
+    } finally {
+      setCreating(false)
     }
   }
 
@@ -127,6 +167,27 @@ function EventsSection({
       }
     >
       {error && <ErrorBanner error={new ApiRequestError({ code: 'OPERATION', serverMessage: error })} />}
+      {q.data && q.data.events.length > 0 && (
+        <div className="stack" style={{ gap: 10, marginBottom: 10 }}>
+          <StepUpPanel
+            stepUpUntil={stepUpUntil}
+            onStepUp={setStepUpUntil}
+            nowMs={nowMs}
+            note="Lifecycle transitions require identity confirmation and a documented reason."
+          />
+          <div className="stack" style={{ gap: 6 }}>
+            <label className="overline" htmlFor="event-transition-reason">Transition reason (required, 3..500)</label>
+            <input
+              id="event-transition-reason"
+              className="input"
+              value={reason}
+              maxLength={500}
+              placeholder="Why is this transition happening? Recorded in the audit log."
+              onChange={(e) => setReason(e.target.value)}
+            />
+          </div>
+        </div>
+      )}
       {q.isLoading && <LoadingShell label="Loading events" />}
       {q.isError && <ErrorBanner error={q.error} onRetry={() => void q.refetch()} />}
       {q.data && q.data.events.length === 0 && (
@@ -164,7 +225,7 @@ function EventsSection({
                           key={t}
                           label={`To ${t}`}
                           confirmLabel={`Set ${t}`}
-                          disabled={busyId === ev.id}
+                          disabled={busyId === ev.id || reason.trim().length < 3 || !elevated}
                           onConfirm={() => void transition(ev, t)}
                         />
                       ))}
@@ -185,7 +246,7 @@ function EventsSection({
               <input id="ev-name" className="input" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} required minLength={3} />
             </Field>
             <Field label="Slug (lowercase, dashes)" htmlFor="ev-slug" required>
-              <input id="ev-slug" className="input mono-input" value={form.slug} onChange={(e) => setForm({ ...form, slug: e.target.value })} required pattern="[a-z0-9-]+" />
+              <input id="ev-slug" className="input mono-input" value={form.slug} onChange={(e) => setForm({ ...form, slug: e.target.value })} required pattern="[a-z0-9-]+" minLength={3} />
             </Field>
             <Field label="Duration (min)" htmlFor="ev-dur">
               <input id="ev-dur" className="input mono-input" type="number" min={30} max={480} value={form.duration} onChange={(e) => setForm({ ...form, duration: e.target.value })} />
@@ -198,7 +259,7 @@ function EventsSection({
             </Field>
           </div>
           <div>
-            <Button type="submit" variant="primary">Create event</Button>
+            <Button type="submit" variant="primary" disabled={creating}>{creating ? 'Creating' : 'Create event'}</Button>
             <span className="muted small" style={{ marginLeft: 10 }}>
               Timezone defaults to Asia/Kolkata. Stages are created under the live ops panel after the event exists.
             </span>
@@ -211,31 +272,39 @@ function EventsSection({
 
 /* ---------------- live ops + stages ---------------- */
 
-/* Release is offered for ended/evaluating stages, and for released/final
+/* Release is offered for ended/evaluating stages, for released/final
    stages whose publication marker is still missing (the legacy retry path
-   the backend accepts; the API remains the enforcement point). */
+   the backend accepts), and for published released/final stages, where a
+   re-click is the documented event-day recovery: the backend re-arms the
+   public snapshot refresh when the publication transaction committed but
+   its snapshot job died (participants stuck on "No results published yet").
+   The API remains the enforcement point. */
 function releasable(st: LiveStage): boolean {
   if (st.status === 'ended' || st.status === 'evaluating') return true
-  return (st.status === 'released' || st.status === 'final') && st.results_published_at == null
+  return st.status === 'released' || st.status === 'final'
 }
 
 function LiveOpsSection({ eventId }: { eventId: string }) {
   const queryClient = useQueryClient()
-  const q = useQuery({
-    queryKey: ['admin-live', eventId],
-    queryFn: () => api<LiveOps>(`/v1/admin/events/${eventId}/live`),
-    refetchInterval: 5_000,
-  })
+  const q = useAdminLive(eventId, 5_000)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [reasons, setReasons] = useState<Record<string, string>>({})
   const [extendSeconds, setExtendSeconds] = useState<Record<string, string>>({})
   const [announce, setAnnounce] = useState({ severity: 'info', audience: 'all', body: '' })
   const [announceDone, setAnnounceDone] = useState<string | null>(null)
+  const [releaseNotice, setReleaseNotice] = useState<string | null>(null)
   const [stepUpUntil, setStepUpUntil] = useState<number | null>(null)
   const { nowMs, elevated } = useStepUpWindow(stepUpUntil)
 
   async function stageAction(stageId: string, action: string) {
+    // PDF-MIN-12: stage control is step_up_verified server-side
+    // (POST /v1/admin/stages/{id}/control), so mirror the release() gate
+    // here instead of letting every click 403.
+    if (!elevated) {
+      setError('Confirm your password in the step-up panel before driving a stage.')
+      return
+    }
     setBusy(true)
     setError(null)
     try {
@@ -245,6 +314,7 @@ function LiveOpsSection({ eventId }: { eventId: string }) {
       })
       await queryClient.invalidateQueries({ queryKey: ['admin-live', eventId] })
     } catch (err) {
+      if (needsStepUp(err)) setStepUpUntil(null)
       setError(adminErrorText(err))
     } finally {
       setBusy(false)
@@ -252,15 +322,25 @@ function LiveOpsSection({ eventId }: { eventId: string }) {
   }
 
   async function extendStage(stageId: string) {
+    if (!elevated) {
+      setError('Confirm your password in the step-up panel before driving a stage.')
+      return
+    }
+    // PDF-NIT-14: parse the seconds and require a number the backend accepts
+    // (extend takes 1..3600 s per call); the string '0' used to pass the old
+    // truthiness check and 422 server-side.
+    const seconds = Number(extendSeconds[stageId] ?? '')
+    if (!Number.isFinite(seconds) || seconds < 1 || seconds > 3600) return
     setBusy(true)
     setError(null)
     try {
       await api<{ ok: boolean }>(`/v1/admin/stages/${stageId}/control`, {
         method: 'POST',
-        body: { action: 'extend', seconds: Number(extendSeconds[stageId] ?? 0), reason: reasons[stageId] ?? '' },
+        body: { action: 'extend', seconds, reason: reasons[stageId] ?? '' },
       })
       await queryClient.invalidateQueries({ queryKey: ['admin-live', eventId] })
     } catch (err) {
+      if (needsStepUp(err)) setStepUpUntil(null)
       setError(adminErrorText(err))
     } finally {
       setBusy(false)
@@ -274,11 +354,23 @@ function LiveOpsSection({ eventId }: { eventId: string }) {
     }
     setBusy(true)
     setError(null)
+    setReleaseNotice(null)
     try {
-      await api<{ ok: boolean }>(`/v1/admin/stages/${stageId}/release`, {
+      const res = await api<{
+        ok: boolean
+        already_published?: boolean
+        snapshot_refresh_queued?: boolean
+      }>(`/v1/admin/stages/${stageId}/release`, {
         method: 'POST',
         body: { action, reason: reasons[stageId] || 'results release' },
       })
+      // Event-day recovery path (m7): the backend re-armed the public
+      // snapshot refresh after the original publication's snapshot job died.
+      if (res.snapshot_refresh_queued) {
+        setReleaseNotice('Publication snapshot was stale - public refresh re-queued. Participants should see results within seconds.')
+      } else if (res.already_published && action === 'release') {
+        setReleaseNotice('Results were already published and the public snapshot is fresh - no action taken.')
+      }
       await queryClient.invalidateQueries({ queryKey: ['admin-live', eventId] })
     } catch (err) {
       if (needsStepUp(err)) setStepUpUntil(null)
@@ -294,15 +386,19 @@ function LiveOpsSection({ eventId }: { eventId: string }) {
     setError(null)
     setAnnounceDone(null)
     try {
-      // Follow-up (REM-027): AnnouncementIn (admin.py) has no
-      // `audience` field yet, so this selector is inert until the write side
-      // accepts it (DB column + GET filter already exist; default 'all').
+      // AUD-008 landed: the write path persists `audience`
+      // (all|participants|staff); the read side filters per role, so
+      // participants/staff notices reach only their audience.
       await api<{ ok: boolean }>(`/v1/admin/events/${eventId}/announcements`, {
         method: 'POST',
         body: { severity: announce.severity, body: announce.body.trim(), audience: announce.audience },
       })
       setAnnounce({ severity: 'info', audience: 'all', body: '' })
-      setAnnounceDone('Announcement published to every signed-in console.')
+      setAnnounceDone(
+        announce.audience === 'all'
+          ? 'Announcement published to every signed-in console.'
+          : `Announcement published to the ${announce.audience} audience only.`,
+      )
     } catch (err) {
       setError(adminErrorText(err))
     } finally {
@@ -320,6 +416,7 @@ function LiveOpsSection({ eventId }: { eventId: string }) {
   return (
     <div className="stack">
       {error && <ErrorBanner error={new ApiRequestError({ code: 'OPERATION', serverMessage: error })} />}
+      {releaseNotice && <div className="banner banner-tone-ok" role="status">{releaseNotice}</div>}
       <StepUpPanel
         stepUpUntil={stepUpUntil}
         onStepUp={setStepUpUntil}
@@ -386,7 +483,16 @@ function LiveOpsSection({ eventId }: { eventId: string }) {
         <div className="stack" style={{ gap: 14 }}>
           {live.stages.map((st) => {
             const actions = STAGE_ACTIONS[st.status] ?? []
-            const reasonOk = (reasons[st.id] ?? '').trim().length > 0
+            // Mirror the backend StageControlIn reason contract (3..500) so
+            // the UI gate cannot pass a payload the server rejects (m5):
+            // a 1-2 char reason used to pass here and 422 server-side.
+            const reasonText = (reasons[st.id] ?? '').trim()
+            const reasonOk = reasonText.length >= 3 && reasonText.length <= 500
+            // PDF-NIT-14: extend needs a parsed number in the backend's
+            // 1..3600 window; the raw string is not trusted for truthiness.
+            const extendRaw = extendSeconds[st.id] ?? ''
+            const extendValue = Number(extendRaw)
+            const extendOk = extendRaw.trim() !== '' && Number.isFinite(extendValue) && extendValue >= 1 && extendValue <= 3600
             return (
               <div key={st.id} className="panel-2" style={{ padding: 14, display: 'grid', gap: 10 }}>
                 <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -399,7 +505,7 @@ function LiveOpsSection({ eventId }: { eventId: string }) {
                 </div>
                 <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end' }}>
                   <div className="field" style={{ flex: '1 1 240px' }}>
-                    <label className="field-label" htmlFor={`reason-${st.id}`}>Reason code (required)</label>
+                    <label className="field-label" htmlFor={`reason-${st.id}`}>Reason code (3-500 chars, required)</label>
                     <input
                       id={`reason-${st.id}`}
                       className="input mono-input"
@@ -411,9 +517,9 @@ function LiveOpsSection({ eventId }: { eventId: string }) {
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
                     {actions.map((a) =>
                       a === 'end' ? (
-                        <ConfirmButton key={a} label={ACTION_LABELS[a]} confirmLabel="End round" variant="danger" disabled={busy || !reasonOk} onConfirm={() => void stageAction(st.id, a)} />
+                        <ConfirmButton key={a} label={ACTION_LABELS[a]} confirmLabel="End round" variant="danger" disabled={busy || !reasonOk || !elevated} onConfirm={() => void stageAction(st.id, a)} title={!elevated ? 'Requires recent password confirmation' : undefined} />
                       ) : (
-                        <Button key={a} size="sm" disabled={busy || !reasonOk} onClick={() => void stageAction(st.id, a)}>
+                        <Button key={a} size="sm" disabled={busy || !reasonOk || !elevated} title={!elevated ? 'Requires recent password confirmation' : undefined} onClick={() => void stageAction(st.id, a)}>
                           {ACTION_LABELS[a]}
                         </Button>
                       ),
@@ -428,10 +534,16 @@ function LiveOpsSection({ eventId }: { eventId: string }) {
                           max={3600}
                           aria-label={`Extend stage ${st.name} by seconds`}
                           placeholder="+sec"
-                          value={extendSeconds[st.id] ?? ''}
+                          value={extendRaw}
                           onChange={(e) => setExtendSeconds((s) => ({ ...s, [st.id]: e.target.value }))}
                         />
-                        <Button size="sm" disabled={busy || !reasonOk || !extendSeconds[st.id]} onClick={() => void extendStage(st.id)} ariaLabel={`Extend stage ${st.name} by ${extendSeconds[st.id] || 0} seconds`}>
+                        <Button
+                          size="sm"
+                          disabled={busy || !reasonOk || !elevated || !extendOk}
+                          onClick={() => void extendStage(st.id)}
+                          ariaLabel={`Extend stage ${st.name} by ${Number.isFinite(extendValue) ? extendValue : 0} seconds`}
+                          title={!elevated ? 'Requires recent password confirmation' : !extendOk ? 'Enter a whole number of seconds from 1 to 3600' : undefined}
+                        >
                           Extend
                         </Button>
                       </span>
@@ -440,10 +552,13 @@ function LiveOpsSection({ eventId }: { eventId: string }) {
                 </div>
                 <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                   <span className="overline">Release</span>
+                  {/* PDF-MIN-11: the backend rejects evaluate unless the stage
+                      is ended ("Stage must be ended first." VALIDATION_ERROR);
+                      there is no re-trigger from evaluating. */}
                   <Button size="sm" disabled={busy || !elevated || st.status !== 'ended'} onClick={() => void release(st.id, 'evaluate')} title={!elevated ? 'Requires recent password confirmation' : st.status !== 'ended' ? 'Requires stage status ended' : undefined}>
                     Evaluate
                   </Button>
-                  <Button size="sm" variant="primary" disabled={busy || !elevated || !releasable(st)} onClick={() => void release(st.id, 'release')} title={!elevated ? 'Requires recent password confirmation' : 'Requires stage ended or evaluating, or an unpublished released stage'}>
+                  <Button size="sm" variant="primary" disabled={busy || !elevated || !releasable(st)} onClick={() => void release(st.id, 'release')} title={!elevated ? 'Requires recent password confirmation' : 'Available for ended/evaluating stages, unreleased retries, and published stages (re-click re-arms a dead public snapshot job)'}>
                     Release results
                   </Button>
                   {st.results_published_at ? (
@@ -502,14 +617,37 @@ function ReadinessSection({ eventId }: { eventId: string }) {
     queryFn: () => api<{ items: ReadinessItem[] }>(`/v1/admin/events/${eventId}/readiness`),
   })
   const [error, setError] = useState<string | null>(null)
+  // Review fix (wave 4, cycle 2): readiness mutations are step-up gated with a
+  // mandatory documented reason (ReadinessIn), like every lifecycle mutation.
+  const [reason, setReason] = useState('')
+  const [stepUpUntil, setStepUpUntil] = useState<number | null>(null)
+  const { nowMs, elevated } = useStepUpWindow(stepUpUntil)
+  // PDF-NIT-19: per-item busy guard; the Check/Uncheck/N/A buttons used to
+  // stay clickable while the request was in flight.
+  const [busyKey, setBusyKey] = useState<string | null>(null)
 
   async function setState(key: string, state: string) {
+    if (!elevated) {
+      setError('Confirm your password in the step-up panel before changing a readiness item.')
+      return
+    }
+    if (reason.trim().length < 3) {
+      setError('A reason of at least 3 characters is required for readiness changes.')
+      return
+    }
     setError(null)
+    setBusyKey(key)
     try {
-      await api<{ ok: boolean }>(`/v1/admin/events/${eventId}/readiness/${key}`, { method: 'POST', body: { state } })
+      await api<{ ok: boolean }>(`/v1/admin/events/${eventId}/readiness/${key}`, {
+        method: 'POST',
+        body: { state, reason: reason.trim() },
+      })
       await queryClient.invalidateQueries({ queryKey: ['admin-readiness', eventId] })
     } catch (err) {
+      if (needsStepUp(err)) setStepUpUntil(null)
       setError(adminErrorText(err))
+    } finally {
+      setBusyKey(null)
     }
   }
 
@@ -526,6 +664,27 @@ function ReadinessSection({ eventId }: { eventId: string }) {
       actions={unchecked > 0 ? <Chip tone="warn" size="lg">{unchecked} unchecked: going live is blocked</Chip> : <Chip tone="ok" size="lg">all checked</Chip>}
     >
       {error && <ErrorBanner error={new ApiRequestError({ code: 'OPERATION', serverMessage: error })} />}
+      {items.length > 0 && (
+        <div className="stack" style={{ gap: 10, marginBottom: 10 }}>
+          <StepUpPanel
+            stepUpUntil={stepUpUntil}
+            onStepUp={setStepUpUntil}
+            nowMs={nowMs}
+            note="Readiness changes require identity confirmation and a documented reason."
+          />
+          <div className="stack" style={{ gap: 6 }}>
+            <label className="overline" htmlFor="readiness-reason">Reason for readiness changes (required, 3..500)</label>
+            <input
+              id="readiness-reason"
+              className="input"
+              value={reason}
+              maxLength={500}
+              placeholder="Why is this item changing? Recorded in the audit log."
+              onChange={(e) => setReason(e.target.value)}
+            />
+          </div>
+        </div>
+      )}
       {items.length === 0 && (
         <EmptyState title="No readiness items" note="The seed script creates the checklist for the event. Every item must be checked before the event can go live." />
       )}
@@ -542,9 +701,9 @@ function ReadinessSection({ eventId }: { eventId: string }) {
             </span>
           </span>
           <span style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-            <Button size="sm" disabled={item.state === 'checked'} onClick={() => void setState(item.key, 'checked')}>Check</Button>
-            <Button size="sm" disabled={item.state === 'unchecked'} onClick={() => void setState(item.key, 'unchecked')}>Uncheck</Button>
-            <Button size="sm" disabled={item.state === 'na'} onClick={() => void setState(item.key, 'na')}>N/A</Button>
+            <Button size="sm" disabled={busyKey !== null || item.state === 'checked' || reason.trim().length < 3 || !elevated} onClick={() => void setState(item.key, 'checked')}>Check</Button>
+            <Button size="sm" disabled={busyKey !== null || item.state === 'unchecked' || reason.trim().length < 3 || !elevated} onClick={() => void setState(item.key, 'unchecked')}>Uncheck</Button>
+            <Button size="sm" disabled={busyKey !== null || item.state === 'na' || reason.trim().length < 3 || !elevated} onClick={() => void setState(item.key, 'na')}>N/A</Button>
           </span>
         </div>
       ))}
@@ -588,7 +747,12 @@ function ExportsSection({ eventId }: { eventId: string }) {
 
 function AuditSection() {
   const [actionFilter, setActionFilter] = useState('')
-  const [limit, setLimit] = useState(100)
+  // Q12 (intentional, no product change): this query intentionally shares the
+  // ['admin-audit', ...] key family with the malpractice audit tab (both read
+  // GET /v1/admin/audit); the differing member params keep the cache entries
+  // separate, and no shared hook was extracted because only these two
+  // observers exist.
+  const [limit, setLimit] = useState<number>(PAGE_SIZES.audit)
   const q = useQuery({
     queryKey: ['admin-audit', actionFilter, limit],
     queryFn: () => api<{ entries: AuditEntry[] }>(`/v1/admin/audit?limit=${limit}${actionFilter ? `&action=${encodeURIComponent(actionFilter)}` : ''}`),
@@ -670,7 +834,16 @@ function AuditSection() {
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 10 }}>
             <span className="muted small">showing {q.data.entries.length}</span>
-            <Button size="sm" onClick={() => setLimit((l) => Math.min(500, l + 100))}>Load more</Button>
+            {/* R4: disable at the 500-row clamp; the endpoint caps the view so
+                more clicks would only refetch the same window. */}
+            <Button
+              size="sm"
+              disabled={limit >= PAGE_SIZES.auditCap}
+              onClick={() => setLimit((l) => Math.min(PAGE_SIZES.auditCap, l + PAGE_SIZES.audit))}
+              title={limit >= PAGE_SIZES.auditCap ? `The audit view is capped at ${PAGE_SIZES.auditCap} entries; use the action filter to narrow it` : undefined}
+            >
+              Load more
+            </Button>
           </div>
         </>
       )}
@@ -682,7 +855,7 @@ function AuditSection() {
 
 function DisputesSection() {
   const queryClient = useQueryClient()
-  const pageSize = 50
+  const pageSize = PAGE_SIZES.disputes
   const q = useInfiniteQuery({
     queryKey: ['admin-disputes'],
     queryFn: ({ pageParam }) =>
@@ -699,10 +872,31 @@ function DisputesSection() {
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [forms, setForms] = useState<Record<string, { outcome: string; resolution: string; adjust: string }>>({})
+  // Review fix (wave 4, cycle 2): dispute resolution is step-up gated and the
+  // backend requires resolution 3..2000 (DisputeResolveIn).
+  const [stepUpUntil, setStepUpUntil] = useState<number | null>(null)
+  const { nowMs, elevated } = useStepUpWindow(stepUpUntil)
+
+  // DisputeResolveIn.adjust_points: a finite decimal within the NUMERIC(10,2)
+  // ledger domain (|x| <= 99999999.99); an omitted value means no adjustment.
+  // Two decimals are required client-side like every sibling points input.
+  const ADJUST_BOUNDS = { min: -99_999_999.99, max: 99_999_999.99 }
 
   async function resolve(id: string) {
     const f = forms[id]
     if (!f?.outcome) return
+    if (f.resolution.trim().length < 3) {
+      setError('A resolution note of at least 3 characters is required.')
+      return
+    }
+    if (f.adjust !== '' && !pointsInputValid(f.adjust, ADJUST_BOUNDS)) {
+      setError('Adjust points must be a decimal with at most two fraction digits within +/-99999999.99.')
+      return
+    }
+    if (!elevated) {
+      setError('Confirm your password in the step-up panel before resolving a dispute.')
+      return
+    }
     setBusy(id)
     setError(null)
     try {
@@ -716,6 +910,7 @@ function DisputesSection() {
       })
       await queryClient.invalidateQueries({ queryKey: ['admin-disputes'] })
     } catch (err) {
+      if (needsStepUp(err)) setStepUpUntil(null)
       setError(adminErrorText(err))
     } finally {
       setBusy(null)
@@ -731,6 +926,14 @@ function DisputesSection() {
   return (
     <Panel exhibit="EX-08" title="Disputes">
       {error && <ErrorBanner error={new ApiRequestError({ code: 'OPERATION', serverMessage: error })} />}
+      {disputes.length > 0 && (
+        <StepUpPanel
+          stepUpUntil={stepUpUntil}
+          onStepUp={setStepUpUntil}
+          nowMs={nowMs}
+          note="Dispute resolution requires identity confirmation."
+        />
+      )}
       {disputes.length === 0 && <EmptyState title="No disputes filed" note="Teams can dispute released results within the announced window; filings appear here." />}
       {disputes.map((d) => {
         const open = !['upheld', 'rejected'].includes(d.status)
@@ -758,13 +961,31 @@ function DisputesSection() {
                 </div>
                 <div className="field" style={{ flex: '1 1 220px' }}>
                   <label className="field-label" htmlFor={`res-${d.id}`}>Resolution note</label>
-                  <input id={`res-${d.id}`} className="input" value={f.resolution} onChange={(e) => setForms((m) => ({ ...m, [d.id]: { ...f, resolution: e.target.value } }))} />
+                  {/* PDF-NIT-13: the backend bounds the note at 3..2000. */}
+                  <input id={`res-${d.id}`} className="input" maxLength={2000} value={f.resolution} onChange={(e) => setForms((m) => ({ ...m, [d.id]: { ...f, resolution: e.target.value } }))} />
                 </div>
                 <div className="field" style={{ width: 140 }}>
                   <label className="field-label" htmlFor={`adj-${d.id}`}>Adjust points</label>
                   <input id={`adj-${d.id}`} className="input mono-input" type="number" step="0.5" placeholder="0" value={f.adjust} onChange={(e) => setForms((m) => ({ ...m, [d.id]: { ...f, adjust: e.target.value } }))} />
+                  {/* R4: same two-decimal gate as the manual adjustment form. */}
+                  {f.adjust !== '' && !pointsInputValid(f.adjust, ADJUST_BOUNDS) && (
+                    <div className="field-error" role="alert">Two decimals max, within +/-99999999.99.</div>
+                  )}
                 </div>
-                <ConfirmButton label="Resolve" confirmLabel="Confirm resolve" variant="primary" disabled={busy === d.id || !f.outcome} onConfirm={() => void resolve(d.id)} />
+                <ConfirmButton
+                  label="Resolve"
+                  confirmLabel="Confirm resolve"
+                  variant="primary"
+                  disabled={busy === d.id || !f.outcome || f.resolution.trim().length < 3 || (f.adjust !== '' && !pointsInputValid(f.adjust, ADJUST_BOUNDS)) || !elevated}
+                  onConfirm={() => void resolve(d.id)}
+                  title={
+                    !elevated
+                      ? 'Requires identity confirmation above'
+                      : f.adjust !== '' && !pointsInputValid(f.adjust, ADJUST_BOUNDS)
+                        ? 'Adjust points must be a decimal with at most two fraction digits within +/-99999999.99'
+                        : undefined
+                  }
+                />
               </div>
             ) : (
               <Chip tone="muted">resolved</Chip>
@@ -888,7 +1109,8 @@ function SystemHealthSection() {
 /* ---------------- reviewer workload (REM-027) ---------------- */
 
 function ReviewerWorkloadSection() {
-  // GET /v1/review/queue (require_staff) already returns a filter-matched
+  // GET /v1/review/queue (staff-monitorable per the DEC-6 role matrix; claim/
+  // decide/release are reviewer-only) already returns a filter-matched
   // `total`; that count is the reviewer workload summary. Per-status detail
   // would need status-filtered calls, so this card stays at one fetch.
   const openQ = useQuery({
@@ -918,7 +1140,8 @@ function ReviewerWorkloadSection() {
 
 /* ---------------- operator kill switches (REM-036) ---------------- */
 
-function OperatorKillSwitchesSection() {
+function OperatorKillSwitchesSection({ role }: { role: Role | null }) {
+  const isAdmin = role === 'admin'
   const queryClient = useQueryClient()
   const [stepUpUntil, setStepUpUntil] = useState<number | null>(null)
   const { nowMs } = useStepUpWindow(stepUpUntil)
@@ -929,6 +1152,10 @@ function OperatorKillSwitchesSection() {
     queryKey: ['admin-ops-flags'],
     queryFn: () => api<{ flags: FeatureFlag[] }>('/v1/ops/flags'),
     refetchInterval: 15_000,
+    // R4-M3: the flip route (POST /v1/admin/ops/flags/{name}) is admin-only
+    // (admin_step_up_verified); keep the read disabled for other roles too so
+    // the panel fires nothing the operator cannot act on.
+    enabled: isAdmin,
   })
 
   async function flip(name: string, enabled: boolean) {
@@ -949,6 +1176,17 @@ function OperatorKillSwitchesSection() {
     } finally {
       setBusy(null)
     }
+  }
+
+  // R4-M3: the flip route (POST /v1/admin/ops/flags/{name}) is admin-only
+  // (admin_step_up_verified), so organizers would only ever see controls that
+  // 403; render the muted explanation instead of the panel body.
+  if (!isAdmin) {
+    return (
+      <Panel exhibit="EX-11" title="Operator kill switches">
+        <p className="muted small">Kill switch changes require an administrator. Runtime feature flags stay read-only for organizers; ask an administrator to flip a flag (audited, step-up protected).</p>
+      </Panel>
+    )
   }
 
   return (
@@ -1007,9 +1245,478 @@ function OperatorKillSwitchesSection() {
   )
 }
 
+/* ---------------- four-level operations (AUD-004) ---------------- */
+
+/*
+ * Backend contract: backend/app/routers/admin_levels.py. Every route in this
+ * family is require_organizer, so organizer and admin may act while every
+ * other principal is 403; the section renders nothing for those roles and
+ * keeps its queries disabled instead of firing requests the server rejects.
+ * Bootstrap, progress and the auto-submit trigger need no step-up; repository
+ * option writes and per-team lock overrides do (ADMIN_STEP_UP_REQUIRED) and
+ * both carry an audited reason.
+ */
+
+/** POST /v1/admin/events/{id}/levels/bootstrap: create the missing level stages. */
+export function postLevelBootstrap(eventId: string): Promise<{ ok: boolean; created: number }> {
+  return api(`/v1/admin/events/${eventId}/levels/bootstrap`, { method: 'POST', body: {} })
+}
+
+/** POST /v1/admin/events/{id}/repo-options: upsert one repository option (step-up). */
+export function postRepoOption(
+  eventId: string,
+  body: { option_key: string; label: string; description: string; challenge_version_id: string },
+): Promise<{ ok: boolean }> {
+  return api(`/v1/admin/events/${eventId}/repo-options`, { method: 'POST', body })
+}
+
+/** POST /v1/admin/teams/{team_id}/repo-lock: organizer lock override (step-up). */
+export function postRepoLockOverride(
+  teamId: string,
+  body: { option_key: string; reason: string },
+): Promise<{ ok: boolean; team_id: string; option: string }> {
+  return api(`/v1/admin/teams/${teamId}/repo-lock`, { method: 'POST', body })
+}
+
+/** POST /v1/admin/jobs/auto-submit: enqueue the auto-submit scan now. */
+export function postAutoSubmitScan(): Promise<{ ok: boolean; job_id: string }> {
+  return api('/v1/admin/jobs/auto-submit', { method: 'POST', body: {} })
+}
+
+interface RepoOptionForm {
+  optionKey: string
+  label: string
+  description: string
+  versionId: string
+}
+
+interface OverrideForm {
+  optionKey: string
+  reason: string
+}
+
+const EMPTY_OPTION_FORM: RepoOptionForm = { optionKey: '', label: '', description: '', versionId: '' }
+
+export function LevelOperationsSection({ eventId, role }: { eventId: string; role: Role | null }) {
+  const queryClient = useQueryClient()
+  const canOperate = role === 'organizer' || role === 'admin'
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [busy, setBusy] = useState<string | null>(null)
+  const [stepUpUntil, setStepUpUntil] = useState<number | null>(null)
+  const { nowMs, elevated } = useStepUpWindow(stepUpUntil)
+  const [optionForm, setOptionForm] = useState<RepoOptionForm>(EMPTY_OPTION_FORM)
+  const [overrideForms, setOverrideForms] = useState<Record<string, OverrideForm>>({})
+
+  // Shared observer (see useAdminLive): one queryFn, one polling contract.
+  // The component body still returns null when !canOperate, and the fetch
+  // itself is driven by the always-mounted LiveOpsSection observer.
+  const liveQ = useAdminLive(eventId, 5_000)
+  const progressQ = useQuery({
+    queryKey: ['admin-level-progress', eventId],
+    queryFn: () => api<AdminProgressResponse>(`/v1/admin/events/${eventId}/progress`),
+    refetchInterval: 15_000,
+    enabled: canOperate,
+  })
+  const versionsQ = useQuery({
+    queryKey: ['admin-challenge-versions', eventId],
+    queryFn: () => api<{ challenges: ChallengeVersionRow[] }>(`/v1/admin/events/${eventId}/challenges`),
+    enabled: canOperate,
+  })
+
+  if (!canOperate) return null
+
+  const levelStages = (liveQ.data?.stages ?? [])
+    .filter((st) => st.kind === 'level')
+    .slice()
+    .sort((a, b) => a.ordinal - b.ordinal)
+  const levelCount = progressQ.data?.level_count ?? 4
+  const levelNos = Array.from({ length: levelCount }, (_, i) => i + 1)
+  const teams = progressQ.data?.teams ?? []
+  const versions = versionsQ.data?.challenges ?? []
+  const optionUsage = new Map<string, { locked: number; overrides: number }>()
+  for (const t of teams) {
+    if (!t.repo_option) continue
+    const usage = optionUsage.get(t.repo_option) ?? { locked: 0, overrides: 0 }
+    usage.locked += 1
+    if (t.lock_source === 'admin_override') usage.overrides += 1
+    optionUsage.set(t.repo_option, usage)
+  }
+
+  async function runBootstrap() {
+    setBusy('bootstrap')
+    setError(null)
+    setNotice(null)
+    try {
+      const res = await postLevelBootstrap(eventId)
+      setNotice(
+        res.created > 0
+          ? `Created ${res.created} level stages for this event.`
+          : 'Every level stage for this event already exists; nothing was created.',
+      )
+      await queryClient.invalidateQueries({ queryKey: ['admin-live', eventId] })
+    } catch (err) {
+      if (needsStepUp(err)) setStepUpUntil(null)
+      setError(adminErrorText(err))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function saveOption(e: React.FormEvent) {
+    e.preventDefault()
+    if (!elevated) {
+      setError('Confirm your password in the step-up panel before saving repository options.')
+      return
+    }
+    if (!optionForm.versionId) {
+      setError('Select the challenge version this repository option binds to.')
+      return
+    }
+    setBusy('repo-option')
+    setError(null)
+    setNotice(null)
+    try {
+      await postRepoOption(eventId, {
+        option_key: optionForm.optionKey.trim(),
+        label: optionForm.label.trim(),
+        description: optionForm.description.trim(),
+        challenge_version_id: optionForm.versionId,
+      })
+      setNotice(`Repository option ${optionForm.optionKey.trim()} saved and bound to the selected challenge version.`)
+      setOptionForm(EMPTY_OPTION_FORM)
+      await queryClient.invalidateQueries({ queryKey: ['admin-level-progress', eventId] })
+    } catch (err) {
+      if (needsStepUp(err)) setStepUpUntil(null)
+      setError(adminErrorText(err))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function overrideLock(team: AdminProgressTeam, optionKey: string, reason: string) {
+    if (!elevated) {
+      setError('Confirm your password in the step-up panel before overriding a repository lock.')
+      return
+    }
+    setBusy(team.team_id)
+    setError(null)
+    setNotice(null)
+    try {
+      const res = await postRepoLockOverride(team.team_id, { option_key: optionKey.trim(), reason: reason.trim() })
+      setNotice(`Repository lock for ${team.team_name} overridden to option ${res.option}.`)
+      setOverrideForms((m) => {
+        const next = { ...m }
+        delete next[team.team_id]
+        return next
+      })
+      await queryClient.invalidateQueries({ queryKey: ['admin-level-progress', eventId] })
+      await queryClient.invalidateQueries({ queryKey: ['admin-live', eventId] })
+    } catch (err) {
+      if (needsStepUp(err)) setStepUpUntil(null)
+      setError(adminErrorText(err))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function runAutoSubmit() {
+    setBusy('auto-submit')
+    setError(null)
+    setNotice(null)
+    try {
+      const res = await postAutoSubmitScan()
+      setNotice(`Auto-submit scan queued as job ${res.job_id.slice(0, 8)}. The worker runs it on its next pass.`)
+      await queryClient.invalidateQueries({ queryKey: ['admin-level-progress', eventId] })
+    } catch (err) {
+      if (needsStepUp(err)) setStepUpUntil(null)
+      setError(adminErrorText(err))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  return (
+    <div className="stack" aria-label="Four-level operations">
+      {error && <ErrorBanner error={new ApiRequestError({ code: 'OPERATION', serverMessage: error })} />}
+      {notice && (
+        <div className="banner banner-tone-ok" role="status">
+          <span className="banner-title">Operation recorded</span>
+          <div className="small">{notice}</div>
+        </div>
+      )}
+      <StepUpPanel
+        stepUpUntil={stepUpUntil}
+        onStepUp={setStepUpUntil}
+        nowMs={nowMs}
+        note="Repository option changes and repository lock overrides require a fresh password confirmation, valid for 5 minutes."
+      />
+
+      <Panel
+        exhibit="EX-12"
+        title="Four-level bootstrap"
+        actions={
+          <Chip tone={levelStages.length >= levelCount ? 'ok' : 'warn'} size="lg">
+            {levelStages.length} of {levelCount} level stages
+          </Chip>
+        }
+      >
+        <p className="muted small">
+          Creates the four level stages for this event when they are missing. Existing stages are left untouched, so
+          the action is safe to repeat. New stages start in draft status with the standard level names.
+        </p>
+        {liveQ.isLoading && <LoadingShell label="Loading level stages" />}
+        {liveQ.isError && <ErrorBanner error={liveQ.error} onRetry={() => void liveQ.refetch()} />}
+        {liveQ.data && levelStages.length === 0 && (
+          <EmptyState
+            title="No level stages yet"
+            note="Bootstrap the four levels before teams can progress past level 1. The stage control panel above drives each stage afterwards."
+          />
+        )}
+        {levelStages.length > 0 && (
+          <div className="ruled">
+            {levelStages.map((st) => (
+              <KVRow
+                key={st.id}
+                k={`level ${st.ordinal}`}
+                mono={false}
+                v={
+                  <span style={{ display: 'inline-flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <StatusChip value={st.status} />
+                    <span className="small">{st.name}</span>
+                  </span>
+                }
+              />
+            ))}
+          </div>
+        )}
+        <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginTop: 10 }}>
+          <Button size="sm" disabled={busy !== null} onClick={() => void runBootstrap()}>
+            {busy === 'bootstrap' ? 'Bootstrapping' : 'Bootstrap level stages'}
+          </Button>
+          <span className="muted small">Creates level stages with ordinals 1 to {levelCount} when missing; no step-up required.</span>
+        </div>
+      </Panel>
+
+      <Panel exhibit="EX-13" title="Repository options" actions={<StepUpGateHint />}>
+        <p className="muted small">
+          Each repository option binds one challenge version for this event. Saving an existing option key updates its
+          label, description and bound version. Teams choose from these options when they lock their repository.
+        </p>
+        {versionsQ.isError && <ErrorBanner error={versionsQ.error} onRetry={() => void versionsQ.refetch()} />}
+        {versionsQ.data && versions.length === 0 && (
+          <p className="muted small">
+            No challenge versions exist for this event yet. Create one under <Link to="/admin/challenges">challenge tools</Link> before
+            binding repository options.
+          </p>
+        )}
+        {optionUsage.size > 0 ? (
+          <div className="ruled">
+            {[...optionUsage.entries()].map(([key, usage]) => (
+              <KVRow
+                key={key}
+                k={`option ${key} in use`}
+                v={`${usage.locked} team${usage.locked === 1 ? '' : 's'}, ${usage.overrides} organizer override${usage.overrides === 1 ? '' : 's'}`}
+              />
+            ))}
+          </div>
+        ) : progressQ.data ? (
+          <p className="muted small">No team has locked a repository option for this event yet.</p>
+        ) : null}
+        <form onSubmit={saveOption} className="stack panel-2" style={{ gap: 12, padding: 14, marginTop: 14 }} aria-label="Save repository option">
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 12 }}>
+            <Field label="Option key" htmlFor="rop-key" required hint="Short key teams see, up to 10 characters.">
+              <input
+                id="rop-key"
+                className="input mono-input"
+                value={optionForm.optionKey}
+                onChange={(e) => setOptionForm({ ...optionForm, optionKey: e.target.value })}
+                required
+                minLength={1}
+                maxLength={10}
+                placeholder="e.g. marina"
+              />
+            </Field>
+            <Field label="Label" htmlFor="rop-label" required>
+              <input
+                id="rop-label"
+                className="input"
+                value={optionForm.label}
+                onChange={(e) => setOptionForm({ ...optionForm, label: e.target.value })}
+                required
+                minLength={1}
+                maxLength={160}
+                placeholder="e.g. Marina clean tree"
+              />
+            </Field>
+            <Field label="Description" htmlFor="rop-desc" hint="Shown to teams, up to 2000 characters.">
+              <textarea
+                id="rop-desc"
+                className="textarea"
+                maxLength={2000}
+                value={optionForm.description}
+                onChange={(e) => setOptionForm({ ...optionForm, description: e.target.value })}
+              />
+            </Field>
+            <Field label="Challenge version" htmlFor="rop-version" required hint="The challenge version this option serves to teams.">
+              <div className="select-wrap">
+                <select
+                  id="rop-version"
+                  className="select"
+                  value={optionForm.versionId}
+                  onChange={(e) => setOptionForm({ ...optionForm, versionId: e.target.value })}
+                  required
+                  disabled={versions.length === 0}
+                >
+                  <option value="">Select version</option>
+                  {versions.map((cv) => (
+                    <option key={cv.id} value={cv.id}>
+                      {cv.slug} v{cv.version} ({cv.status})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </Field>
+          </div>
+          <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+            <Button
+              type="submit"
+              variant="primary"
+              disabled={busy !== null || !elevated || !optionForm.optionKey.trim() || !optionForm.label.trim() || !optionForm.versionId}
+            >
+              Save option
+            </Button>
+            {!elevated && <span className="muted small">Requires identity confirmation above.</span>}
+          </div>
+        </form>
+      </Panel>
+
+      <Panel exhibit="EX-14" title="Team progress matrix" actions={<Chip tone="signal" size="lg">auto-refresh 15s</Chip>}>
+        <p className="muted small">
+          Team and member progress across the {levelCount} levels, with each team's repository option and lock source.
+          Statuses come from the server; nothing in this panel is stored in the browser.
+        </p>
+        {progressQ.isLoading && <LoadingShell label="Loading team progress" />}
+        {progressQ.isError && <ErrorBanner error={progressQ.error} onRetry={() => void progressQ.refetch()} />}
+        {progressQ.data && teams.length === 0 && (
+          <EmptyState title="No teams yet" note="Teams appear here once they join the event; their level statuses follow as they progress." />
+        )}
+        {teams.length > 0 && (
+          <div className="stack" style={{ gap: 14 }}>
+            {teams.map((t) => {
+              const o = overrideForms[t.team_id] ?? { optionKey: t.repo_option ?? '', reason: '' }
+              const reasonOk = o.reason.trim().length >= 4
+              const keyOk = o.optionKey.trim().length >= 1
+              return (
+                <div key={t.team_id} className="panel-2" style={{ padding: 14, display: 'grid', gap: 10 }}>
+                  <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <span style={{ fontWeight: 600 }}>{t.team_name}</span>
+                    {t.repo_option ? (
+                      <Chip tone="info">repo {t.repo_option}</Chip>
+                    ) : (
+                      <Chip tone="muted">no repository locked</Chip>
+                    )}
+                    {t.lock_source && (
+                      <Chip tone={t.lock_source === 'admin_override' ? 'warn' : 'muted'} title={`Lock source: ${t.lock_source}`}>
+                        {t.lock_source.replaceAll('_', ' ')}
+                      </Chip>
+                    )}
+                    <span className="muted small mono" style={{ marginLeft: 'auto' }}>{t.team_id.slice(0, 8)}</span>
+                  </div>
+                  {t.members.length > 0 && (
+                    <div className="table-scroll">
+                      <table className="table">
+                        <caption className="sr-only">Member progress for {t.team_name}</caption>
+                        <thead>
+                          <tr>
+                            <th scope="col">Member</th>
+                            <th scope="col">Pointer</th>
+                            {levelNos.map((n) => (
+                              <th key={n} scope="col">Level {n}</th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {t.members.map((m) => (
+                            <tr key={m.user_id ?? m.name}>
+                              <td>{m.name}</td>
+                              <td className="mono small">{m.pointer ? `L${m.pointer.level_no} ${m.pointer.node}` : 'not started'}</td>
+                              {levelNos.map((n) => (
+                                <td key={n}>
+                                  <StatusChip value={m.levels[String(n)] ?? 'locked'} />
+                                </td>
+                              ))}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                  {t.members.length === 0 && <p className="muted small">No members in this team.</p>}
+                  <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+                    <div className="field" style={{ flex: '1 1 150px' }}>
+                      <label className="field-label" htmlFor={`ovr-key-${t.team_id}`}>Option key</label>
+                      <input
+                        id={`ovr-key-${t.team_id}`}
+                        className="input mono-input"
+                        maxLength={10}
+                        value={o.optionKey}
+                        onChange={(e) => setOverrideForms({ ...overrideForms, [t.team_id]: { ...o, optionKey: e.target.value } })}
+                      />
+                    </div>
+                    <div className="field" style={{ flex: '1 1 260px' }}>
+                      <label className="field-label" htmlFor={`ovr-reason-${t.team_id}`}>Reason (required, audited)</label>
+                      <input
+                        id={`ovr-reason-${t.team_id}`}
+                        className="input"
+                        maxLength={400}
+                        value={o.reason}
+                        onChange={(e) => setOverrideForms({ ...overrideForms, [t.team_id]: { ...o, reason: e.target.value } })}
+                        placeholder="e.g. TEC-104 reassignment after a dropout"
+                      />
+                    </div>
+                    <ConfirmButton
+                      label={busy === t.team_id ? 'Working' : 'Override lock'}
+                      confirmLabel="Confirm override"
+                      disabled={busy !== null || !elevated || !keyOk || !reasonOk}
+                      onConfirm={() => void overrideLock(t, o.optionKey, o.reason)}
+                      title={
+                        !elevated
+                          ? 'Requires identity confirmation above'
+                          : !reasonOk
+                            ? 'A reason of at least 4 characters is required'
+                            : 'Replaces the team repository choice; the reason is audited'
+                      }
+                    />
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </Panel>
+
+      <Panel exhibit="EX-15" title="Auto-submit scan">
+        <p className="muted small">
+          The worker scans each loop for level work that must be submitted automatically. This control enqueues the
+          same scan immediately, which captures late progress without waiting for the next worker cycle. The trigger is
+          written to the audit trail; the backend requires no step-up for it.
+        </p>
+        <ConfirmButton
+          label={busy === 'auto-submit' ? 'Working' : 'Trigger auto-submit'}
+          confirmLabel="Run scan now"
+          disabled={busy !== null}
+          onConfirm={() => void runAutoSubmit()}
+        />
+      </Panel>
+    </div>
+  )
+}
+
 /* ---------------- page ---------------- */
 
 export default function AdminDashboard() {
+  const { user } = useAuth()
   const eventsQ = useQuery({
     queryKey: ['admin-events'],
     queryFn: () => api<{ events: AdminEvent[] }>('/v1/admin/events'),
@@ -1017,9 +1724,12 @@ export default function AdminDashboard() {
   const [eventId, setEventId] = useState<string | null>(null)
 
   useEffect(() => {
-    if (!eventId && eventsQ.data && eventsQ.data.events.length > 0) {
-      setEventId(eventsQ.data.events[0].id)
-    }
+    // R4-M2: resolve the shell-preferred default (live event, else newest)
+    // instead of blind events[0]; onCreated below selects the just-created
+    // event, and pickDefaultEvent keeps that selection pinned while the list
+    // still contains it.
+    const next = pickDefaultEvent(eventsQ.data?.events ?? [], eventId)
+    if (next && next.id !== eventId) setEventId(next.id)
   }, [eventsQ.data, eventId])
 
   const selected = useMemo(
@@ -1056,11 +1766,12 @@ export default function AdminDashboard() {
         )}
       </header>
 
-      <EventsSection selectedId={eventId} onCreated={() => undefined} />
+      <EventsSection selectedId={eventId} onCreated={(createdId) => setEventId(createdId)} />
 
       {eventId ? (
         <>
           <LiveOpsSection eventId={eventId} />
+          <LevelOperationsSection eventId={eventId} role={user?.role ?? null} />
           <ReadinessSection eventId={eventId} />
           <ExportsSection eventId={eventId} />
         </>
@@ -1073,7 +1784,7 @@ export default function AdminDashboard() {
       <RescoreSection />
       <SystemHealthSection />
       <ReviewerWorkloadSection />
-      <OperatorKillSwitchesSection />
+      <OperatorKillSwitchesSection role={user?.role ?? null} />
     </div>
   )
 }
