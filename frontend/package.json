@@ -5,10 +5,15 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
+    "dev:staff": "vite --config vite.config.staff.ts",
+    "typecheck": "tsc -b",
+    "build": "npm run build:participant && npm run build:staff",
+    "build:participant": "tsc -b && vite build",
+    "build:staff": "vite build --config vite.config.staff.ts",
     "lint": "oxlint",
     "test": "node --test",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "preview:staff": "vite preview --config vite.config.staff.ts"
   },
   "dependencies": {
     "@codemirror/autocomplete": "6.20.4",
