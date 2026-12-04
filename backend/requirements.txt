@@ -1,6 +1,14 @@
 # fastapi 0.165.0: security bump (fastapi 0.128.0 pinned starlette 0.50.0, which carries
 # PYSEC-2026-161/-2280/-2281/-248/-249; all fixed in starlette >= 1.3.1).
 fastapi==0.165.0
+# opentelemetry-api rides in transitively through fastapi's telemetry
+# integration. 1.46.0 (published 2026-12-04) turned get_logger()'s arguments
+# keyword-only, which crashes fastapi 0.165.x's telemetry shim at request time
+# (TypeError in fastapi/telemetry/_asgi.py) - every request 500s, including
+# /health. The cached CI venvs resolved 1.45.3 (green); any cold resolve picks
+# 1.46.0 and every backend job goes red. Pin below 1.46 until fastapi adapts;
+# same constraint as challenge-app-option-b/requirements.txt.
+opentelemetry-api>=1.40,<1.46
 starlette>=1.3.1
 uvicorn[standard]==0.44.0
 sqlalchemy>=2.0.44
