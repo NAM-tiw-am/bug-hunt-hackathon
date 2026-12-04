@@ -64,26 +64,27 @@ DB=bughunt PGUSER=pgadmin scripts/migrate.sh
 # 4. demo data. WARNING: --reset wipes existing data; use only on a dev database you can discard
 (cd backend && .venv/bin/python seed.py --reset)
 
-# 5. API: leave this terminal open
-cd backend && .venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8100
+# 5. processes: leave these terminals open (REM-002 process split)
+cd backend && env -u DATABASE_URL_GT -u DATABASE_URL_ADMIN .venv/bin/python -m uvicorn app.participant_app:app --host 127.0.0.1 --port 8100
 ```
 
-In a second terminal (background jobs; sign-in worked without it in testing):
+In two more terminals (staff/admin API on 8101; background jobs — sign-in worked without the evaluator in testing):
 
 ```bash
-cd backend && .venv/bin/python worker.py
+cd backend && DATABASE_URL_APP=postgresql+psycopg://admin_api:admin_api_dev@127.0.0.1:5434/bughunt DATABASE_URL_GT=postgresql+psycopg://gt_author:gt_author_dev@127.0.0.1:5434/bughunt .venv/bin/python -m uvicorn app.staff_app:app --host 127.0.0.1 --port 8101
+cd backend && DATABASE_URL_APP=postgresql+psycopg://evaluator_app:evaluator_app_dev@127.0.0.1:5434/bughunt DATABASE_URL_GT=postgresql+psycopg://gt_reader:gt_reader_dev@127.0.0.1:5434/bughunt .venv/bin/python evaluator_worker.py
 ```
 
 Keep `npm run dev` running in `frontend/`. Then sign in with `organizer@example.com` / `Dev-only!Passw0rd!` (dev-only seed account).
 
-If setup was already done once, `scripts/run_dev.sh --no-seed` starts the database, API and worker. Its logs are in `logs/api.log` and `logs/worker.log`.
+If setup was already done once, `scripts/run_dev.sh --no-seed` starts the database and all three processes. Its logs are in `logs/api.log`, `logs/staff-api.log` and `logs/worker.log`.
 
 ### Windows (not tested)
 
-The `.sh` scripts need a Bash environment; WSL is the simplest route. If the database is already set up natively, the API start command from `backend\` is:
+The `.sh` scripts need a Bash environment; WSL is the simplest route. If the database is already set up natively, the participant API start command from `backend\` is:
 
 ```powershell
-.venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port 8100
+.venv\Scripts\python -m uvicorn app.participant_app:app --host 127.0.0.1 --port 8100
 ```
 
 ## If the API will not stay up

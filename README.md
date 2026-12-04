@@ -24,7 +24,7 @@ honestly.
 | `challenge-app-option-b/` | "Marina", the clean nginx + FastAPI + SQLite source with the same frontend; its `PARTICIPANT_FILES.json` drives seeding and no defects or flags are planted yet |
 | `docs/` | The full documentation set (27+ documents, see below) |
 | `scripts/` | Dev bootstrap, migrations, seed reset, E2E journey, load test |
-| `.github/workflows/` | CI: required checks (secret scan, backend quality, PostgreSQL-backed tests, backend E2E, frontend quality, source hygiene) plus an advisory CodeQL scan that is feedback only and never blocks a merge |
+| `.github/workflows/` | CI: required checks (secret scan, backend quality, eight PostgreSQL-backed test shards + coverage gate, process isolation, backend E2E on the split stack, frontend quality incl. both artifact scans, option-b tests, challenge parity, source hygiene) plus an advisory CodeQL scan that is feedback only and never blocks a merge |
 | `.opencode/skills/` | Project-local OpenCode skills: eight-lens code review suite and `be-ambitious` |
 
 ## Quick start (D0 local profile)
@@ -38,13 +38,15 @@ dev cluster listens on 127.0.0.1:5434 (override `PGPORT`, and keep
 **No password is needed anywhere in setup.** The dev cluster is initialized
 with trust auth, so `pgadmin` has no password and localhost connections are
 never password-checked (see `.env` for the role passwords used by the app
-itself: `app_api_dev`, `gt_admin_dev`, `scheduler_dev`). If `psql` ever
+itself: `app_api_dev`, `admin_api_dev`, `evaluator_app_dev`, `gt_reader_dev`,
+`gt_author_dev`, plus frozen legacy roles). If `psql` ever
 prompts for a password, a different PostgreSQL cluster is listening on that
 port; `scripts/dev_db.sh` detects this and tells you to pick another one
 (`PGPORT=5435`).
 
 ```bash
-# 1. database, roles, schemas (creates roles app_api / gt_admin / scheduler)
+# 1. database, roles, schemas (roles: app_api, admin_api, evaluator_app,
+#    gt_reader, gt_author + frozen legacy gt_admin/scheduler)
 DB=bughunt scripts/dev_db.sh
 
 # 2. migrations (plain versioned SQL, tracked in app.schema_migrations)
@@ -56,19 +58,23 @@ cd backend && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 # 4. seed demo data (dev-only credentials, printed at the end)
 cd backend && .venv/bin/python seed.py --reset
 
-# 5. API + worker + frontend
-cd backend && .venv/bin/python -m uvicorn app.main:app --port 8100 &
-cd backend && .venv/bin/python worker.py &
+# 5. the three runtime processes (REM-002 process split; run_dev.sh does this for you)
+scripts/run_dev.sh --no-seed   # participant API :8100 (app_api), staff/admin API :8101
+                               # (admin_api + gt_author), evaluator (evaluator_app + gt_reader)
+# 6. frontend
 cd frontend && npm ci && npm run dev   # proxies /v1 to :8100
 ```
 
-Verification: `scripts/e2e_journey.py` and `scripts/four_level_journey.py`
-run the legacy and four-level journeys against a running stack; each script
-prints its own checks-passed summary (the check count grows with the seeded
-roster and each wave's coverage; trust the script summary, not a fixed
-number here). Use the CI run for the exact candidate commit as the source of
-truth for both E2E and PostgreSQL-backed pytest pass/fail results. Collection
-is not execution.
+Verification: `scripts/e2e_journey.py --base http://127.0.0.1:8100 --staff-base http://127.0.0.1:8101`
+runs the legacy v1 journey as split-stack checks (participant journey on the
+public base, staff journey on the staff base, staff routes proven absent from
+the participant surface). `scripts/four_level_journey.py` walks the four-level
+flow standalone with per-ticket L3/L4 scoring assertions (`--staff-base`
+selects the staff origin there too). Each script prints its own checks-passed
+summary (the check count grows with the seeded roster and each wave's
+coverage — trust the script summary, not a fixed number here). Use the CI run
+for the exact candidate commit as the source of truth for both E2E and
+PostgreSQL-backed pytest pass/fail results. Collection is not execution.
 
 Demo accounts (dev only, password `Dev-only!Passw0rd!`): `organizer@`,
 `reviewer1@`, `p1.team1@` ... `example.com`. The Marina challenge app runs
@@ -78,20 +84,30 @@ Compare the Node and FastAPI Marina variants with `python3 scripts/check_challen
 ## Supervised deployment (Docker Compose or systemd)
 
 `scripts/run_dev.sh` stays the local-dev convenience. For a deployment where a
-crashed process must come back on its own, run the API and the worker as
-separate supervised services: `docker compose up --build` (api and worker with
-`restart: unless-stopped`, an API `/health` healthcheck, and a one-shot db-init
-for roles plus migrations) or the systemd units in `deploy/systemd/`
-(`Restart=on-failure`, hardened). Both paths are documented in
-`docs/DEPLOYMENT_RUNBOOK.md` section 6. The images have not been built or run
-in CI, so this deployment path is structurally validated only (runtime
-unverified).
+crashed process must come back on its own, run the three services as separate
+supervised processes: `docker compose up --build` (`api` on `app_api` with no
+GT credential in its environment, `staff-api` on `admin_api` + `gt_author` on
+the internal network only, `worker` running `evaluator_worker.py` on
+`evaluator_app` + `gt_reader`, all with `restart: unless-stopped`, API
+healthchecks, and a one-shot db-init for roles plus migrations) or the systemd
+units in `deploy/systemd/` (`bughunt-api`, `bughunt-staff-api`,
+`bughunt-worker`, each with its own env file; `Restart=on-failure`, hardened).
+Both paths are documented in `docs/DEPLOYMENT_RUNBOOK.md` section 6. The images
+have not been built or run in CI, so this deployment path is structurally
+validated only (runtime unverified).
 
 ## The 60-second security model
 
 - PostgreSQL is the only durable state; three schemas separate trust domains:
-  `app` (domain data), `gt` (ground truth, reachable only by the `gt_admin`
-  role, never by the API's `app_api` role), `audit` (append-only hash chain).
+  `app` (domain data), `gt` (ground truth, reachable only by the narrowly
+  scoped `gt_reader` (evaluator, SELECT-only) and `gt_author` (staff API)
+  roles — never by the participant API's `app_api` role, and the participant
+  process holds no GT credential at all), `audit` (append-only hash chain).
+- Process isolation (REM-002): the participant API (`app.participant_app`)
+  runs GT-free by construction — no GT env var, import, engine or route — and
+  fails closed at startup if any GT-flavored variable reaches it. Staff/admin
+  + GT authoring live in a separate `app.staff_app` process; the evaluator
+  runs `evaluator_worker.py` on read-only GT access.
 - The server owns time, truth and verdicts. Verdicts are hidden until release.
 - Submissions are idempotent (same key replays the original receipt even after
   the deadline; different payload under the same key is a 409).

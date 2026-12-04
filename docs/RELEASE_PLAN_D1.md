@@ -20,8 +20,8 @@ Values map to `backend/app/config.py`. All via environment (systemd `Environment
 | --- | --- | --- |
 | `profile` | `d1-free-vm` | selects production defaults |
 | `environment` | `production` | enables strict posture |
-| `DATABASE_URL_APP` | `postgresql+psycopg://app_api:<prod password>@127.0.0.1:5432/bughunt` | app role, no gt access |
-| `DATABASE_URL_GT` | `postgresql+psycopg://gt_admin:<prod password>@127.0.0.1:5432/bughunt` | evaluator/worker only |
+| `DATABASE_URL_APP` | participant API: `postgresql+psycopg://app_api:<prod password>@…`; staff API: `postgresql+psycopg://admin_api:<prod password>@…`; evaluator: `postgresql+psycopg://evaluator_app:<prod password>@…` | per-process app role (REM-002 Wave 4): app_api / admin_api / evaluator_app |
+| `DATABASE_URL_GT` | staff API: `postgresql+psycopg://gt_author:<prod password>@…`; evaluator: `postgresql+psycopg://gt_reader:<prod password>@…` | per-process GT role (gt_author authoring / gt_reader SELECT-only); NEVER set on the participant API (fail-closed) |
 | `DATABASE_URL_ADMIN` | `postgresql+psycopg://<owner role>:<prod password>@127.0.0.1:5432/bughunt` | seed `--reset` maintenance path only (F-D-06/07); never used by the API/worker runtime |
 | `JWT_SECRET` | 32+ byte random string | rotate per event; never reuse dev value |
 | `cookie_domain` | the event domain, e.g. `.example.org` | empty only for host-only local dev |
@@ -29,24 +29,23 @@ Values map to `backend/app/config.py`. All via environment (systemd `Environment
 | `runner_enabled` | `false` | ADR-010 kill switch |
 | `ai_assessment_enabled` | `false` | ADR-013 kill switch |
 | `telemetry_enabled` | `false` | default off |
-| `EVALUATOR_SPLIT` | `1` | pre-split acknowledgment, required for a production boot (SECURITY_ARCHITECTURE Section 13, KNOWN_GAPS item 9) |
 | `log_level` | `INFO` | raise to DEBUG only in an incident window |
 
 Note: `config.py` shows `refresh_reuse_grace_s`, `access_token_ttl_s` (600), `refresh_token_ttl_s` (3 days), `max_sessions_per_user` (2), `max_body_bytes` (512 KiB), `submission_max_desc_chars` (2000). Keep defaults unless the runbook says otherwise.
 
 ## 3. Build artifacts
 
-1. Backend: Python 3.12 virtualenv from `backend/requirements.txt`; app started via uvicorn; worker started as a second process consuming `app.jobs` (same package, worker entry in `backend/app/main.py`).
-2. Frontend: `npm run build` produces `frontend/dist/`; serve it from a static server (nginx/Caddy) or Cloudflare CDN origin. SPA fallback to `index.html`.
-3. systemd units (committed under `deploy/systemd/`; this sketch is superseded by those files): `bughunt-api.service` (uvicorn, port 127.0.0.1:8100), `bughunt-worker.service` (same venv, worker command), `bughunt-db` covered by the distro PostgreSQL 17 unit. Both app units get `Restart=on-failure`, `EnvironmentFile=/etc/bughunt/bughunt.env`, and hardening lines (`NoNewPrivileges`, `ProtectSystem=strict`, `PrivateTmp`).
+1. Backend: Python 3.12 virtualenv from `backend/requirements.txt`; THREE processes (REM-002 Wave 4): participant API `uvicorn app.participant_app:app` (:8100, app_api, no GT env), staff API `uvicorn app.staff_app:app` (:8101, admin_api + gt_author, admin origin only), evaluator `python evaluator_worker.py` (evaluator_app + gt_reader).
+2. Frontend: `npm run build` produces TWO artifacts (REM-002 Wave 4): `frontend/dist/participant` (public participant app; publish on the public origin — Cloudflare Pages or the static server, SPA fallback to its `index.html`) and `frontend/dist/staff` (reviewer/admin app; publish on the ADMIN ORIGIN only, behind Cloudflare Access or the approved equivalent — owner decision D-001). `scripts/check_participant_bundle.sh` must scan clean (CI enforces it); never serve the staff artifact from the public origin or rely on lazy chunks.
+3. systemd units (committed under `deploy/systemd/`; this sketch is superseded by those files): `bughunt-api.service` (participant app, 127.0.0.1:8100), `bughunt-staff-api.service` (staff app, 127.0.0.1:8101), `bughunt-worker.service` (evaluator_worker.py), each with its own `EnvironmentFile` (`/etc/bughunt/bughunt.env`, `bughunt-staff.env`, `bughunt-worker.env`). All units get `Restart=on-failure` and hardening lines (`NoNewPrivileges`, `ProtectSystem=strict`, `PrivateTmp`).
 4. Migrations applied once at deploy: `DB=bughunt PGUSER=<admin> bash scripts/migrate.sh` from the release directory.
 
 ## 4. Cloudflare DNS/TLS/Tunnel setup
 
 1. Create the A/CNAME record for the event domain proxied through Cloudflare (orange cloud).
 2. TLS mode Full (strict) with an origin certificate installed on the VM.
-3. Preferred: Cloudflare Tunnel (`cloudflared`) from the VM to Cloudflare so the origin keeps no open inbound ports; map the public hostname to `http://127.0.0.1:8000` (API) and the static server (frontend).
-4. Enable the Cloudflare Access policy on any admin-only hostname if adopted later (ADR-008 follow-up). Otherwise standard WAF defaults only; no special rules required for v1.
+3. Preferred: Cloudflare Tunnel (`cloudflared`) from the VM to Cloudflare so the origin keeps no open inbound ports; map the public hostname to the participant static origin and the participant API (127.0.0.1:8100), and the admin hostname to the staff static origin and the staff API (127.0.0.1:8101) — the exact route map is in DEPLOYMENT_RUNBOOK.md §6.6.
+4. Enable the Cloudflare Access policy on the admin hostname (ADR-008; REM-002 makes the admin origin the staff-only route in — owner decision D-001 tracks availability before D1). Otherwise standard WAF defaults only; no special rules required for v1.
 5. Verify cookie attributes survive the proxy: `Secure`, `HttpOnly`, `SameSite=Lax`, `Domain` from `cookie_domain`.
 
 ## 5. First-boot verification checklist
@@ -57,7 +56,8 @@ Note: `config.py` shows `refresh_reuse_grace_s`, `access_token_ttl_s` (600), `re
 4. Account flow smoke: register one organizer with an administrator-assigned password, login, step-up works.
 5. Kill switches confirmed: `runner_enabled` and `ai_assessment_enabled` read false from the environment.
 6. Audit chain verify endpoint returns valid for a fresh event.
-7. Frontend loads over HTTPS, login sets cookies with correct domain attributes.
+7. Frontend loads over HTTPS (participant artifact on the public origin, staff artifact on the admin origin), login sets cookies with correct domain attributes.
+8. REM-002 split evidence: `python3 scripts/verify_split.py` run in the deployment environment (PGHOST/PGPORT/PGDATABASE + per-role passwords) exits with every check PASS and the DB role-matrix check not SKIPped; the generated `docs/implementation/REM-002/EVIDENCE.md` is attached to the `gt_process_split` readiness item before the event goes live.
 
 ## 6. Rollback and kill switches
 
