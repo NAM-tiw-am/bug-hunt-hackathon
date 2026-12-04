@@ -143,10 +143,8 @@ PY_HIDDEN_HEADER = '''"""Organizer-side hidden test for {ticket} ({gt_code}). Ge
 Gate: fails on the injected build, passes on the repaired reference build.
 """
 
-import json
 import os
 import sys
-from datetime import datetime
 from pathlib import Path
 
 APP_ROOT = Path(os.environ["APP_ROOT"]).resolve()
