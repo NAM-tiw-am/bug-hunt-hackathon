@@ -408,3 +408,27 @@ carries the resolved path; the podman profile binds it read-only at
 `/workspace`, the dev double uses it as the working directory. An
 unresolvable reference refuses dispatch: the job goes terminal `failed` with
 an `UNRESOLVABLE_INPUT` event (the `TOOLCHAIN_UNAVAILABLE` path).
+
+
+## Side-quest authoring (ADM-GAP-06D; added 2026-12-04)
+
+Versioned, immutable side-quest revisions for the Level 3 stage. Organizer role plus fresh
+step-up on every mutation; reads are organizer-scoped. All routes are tenant-scoped and audited
+(`sidequest.revision_created` / `_updated` / `_published` / `_imported`), and every failure uses
+the standard error envelope.
+
+| Method and path | Purpose | Notes |
+| --- | --- | --- |
+| `POST /v1/admin/events/{event_id}/sidequest/revisions` | Open a new draft revision | 201; one open draft at a time (422 names the open revision); body `{content, reason}` validated by the ADM-GAP-06D content model |
+| `GET /v1/admin/events/{event_id}/sidequest/revisions` | Revision metadata + live version | `{event_id, stage_id, live_version, revisions[]}` |
+| `GET /v1/admin/events/{event_id}/sidequest/revisions/{version_no}` | Full revision content (authoring view) | includes the reviewer-facing rubric |
+| `PUT /v1/admin/events/{event_id}/sidequest/revisions/{version_no}` | Edit a draft | 409 `SIDEQUEST_REVISION_FROZEN` once published; optional `if_unchanged_fingerprint` gives 412 `DRAFT_VERSION_CONFLICT` on a stale tab |
+| `POST /v1/admin/events/{event_id}/sidequest/revisions/{version_no}/publish` | Freeze the draft into the Level 3 stage config | requires a reason; 422 once the stage has started or when declared `max_points` differs from the frozen `sidequest.cap_points_per_team_per_stage`; returns both the full-document and participant-slice fingerprints |
+| `GET /v1/admin/events/{event_id}/sidequest/revisions/{version_no}/preview?audience=participant|reviewer` | Preview before publishing | the participant slice never includes the rubric, rubric notes or review states |
+| `POST /v1/admin/events/{event_id}/sidequest/import` | Import a prepared content package | stored as a DRAFT with `source='imported'`; same validation, never publishes |
+
+Participant delivery: the frozen participant slice ships only through the Level-3-gated
+`GET /v1/levels/3/workspace` response (`sidequest` field; `null` before authoring or when the
+block fails its integrity recheck), never through the ungated explain read. Scoring is unchanged:
+the ledger path stays `sidequest.award_units` + `sidequest.cap_points_per_team_per_stage`
+(`docs/SCORING_MODEL.md` section 4).
