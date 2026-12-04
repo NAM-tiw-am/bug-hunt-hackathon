@@ -4,6 +4,22 @@ import { useAuth, homePathFor } from '../lib/auth'
 import { Button, LoadingShell, Panel, Chip } from '../ui/components'
 import { ShieldIcon } from '../ui/icons'
 
+// REM-002 Wave 4 (WAVE_PLAN §8 amendment 7 / PLAN_REVIEW M4): this shared
+// chrome ships in the PUBLIC participant artifact, so it carries
+// PARTICIPANT-ONLY navigation. The reviewer/admin nav lives in
+// src/staff/chrome.tsx (staff-only import graph) and the admin sidebar in
+// src/admin/AdminShell.tsx.
+//
+// PR final R3 (reviewer 4 F-7) - what the CI participant-artifact scan
+// (scripts/check_participant_bundle.sh) actually enforces on the built
+// bytes: the module markers pages/admin, pages/review, AdminShell,
+// GroundTruth, ground-truth, staff-main, StaffApp, admin.html, the API path
+// markers /v1/review and /v1/admin (allowlist-gated), the SPA route markers
+// /review and /admin, and sourceMappingURL. Do not add any of those here; do
+// not add staff routes or labels - roleLabel's generic role names
+// ('Reviewer'/'Organizer'/'Admin') are display strings, not routes, and stay
+// allowed by policy.
+
 export function Wordmark({ to = '/' }: { to?: string }) {
   return (
     <Link to={to} className="wordmark">
@@ -13,7 +29,7 @@ export function Wordmark({ to = '/' }: { to?: string }) {
   )
 }
 
-function roleLabel(role: string): string {
+export function roleLabel(role: string): string {
   if (role === 'participant') return 'Participant'
   if (role === 'reviewer') return 'Reviewer'
   if (role === 'organizer') return 'Organizer'
@@ -98,36 +114,33 @@ export function SiteFooter() {
   )
 }
 
-const NAV: Record<string, { to: string; label: string; roles: string[] }[]> = {
-  '/app': [
-    // Participants land on the server-driven dashboard; the demo arena
-    // prototype was removed from the module graph (v3.6 component 3).
-    { to: '/dashboard', label: 'Dashboard', roles: ['participant'] },
-    { to: '/app/submissions', label: 'Submissions', roles: ['participant'] },
-    { to: '/app/results', label: 'Results', roles: ['participant'] },
-    { to: '/app/leaderboard', label: 'Leaderboard', roles: ['participant'] },
-    { to: '/app/account', label: 'Account', roles: ['participant'] },
-  ],
-  '/review': [{ to: '/review', label: 'Review queue', roles: ['reviewer'] }],
-  '/admin': [
-    { to: '/admin', label: 'Operations', roles: ['organizer', 'admin'] },
-    { to: '/admin/challenges', label: 'Challenges', roles: ['organizer', 'admin'] },
-    { to: '/admin/participants', label: 'Participants', roles: ['organizer', 'admin'] },
-  ],
-}
+// Participant console navigation (the only nav in the shared chrome).
+// REDUCED SURFACE (split decision, slice 7): the sidebar carries only the
+// Dashboard and Account entries. The workspace / submissions / results /
+// leaderboard flows stay mounted as server-driven routes (deep links and
+// the level flows keep working; nothing was deleted from the router), but
+// they are no longer surfaced as standing sidebar destinations - the
+// in-flow navigations inside pages and the dashboard remain the way in.
+// Participants land on the server-driven dashboard; the demo arena
+// prototype was removed from the module graph entirely (v3.6 component 3),
+// so no build path can route participants into sample data.
+const PARTICIPANT_NAV: { to: string; label: string }[] = [
+  { to: '/dashboard', label: 'Dashboard' },
+  { to: '/app/account', label: 'Account' },
+]
 
-export function ConsoleShell({ area, children, aside }: { area: '/app' | '/review' | '/admin'; children: ReactNode; aside?: ReactNode }) {
+export function ConsoleShell({ children, aside }: { children: ReactNode; aside?: ReactNode }) {
   const { user, logout } = useAuth()
-  const items = NAV[area] ?? []
+  const items = PARTICIPANT_NAV
   return (
     <div>
       <a className="skip-link" href="#main">Skip to content</a>
       <header className="topbar">
         <div className="wrap-wide topbar-inner">
           <Wordmark />
-          <nav className="topnav" aria-label={`${area === '/admin' ? 'Admin' : area === '/review' ? 'Review' : 'Participant'} console`}>
+          <nav className="topnav" aria-label="Participant console">
             {items.map((i) => (
-              <NavLink key={i.to} to={i.to} end={i.to === area}>
+              <NavLink key={i.to} to={i.to}>
                 {i.label}
               </NavLink>
             ))}
@@ -152,8 +165,21 @@ export function ConsoleShell({ area, children, aside }: { area: '/app' | '/revie
   )
 }
 
-/** Route guard: waits for session restore, then enforces the role. */
-export function RequireRole({ roles, children }: { roles: string[]; children: ReactNode }) {
+/**
+ * Route guard: waits for session restore, then enforces the role.
+ * `loginPath` selects the sign-in page unauthenticated visitors are bounced
+ * to: the participant app uses the default '/login'; the staff app passes
+ * '/admin/login' (REM-002 Wave 4: two artifacts, one shared guard).
+ */
+export function RequireRole({
+  roles,
+  children,
+  loginPath = '/login',
+}: {
+  roles: string[]
+  children: ReactNode
+  loginPath?: string
+}) {
   const { user, status } = useAuth()
   const location = useLocation()
 
@@ -172,7 +198,7 @@ export function RequireRole({ roles, children }: { roles: string[]; children: Re
   }
 
   if (!user) {
-    return <Navigate to="/login" replace state={{ from: location.pathname }} />
+    return <Navigate to={loginPath} replace state={{ from: location.pathname }} />
   }
 
   if (!roles.includes(user.role)) {
@@ -193,7 +219,7 @@ export function RequireRole({ roles, children }: { roles: string[]; children: Re
               {user.role} role.
             </p>
             <p className="muted small">
-              Use the Open console link above to reach the area that matches your role, or sign out and sign in with
+              Use the browser back button or the wordmark to return to the home page; staff consoles live on the separate staff portal, or sign out and sign in with
               the right account.
             </p>
           </Panel>

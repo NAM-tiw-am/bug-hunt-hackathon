@@ -541,6 +541,20 @@ jobs:
       JWT_SECRET: smoke-jwt-secret-0123456789abcdef0123456789abcdef
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (actions/checkout)
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0 (actions/setup-node)
+        with:
+          node-version: '22'
+      - name: Build the frontend artifacts (nginx bind-mount roots)
+        run: |
+          # The frontend/staff-frontend services bind-mount
+          # frontend/dist/participant and frontend/dist/staff as their nginx
+          # document roots. Without a build those directories do not exist,
+          # Docker creates them empty, and both services' healthchecks
+          # (wget / and wget /admin.html) 403 forever, so compose up --wait
+          # can never succeed. Build the REAL artifacts first: this exercises
+          # the exact deployment shape the compose file documents.
+          npm ci --prefix frontend
+          npm run build --prefix frontend
       - name: Build the backend image
         run: docker compose build
       - name: Boot the stack and wait for db-init + healthy api/worker
