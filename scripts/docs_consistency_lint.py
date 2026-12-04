@@ -65,9 +65,9 @@ def main() -> int:
     handbook_n = norm(handbook)
     rules_n = norm(rules)
 
-    for label, text, text_n in (
-        ("PARTICIPANT_HANDBOOK.md", handbook, handbook_n),
-        ("COMPETITION_RULES.md", rules, rules_n),
+    for label, text_n in (
+        ("PARTICIPANT_HANDBOOK.md", handbook_n),
+        ("COMPETITION_RULES.md", rules_n),
     ):
         low = text_n.lower()
         for needle in BANNED:
