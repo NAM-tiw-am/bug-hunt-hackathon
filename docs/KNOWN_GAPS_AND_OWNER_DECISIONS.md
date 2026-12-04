@@ -51,11 +51,27 @@ enforce the blocking ones).
    Owner decision: approve the policy; blocks score finalization; Admin must have the ability to alter the ability to alter the scores .
    and publication.
 3. Final A/B challenge repositories with equivalent ground truth and hidden
-   tests. The shipped Option A (Marina) and Option B (Marina) are clean
-   sources; Option B has no planted defects or flags yet. Two independent
-   reviewers must certify equivalence (difficulty, bug count, severity
-   distribution) after defects are planted, before READY.
-   Owner decision: supply or approve final packages; blocks READY.
+   tests. **Planted and certified on branch `feat/option-b-marina-defects`
+   (2026-12-03, AUD-006 / DEC-2).** Option A (Marina, Node/Express) keeps its
+   generated two-tree build; Option B (Marina, nginx + FastAPI + SQLite) now
+   mirrors the same 22-unit catalog (same codes, tickets, levels, points,
+   categories, root-cause groups, aliases, decoys, hidden tests) via
+   `scripts/challenge_content_option_b.py` -> generated
+   `challenge-app-option-b-injected/` -> `organizer/gt-manifest-option-b.json`,
+   and the seed ingests both (`GT_BUGS_B`, `MARINA_CHALLENGE_DIR_B`), with the
+   shared level ceilings asserting catalog equality. Certified locally: clean
+   A npm test 66/66 and clean B pytest 66/66; injected shipped suites green
+   (18/18 each, default runs) with the full run failing only at the strict
+   search integration test; all 22 hidden tests per option fail on the
+   injected tree and pass on the clean reference; leakage lint clean;
+   `scripts/check_challenge_parity.py` PASS 97/97 on the clean pair AND on the
+   injected pair; the seed scores option B end to end
+   (`test_option_b_lock_scores_a_correct_report`). Remaining before READY: the
+   two-reviewer equivalence sign-off itself (owner decision), CI on the pushed
+   branch, and the timed playtest numbers. The Option A register repair that
+   made the injected gates runnable (stale patch texts + missing shipped-suite
+   blessings) is recorded in commit `5f6111d`.
+   Owner decision: two-reviewer sign-off of the injected packages; blocks READY.
 4. Level 3 side-quest definition. The level is wired end to end but the side
    quest content is organizer input. 
    Owner decision: allow the admin or organizers to add the side quest , side quests are implanted in both Marina, Marina they will be part of repo ; blocks

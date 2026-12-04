@@ -64,8 +64,11 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-APP_A = ROOT / "challenge-app"
-APP_B = ROOT / "challenge-app-option-b"
+# Tree selection: the clean sources by default; set MARINA_PARITY_APP_A /
+# MARINA_PARITY_APP_B to certify the generated injected trees against each
+# other (the scenario and comparisons stay identical either way).
+APP_A = Path(os.environ.get("MARINA_PARITY_APP_A") or ROOT / "challenge-app")
+APP_B = Path(os.environ.get("MARINA_PARITY_APP_B") or ROOT / "challenge-app-option-b")
 VENV_PYTHON = ROOT / "backend" / ".venv" / "bin" / "python"
 MAX_MISMATCHES = 12
 STARTUP_ATTEMPTS = 80
@@ -168,7 +171,11 @@ def build_scenario() -> list[Case]:
     add(Case("static styles.css length", "GET", "/styles.css", compare="bytes"))
     add(Case("HEAD index.html", "HEAD", "/index.html", compare="bytes"))
 
-    # Registration: valid, duplicate, weak, invalid email, missing name.
+    # Registration: valid, duplicate, weak, invalid email, missing name. The
+    # pause before each credential step keeps the rate-limit window phase
+    # deterministic on every build: on the injected trees the shipped window is
+    # sub-second, so each step starts a fresh bucket and the remaining hint
+    # stays a compared constant rather than a race outcome.
     add(
         Case(
             "register valid",
@@ -569,6 +576,27 @@ def build_scenario() -> list[Case]:
     return cases
 
 
+# The credential endpoints are the only rate-limited surface. Pausing before
+# each of these steps keeps the rate-limit window phase deterministic on every
+# build: on the injected trees the shipped window is sub-second, so each step
+# starts a fresh bucket and the remaining hint stays a compared constant rather
+# than a race outcome. On the clean trees the pause is far below the window and
+# the remaining sequence is still compared verbatim.
+CREDENTIAL_CASES = frozenset(
+    {
+        "register valid",
+        "register duplicate",
+        "register weak password",
+        "register invalid email",
+        "register missing name",
+        "login bad password",
+        "login unknown email",
+        "login valid",
+    }
+)
+CREDENTIAL_PACE_S = 0.15
+
+
 def session_cookie(view: View) -> str | None:
     """Return the ``marina_sid=<value>`` pair from a response, if any."""
     for value in view.set_cookies:
@@ -864,6 +892,8 @@ def main() -> int:
                     views_b.append(None)
                     passed += 1
                     continue
+                if case.name in CREDENTIAL_CASES:
+                    time.sleep(CREDENTIAL_PACE_S)
                 try:
                     view_a = issue(http_a, case, ctx_a)
                     view_b = issue(http_b, case, ctx_b)
@@ -925,6 +955,7 @@ def main() -> int:
         return 1
 
     print(f"PASS: {passed}/{total} scenarios matched (Option A vs Option B)")
+    print(f"Trees: A={APP_A.name}, B={APP_B.name}")
     print(f"Ports: A={port_a}, B={port_b}")
     return 0
 

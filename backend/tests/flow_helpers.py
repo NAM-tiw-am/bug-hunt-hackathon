@@ -60,6 +60,34 @@ def gt_bug_locations(code: str) -> list[dict]:
     ]
 
 
+# Option B ground truth (organizer/gt-manifest-option-b.json) mirrors option
+# A's catalog one-to-one (AUD-006 / DEC-2), so reports against the FastAPI
+# tree are crafted from its own manifest the same way.
+_GT_MANIFEST_B: dict | None = None
+
+
+def gt_manifest_b() -> dict:
+    global _GT_MANIFEST_B
+    if _GT_MANIFEST_B is None:
+        _GT_MANIFEST_B = json.loads((REPO_ROOT / "organizer" / "gt-manifest-option-b.json").read_text())
+    return _GT_MANIFEST_B
+
+
+def gt_bug_b(code: str) -> dict:
+    for bug in gt_manifest_b()["bugs"]:
+        if bug["code"] == code:
+            return bug
+    raise AssertionError(f"award unit {code} not found in organizer/gt-manifest-option-b.json")
+
+
+def gt_bug_locations_b(code: str) -> list[dict]:
+    """The seeded report locations for one option B award unit."""
+    return [
+        {"file_path": loc["file_path"], "line_start": loc["line_start"], "line_end": loc["line_end"]}
+        for loc in gt_bug_b(code)["locations"]
+    ]
+
+
 def gt_bug_report(code: str, extra: str = "") -> dict:
     """A report that auto-accepts against the manifest entry: all seeded
     locations, the entry's category, and alias-bearing description text."""
@@ -71,6 +99,19 @@ def gt_bug_report(code: str, extra: str = "") -> dict:
         "description": f"{bug['explanation']} Matching concepts: {aliases}. {extra}".strip(),
         "evidence": f"Reproduced per the manifest entry for {bug['code']}.",
         "locations": gt_bug_locations(code),
+    }
+
+
+def gt_bug_report_b(code: str, extra: str = "") -> dict:
+    """The option B counterpart of gt_bug_report."""
+    bug = gt_bug_b(code)
+    aliases = ", ".join(keyword for keyword, _ in bug["aliases"])
+    return {
+        "title": bug["title"],
+        "category": bug["category"],
+        "description": f"{bug['explanation']} Matching concepts: {aliases}. {extra}".strip(),
+        "evidence": f"Reproduced per the option B manifest entry for {bug['code']}.",
+        "locations": gt_bug_locations_b(code),
     }
 
 
