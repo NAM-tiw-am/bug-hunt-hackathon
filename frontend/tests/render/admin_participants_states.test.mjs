@@ -142,7 +142,7 @@ test('a rejected events fetch keeps Participants fail-closed while AdminShell ow
     // selected_event_provider.test.mjs.
     const calls = mockFetch([])
     const { html } = await renderPage(harness, {
-      queries: [{ key: ['admin-events'], path: '/v1/admin/events', reject: true }],
+      queries: [{ key: ['admin-events'], path: '/v1/admin/events?limit=200', reject: true }],
     })
     assert.ok(html.includes('id="participants-event"'), 'the event selector still renders')
     assert.ok(html.includes('Select event'), 'the selector placeholder renders')
@@ -155,7 +155,7 @@ test('a rejected events fetch keeps Participants fail-closed while AdminShell ow
     assert.equal((html.match(/<option/g) ?? []).length, 1, 'the selector carries only its placeholder option on error')
     // The rejected request is still on the wire log (recorded before matching).
     assert.equal(calls.length, 1, 'the rejected events GET was attempted once')
-    assert.equal(calls[0].path, '/v1/admin/events')
+    assert.equal(calls[0].path, '/v1/admin/events?limit=200')
   } finally {
     unmockFetch()
     await harness.stop()
@@ -165,9 +165,9 @@ test('a rejected events fetch keeps Participants fail-closed while AdminShell ow
 test('an empty events list renders only the selector placeholder and no roster panels', async () => {
   const harness = await startHarness()
   try {
-    const calls = mockFetch([{ match: '/v1/admin/events', body: { events: [] } }])
+    const calls = mockFetch([{ match: '/v1/admin/events?limit=200', body: { events: [] } }])
     const { html } = await renderPage(harness, {
-      queries: [{ key: ['admin-events'], path: '/v1/admin/events' }],
+      queries: [{ key: ['admin-events'], path: '/v1/admin/events?limit=200' }],
     })
     assert.ok(html.includes('id="participants-event"'), 'the event selector still renders')
     assert.ok(html.includes('Select event'), 'the selector placeholder renders')
@@ -189,13 +189,14 @@ test('the admin-only registration panels follow the session role (admin yes, org
   const harness = await startHarness({ exposeAuthContext: true })
   try {
     const { AuthProvider } = await harness.load('/src/lib/auth.tsx')
+    const { SelectedEventProvider } = await harness.load('/src/admin/SelectedEvent.tsx')
     const Participants = (await harness.load('/src/pages/admin/Participants.tsx')).default
-    const calls = mockFetch([{ match: '/v1/admin/events', body: { events: [] } }])
+    const calls = mockFetch([{ match: '/v1/admin/events?limit=200', body: { events: [] } }])
 
     // Admin: the staff registration panel + its step-up gate render.
     const { html: adminHtml } = await renderPage(harness, {
       value: authValue(ADMIN),
-      queries: [{ key: ['admin-events'], path: '/v1/admin/events' }],
+      queries: [{ key: ['admin-events'], path: '/v1/admin/events?limit=200' }],
     })
     assert.ok(adminHtml.includes('Register staff account'), 'the admin sees the staff registration panel')
     assert.ok(
@@ -207,7 +208,7 @@ test('the admin-only registration panels follow the session role (admin yes, org
     // Organizer: read-only roster view, no admin-only panels.
     const { html: organizerHtml } = await renderPage(harness, {
       value: authValue(ORGANIZER),
-      queries: [{ key: ['admin-events'], path: '/v1/admin/events' }],
+      queries: [{ key: ['admin-events'], path: '/v1/admin/events?limit=200' }],
     })
     assert.ok(!organizerHtml.includes('Register staff account'), 'the organizer must not see staff registration')
     assert.ok(
@@ -223,7 +224,7 @@ test('the admin-only registration panels follow the session role (admin yes, org
     // page renders for nobody until a role is known.
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
     const { api } = await harness.load('/src/lib/api.ts')
-    await qc.prefetchQuery({ queryKey: ['admin-events'], queryFn: () => api('/v1/admin/events') })
+    await qc.prefetchQuery({ queryKey: ['admin-events'], queryFn: () => api('/v1/admin/events?limit=200') })
     const restoringHtml = renderToString(
       createElement(
         QueryClientProvider,
@@ -232,16 +233,18 @@ test('the admin-only registration panels follow the session role (admin yes, org
           MemoryRouter,
           { initialEntries: ['/admin/participants'] },
           createElement(
-            AuthProvider,
+            SelectedEventProvider,
             null,
-            createElement(Routes, null, createElement(Route, { path: '/admin/participants', element: createElement(Participants) })),
+            createElement(AuthProvider, null,
+              createElement(Routes, null, createElement(Route, { path: '/admin/participants', element: createElement(Participants) })),
+            ),
           ),
         ),
       ),
     )
     assert.ok(!restoringHtml.includes('Register staff account'), 'no staff registration while the session restores')
     assert.equal(calls.length, 3, 'one events GET per render')
-    assert.ok(calls.every((c) => c.path === '/v1/admin/events'))
+    assert.ok(calls.every((c) => c.path === '/v1/admin/events?limit=200'))
   } finally {
     unmockFetch()
     clearExposedAuthContext()
