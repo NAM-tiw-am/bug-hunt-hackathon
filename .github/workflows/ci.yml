@@ -476,6 +476,15 @@ jobs:
       - name: Build frontend (tsc -b + participant and staff artifacts)
         run: npm run build
         working-directory: frontend
+      # Review-audit round 1: the scanners' --self-test modes are cheap and
+      # exercise the matcher logic (bundler-style fixtures, allowlist
+      # suffix-collision evasion, stale-artifact cases) on every run, so the
+      # gates keep CI coverage even while the staff-graph scan DEFERS
+      # (the split backend lands with slice 4).
+      - name: Scanner self-tests (bundle + staff-graph matchers)
+        run: |
+          bash scripts/check_participant_bundle.sh --self-test
+          python3 scripts/check_staff_graph_routes.py --self-test
       - name: Participant artifact scan (REM-002 section 4.8)
         run: bash scripts/check_participant_bundle.sh
       - name: Staff-graph route coverage check (REM-002 review H-3)
@@ -616,7 +625,6 @@ jobs:
             echo "DEFERRED: the split backend (slice 4) is not merged yet; container smoke activates when this branch is updated after slice 4 lands"
             exit 0
           fi
-          set -euo pipefail
           set -euo pipefail
           # /health must report the app database UP (it runs a trivial probe
           # only; the real proof is the login read below).

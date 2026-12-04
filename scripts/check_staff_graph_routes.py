@@ -64,6 +64,14 @@ def _normalize(path: str) -> str:
     return _DYNAMIC_SEGMENT.sub("*", path)
 
 
+def _split_backend_marker_present() -> bool:
+    """Cross-check for the deferral: `app` failing to import should only
+    defer when the split backend genuinely is absent (its marker module is
+    missing). A tree whose backend/ directory was accidentally deleted
+    raises ModuleNotFoundError("app") too, and must FAIL, not defer."""
+    return (BACKEND / "app" / "participant_app.py").is_file()
+
+
 def staff_served_paths() -> set[str]:
     """The normalized set of paths the staff app serves (built in-process).
 
@@ -84,7 +92,13 @@ def staff_served_paths() -> set[str]:
         from app.staff_app import create_staff_app  # noqa: I001 - staff_app MUST import first, see the comment above
         from app.config import iter_route_signatures
     except ModuleNotFoundError as exc:
-        if exc.name in ("app", "app.staff_app"):
+        # Defer when the SPLIT is what is missing, fail when the tree is
+        # broken: `app.staff_app` absent means exactly "split not landed"
+        # (the app package itself resolved). A bare `app` import failure
+        # means the backend package is missing entirely - deleted, or a
+        # wrong CWD - and only defers if the split marker module is present
+        # (an exotic layout); otherwise it must FAIL, not silently defer.
+        if exc.name == "app.staff_app" or (exc.name == "app" and _split_backend_marker_present()):
             # DEFERRAL (slice ordering): the split backend (slice 4) is not
             # on this tree yet, so there is no staff app and no staff route
             # table to compare the built artifact against - the scan has no

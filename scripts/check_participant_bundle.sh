@@ -73,6 +73,22 @@ MARKERS=(
   "StaffApp"
   "admin.html"
   "sourceMappingURL"
+  # REM-002 review-audit round 1 (marker-completeness): the staff route
+  # families are BIGGER than /v1/admin + /v1/review. vite.config.ts's
+  # staffProxy pins the full staff family list, and every one of these
+  # literals must be absent from the public participant bytes: a shared
+  # hook or component that starts calling a staff endpoint must fail this
+  # scan, not ship invisibly. Verified against the real artifacts: zero
+  # matches in dist/participant, present-or-meaningful in dist/staff.
+  # /v1/auth/step-up is staff-console step-up (organizer/admin elevation);
+  # if participant step-up ever becomes a real product surface, revisit
+  # this marker through the same allowlist-governance process as /v1/admin.
+  "/v1/ops"
+  "/v1/testing"
+  "/v1/auth/register"
+  "/v1/auth/step-up"
+  "/v1/execution/jobs/"
+  "official-run-signature"
 )
 
 # check_dist_freshness <dist_dir> — REM-002 review L-14: the scan certifies
@@ -90,12 +106,22 @@ check_dist_freshness() {
     return 0  # scan_dist reports the missing/empty build below
   fi
   local stale_input
+  # Review-audit round 1: vite also copies frontend/public/ verbatim into
+  # the artifact, and the package/lockfile/tsconfigs select what gets built
+  # (dependencies, path aliases, which configs exist at all) - a stale scan
+  # of any of those certifies the wrong bytes.
   stale_input="$(find \
     "$REPO_ROOT/frontend/src" \
+    "$REPO_ROOT/frontend/public" \
     "$REPO_ROOT/frontend/index.html" \
     "$REPO_ROOT/frontend/admin.html" \
     "$REPO_ROOT/frontend/vite.config.ts" \
     "$REPO_ROOT/frontend/vite.config.staff.ts" \
+    "$REPO_ROOT/frontend/package.json" \
+    "$REPO_ROOT/frontend/package-lock.json" \
+    "$REPO_ROOT/frontend/tsconfig.json" \
+    "$REPO_ROOT/frontend/tsconfig.app.json" \
+    "$REPO_ROOT/frontend/tsconfig.node.json" \
     -type f -newer "$newest_dist_file" -print -quit 2>/dev/null || true)"
   if [ -n "$stale_input" ]; then
     echo "FAIL: the built participant artifact is STALE — ${stale_input#$REPO_ROOT/} is newer than the newest dist file." >&2
@@ -128,7 +154,12 @@ scan_dist() {
   map_files="$(find "$dist" -name '*.map' -print)"
   if [ -n "$map_files" ]; then
     echo "FAIL: source maps present in the participant artifact (build.sourcemap must be false):" >&2
-    printf '  %s\n' $map_files >&2
+    # Review-audit round 1: read line-by-line instead of the unquoted
+    # $map_files expansion, which word-split on any path containing spaces.
+    while IFS= read -r map_file; do
+      [ -n "$map_file" ] || continue
+      printf '  %s\n' "$map_file" >&2
+    done <<< "$map_files"
     status=1
   else
     echo "  CLEAN  *.map files (none)"
