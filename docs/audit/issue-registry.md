@@ -29,7 +29,7 @@ AUD-013 single `jwt_secret` keys all five token/hash families with no re-key pat
 
 ## P3 — minor
 
-AUD-031 dead exports (`fetchRepoTree` at `api-levels.ts:333` has no callers; `PreFlightCheck` default export unused); AUD-032 stale "migration 0016" comments (`workspace_submissions.py:26`, `seed.py:420` — no 0016 exists, it was renumbered 0011); AUD-033 `scripts/load_test.py:11` docstring claims it appends to `docs/LOAD_TEST_REPORT.md` but the script never writes it (re-verified); AUD-034 `scripts/run_dev.sh:43` health-check exit status comes from `head`; AUD-035 README says `npm install` where CI pins `npm ci` (`README.md:62`); AUD-037 Results/Leaderboard empty-state copy still points participants at a "Lobby" that no longer exists; AUD-041 (adopted; F-H-04/06/F-J-12) event flag plaintexts (dev seed flag + sidequest plaintexts) are committed — regenerate all flags at packaging time and keep real event flags out of the repo.
+AUD-032 stale "migration 0016" comments (`workspace_submissions.py:26`, `seed.py:420` — no 0016 exists, it was renumbered 0011); AUD-033 `scripts/load_test.py:11` docstring claims it appends to `docs/LOAD_TEST_REPORT.md` but the script never writes it (re-verified); AUD-034 `scripts/run_dev.sh:43` health-check exit status comes from `head`; AUD-041 (adopted; F-H-04/06/F-J-12) event flag plaintexts (dev seed flag + sidequest plaintexts) are committed — regenerate all flags at packaging time and keep real event flags out of the repo.
 
 ## Closed this round (removed from the open lists; landing evidence)
 
@@ -54,7 +54,10 @@ AUD-031 dead exports (`fetchRepoTree` at `api-levels.ts:333` has no callers; `Pr
 | AUD-028 | `/health` public cache header only when `detail != "full"` (`main.py:426`); detailed branch keeps `private, no-store` |
 | AUD-029 | Missed-level recovery endpoint landed (F-B-02; DEC-7 approved) |
 | AUD-030 | Frontend UX batch: session-restore retry, distinct conflict-dialog states, `team-points` key fix, submit flush check (commits `7b625d4`, `0b3ff25`, `526599a`) |
+| AUD-031 | Dead frontend exports removed in PR #116 (commit `87eec1f`): `fetchRepoTree`/`RepoTreeResponse` (`api-levels.ts`) and the unused `PreFlightCheck` default wrapper deleted with zero remaining repo references; named `PreFlightCheckCard` retained (`Dashboard.tsx:33,140`) |
+| AUD-035 | Frontend install aligned on `npm ci` in PR #116 (commit `399e3b7`): `README.md:62`, `docs/DEPLOYMENT_RUNBOOK.md:37`; source-hygiene carve-out reworded in `ci.yml` + `docs/CI_CD_PIPELINE.md` to match the job's real grep path list |
 | AUD-036 | Deadline-writable drafts and armed-stage submissions closed (F-B-09/F-C-03) |
+| AUD-037 | Empty-state copy points at the dashboard in PR #116 (commit `19145a9`): `Leaderboard.tsx:51`, `Results.tsx:84`; `scripts/docs_consistency_lint.py` now also bans retired-lobby wording in `docs/TERMS_OF_USE.md` (PR #116 review follow-up) |
 
 External-audit claims closed without adoption (verified fixed/moot/refuted at HEAD, 2026-12-02): round-1 audit Bugs 2, 3, 5, 6, 7, 8, 9, 10 and both review findings (fixed — several were this round's AUD-012/018/023/024/025/028); the sha-f96eb5ca sweep's 25 fixed / 10 moot (old planted-defect challenge app) / 1 false positive (F-I-02) / 2 documented-intended; marina-wave1 M1..M35, fully adjudicated 2026-11-29 (26 fixed, 3 partial-fixed, 6 refuted/intentional; fixes live in `challenge-app/`, `npm test` 63/63); the F-A-06 unkeyed-SHA-256 chain remainder (new audit rows now use the keyed HMAC chain, `audit.py:70`); F-D-01 process supervision (container + systemd artifacts in commit `43125f`); F-D-06's reset guard (see AUD-011).
 
