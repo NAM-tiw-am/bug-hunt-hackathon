@@ -338,6 +338,26 @@ def _role_dsn(role: str, env_var_name: str, dev_default: str, host: str, port: s
     # `env_var_name` holds an environment VARIABLE NAME (e.g. "GT_READER_PASSWORD"),
     # never a secret value: the fallback note below prints the name only, so a
     # readiness run surfaces a forgotten *_PASSWORD without logging credentials.
+    #
+    # CodeQL alert 16 (PR #129 review discussion 4804119690, "Clear-text
+    # logging of sensitive information", anchored at the fallback note below):
+    # fired on the ORIGINAL revision of this file (bf455f0), where this
+    # parameter was spelled `password_var` — the query's name heuristic saw a
+    # "password"-named expression in a print sink even though the printed
+    # value was an env var NAME, never a secret. d693e19 renamed the parameter
+    # to `env_var_name` and pinned the invariant in this comment; that rename
+    # is the alert's fix. Leak audit at HEAD (PR #129 stack review): no
+    # clear-text path remains — `password` flows ONLY into quote() -> the
+    # `dsn` return value -> psycopg.connect(); DSNs reach stdout only in
+    # masked form (`masked` here, or _db_probes' hardcoded "<role>:***"
+    # target); and EVERY process-output tail this tool prints (the boot/import
+    # subprocess tails, the guard/bundle script tails, the psycopg error
+    # line, main()'s crash handler) passes through redact(), which masks
+    # scheme://user:...@host echoes even for '/'- and '@'-bearing passwords
+    # (W5-R1-a MINOR-1; pinned by
+    # test_adversarial_isolation.test_verify_split_redact_masks_exotic_passwords).
+    # No spawned process is handed a DSN on its command line either, so a
+    # CalledProcessError echo cannot carry one.
     password = os.environ.get(env_var_name, dev_default)
     if env_var_name not in os.environ:
         # Review R-5: say WHICH roles fell back, so a readiness run against a
@@ -585,10 +605,20 @@ def main() -> int:
         # read as a regression instead of "not applicable yet". Defer loudly
         # with exit 0 (nothing was verified); the isolation suites that ship
         # in this slice skip the same way until the split lands.
+        #
+        # Deferral-visibility audit (PR #129 stack review, "retain visible
+        # deferrals"): a deferred run prints ONLY this block — no per-check
+        # lines, no "N PASS, ... -> CLEAN" summary, no report file — so the
+        # output cannot be read as a pass, and the exit stays 0 because an
+        # unmerged dependency is not a regression. The suite-level deferrals
+        # are equally loud: CI runs the isolation suites with pytest -rs,
+        # which lists every skip reason in the summary. Never downgrade a
+        # deferral to a silent exit-0 skip.
         print("DEFERRED: the REM-002 backend process split (backend/app/participant_app.py +")
         print("          backend/app/staff_app.py) is not present in this tree; the split")
         print("          verification checks activate when that slice merges into main")
         print("          and this branch is updated. NOTHING WAS VERIFIED in this run.")
+        print("          No report file was written (a deferred run produces no evidence).")
         return 0
 
     results: list[tuple[str, str, str, str]] = []  # (letter, name, status, evidence)
