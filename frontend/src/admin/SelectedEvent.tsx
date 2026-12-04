@@ -26,6 +26,11 @@ export type SelectionResolution =
   | { action: 'hold' }
   | { action: 'set'; id: string }
 
+/** Query errors are not evidence that the selected event disappeared. */
+export function canResolveSelection(hasData: boolean, isError: boolean): boolean {
+  return hasData && !isError
+}
+
 /** Pure selection decision so the create/refetch race is testable without React Query timing. */
 export function resolveSelection(input: {
   events: AdminEvent[]
@@ -139,7 +144,7 @@ export function SelectedEventProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     // A failed fetch is not evidence that the event disappeared. Keep the
     // current selection and let the shell expose a retryable error instead.
-    if (!eventsQ.data || eventsQ.isError) return
+    if (!canResolveSelection(Boolean(eventsQ.data), eventsQ.isError) || !eventsQ.data) return
 
     const resolution = resolveSelection({
       events,
