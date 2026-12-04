@@ -1,4 +1,4 @@
-"""Structured side-quest authoring regressions (TODO.md line 47 P1, ADM-GAP-06D).
+"""Structured side-quest authoring regressions (register line 47 P1, ADM-GAP-06D).
 
 Covers the versioned side-quest content schema, the participant/reviewer view
 slicing, the stage-config fingerprint provenance, the append-only revision
@@ -258,9 +258,7 @@ def _set_stage_sidequest_block(stage_id: str, block: dict | None) -> None:
 def _clear_sidequest_block(stage_id: str) -> None:
     with app_session() as session:
         session.execute(
-            text(
-                "UPDATE app.stages SET config = config - 'sidequest' WHERE id = CAST(:s AS uuid)"
-            ),
+            text("UPDATE app.stages SET config = config - 'sidequest' WHERE id = CAST(:s AS uuid)"),
             {"s": stage_id},
         )
 
@@ -360,13 +358,17 @@ class TestReadinessGate:
         revision_id = _insert_revision(stage_id, 12, tenant_id, event_id, user_id)
         _publish_revision(revision_id, user_id)
         with app_session() as session:
-            row = session.execute(
-                text(
-                    "SELECT version_no, published_at, content FROM app.sidequest_revisions "
-                    "WHERE id = CAST(:id AS uuid)"
-                ),
-                {"id": revision_id},
-            ).mappings().first()
+            row = (
+                session.execute(
+                    text(
+                        "SELECT version_no, published_at, content FROM app.sidequest_revisions "
+                        "WHERE id = CAST(:id AS uuid)"
+                    ),
+                    {"id": revision_id},
+                )
+                .mappings()
+                .first()
+            )
         block = stage_config_block(row["content"], row["version_no"], row["published_at"])
         _set_stage_sidequest_block(stage_id, block)
         with app_session() as session:
@@ -378,13 +380,17 @@ class TestReadinessGate:
         v1 = _insert_revision(stage_id, 13, tenant_id, event_id, user_id)
         _publish_revision(v1, user_id)
         with app_session() as session:
-            row = session.execute(
-                text(
-                    "SELECT version_no, published_at, content FROM app.sidequest_revisions "
-                    "WHERE id = CAST(:id AS uuid)"
-                ),
-                {"id": v1},
-            ).mappings().first()
+            row = (
+                session.execute(
+                    text(
+                        "SELECT version_no, published_at, content FROM app.sidequest_revisions "
+                        "WHERE id = CAST(:id AS uuid)"
+                    ),
+                    {"id": v1},
+                )
+                .mappings()
+                .first()
+            )
         _set_stage_sidequest_block(stage_id, stage_config_block(row["content"], row["version_no"], row["published_at"]))
         v2 = _insert_revision(stage_id, 14, tenant_id, event_id, user_id)
         _publish_revision(v2, user_id)
@@ -398,13 +404,17 @@ class TestReadinessGate:
         revision_id = _insert_revision(stage_id, 15, tenant_id, event_id, user_id)
         _publish_revision(revision_id, user_id)
         with app_session() as session:
-            row = session.execute(
-                text(
-                    "SELECT version_no, published_at, content FROM app.sidequest_revisions "
-                    "WHERE id = CAST(:id AS uuid)"
-                ),
-                {"id": revision_id},
-            ).mappings().first()
+            row = (
+                session.execute(
+                    text(
+                        "SELECT version_no, published_at, content FROM app.sidequest_revisions "
+                        "WHERE id = CAST(:id AS uuid)"
+                    ),
+                    {"id": revision_id},
+                )
+                .mappings()
+                .first()
+            )
         block = stage_config_block(row["content"], row["version_no"], row["published_at"])
         block["content"]["max_points"] = "999"
         _set_stage_sidequest_block(stage_id, block)
@@ -466,9 +476,7 @@ class TestLiveTransitionHttp:
 
         with app_session() as session:
             stage_id = session.execute(
-                text(
-                    "SELECT id FROM app.stages WHERE event_id = CAST(:e AS uuid) AND kind = 'level' AND ordinal = 3"
-                ),
+                text("SELECT id FROM app.stages WHERE event_id = CAST(:e AS uuid) AND kind = 'level' AND ordinal = 3"),
                 {"e": event_id},
             ).scalar_one()
         tenant_id, user_id = _tenant_and_user()

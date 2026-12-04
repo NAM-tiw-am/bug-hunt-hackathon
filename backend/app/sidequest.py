@@ -219,11 +219,7 @@ def validate_stage_config_sidequest(block: object) -> list[str]:
     problems: list[str] = []
     if not isinstance(block, dict):
         return ["sidequest block must be an object"]
-    if (
-        not isinstance(block.get("version"), int)
-        or isinstance(block.get("version"), bool)
-        or block["version"] < 1
-    ):
+    if not isinstance(block.get("version"), int) or isinstance(block.get("version"), bool) or block["version"] < 1:
         problems.append("sidequest block is missing its revision version")
     published_at = block.get("published_at")
     if not (isinstance(published_at, str) and published_at.strip()):

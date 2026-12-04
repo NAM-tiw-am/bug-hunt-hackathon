@@ -1,4 +1,4 @@
-"""Admin side-quest authoring API regressions (TODO.md line 47 P1, ADM-GAP-06D).
+"""Admin side-quest authoring API regressions (register line 47 P1, ADM-GAP-06D).
 
 Exercises the /admin/events/{id}/sidequest HTTP surface end to end: role and
 step-up guards, tenant scoping, draft lifecycle (create, edit with optimistic
@@ -102,10 +102,7 @@ def l3_stage_id(event_id: str) -> str:
     with app_session() as session:
         return str(
             session.execute(
-                text(
-                    "SELECT id FROM app.stages WHERE event_id = CAST(:e AS uuid) "
-                    "AND kind = 'level' AND ordinal = 3"
-                ),
+                text("SELECT id FROM app.stages WHERE event_id = CAST(:e AS uuid) AND kind = 'level' AND ordinal = 3"),
                 {"e": event_id},
             ).scalar_one()
         )
@@ -530,13 +527,17 @@ class TestPublishRaces:
         from app.sidequest import content_fingerprint, participant_view
 
         with app_session() as session:
-            row = session.execute(
-                text(
-                    "SELECT content, content_fingerprint, status FROM app.sidequest_revisions "
-                    "WHERE event_id = CAST(:e AS uuid) AND version_no = 1"
-                ),
-                {"e": event_id},
-            ).mappings().first()
+            row = (
+                session.execute(
+                    text(
+                        "SELECT content, content_fingerprint, status FROM app.sidequest_revisions "
+                        "WHERE event_id = CAST(:e AS uuid) AND version_no = 1"
+                    ),
+                    {"e": event_id},
+                )
+                .mappings()
+                .first()
+            )
             stage_block = session.execute(
                 text("SELECT config -> 'sidequest' FROM app.stages WHERE id = CAST(:s AS uuid)"),
                 {"s": l3_stage_id(event_id)},
@@ -592,6 +593,7 @@ def test_missing_required_field_is_rejected(client, field):
         json={"content": content, "reason": f"missing {field}"},
     )
     assert response.status_code == 422, response.text
+
 
 class TestPackageImport:
     """The versioned content-package import path (owner recommendation on

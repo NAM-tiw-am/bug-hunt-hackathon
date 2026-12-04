@@ -126,7 +126,7 @@ def _level_content_readiness_blockers(session, event_id: str) -> list[str]:
       cannot score);
     - the side-quest award material in the event config (sidequest.award_units
       + cap), which SCORING_MODEL.md §4 documents and verify_flag enforces;
-    - the structured side-quest revision (TODO.md line 47 P1 / ADM-GAP-06D):
+    - the structured side-quest revision (register line 47 P1 (P1 side-quest content) / ADM-GAP-06D):
       when a published revision exists in app.sidequest_revisions, the Level 3
       stage config must carry exactly that revision's participant content with
       a correct content fingerprint, and vice versa a frozen stage-config
@@ -180,8 +180,7 @@ def _level_content_readiness_blockers(session, event_id: str) -> list[str]:
         # in-place mutation of a reviewed rubric: corrections are new
         # revisions published through the editor).
         latest = (
-            session
-            .execute(
+            session.execute(
                 text(
                     "SELECT version_no, content FROM app.sidequest_revisions "
                     "WHERE stage_id = CAST(:s AS uuid) AND status = 'published' "

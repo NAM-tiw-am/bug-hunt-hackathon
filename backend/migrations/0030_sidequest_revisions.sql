@@ -1,5 +1,5 @@
 -- 0030_sidequest_revisions.sql: versioned side-quest content revisions for
--- the Level 3 stage (TODO.md line 47 P1 / ADM-GAP-06D, "versioned content
+-- the Level 3 stage (register line 47 P1 / ADM-GAP-06D, "versioned content
 -- package first" owner recommendation on file).
 --
 -- The structured side quest is an authoring artifact: organizers author a

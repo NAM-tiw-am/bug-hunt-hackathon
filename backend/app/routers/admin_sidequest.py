@@ -113,8 +113,7 @@ def create_sidequest_revision(
         stage = _level3_stage_for_event(s, event_id)
         open_draft = s.execute(
             text(
-                "SELECT version_no FROM app.sidequest_revisions "
-                "WHERE stage_id = CAST(:s AS uuid) AND status = 'draft'"
+                "SELECT version_no FROM app.sidequest_revisions WHERE stage_id = CAST(:s AS uuid) AND status = 'draft'"
             ),
             {"s": str(stage["id"])},
         ).first()
@@ -128,15 +127,12 @@ def create_sidequest_revision(
                     )
                 },
             )
-        version_no = (
-            s.execute(
-                text(
-                    "SELECT COALESCE(MAX(version_no), 0) + 1 FROM app.sidequest_revisions "
-                    "WHERE stage_id = CAST(:s AS uuid)"
-                ),
-                {"s": str(stage["id"])},
-            ).scalar_one()
-        )
+        version_no = s.execute(
+            text(
+                "SELECT COALESCE(MAX(version_no), 0) + 1 FROM app.sidequest_revisions WHERE stage_id = CAST(:s AS uuid)"
+            ),
+            {"s": str(stage["id"])},
+        ).scalar_one()
         content = body.content.model_dump(mode="json")
         fingerprint = content_fingerprint(content)
         revision_id = str(uuid7())
@@ -203,8 +199,7 @@ def import_sidequest_package(
         stage = _level3_stage_for_event(s, event_id)
         open_draft = s.execute(
             text(
-                "SELECT version_no FROM app.sidequest_revisions "
-                "WHERE stage_id = CAST(:s AS uuid) AND status = 'draft'"
+                "SELECT version_no FROM app.sidequest_revisions WHERE stage_id = CAST(:s AS uuid) AND status = 'draft'"
             ),
             {"s": str(stage["id"])},
         ).first()
@@ -218,15 +213,12 @@ def import_sidequest_package(
                     )
                 },
             )
-        version_no = (
-            s.execute(
-                text(
-                    "SELECT COALESCE(MAX(version_no), 0) + 1 FROM app.sidequest_revisions "
-                    "WHERE stage_id = CAST(:s AS uuid)"
-                ),
-                {"s": str(stage["id"])},
-            ).scalar_one()
-        )
+        version_no = s.execute(
+            text(
+                "SELECT COALESCE(MAX(version_no), 0) + 1 FROM app.sidequest_revisions WHERE stage_id = CAST(:s AS uuid)"
+            ),
+            {"s": str(stage["id"])},
+        ).scalar_one()
         content = body.content.model_dump(mode="json")
         fingerprint = content_fingerprint(content)
         revision_id = str(uuid7())
@@ -269,13 +261,17 @@ def list_sidequest_revisions(event_id: str, p: Principal = Depends(require_organ
     """Revision metadata plus which revision the frozen stage config carries."""
     with app_session() as s:
         require_event_in_tenant(s, event_id, p.tenant_id)  # REM-001 tenant scope
-        stage = s.execute(
-            text(
-                "SELECT id, config FROM app.stages "
-                "WHERE event_id = CAST(:e AS uuid) AND kind = 'level' AND ordinal = 3"
-            ),
-            {"e": event_id},
-        ).mappings().first()
+        stage = (
+            s.execute(
+                text(
+                    "SELECT id, config FROM app.stages "
+                    "WHERE event_id = CAST(:e AS uuid) AND kind = 'level' AND ordinal = 3"
+                ),
+                {"e": event_id},
+            )
+            .mappings()
+            .first()
+        )
         if stage is None:
             raise ApiError(
                 "VALIDATION_ERROR",
@@ -337,10 +333,7 @@ def update_sidequest_revision(
     with app_session() as s:
         require_event_in_tenant(s, event_id, p.tenant_id)  # REM-001 tenant scope
         row = _revision_tenant_scoped(s, event_id, version_no)
-        if (
-            body.if_unchanged_fingerprint is not None
-            and body.if_unchanged_fingerprint != row["content_fingerprint"]
-        ):
+        if body.if_unchanged_fingerprint is not None and body.if_unchanged_fingerprint != row["content_fingerprint"]:
             raise ApiError(
                 "DRAFT_VERSION_CONFLICT",
                 message="This side-quest draft was changed in another tab.",
@@ -424,15 +417,19 @@ def publish_sidequest_revision(
         # is the content that gets frozen AND shipped (the block is built from
         # the RETURNING row), so the provenance record can never disagree with
         # the participant package; a concurrent publish loses here with 409.
-        flipped = s.execute(
-            text(
-                "UPDATE app.sidequest_revisions SET status = 'published', "
-                "published_by = CAST(:u AS uuid), published_at = :pa, frozen_at = :pa "
-                "WHERE id = CAST(:id AS uuid) AND status = 'draft' "
-                "RETURNING content, content_fingerprint"
-            ),
-            {"u": p.id, "pa": published_at, "id": str(row["id"])},
-        ).mappings().first()
+        flipped = (
+            s.execute(
+                text(
+                    "UPDATE app.sidequest_revisions SET status = 'published', "
+                    "published_by = CAST(:u AS uuid), published_at = :pa, frozen_at = :pa "
+                    "WHERE id = CAST(:id AS uuid) AND status = 'draft' "
+                    "RETURNING content, content_fingerprint"
+                ),
+                {"u": p.id, "pa": published_at, "id": str(row["id"])},
+            )
+            .mappings()
+            .first()
+        )
         if flipped is None:
             raise ApiError(
                 "SIDEQUEST_REVISION_FROZEN",
