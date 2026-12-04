@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import threading
 
-from conftest import worker_drain  # noqa: F401  (evaluation runs in tests via drain)
-from flow_helpers import TEAM1, flow_client, go_live, lock_repo
+from conftest import worker_drain
+from flow_helpers import TEAM1, enter_workspace, flow_client, go_live, gt_bug_report_b, lock_repo, submit_flags
 
 
 def test_non_lead_cannot_lock(client):
@@ -139,3 +139,45 @@ def test_option_b_lock_serves_marina(client):
     t1 = flow_client(client, TEAM1[0])
     gate = t1.get("/v1/levels/1/gate").json()
     assert gate["allowed"] is False
+
+
+def test_option_b_lock_scores_a_correct_report(client):
+    """AUD-006 / DEC-2: a locked option B tree is scoreable. A correct Level 1
+    report against option B's own generated ground truth yields an award claim
+    and non-zero score-ledger entries for the team."""
+    go_live(client)
+    lead = flow_client(client, "p1.team2@example.com")
+    r = lock_repo(lead, "B", key="lock-team2-b-score")
+    assert r.status_code == 200, r.text
+    enter_workspace(lead, 1).raise_for_status()
+
+    r = submit_flags(lead, 1, [gt_bug_report_b("BUG-01")])
+    assert r.status_code == 202, r.text
+    worker_drain()
+
+    from app.db import app_session, gt_session
+    from sqlalchemy import text
+
+    with app_session() as s:
+        claim = s.execute(text("SELECT award_unit_id FROM app.award_claims WHERE award_unit_id = 'BUG-01'")).first()
+        assert claim is not None, "the option B award unit was claimed for the team"
+        total = s.execute(
+            text(
+                "SELECT COALESCE(SUM(points), 0) FROM app.score_ledger_entries l "
+                "JOIN app.stages st ON st.id = l.stage_id WHERE st.kind = 'level' AND l.award_unit_id = 'BUG-01'"
+            )
+        ).scalar_one()
+        assert float(total) > 0, "locking option B produces non-zero score-ledger entries"
+        # GT stays a separate trust domain: the app session resolves only the
+        # version id; the catalog itself is read on the gt session below.
+        version_id = s.execute(text("SELECT id FROM app.challenge_versions WHERE slug = 'marina' LIMIT 1")).scalar_one()
+
+    # the seeded option B catalog mirrors option A's 22 level-scoped units
+    with gt_session() as gts:
+        rows = gts.execute(
+            text("SELECT b.code, b.level, b.points FROM gt.gt_bugs b WHERE b.challenge_version_id = CAST(:v AS uuid)"),
+            {"v": str(version_id)},
+        ).all()
+    assert len(rows) == 22, "option B seeds 22 award units"
+    assert {row[1] for row in rows} == {1, 2}, "option B units are level-scoped"
+    assert sum(row[2] for row in rows) == 625, "option B main score matches option A's 625 points"

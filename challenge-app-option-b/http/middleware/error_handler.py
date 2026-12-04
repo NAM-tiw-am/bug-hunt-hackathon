@@ -65,7 +65,14 @@ def _safe_response(request: Request | None, status: int, code: str, detail: str,
     safe_status = status if isinstance(status, int) and not isinstance(status, bool) and 400 <= status <= 599 else 500
     if safe_status >= 500:
         _log_server_error(request, message if message is not None else detail)
-        return error_response(500, "internal_error", GENERIC_DETAIL, get_request_id(request))
+        response = error_response(500, "internal_error", GENERIC_DETAIL, get_request_id(request))
+        remaining = getattr(getattr(request, "state", None), "rate_limit_remaining", None)
+        if remaining is not None:
+            # A 500 is rendered outside the rate-limit middleware, but Option A
+            # stamps the remaining hint before the route runs, so error
+            # responses on the credential paths carry it too.
+            response.headers["X-RateLimit-Remaining"] = str(remaining)
+        return response
     return error_response(safe_status, code, detail, get_request_id(request))
 
 
