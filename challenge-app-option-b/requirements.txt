@@ -2,3 +2,11 @@ fastapi>=0.110,<1
 uvicorn>=0.27,<1
 httpx>=0.27,<1
 pytest>=7.4,<9
+# opentelemetry-api rides in transitively through FastAPI's telemetry
+# integration. 1.46.0 (published 2026-12-04) turned get_logger()'s arguments
+# keyword-only, which crashes FastAPI 0.165.x's telemetry shim at request time
+# (TypeError in fastapi/telemetry/_asgi.py: get_logger() takes 1 positional
+# argument) and 500s every request, including /api/health - both this suite
+# and the A/B parity harness go red on a cold, unpinned install. Constrain it
+# below 1.46 until a FastAPI release adapts to the new signature.
+opentelemetry-api>=1.40,<1.46
