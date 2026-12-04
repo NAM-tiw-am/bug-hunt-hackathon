@@ -17,6 +17,23 @@ export const PAGE_SIZES = {
   auditCap: 500,
 } as const
 
+/** Return the next Dashboard audit window, clamped to the backend cap. */
+export function nextAuditLimit(current: number): number {
+  return Math.min(PAGE_SIZES.auditCap, current + PAGE_SIZES.audit)
+}
+
+/** Cancel the old events request before selecting a created id and refreshing the list. */
+export async function refreshEventsAfterCreate(
+  cancelPendingList: () => Promise<unknown>,
+  onCreated: (eventId: string) => void,
+  refreshList: () => Promise<unknown>,
+  eventId: string,
+): Promise<void> {
+  await cancelPendingList()
+  onCreated(eventId)
+  await refreshList()
+}
+
 /**
  * True when the trimmed input is a plain decimal literal with at most two
  * fraction digits (e.g. '1.1', '-0.05', '8.20').
