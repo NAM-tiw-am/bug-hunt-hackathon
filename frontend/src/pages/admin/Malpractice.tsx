@@ -687,20 +687,30 @@ const RELATED_ACTION_PREFIXES = ['incident.', 'malpractice.', 'scoring.']
 
 export function IncidentAuditSection() {
   const [scope, setScope] = useState<'related' | 'all'>('related')
-  // Issue #107: this tab fetches one fixed PAGE_SIZES.audit window and has
-  // no Load-more control, so the limit can never cross the backend audit cap
-  // (MAX_AUDIT_PAGE_SIZE = 500 in admin.py, which 422s above it); the
-  // growable variant with the Math.min(auditCap) clamp is the Dashboard's
-  // AuditSection.
+  // Ask the server for each related action family independently. Filtering a
+  // single mixed 100-row window can hide older incident/scoring activity when
+  // high-volume telemetry occupies the newest rows.
   const q = useQuery({
-    queryKey: ['admin-audit', PAGE_SIZES.audit],
-    queryFn: () => api<{ entries: { seq: number; ts: string; actor_role: string; action: string; entity_type: string; entity_id: string }[]; total: number }>(`/v1/admin/audit?limit=${PAGE_SIZES.audit}`),
+    queryKey: ['admin-audit', PAGE_SIZES.audit, scope],
+    queryFn: async () => {
+      type AuditEntry = { seq: number; ts: string; actor_role: string; action: string; entity_type: string; entity_id: string }
+      type AuditPage = { entries: AuditEntry[]; total: number; next_cursor?: string | null }
+      const fetchPage = (prefix?: string) => api<AuditPage>(
+        `/v1/admin/audit?limit=${PAGE_SIZES.audit}${prefix ? `&action_prefix=${encodeURIComponent(prefix)}` : ''}`,
+      )
+
+      if (scope === 'all') return fetchPage()
+      const pages = await Promise.all(RELATED_ACTION_PREFIXES.map((prefix) => fetchPage(prefix)))
+      return {
+        entries: pages.flatMap((page) => page.entries).sort((a, b) => b.seq - a.seq),
+        total: pages.reduce((sum, page) => sum + page.total, 0),
+        next_cursor: null,
+      }
+    },
     refetchInterval: 15_000,
   })
 
-  const entries = (q.data?.entries ?? []).filter((e) =>
-    scope === 'all' ? true : RELATED_ACTION_PREFIXES.some((p) => e.action.startsWith(p)),
-  )
+  const entries = q.data?.entries ?? []
 
   return (
     <Panel
@@ -715,8 +725,8 @@ export function IncidentAuditSection() {
       }
     >
       <p className="muted small" style={{ marginTop: 0 }}>
-        Server audit entries for incident, malpractice and scoring actions, newest first. The full log with chain
-        verification lives under live operations.
+        Related mode loads up to 100 newest entries for each server-side action prefix (incident., malpractice.,
+        scoring.) and merges them by sequence. The full log with chain verification lives under live operations.
       </p>
       {q.isLoading && <LoadingShell label="Loading audit trail" />}
       {q.isError && <ErrorBanner error={q.error} onRetry={() => void q.refetch()} />}
@@ -751,8 +761,8 @@ export function IncidentAuditSection() {
         </div>
       )}
       <p className="muted small" style={{ marginTop: 10 }}>
-        Showing the {q.data ? Math.min(PAGE_SIZES.audit, q.data.total) : PAGE_SIZES.audit} most recent tenant entries; adjust the scope above to
-        include every action.
+        Showing {entries.length} of {q.data?.total ?? 0} matching tenant entries
+        {scope === 'related' ? '(up to 100 per action prefix)' : '(latest 100 tenant entries)'}.
       </p>
     </Panel>
   )
