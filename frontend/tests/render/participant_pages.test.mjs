@@ -80,7 +80,112 @@ test('Submissions renders the populated table with receipt codes and counts', as
   }
 })
 
-test('Submissions renders the empty state when the history is empty', async () => {
+test('Submissions renders the empty state with the pointer-derived workspace CTA', async () => {
+  const { load, stop } = await startHarness()
+  try {
+    const Submissions = (await load('/src/pages/participant/Submissions.tsx')).default
+    mockFetch([
+      { match: '/v1/submissions', body: { submissions: [] } },
+      { match: '/v1/levels', body: { levels: [], pointer: { level_no: 3, node: 'exec' } } },
+    ])
+    const { html } = await renderWithQueries({
+      load,
+      element: createElement(Submissions),
+      queries: [
+        { key: ['submissions'], path: '/v1/submissions' },
+        { key: ['levels'], path: '/v1/levels' },
+      ],
+      routerPath: '/submissions',
+    })
+    assert.ok(html.includes('No submissions yet'), 'empty state heading must render')
+    assert.ok(html.includes('Open workspace'), 'empty state links to the workspace')
+    assert.ok(html.includes('/level/3/run'), 'CTA derives /level/N/run from the pointer (F-G-17)')
+    assert.ok(hasText(html, '0 total'))
+  } finally {
+    unmockFetch()
+    await stop()
+  }
+})
+
+test('Submissions routes the CTA to the explain page while the pointer is on explain', async () => {
+  const { load, stop } = await startHarness()
+  try {
+    const Submissions = (await load('/src/pages/participant/Submissions.tsx')).default
+    mockFetch([
+      { match: '/v1/submissions', body: { submissions: [] } },
+      { match: '/v1/levels', body: { levels: [], pointer: { level_no: 2, node: 'explain' } } },
+    ])
+    const { html } = await renderWithQueries({
+      load,
+      element: createElement(Submissions),
+      queries: [
+        { key: ['submissions'], path: '/v1/submissions' },
+        { key: ['levels'], path: '/v1/levels' },
+      ],
+      routerPath: '/submissions',
+    })
+    assert.ok(html.includes('Open workspace'), 'CTA renders once the levels query resolved')
+    assert.ok(html.includes('/level/2/explain'), 'explain-node pointer routes to the readable explain page')
+    assert.ok(!html.includes('/level/2/run'), 'no run-route hop while the pointer is on explain')
+  } finally {
+    unmockFetch()
+    await stop()
+  }
+})
+
+test('Submissions routes the CTA to the dashboard when every level is done', async () => {
+  const { load, stop } = await startHarness()
+  try {
+    const Submissions = (await load('/src/pages/participant/Submissions.tsx')).default
+    mockFetch([
+      { match: '/v1/submissions', body: { submissions: [] } },
+      { match: '/v1/levels', body: { levels: [], pointer: { level_no: 4, node: 'done' } } },
+    ])
+    const { html } = await renderWithQueries({
+      load,
+      element: createElement(Submissions),
+      queries: [
+        { key: ['submissions'], path: '/v1/submissions' },
+        { key: ['levels'], path: '/v1/levels' },
+      ],
+      routerPath: '/submissions',
+    })
+    assert.ok(html.includes('Open workspace'), 'CTA renders once the levels query resolved')
+    assert.ok(html.includes('/dashboard'), 'done pointer routes to the dashboard (nodePath)')
+    assert.ok(!html.includes('/level/'), 'no wasted run-route hop after the final level')
+  } finally {
+    unmockFetch()
+    await stop()
+  }
+})
+
+test('Submissions sends pointerless participants to the dashboard from the empty state', async () => {
+  const { load, stop } = await startHarness()
+  try {
+    const Submissions = (await load('/src/pages/participant/Submissions.tsx')).default
+    mockFetch([
+      { match: '/v1/submissions', body: { submissions: [] } },
+      { match: '/v1/levels', body: { levels: [], pointer: null } },
+    ])
+    const { html } = await renderWithQueries({
+      load,
+      element: createElement(Submissions),
+      queries: [
+        { key: ['submissions'], path: '/v1/submissions' },
+        { key: ['levels'], path: '/v1/levels' },
+      ],
+      routerPath: '/submissions',
+    })
+    assert.ok(html.includes('Open workspace'), 'CTA renders once the levels query resolved')
+    assert.ok(html.includes('/dashboard'), 'pointerless CTA falls back to the dashboard')
+    assert.ok(!html.includes('/level/'), 'no level route is emitted without a pointer')
+  } finally {
+    unmockFetch()
+    await stop()
+  }
+})
+
+test('Submissions hides the workspace CTA while the levels query is pending', async () => {
   const { load, stop } = await startHarness()
   try {
     const Submissions = (await load('/src/pages/participant/Submissions.tsx')).default
@@ -92,8 +197,7 @@ test('Submissions renders the empty state when the history is empty', async () =
       routerPath: '/submissions',
     })
     assert.ok(html.includes('No submissions yet'), 'empty state heading must render')
-    assert.ok(html.includes('Open workspace'), 'empty state links to the workspace')
-    assert.ok(hasText(html, '0 total'))
+    assert.ok(!html.includes('Open workspace'), 'no targetless "Open workspace" while levels is pending')
   } finally {
     unmockFetch()
     await stop()
@@ -178,8 +282,18 @@ test("query contract: the prefetched keys and URLs appear in the pages' real que
   const submissionsSrc = await readFile(SUBMISSIONS_SRC, 'utf8')
   assertQueryContract(
     submissionsSrc,
-    [{ key: "['submissions']", url: "'/v1/submissions'" }],
+    [
+      { key: "['submissions']", url: "'/v1/submissions'" },
+      // The /v1/levels URL lives in the shared fetchLevels client
+      // (api-levels.ts), so this entry pins the shared ['levels'] cache key
+      // and the assertion below pins the centralized client import.
+      { key: "['levels']" },
+    ],
     'src/pages/participant/Submissions.tsx',
+  )
+  assert.ok(
+    submissionsSrc.includes('fetchLevels'),
+    'Submissions must fetch /v1/levels through the shared fetchLevels client so the endpoint path stays in api-levels.ts',
   )
   const redirectSrc = await readFile(REDIRECT_SRC, 'utf8')
   assertQueryContract(

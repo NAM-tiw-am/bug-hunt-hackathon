@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""AUD-007 / DEC-3: keep the participant handbook and rules on the four-level flow.
+"""AUD-007 / DEC-3: keep participant-facing docs on the four-level flow.
 
-Fails when participant-facing docs regress to the retired v1 report-desk flow,
-reintroduce the organizer-only worked-example leak, or drift apart from the
-authoritative /rules text served from backend/seed.py.
+Fails when the participant handbook, competition rules or terms of use
+regress to the retired v1 report-desk flow (including the retired lobby
+wording), reintroduce the organizer-only worked-example leak, or drift
+apart from the authoritative /rules text served from backend/seed.py.
 
 Run: python scripts/docs_consistency_lint.py
 """
@@ -17,6 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 HANDBOOK = ROOT / "docs" / "PARTICIPANT_HANDBOOK.md"
 RULES = ROOT / "docs" / "COMPETITION_RULES.md"
+TERMS = ROOT / "docs" / "TERMS_OF_USE.md"
 SEED = ROOT / "backend" / "seed.py"
 
 # The four level names, exactly as seeded in backend/seed.py LEVEL_NAMES.
@@ -76,6 +78,16 @@ def main() -> int:
         for needle in REQUIRED_IN_EACH:
             if needle.lower() not in low:
                 errors.append(f"{label}: missing required four-level reference {needle!r}")
+
+    # AUD-037 closure guard: the terms of use are participant-facing prose of
+    # the same class as the handbook/rules, so the retired-lobby wording must
+    # not regress there either. The flow-teaching REQUIRED_IN_EACH check does
+    # not apply to this doc.
+    terms_n = norm(read(TERMS))
+    terms_low = terms_n.lower()
+    for needle in BANNED:
+        if needle.lower() in terms_low:
+            errors.append(f"TERMS_OF_USE.md: retired/leaked term {needle!r} must not appear")
 
     # The handbook must name each level exactly as seeded.
     for name in LEVEL_NAMES:
