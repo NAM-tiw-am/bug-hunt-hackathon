@@ -95,9 +95,17 @@ RUN_DEV_PORT="${RUN_DEV_PORT:-8100}"
 # no HTTP semantics and no status-code ambiguity.
 require_free_port() {
   local port="$1" name="$2"
-  if (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
+  # Detection cascade merged from main's 89aea38 port_in_use (ss, then lsof,
+  # then the pure /dev/tcp connect probe) so the split launcher keeps the same
+  # robust stale-server detection plus the listener diagnostics.
+  if port_in_use "$port"; then
     echo "run_dev.sh: ${name} port ${port} is already in use; an earlier stack is probably still running." >&2
-    echo "run_dev.sh: stop it first (the PIDs were printed when it was launched), then re-run." >&2
+    echo "run_dev.sh: stop it first (the PIDs were printed when it was launched), then re-run," >&2
+    echo "run_dev.sh: or pick other ports (RUN_DEV_PORT=...)." >&2
+    if command -v ss >/dev/null 2>&1; then
+      echo "run_dev.sh: current listener(s) on :${port}:" >&2
+      ss -ltnp 2>/dev/null | grep -E "[:.]${port}([^0-9]|\$)" >&2 || true
+    fi
     return 1
   fi
 }
@@ -169,6 +177,24 @@ sys.exit(0 if isinstance(payload, dict) and payload.get("status") == "ok" else 1
     echo "       RUN_DEV_HEALTH_ATTEMPTS=120 RUN_DEV_HEALTH_INTERVAL=2 scripts/run_dev.sh"
   } >&2
   return 1
+}
+
+# port_in_use PORT: succeeds (exit 0) when something is already LISTENing on the
+# TCP port. run_dev.sh uses it to refuse to start a second API against a stale
+# one: without this guard a uvicorn launched on an already-bound port fails to
+# bind and exits, but the OLD server keeps answering /health, so wait_for_api
+# sees "ok" and the script falsely reports success while the stale build is the
+# one actually serving (the "site looks like an old version" failure).
+port_in_use() {
+  local port="$1"
+  if command -v ss >/dev/null 2>&1; then
+    ss -ltn 2>/dev/null | grep -Eq "[:.]${port}([^0-9]|\$)"
+  elif command -v lsof >/dev/null 2>&1; then
+    lsof -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1
+  else
+    (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null && { exec 3>&-; return 0; }
+    return 1
+  fi
 }
 
 # Lib mode (tests source this file to reuse wait_for_api without starting a
