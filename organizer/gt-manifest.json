@@ -289,8 +289,8 @@
           "line_start": 5,
           "line_end": 7,
           "primary": true,
-          "anchor_hash": "dd8332c535489aa91565ec9b3a888fa48fc5a012edd7831465ecd22a86aa7342",
-          "pattern": "  ttle: \"n.title\","
+          "anchor_hash": "ee1f7e321b8d6300269aee350b76ff7c0be3c9accf8a1faf9ccffe8edd98d3ad",
+          "pattern": "  ttle: \"n.title COLLATE NOCASE\","
         }
       ],
       "hidden_tests": [

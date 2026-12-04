@@ -133,6 +133,11 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if request.method != "POST" or request.url.path not in self.paths:
             return await call_next(request)
         decision = consume(client_key(request))
+        # The remaining hint is also parked on request state so a later 500
+        # response keeps it: Starlette's 500 handler runs outside this
+        # middleware, and Option A's Express middleware stamps the header
+        # before the route runs, so its error responses carry the hint too.
+        request.state.rate_limit_remaining = decision.remaining
         if decision.retry_after is not None:
             response = error_response(
                 429,
