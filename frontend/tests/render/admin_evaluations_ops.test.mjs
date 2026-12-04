@@ -30,6 +30,9 @@ const SRC_ROOT = fileURLToPath(new URL('../../src', import.meta.url))
 const APP_SRC = join(SRC_ROOT, 'App.tsx')
 const PAGE_SRC = join(SRC_ROOT, 'pages/admin/Evaluations.tsx')
 const LIVE_HOOK_SRC = join(SRC_ROOT, 'admin/useAdminLive.ts')
+// Issue #106: the shared events-list query lives in the SelectedEvent
+// provider now, so its contract is pinned against the provider source.
+const SELECTED_EVENT_SRC = join(SRC_ROOT, 'admin/SelectedEvent.tsx')
 
 // MIN-26: zero-request claims in a string render describe an artifact, not
 // a behavioral contract (no effects run server-side); the client tier in
@@ -274,11 +277,18 @@ test("query contract: the prefetched keys and URLs appear in the pages' real que
   assertQueryContract(
     src,
     [
-      { key: "['admin-events']", url: "'/v1/admin/events'" },
       { key: "['admin-review-queue', statusFilter, cursor]", url: '`/v1/review/queue?${params.toString()}`' },
       { key: "params.set('limit', String(QUEUE_PAGE_SIZE))" },
     ],
     'src/pages/admin/Evaluations.tsx',
+  )
+  // The events list moved to the SelectedEvent provider (issue #106); the
+  // pin moves with the key instead of being deleted.
+  const selectedEventSrc = await readFile(SELECTED_EVENT_SRC, 'utf8')
+  assertQueryContract(
+    selectedEventSrc,
+    [{ key: "['admin-events']", url: "'/v1/admin/events'" }],
+    'src/admin/SelectedEvent.tsx',
   )
   const liveHookSrc = await readFile(LIVE_HOOK_SRC, 'utf8')
   assertQueryContract(

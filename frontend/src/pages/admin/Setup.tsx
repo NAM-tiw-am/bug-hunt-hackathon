@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, ApiRequestError } from '../../lib/api'
 import { useAuth } from '../../lib/auth'
-import type { AdminEvent, LiveOps } from '../../lib/types'
+import type { LiveOps } from '../../lib/types'
 import {
   Button,
   Chip,
@@ -14,6 +14,7 @@ import {
   StatusChip,
 } from '../../ui/components'
 import { adminErrorText, needsStepUp, StepUpGateHint, StepUpPanel, useStepUpWindow } from '../../components/StepUp'
+import { useSelectedEvent } from '../../admin/SelectedEvent'
 import { fmtDateTime } from '../../lib/format'
 
 interface Team {
@@ -52,11 +53,11 @@ export default function AdminSetup() {
   const { user } = useAuth()
   const queryClient = useQueryClient()
   const isAdmin = user?.role === 'admin'
-  const eventsQ = useQuery({
-    queryKey: ['admin-events'],
-    queryFn: () => api<{ events: AdminEvent[] }>('/v1/admin/events'),
-  })
-  const [eventId, setEventId] = useState('')
+  // The selected event comes from the shared context (F2) so this page's
+  // selector, the shell header chip and the sidebar picker write one persisted
+  // choice; every query below then works on the event the organizer actually
+  // picked instead of a page-local first-event default.
+  const { events, event, eventId, setEventId, isLoading: eventsLoading } = useSelectedEvent()
   const [stageId, setStageId] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -91,10 +92,6 @@ export default function AdminSetup() {
     enabled: !!eventId,
   })
 
-  const selectedEvent = useMemo(
-    () => eventsQ.data?.events.find((event) => event.id === eventId) ?? null,
-    [eventsQ.data, eventId],
-  )
   const stages = liveQ.data?.stages ?? EMPTY_STAGES
   const teams = teamsQ.data?.teams ?? EMPTY_TEAMS
   const participants = participantsQ.data?.participants ?? EMPTY_PARTICIPANTS
@@ -107,10 +104,6 @@ export default function AdminSetup() {
   const [freezeConfig, setFreezeConfig] = useState(false)
   const [timeForm, setTimeForm] = useState({ delta: '300', reason: 'OUTAGE', user_id: '' })
   const [scoreForm, setScoreForm] = useState({ team_id: '', points: '', reason: '', confirmed: false })
-
-  useEffect(() => {
-    if (!eventId && eventsQ.data?.events.length) setEventId(eventsQ.data.events[0].id)
-  }, [eventsQ.data, eventId])
 
   useEffect(() => {
     if (!stageId || !stages.some((stage) => stage.id === stageId)) {
@@ -301,18 +294,17 @@ export default function AdminSetup() {
           <div className="select-wrap">
             <select id="setup-event" className="select" value={eventId} onChange={(e) => setEventId(e.target.value)}>
               <option value="">Select event</option>
-              {(eventsQ.data?.events ?? []).map((event) => <option key={event.id} value={event.id}>{event.name} ({event.status})</option>)}
+              {events.map((event) => <option key={event.id} value={event.id}>{event.name} ({event.status})</option>)}
             </select>
           </div>
         </div>
-        {selectedEvent && <div className="small muted mono">{selectedEvent.slug} · config v{selectedEvent.config_version} · {selectedEvent.timezone}</div>}
+        {event && <div className="small muted mono">{event.slug} · config v{event.config_version} · {event.timezone}</div>}
       </header>
 
-      {eventsQ.isLoading && <LoadingShell label="Loading events" />}
-      {eventsQ.isError && <ErrorBanner error={eventsQ.error} onRetry={() => void eventsQ.refetch()} />}
+      {eventsLoading && <LoadingShell label="Loading events" />}
       {error && <div className="banner banner-tone-danger" role="alert">{error}</div>}
       {notice && <div className="banner banner-tone-ok" role="status">{notice}</div>}
-      {!eventId && eventsQ.data && <EmptyState title="Select an event" note="Create an event in Operations before setting up its stages and teams." />}
+      {!eventId && !eventsLoading && <EmptyState title="Select an event" note="Create an event in Operations before setting up its stages and teams." />}
 
       {eventId && (
         <>

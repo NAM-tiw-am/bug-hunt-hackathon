@@ -35,6 +35,9 @@ import { MemoryRouter, Routes, Route } from 'react-router-dom'
 import { startHarness, exposedAuthContext, clearExposedAuthContext, mockFetch, unmockFetch, plainText, authValue, assertQueryContract, assert } from './harness.mjs'
 
 const PAGE_SRC = fileURLToPath(new URL('../../src/pages/admin/Participants.tsx', import.meta.url))
+// Issue #106: the shared events-list query lives in the SelectedEvent
+// provider now, so its contract is pinned against the provider source.
+const SELECTED_EVENT_SRC = fileURLToPath(new URL('../../src/admin/SelectedEvent.tsx', import.meta.url))
 
 // MIN-26: zero-request claims in a string render describe an artifact, not
 // a behavioral contract (no effects run server-side); the client tier in
@@ -66,6 +69,7 @@ const ORGANIZER = {
 async function renderPage(harness, { value, queries = [] }) {
   const Participants = (await harness.load('/src/pages/admin/Participants.tsx')).default
   const { AuthProvider } = await harness.load('/src/lib/auth.tsx')
+  const { SelectedEventProvider } = await harness.load('/src/admin/SelectedEvent.tsx')
   const { api } = await harness.load('/src/lib/api.ts')
   const qc = new QueryClient({
     // retryOnMount: false keeps the observer from flipping the cached error
@@ -79,7 +83,7 @@ async function renderPage(harness, { value, queries = [] }) {
       await qc.prefetchQuery({ queryKey: q.key, queryFn: () => api(q.path) })
     }
   }
-  const content = createElement(Participants)
+  const content = createElement(SelectedEventProvider, null, createElement(Participants))
   // Without a controlled value the page renders under the REAL AuthProvider
   // (its SSR state is the restoring session); with one, the real
   // AuthContext is fed the given value so the page's role branches render.
@@ -128,26 +132,25 @@ test('the Participants page renders its loading shell before the events list res
   }
 })
 
-test('a rejected events fetch surfaces the connection banner with the NETWORK code and Retry', async () => {
+test('a rejected events fetch degrades the page fail-closed (the provider owns the fetch)', async () => {
   const harness = await startHarness()
   try {
     // No route matches /v1/admin/events: the harness rejects the fetch, which
-    // api() normalizes to a NETWORK ApiRequestError the page must surface.
+    // api() normalizes to a NETWORK ApiRequestError. The fetch lives in the
+    // SelectedEvent provider (issue #106), so the page tier degrades quietly
+    // to the empty picker instead of rendering its own events error banner.
     const calls = mockFetch([])
     const { html } = await renderPage(harness, {
       queries: [{ key: ['admin-events'], path: '/v1/admin/events', reject: true }],
     })
-    assert.ok(html.includes('Connection problem'), 'the connection banner title renders')
-    assert.ok(
-      html.includes('Cannot reach the platform API. Check your connection and retry.'),
-      'the network failure message renders',
-    )
-    assert.ok(plainText(html).includes('code: NETWORK'), 'the banner states the NETWORK code')
-    assert.ok(html.includes('>Retry</button>'), 'the retry control renders')
+    assert.ok(html.includes('id="participants-event"'), 'the event selector still renders')
+    assert.ok(html.includes('Select event'), 'the selector placeholder renders')
+    assert.ok(!html.includes('Loading events'), 'the loading shell is replaced by the degraded state')
+    assert.ok(!html.includes('Connection problem'), 'the events fetch error degrades quietly at the page tier')
     // The error path must not leak a half-loaded roster or selector data:
     // the selector keeps only its placeholder option.
-    assert.ok(!html.includes('Loading events'), 'the loading shell is replaced by the error surface')
     assert.ok(!html.includes('Register participant'), 'no registration panel renders on error')
+    assert.ok(!html.includes('Registered participant roster'), 'no roster panel renders on error')
     assert.equal((html.match(/<option/g) ?? []).length, 1, 'the selector carries only its placeholder option on error')
     // The rejected request is still on the wire log (recorded before matching).
     assert.equal(calls.length, 1, 'the rejected events GET was attempted once')
@@ -248,11 +251,13 @@ test('the admin-only registration panels follow the session role (admin yes, org
 test("query contract: the prefetched keys and URLs appear in the pages' real queryFns (PDF-MAJ-4)", async () => {
   // The SSR prefetch is test-owned; the fixtures above are aligned to the
   // component, and this pin reads the real source so future key/URL drift
-  // fails here instead of rendering green from the prefetched cache.
-  const src = await readFile(PAGE_SRC, 'utf8')
+  // fails here instead of rendering green from the prefetched cache. The
+  // events list moved to the SelectedEvent provider (issue #106); the pin
+  // moves with the key instead of being deleted.
+  const selectedEventSrc = await readFile(SELECTED_EVENT_SRC, 'utf8')
   assertQueryContract(
-    src,
+    selectedEventSrc,
     [{ key: "['admin-events']", url: "'/v1/admin/events'" }],
-    'src/pages/admin/Participants.tsx',
+    'src/admin/SelectedEvent.tsx',
   )
 })

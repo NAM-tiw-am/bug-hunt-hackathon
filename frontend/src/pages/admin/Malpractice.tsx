@@ -16,14 +16,13 @@
 // moves the incident to action_taken; the backend reports snapshot_refresh_queued
 // when the stage is already published.
 
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, ApiRequestError } from '../../lib/api'
 import { useAuth } from '../../lib/auth'
 import {
   SEVERITIES,
   STATUSES,
-  type AdminEvent,
   type AdminTeam,
   type IncidentDetail,
   type IncidentSeverity,
@@ -47,7 +46,8 @@ import {
   StatusChip,
 } from '../../ui/components'
 import { Modal } from '../../admin/ui'
-import { PAGE_SIZES, pickDefaultEvent, pointsInputValid } from '../../admin/helpers'
+import { useSelectedEvent } from '../../admin/SelectedEvent'
+import { PAGE_SIZES, pointsInputValid } from '../../admin/helpers'
 import { LIVE_POLL_MS } from '../../admin/useAdminLive'
 import { adminErrorText, needsStepUp, StepUpGateHint, StepUpPanel, useStepUpWindow } from '../../components/StepUp'
 
@@ -121,19 +121,13 @@ export function postIncidentPenalty(
 
 export default function AdminMalpractice() {
   const { user } = useAuth()
-  const eventsQ = useQuery({
-    queryKey: ['admin-events'],
-    queryFn: () => api<{ events: AdminEvent[] }>('/v1/admin/events'),
-  })
-  const [eventId, setEventId] = useState('')
+  // Event context (F2): the selection is owned by the shell's
+  // SelectedEventProvider (persisted per browser, resolved to the persisted
+  // id, then the live event, then the newest), so this page, the AdminShell
+  // header chip and the other admin pages all follow one event instead of
+  // each resolving a private default from its own events query.
+  const { events, eventId, setEventId, isLoading: eventsLoading } = useSelectedEvent()
   const [tab, setTab] = useState<'incidents' | 'audit'>('incidents')
-
-  useEffect(() => {
-    // R4-M2: shell-preferred default (live event, else newest) instead of
-    // blind events[0]; a deliberate selection stays pinned while present.
-    const next = pickDefaultEvent(eventsQ.data?.events ?? [], eventId || null)
-    if (next && next.id !== eventId) setEventId(next.id)
-  }, [eventsQ.data, eventId])
 
   return (
     <div className="stack-lg">
@@ -153,15 +147,18 @@ export default function AdminMalpractice() {
         <div className="select-wrap">
           <select id="malpractice-event" className="select" value={eventId} onChange={(e) => setEventId(e.target.value)}>
             <option value="">Select event</option>
-            {(eventsQ.data?.events ?? []).map((e) => (
+            {events.map((e) => (
               <option key={e.id} value={e.id}>{e.name} ({e.status})</option>
             ))}
           </select>
         </div>
       </div>
-      {eventsQ.isLoading && <LoadingShell label="Loading events" />}
-      {eventsQ.isError && <ErrorBanner error={eventsQ.error} onRetry={() => void eventsQ.refetch()} />}
-      {eventsQ.data && eventsQ.data.events.length === 0 && (
+      {eventsLoading && <LoadingShell label="Loading events" />}
+      {/* The shared events query degrades silently on failure (the shell
+          shows "No event yet" the same way), so a failed load surfaces as
+          the empty state; every other query on this page keeps its own
+          ErrorBanner. */}
+      {!eventsLoading && events.length === 0 && (
         <EmptyState title="No events yet" note="Create an event under live operations before reviewing incidents." />
       )}
 
@@ -694,9 +691,14 @@ const RELATED_ACTION_PREFIXES = ['incident.', 'malpractice.', 'scoring.']
 
 export function IncidentAuditSection() {
   const [scope, setScope] = useState<'related' | 'all'>('related')
+  // Issue #107: this tab fetches one fixed PAGE_SIZES.audit window and has
+  // no Load-more control, so the limit can never cross the backend audit cap
+  // (MAX_AUDIT_PAGE_SIZE = 500 in admin.py, which 422s above it); the
+  // growable variant with the Math.min(auditCap) clamp is the Dashboard's
+  // AuditSection.
   const q = useQuery({
-    queryKey: ['admin-audit', 100],
-    queryFn: () => api<{ entries: { seq: number; ts: string; actor_role: string; action: string; entity_type: string; entity_id: string }[]; total: number }>('/v1/admin/audit?limit=100'),
+    queryKey: ['admin-audit', PAGE_SIZES.audit],
+    queryFn: () => api<{ entries: { seq: number; ts: string; actor_role: string; action: string; entity_type: string; entity_id: string }[]; total: number }>(`/v1/admin/audit?limit=${PAGE_SIZES.audit}`),
     refetchInterval: 15_000,
   })
 
@@ -753,7 +755,7 @@ export function IncidentAuditSection() {
         </div>
       )}
       <p className="muted small" style={{ marginTop: 10 }}>
-        Showing the {q.data ? Math.min(100, q.data.total) : 100} most recent tenant entries; adjust the scope above to
+        Showing the {q.data ? Math.min(PAGE_SIZES.audit, q.data.total) : PAGE_SIZES.audit} most recent tenant entries; adjust the scope above to
         include every action.
       </p>
     </Panel>

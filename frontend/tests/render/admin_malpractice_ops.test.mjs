@@ -453,7 +453,7 @@ test("query contract: the prefetched keys and URLs appear in the pages' real que
       { key: "['admin-teams', eventId]", url: '/v1/admin/events/${eventId}/teams' },
       { key: "['admin-incidents', eventId, typeFilter, statusFilter, sevFilter, teamFilter]", url: '/v1/admin/events/${eventId}/incidents' },
       { key: "['admin-incident', incidentId]", url: '/v1/admin/incidents/${incidentId}' },
-      { key: "['admin-audit', 100]", url: "'/v1/admin/audit?limit=100'" },
+      { key: "['admin-audit', PAGE_SIZES.audit]", url: '/v1/admin/audit?limit=${PAGE_SIZES.audit}' },
     ],
     'src/pages/admin/Malpractice.tsx',
   )

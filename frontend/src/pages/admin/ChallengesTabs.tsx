@@ -6,8 +6,10 @@ import GroundTruthFlags from './GroundTruthFlags'
 /**
  * Challenge tools consolidates the three real-API surfaces that used to be
  * orphaned routes: challenge content (create/upload/freeze/publish), ground
- * truth bugs and ground truth CTF flags. Each tab keeps its own event picker
- * and step-up panel; nothing here reads the mock admin store.
+ * truth bugs and ground truth CTF flags. The content tab's event picker
+ * writes the shared shell selection (issue #106); the bug and flag tabs keep
+ * their own event pickers, and each tab keeps its own step-up panel. Nothing
+ * here reads the mock admin store.
  */
 type TabKey = 'content' | 'bugs' | 'flags'
 

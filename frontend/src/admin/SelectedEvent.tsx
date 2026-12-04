@@ -4,13 +4,12 @@ import { useQuery } from '@tanstack/react-query'
 import { api } from '../lib/api'
 import type { AdminEvent } from '../lib/types'
 
-// F2 review fix: one shared selected event for the shell and the pages that
-// surface an event selector, so the header chip and the open-incident badge
-// always reflect the event the organizer is actually working on (not "the
-// first seeded event". The choice persists per browser and defaults to the
-// persisted id, then the live event, then the seeded first event. Pages that
-// still read events[0] directly keep their previous behaviour and can adopt
-// this context incrementally.
+// F2 review fix: one shared selected event for the shell and every admin
+// page that surfaces an event selector, so the header chip and the
+// open-incident badge always reflect the event the organizer is actually
+// working on (not "the first seeded event"). The choice persists per browser
+// and defaults to the persisted id, then the live event, then the seeded
+// first event. All event-scoped admin pages consume this context.
 
 const SELECTED_EVENT_KEY = 'bhctf.admin.selectedEvent.v1'
 
@@ -39,6 +38,8 @@ const SelectedEventContext = createContext<SelectedEventContextValue>({
   isLoading: false,
 })
 
+const EMPTY_EVENTS: AdminEvent[] = []
+
 export function SelectedEventProvider({ children }: { children: ReactNode }) {
   const eventsQ = useQuery({
     queryKey: ['admin-events'],
@@ -46,23 +47,41 @@ export function SelectedEventProvider({ children }: { children: ReactNode }) {
     staleTime: 30_000,
   })
   const [eventId, setEventIdState] = useState('')
-  const [persistedId, setPersistedId] = useState('')
+  // Lazy init, not a mount effect: the auto-select effect below runs in the
+  // same commit as the first render, so a separately-loaded persistedId would
+  // still be '' there and a warm react-query cache would silently fall back
+  // to the live/first event instead of the operator's persisted choice.
+  const [persistedId, setPersistedId] = useState(() => loadPersistedEventId())
+  // Date.now() of the last deliberate setEventId. The re-resolution effect
+  // below refuses to override a selection that is newer than the events
+  // fetch it can see, so Dashboard's create flow (onCreated fires before the
+  // ['admin-events'] refetch lands) is never snapped away from.
+  const [selectedAt, setSelectedAt] = useState(0)
+
+  const events = eventsQ.data?.events ?? EMPTY_EVENTS
 
   useEffect(() => {
-    setPersistedId(loadPersistedEventId())
-  }, [])
-
-  const events = eventsQ.data?.events ?? []
-
-  useEffect(() => {
-    if (eventId || events.length === 0) return
+    if (events.length === 0) return
+    // The selection is present in the list: nothing to resolve.
+    if (eventId && events.some((e) => e.id === eventId)) return
+    // The selection is newer than the fetched list (create-event window):
+    // wait for the next fetch instead of snapping away from it.
+    if (eventId && eventsQ.dataUpdatedAt <= selectedAt) return
+    // No selection yet, or the selected event vanished from the list
+    // (removed outside this browser): resolve persisted -> live -> first,
+    // the same order the shell has always used, instead of pinning a dead id.
     const persisted = events.find((e) => e.id === persistedId)
     const live = events.find((e) => e.status === 'live')
     setEventIdState((persisted ?? live ?? events[0]).id)
-  }, [events, eventId, persistedId])
+  }, [events, eventId, persistedId, selectedAt, eventsQ.dataUpdatedAt])
 
   function setEventId(id: string) {
+    setSelectedAt(Date.now())
     setEventIdState(id)
+    // Keep the in-memory persisted choice in lockstep with localStorage so a
+    // later re-resolution falls back to the latest deliberate pick, not the
+    // mount-time one.
+    setPersistedId(id)
     try {
       window.localStorage.setItem(SELECTED_EVENT_KEY, id)
     } catch {

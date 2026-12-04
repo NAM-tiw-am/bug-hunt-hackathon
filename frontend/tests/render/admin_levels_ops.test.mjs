@@ -423,6 +423,7 @@ test('the console page mounts the operations section only once the session role 
   try {
     const Dashboard = (await load('/src/pages/admin/Dashboard.tsx')).default
     const { AuthProvider } = await load('/src/lib/auth.tsx')
+    const { SelectedEventProvider } = await load('/src/admin/SelectedEvent.tsx')
     const { api } = await load('/src/lib/api.ts')
     const calls = mockFetch([
       {
@@ -459,7 +460,7 @@ test('the console page mounts the operations section only once the session role 
           createElement(
             AuthProvider,
             null,
-            createElement(Routes, null, createElement(Route, { path: '/admin/operations', element: createElement(Dashboard) })),
+            createElement(Routes, null, createElement(Route, { path: '/admin/operations', element: createElement(SelectedEventProvider, null, createElement(Dashboard)) })),
           ),
         ),
       ),

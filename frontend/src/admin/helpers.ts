@@ -1,5 +1,3 @@
-import type { AdminEvent } from '../lib/types'
-
 /**
  * Shared per-page page sizes (Q11: the 50/100/500 limits used to be magic
  * numbers repeated in each page; one constant per concern keeps them
@@ -18,29 +16,6 @@ export const PAGE_SIZES = {
   /** Dashboard audit log row clamp; Load more disables here (R4). */
   auditCap: 500,
 } as const
-
-/**
- * Default event selection for every admin page that renders an event picker
- * (review round 4, M2: five pages defaulted to `events[0]` while the shell
- * chrome prefers a different event, so two surfaces could disagree about
- * "the" event).
- *
- * Resolution order mirrors AdminShell exactly (ShellInner, `currentEvent`):
- *   1. `preferredId` when it is still present in the list. Callers pass the
- *      operator's current selection (or the just-created event id) so a
- *      deliberate choice survives refetches instead of snapping back.
- *   2. the LIVE event (first event with status 'live').
- *   3. the first list entry. The admin events endpoint orders by
- *      created_at DESC, so entry 0 is the newest event - the same fallback
- *      the shell uses.
- *   4. null when no events exist.
- */
-export function pickDefaultEvent(events: AdminEvent[], preferredId?: string | null): AdminEvent | null {
-  if (preferredId && events.some((e) => e.id === preferredId)) {
-    return events.find((e) => e.id === preferredId) ?? null
-  }
-  return events.find((e) => e.status === 'live') ?? events[0] ?? null
-}
 
 /**
  * True when the trimmed input is a plain decimal literal with at most two

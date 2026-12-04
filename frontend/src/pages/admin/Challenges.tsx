@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, ApiRequestError } from '../../lib/api'
-import type { AdminEvent, Assignment } from '../../lib/types'
+import type { Assignment } from '../../lib/types'
 import { fmtBytes, fmtDateTime } from '../../lib/format'
 import {
   Button,
@@ -15,8 +15,8 @@ import {
 } from '../../ui/components'
 import { FileIcon } from '../../ui/icons'
 import { needsStepUp, StepUpGateHint, StepUpPanel, useStepUpWindow } from '../../components/StepUp'
-import { pickDefaultEvent } from '../../admin/helpers'
 import { useAdminLive } from '../../admin/useAdminLive'
+import { useSelectedEvent } from '../../admin/SelectedEvent'
 
 const KNOWN_KEY = 'bhctf.admin.challenge_ids'
 
@@ -39,19 +39,14 @@ function saveKnown(ids: string[]): void {
 
 export default function AdminChallenges() {
   const queryClient = useQueryClient()
-  const eventsQ = useQuery({
-    queryKey: ['admin-events'],
-    queryFn: () => api<{ events: AdminEvent[] }>('/v1/admin/events'),
-  })
-  const [eventId, setEventId] = useState<string | null>(null)
-  useEffect(() => {
-    // R4-M2: shell-preferred default (live event, else newest) instead of
-    // blind events[0]; a deliberate selection stays pinned while present.
-    const next = pickDefaultEvent(eventsQ.data?.events ?? [], eventId)
-    if (next && next.id !== eventId) setEventId(next.id)
-  }, [eventsQ.data, eventId])
+  // Event context (issue #106): the shell chip and this page follow one
+  // shared selection, so the event picker below writes through the context
+  // setter instead of defaulting a page-local id; the persisted/live/newest
+  // resolution that the R4-M2 pickDefaultEvent effect did here now lives in
+  // the provider.
+  const { events, eventId, setEventId, isLoading: eventsLoading } = useSelectedEvent()
 
-  // PDF-MIN-15: shared observer hook (a null event id keeps it disabled)
+  // PDF-MIN-15: shared observer hook (an empty event id keeps it disabled)
   // instead of an inline useQuery on the same ['admin-live', ...] cache entry.
   const liveQ = useAdminLive(eventId)
   const assignedQ = useQuery({
@@ -188,8 +183,8 @@ export default function AdminChallenges() {
           <div className="field" style={{ width: 320, maxWidth: '100%' }}>
             <label className="field-label" htmlFor="ch-event-picker">Event</label>
             <div className="select-wrap">
-              <select id="ch-event-picker" className="select" value={eventId ?? ''} onChange={(e) => setEventId(e.target.value)}>
-                {(eventsQ.data?.events ?? []).map((e) => (
+              <select id="ch-event-picker" className="select" value={eventId} onChange={(e) => setEventId(e.target.value)}>
+                {events.map((e) => (
                   <option key={e.id} value={e.id}>{e.name} ({e.status})</option>
                 ))}
               </select>
@@ -206,8 +201,7 @@ export default function AdminChallenges() {
       <StepUpPanel stepUpUntil={stepUpUntil} onStepUp={setStepUpUntil} nowMs={nowMs} />
 
       {error && <ErrorBanner error={error} title="Challenge operation failed" />}
-      {eventsQ.isError && <ErrorBanner error={eventsQ.error} onRetry={() => void eventsQ.refetch()} />}
-      {eventsQ.isLoading && <LoadingShell label="Loading events" />}
+      {eventsLoading && <LoadingShell label="Loading events" />}
 
       {eventId && (
         <div className="grid-2">
