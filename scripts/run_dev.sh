@@ -43,6 +43,10 @@ wait_for_api() {
   local body=""
   sleep "$grace"
   while [ "$attempt" -le "$attempts" ]; do
+    # Reset the capture at the start of every attempt: the failure print
+    # below must report the LAST attempt's body (empty when curl itself
+    # failed), never a body left over from an earlier attempt.
+    body=""
     # curl -f makes HTTP >=400 fail the attempt (a 503 degraded reply is NOT
     # a success); 2>/dev/null keeps connection errors quiet because the
     # captured body below is what gets verified. The verifier exits non-zero
@@ -69,7 +73,7 @@ sys.exit(0 if isinstance(payload, dict) and payload.get("status") == "ok" else 1
   done
   {
     echo "ERROR: API did not become healthy after $attempts attempts (last body: ${body:-<empty>})."
-    echo "       Inspect logs/api.log and logs/worker.log, or retry with a bigger budget:"
+    echo "       Inspect $REPO_ROOT/logs/api.log and $REPO_ROOT/logs/worker.log, or retry with a bigger budget:"
     echo "       RUN_DEV_HEALTH_ATTEMPTS=120 RUN_DEV_HEALTH_INTERVAL=2 scripts/run_dev.sh"
   } >&2
   return 1
