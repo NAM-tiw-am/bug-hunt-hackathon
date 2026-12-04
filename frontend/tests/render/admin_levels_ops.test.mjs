@@ -4,31 +4,44 @@
 // stage rows with kind/ordinal, the team/member progress matrix, the
 // challenge version list for option binding), the role gate that mirrors
 // the backend's require_organizer (organizer and admin act, every other
-// principal sees nothing and fires no admin-levels request), the step-up
+// principal sees nothing and (an SSR-tier artifact of string rendering,
+// not a behavioral guarantee - the client tier in client/ covers real
+// fetching) fires no admin-levels request), the step-up
 // error surface, and the exact POST paths and bodies the controls send.
+//
+// SSR tier: prefetch is test-owned; the query-contract test below pins the
+// component's real queryFn (exact queryKey literals and request-URL
+// fragments read from the page source) so key/URL drift fails this suite
+// (PDF-MAJ-4). Real fetching and event-driven flows are covered by the
+// client tier in tests/render/client/.
 
 import { test } from 'node:test'
+import { readFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
 import { createElement } from 'react'
 import { renderToString } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, Routes, Route } from 'react-router-dom'
-import { startHarness, mockFetch, unmockFetch, renderWithQueries, assert } from './harness.mjs'
+import { startHarness, mockFetch, unmockFetch, renderWithQueries, hasText, assertQueryContract, assert } from './harness.mjs'
 
 const EVENT_ID = '11111111-1111-4111-8111-111111111111'
 const TEAM_A = '22222222-2222-4222-8222-222222222222'
 const TEAM_B = '33333333-3333-4333-8333-333333333333'
+
+const PAGE_SRC = fileURLToPath(new URL('../../src/pages/admin/Dashboard.tsx', import.meta.url))
+const LIVE_HOOK_SRC = fileURLToPath(new URL('../../src/admin/useAdminLive.ts', import.meta.url))
+
+// MIN-26: zero-request claims in a string render describe an artifact, not
+// a behavioral contract (no effects run server-side); the client tier in
+// tests/render/client/ is the tier where real fetching is exercised.
+const SSR_ZERO_REQUESTS_NOTE =
+  'SSR tier: zero requests is an artifact of string rendering (no effects run), not a behavioral guarantee - the client tier in client/ covers real fetching'
 
 /**
  * react-dom/server emits `2<!-- --> total` for text-expression adjacency, so
  * match composed text with a separator-insensitive pattern (same approach as
  * participant_pages.test.mjs).
  */
-function hasText(html, text) {
-  const re = new RegExp(
-    text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ /g, '(?:\\s*<!--\\s*-->\\s*|\\s+)'),
-  )
-  return re.test(html)
-}
 
 /** GET /v1/admin/events/{id}/live fixture with the four level stages. */
 function livePayload() {
@@ -194,7 +207,12 @@ test('Operations section renders the bootstrap, repo options, progress and auto-
     )
 
     // Real wiring: exactly the three admin GETs the section reads.
-    assert.equal(calls.length, 3, 'no extra requests fired during the render')
+    assert.equal(
+      calls.length,
+      3,
+      'exactly the three section GETs fired in this render. '
+        + SSR_ZERO_REQUESTS_NOTE,
+    )
     assert.deepEqual(
       calls.map((c) => c.path).sort(),
       [
@@ -228,7 +246,9 @@ test('Operations controls render for the organizer and stay hidden for other rol
     assert.ok(organizerHtml.includes('Override lock'), 'the organizer sees the lock override control')
 
     // Participants and reviewers are 403 on this family: nothing renders and
-    // no admin-levels request may leave the browser.
+    // no admin-levels request in this render (an SSR-tier artifact of
+    // string rendering, not a behavioral guarantee - the client tier in
+    // client/ covers real fetching).
     for (const role of ['participant', 'reviewer']) {
       const { html } = await renderWithQueries({
         load,
@@ -368,7 +388,14 @@ test('the operations POST controls call the real admin_levels endpoints and map 
         },
       }),
     })
-    await assert.rejects(Dashboard.postLevelBootstrap(EVENT_ID), undefined, 'bootstrap must reject on step-up')
+    // NIT-28: assert the REAL predicate, not an empty matcher: the step-up
+    // path throws the shared envelope class, recognized by needsStepUp, with
+    // the backend's own message.
+    await assert.rejects(
+      Dashboard.postLevelBootstrap(EVENT_ID),
+      (err) => needsStepUp(err) && err.serverMessage === 'Confirm your password to continue.',
+      'bootstrap must reject with the step-up demand (ADMIN_STEP_UP_REQUIRED, backend message)',
+    )
     try {
       await Dashboard.postRepoOption(EVENT_ID, { option_key: 'x', label: 'y', description: '', challenge_version_id: 'z' })
       assert.fail('the repo option control must reject on step-up')
@@ -442,8 +469,9 @@ test('the console page mounts the operations section only once the session role 
     assert.ok(!html.includes('Four-level bootstrap'), 'the four-level controls stay hidden without a known role')
     assert.ok(!html.includes('Override lock'), 'no lock override control without a known role')
     assert.ok(!html.includes('Trigger auto-submit'), 'no auto-submit control without a known role')
-    // Only the events list request left the browser; no admin-levels
-    // endpoint was touched for an unknown role.
+    // Only the events list request in this render; no admin-levels
+    // endpoint was touched for an unknown role (an SSR-tier artifact of
+    // string rendering - the client tier in client/ covers real fetching).
     assert.equal(calls.length, 1, 'only the events list is requested while restoring')
     assert.equal(calls[0].path, '/v1/admin/events')
     assert.ok(!calls.some((c) => c.path.endsWith('/progress')), 'the progress matrix was not requested')
@@ -454,4 +482,26 @@ test('the console page mounts the operations section only once the session role 
     unmockFetch()
     await stop()
   }
+})
+
+test("query contract: the prefetched keys and URLs appear in the pages' real queryFns (PDF-MAJ-4)", async () => {
+  // The SSR prefetch is test-owned; the fixtures above are aligned to the
+  // component, and this pin reads the real source so future key/URL drift
+  // fails here instead of rendering green from the prefetched cache.
+  const src = await readFile(PAGE_SRC, 'utf8')
+  assertQueryContract(
+    src,
+    [
+      { key: "['admin-events']", url: "'/v1/admin/events'" },
+      { key: "['admin-level-progress', eventId]", url: '/v1/admin/events/${eventId}/progress' },
+      { key: "['admin-challenge-versions', eventId]", url: '/v1/admin/events/${eventId}/challenges' },
+    ],
+    'src/pages/admin/Dashboard.tsx',
+  )
+  const liveHookSrc = await readFile(LIVE_HOOK_SRC, 'utf8')
+  assertQueryContract(
+    liveHookSrc,
+    [{ key: "['admin-live', eventId]", url: '/v1/admin/events/${eventId}/live' }],
+    'src/admin/useAdminLive.ts',
+  )
 })

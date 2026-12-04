@@ -155,7 +155,11 @@ owner decision packet Q1/Q2/Q4, pending ratification):
   (e.g. `P2-04`); Level 4 unit ids are `L4-<ticket>` (one regression-test
   unit per repaired ticket). The resolver `backend/app/award_units.py` is the
   single mapping shared by the evaluator worker and the admin router; it
-  reads only the app schema (the gt schema carries no ticket column), so
+  reads only the app schema (upstream's 0026 added a `gt.gt_bugs.ticket`
+  column and an `app.submission_ticket_results` table, but the live path
+  deliberately uses neither: they are kept only for upstream
+  migration-history compatibility, and the live per-ticket scoring path
+  reads only the stage config's frozen repair-ticket mapping), so
   participant-facing code never gains a gt dependency.
 - A ticket is claimable at all only when a reviewer records an accepted
   decision (`accept_full` or `accept_partial`) on the artifact. A reject
@@ -166,9 +170,10 @@ owner decision packet Q1/Q2/Q4, pending ratification):
     root_cause x 0.6; accept_full floors at 0.5, accept_partial halves).
   - evidence_report: base x 0.2 x max(evidence axis, 0.6). Artifacts have no
     alias evidence, so the rubric's evidence axis floors at the same 0.6
-    default the unplanned-valid branch uses (decision Q2); a missing axis
-    falls back to 0.6. The `testing` and `functionality` axes stay
-    recorded-but-not-scored in v1, pending owner approval.
+    default the unplanned-valid branch uses (decision Q2); a missing axis is
+    scored as the 0.6 floor, a higher axis wins as-is. The `testing` and
+    `functionality` axes stay recorded-but-not-scored in v1, pending owner
+    approval.
   - functional_test: paid only when per-ticket results exist, and the
     fraction applies to that ticket ONLY (decision Q1: per-unit
     independence). A ticket with 0 passed tests or no recorded outcome pays

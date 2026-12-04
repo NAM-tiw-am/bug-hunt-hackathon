@@ -109,7 +109,9 @@ def call(method, path, token=None, body=None, expect=200, label="", headers=None
     if data:
         req.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(req, data=data) as r:
+        # timeout=30 (PDF-MIN-32): a hung backend must surface as a
+        # URLError/socket timeout instead of wedging CI to its 20-minute kill.
+        with urllib.request.urlopen(req, data=data, timeout=30) as r:
             code, text = r.status, r.read().decode()
     except urllib.error.HTTPError as e:
         code, text = e.code, e.read().decode()
@@ -164,7 +166,7 @@ def raw_request(method, path, token=None, body=None, content_type=None, headers=
     if body is not None:
         req.add_header("Content-Type", content_type or "application/json")
     try:
-        with urllib.request.urlopen(req, data=body) as r:
+        with urllib.request.urlopen(req, data=body, timeout=30) as r:
             return r.status, r.read().decode()
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode()
@@ -184,18 +186,35 @@ def login_participant(email):
     if cached is not None:
         return cached
     deadline = time.monotonic() + 60
+    first_error = ""
     while True:
-        r = call(
-            "POST", "/v1/auth/login", None, {"email": email, "password": PASSWORD}, 200, f"login {email}", record=False
+        code, text = raw_request(
+            "POST",
+            "/v1/auth/login",
+            None,
+            body=json.dumps({"email": email, "password": PASSWORD}).encode(),
+            content_type="application/json",
         )
-        if "access_token" in r:
+        if code == 200:
             break
-        if time.monotonic() > deadline:
+        if not first_error:
+            first_error = f"[{code}] {text[:160]}"
+        if code != 429 or time.monotonic() > deadline:
+            reason = (
+                "non-retryable login failure"
+                if code != 429
+                else "login stayed rate-limited (429) past the 60s retry window"
+            )
             results.append((False, f"login {email}"))
-            print(f"FAIL: login {email} (no access_token after the 429 retry window; last body: {str(r)[:120]})")
+            print(f"FAIL: login {email} ({reason}; first error: {first_error})")
             sys.exit(1)
         time.sleep(3)
-    tok = r["access_token"]
+    try:
+        tok = json.loads(text)["access_token"]
+    except (json.JSONDecodeError, KeyError):
+        results.append((False, f"login {email}"))
+        print(f"FAIL: login {email} (200 response without an access_token: {text[:120]})")
+        sys.exit(1)
     _session_tokens[email] = tok
     me = call("GET", "/v1/me", tok, None, 200, f"me {email}", record=False)
     if not me.get("rules_accepted"):
@@ -536,14 +555,19 @@ def build_repair_draft(tok, level_no, specs):
         if not path:
             continue
         if path not in files:
+            # The repo file read lives at /v1/repo/files/{path}?level={level_no}
+            # (backend/app/routers/levels.py repo_file, same URL shape as the
+            # frontend client's fetchRepoFile in frontend/src/lib/api-levels.ts);
+            # the /v1/levels/{n}/repo/... prefix used before is not a route and
+            # 404'd every read, which record=False swallowed (R4-H1).
             fetched = call(
                 "GET",
-                f"/v1/levels/{level_no}/repo/files/{urllib.parse.quote(path)}?level={level_no}",
+                f"/v1/repo/files/{urllib.parse.quote(path, safe='/')}?level={level_no}",
                 tok,
                 None,
                 200,
                 f"L{level_no} repo file {path}",
-                record=False,
+                record=True,
             )
             if not isinstance(fetched, dict) or "content" not in fetched:
                 continue
@@ -558,6 +582,8 @@ def build_repair_draft(tok, level_no, specs):
     if not files:
         # No manifest and no readable files: still submit a genuine edit of a
         # known repo file so the artifact is a real diff, not an empty one.
+        # The frozen-count check in repair_level_phase fails the run either
+        # way; the stub only keeps the diff non-empty for diagnosis.
         files = {"domain/search.js": "// journey repair draft (manifest unavailable)\n"}
     return files, repaired
 
@@ -632,11 +658,16 @@ def repair_level_phase(atok, rtok, tok, event_id, level_no, specs):
         check(bool(ws.get("workspace_brief_md")), "L3 workspace brief delivered behind the gate")
 
     files, repaired = build_repair_draft(tok, level_no, specs)
-    check(
-        len(repaired) > 0 or bool(files),
-        f"L{level_no} per-ticket repair draft built",
-        f"repaired={repaired}",
-    )
+    # R4-H1: the draft must cover the whole frozen repair set. A manifest or
+    # repo-file fallback that silently produced fewer repaired tickets used to
+    # pass this check vacuously (len(repaired) > 0 or bool(files)); a partial
+    # draft now fails the run here instead of submitting a stub.
+    if not check(
+        len(repaired) == len(REPAIR_SET_TICKETS),
+        f"L{level_no} per-ticket repair draft covers all {len(REPAIR_SET_TICKETS)} frozen tickets",
+        f"repaired={len(repaired)}: {repaired}",
+    ):
+        sys.exit(1)
     call(
         "PUT",
         f"/v1/levels/{level_no}/draft",
@@ -789,11 +820,11 @@ def poll_results(tok, sid, label, deadline_s=60.0):
 
 def main():
     # The lead/admin/reviewer logins go through login_participant too so they
-    # share the token cache and the 429 retry (recorded as journey checks).
+    # share the token cache and the 429-only retry; a failed login prints a
+    # FAIL line and exits nonzero (PDF-NIT-31: the tautological check(True,
+    # "login ...") lines asserted nothing and are gone).
     tok = login_participant("p1.team1@example.com")
-    check(True, "login lead")
     atok = login_participant("admin@example.com")
-    check(True, "login admin")
     call("POST", "/v1/auth/step-up", atok, {"password": PASSWORD}, 200, "admin step-up")
 
     # event lifecycle: configured -> ready -> live (tick readiness items)
@@ -974,7 +1005,6 @@ def main():
 
     # reviewer drains the L1/L2 queue before the artifact phase starts
     rtok = login_participant("reviewer1@example.com")
-    check(True, "login reviewer")
     # The whole-event L1 phase and the TEAM1 L2 phase create one review item
     # per submission (13 report submissions total); drain generously with a
     # queue refresh between rounds (12 x 3 covers the full queue).
@@ -1056,7 +1086,23 @@ def main():
             continue
         sid = lv["stage_id"]
         poll_results(tok, sid, f"L{n} results")
-        call("GET", f"/v1/leaderboard/{sid}", tok, None, 200, f"L{n} leaderboard")
+        board = call("GET", f"/v1/leaderboard/{sid}", tok, None, 200, f"L{n} leaderboard")
+        if n in (3, 4):
+            # R4-M11: the leaderboard must reflect the released scores, not
+            # just exist. The snapshot payload (scoring.build_leaderboard)
+            # ranks rows with team_name + score; the team whose per-ticket
+            # repair phase just paid the ledger must show a positive total.
+            rows = ((board.get("snapshot") or {}).get("rows")) or []
+            row = next((r for r in rows if r.get("team_name") == "Team Lambda"), None)
+            try:
+                board_total = float((row or {}).get("score"))
+            except (TypeError, ValueError):
+                board_total = 0.0
+            check(
+                row is not None and board_total > 0,
+                f"L{n} leaderboard row for Team Lambda with a positive total ({board_total})",
+                str(rows)[:200],
+            )
 
     # --- non-zero ledger assertions for the L3/L4 repair scoring (AUD-002) --
     score = call("GET", "/v1/team/score", tok, None, 200, "team score after publication")

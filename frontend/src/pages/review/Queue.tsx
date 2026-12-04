@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, ApiRequestError } from '../../lib/api'
-import type { ReviewQueueItem } from '../../lib/types'
+import type { ReviewQueueItem, ReviewQueueResponse } from '../../lib/types'
 import { fmtDateTime } from '../../lib/format'
 import { Chip, EmptyState, ErrorBanner, LoadingShell, Panel, StatusChip } from '../../ui/components'
 import { FlagIcon } from '../../ui/icons'
@@ -13,13 +13,16 @@ import { FlagIcon } from '../../ui/icons'
 // client-side facets over the fetched pages) and pages through the list via
 // next_cursor.
 
-interface ReviewQueueResponse {
-  items: ReviewQueueItem[]
-  next_cursor: string | null
-  total: number
-}
-
 const PAGE_SIZE = 20
+
+// Every page fetch (first and subsequent) sends the client's PAGE_SIZE
+// explicitly. The endpoint's server default is 50 rows
+// (backend/app/routers/review.py: Query(50, ge=1, le=200)), so the former
+// limit-less first fetch answered 50 rows while the cursor pages carried 20,
+// re-serving rows 21-50 as "page 2" (PDF-MIN-14).
+export function queuePageUrl(cursor: string | null): string {
+  return `/v1/review/queue?${cursor === null ? '' : `cursor=${encodeURIComponent(cursor)}&`}limit=${PAGE_SIZE}`
+}
 
 // Spec 6.7 claim release: the server requires a 3..500 character reason
 // (REM-005 lifecycle reason) and only the current claimer may release.
@@ -40,8 +43,7 @@ export default function ReviewQueue() {
 
   const q = useQuery({
     queryKey: ['review-queue', cursor],
-    queryFn: () =>
-      api<ReviewQueueResponse>(`/v1/review/queue${cursor === null ? '' : `?cursor=${encodeURIComponent(cursor)}&limit=${PAGE_SIZE}`}`),
+    queryFn: () => api<ReviewQueueResponse>(queuePageUrl(cursor)),
     // REM-055: the desk poll backs off while the tab is hidden (background
     // refetches are skipped) and keeps the previous page on a failed tick.
     refetchInterval: (query) => ((query.state.data as ReviewQueueResponse | undefined)?.items.length === 0 ? 15_000 : 8_000),
@@ -225,7 +227,10 @@ export default function ReviewQueue() {
                         </span>
                       </td>
                       <td>
-                        <span style={{ display: 'inline-flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                        {/* A div, not a span: the release form carries block
+                            inputs, so the wrapper must be flow content
+                            (PDF-NIT-16). inline-flex keeps the row layout. */}
+                        <div style={{ display: 'inline-flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                           {item.status === 'open' ? (
                             <button className="btn btn-sm" disabled={claiming === item.review_item_id} onClick={() => void claim(item)}>
                               {claiming === item.review_item_id ? 'Claiming' : 'Claim'}
@@ -295,7 +300,7 @@ export default function ReviewQueue() {
                           {releaseError?.id === item.review_item_id && (
                             <span className="field-error" role="alert">{releaseError.message}</span>
                           )}
-                        </span>
+                        </div>
                       </td>
                     </tr>
                   )

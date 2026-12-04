@@ -8,13 +8,22 @@
 // backend, the exact POST paths and bodies, the snapshot-refresh behavior on
 // adjustment responses, the rescore error envelopes, and that no sample-store
 // marker survives the rewire.
+//
+// SSR tier: prefetch is test-owned; the query-contract test below pins the
+// component's real queryFn (exact queryKey literals and request-URL
+// fragments read from the page source) so key/URL drift fails this suite
+// (PDF-MAJ-4). Real fetching and event-driven flows are covered by the
+// client tier in tests/render/client/.
 
 import { test } from 'node:test'
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { createElement } from 'react'
-import { startHarness, mockFetch, unmockFetch, renderWithQueries, assert } from './harness.mjs'
+import { renderToString } from 'react-dom/server'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { MemoryRouter, Routes, Route } from 'react-router-dom'
+import { startHarness, mockFetch, unmockFetch, renderWithQueries, hasText, plainText, assertQueryContract, assert } from './harness.mjs'
 
 const EVENT_ID = '11111111-1111-4111-8111-111111111111'
 const STAGE_MAIN = '33333333-3333-4333-8333-333333333333'
@@ -24,13 +33,14 @@ const TEAM_B = '88888888-8888-4888-8888-888888888888'
 const SUBMISSION_ID = '99999999-9999-4999-8999-999999999999'
 
 const PAGE_SRC = fileURLToPath(new URL('../../src/pages/admin/Scoreboard.tsx', import.meta.url))
+const LIVE_HOOK_SRC = fileURLToPath(new URL('../../src/admin/useAdminLive.ts', import.meta.url))
 
-function hasText(html, text) {
-  const re = new RegExp(
-    text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ /g, '(?:\\s*<!--\\s*-->\\s*|\\s+)'),
-  )
-  return re.test(html)
-}
+// MIN-26: zero-request claims in a string render describe an artifact, not
+// a behavioral contract (no effects run server-side); the client tier in
+// tests/render/client/ is the tier where real fetching is exercised.
+const SSR_ZERO_REQUESTS_NOTE =
+  'SSR tier: zero requests is an artifact of string rendering (no effects run), not a behavioral guarantee - the client tier in client/ covers real fetching'
+
 
 function livePayload() {
   const stage = (id, name, kind, ordinal, status, results_published_at) => ({
@@ -207,7 +217,12 @@ test('the adjustment section mirrors the admin + step-up contract', async () => 
     )
     assert.ok(!organizerHtml.includes('id="adj-points"'), 'no points input for the organizer')
     assert.ok(!organizerHtml.includes('id="stepup-pw"'), 'no step-up panel for the organizer')
-    assert.equal(calls.length, 2, 'the organizer view fires no extra requests')
+    assert.equal(
+      calls.length,
+      2,
+      'the organizer view fires no extra request in this render. '
+        + SSR_ZERO_REQUESTS_NOTE,
+    )
   } finally {
     unmockFetch()
     await stop()
@@ -253,7 +268,12 @@ test('the rescore section mirrors the organizer-or-admin + step-up contract', as
       'the participant sees the role requirement note',
     )
     assert.ok(!participantHtml.includes('id="rescore-sub"'), 'no submission input for the participant')
-    assert.equal(calls.length, 0, 'the rescore section fires no reads itself')
+    assert.equal(
+      calls.length,
+      0,
+      'the rescore section fires no read in this render. '
+        + SSR_ZERO_REQUESTS_NOTE,
+    )
   } finally {
     unmockFetch()
     await stop()
@@ -341,18 +361,26 @@ test('the score operations POST the real endpoints with the documented bodies an
 })
 
 test('the adjustment response drives the snapshot refresh notice', async () => {
-  // The apply path cannot be clicked in a string render; pin the source
-  // contract instead: the component consumes snapshot_refresh_queued from the
-  // adjustment response and explains both outcomes.
+  // The apply path cannot be clicked in a string render, so the source pin
+  // stays: the component consumes snapshot_refresh_queued from the adjustment
+  // response and explains both outcomes. PDF-MIN-27: the pin anchors on the
+  // stable semantic fragments (the response flag and the "snapshot refresh"
+  // phrasing) instead of full sentences copied from the source; the REAL
+  // trigger is asserted from the DOM in the client tier
+  // (tests/render/client/scoreboard_adjustment_flow.test.mjs), where the
+  // adjustment POST answers snapshot_refresh_queued true/false and the notice
+  // must render the matching outcome.
   const src = await readFile(PAGE_SRC, 'utf8')
   assert.ok(src.includes('res.snapshot_refresh_queued'), 'the adjustment response flag is consumed')
-  assert.ok(
-    src.includes('A public snapshot refresh was queued; the standings above update once the worker completes it.'),
-    'the queued refresh outcome is explained',
+  assert.match(
+    src,
+    /A public snapshot refresh was queued/i,
+    'the queued refresh outcome is explained (stable fragment; exact copy asserted in the client tier)',
   )
-  assert.ok(
-    src.includes('The stage is not published, so no public snapshot refresh was needed.'),
-    'the unpublished stage outcome is explained',
+  assert.match(
+    src,
+    /no public snapshot refresh was needed/i,
+    'the unpublished stage outcome is explained (stable fragment; exact copy asserted in the client tier)',
   )
 })
 
@@ -386,6 +414,75 @@ test('the scoreboard page mounts fail-closed until the event is known', async ()
     assert.equal(calls[0].path, '/v1/admin/events')
   } finally {
     unmockFetch()
+    await stop()
+  }
+})
+
+test("query contract: the prefetched keys and URLs appear in the pages' real queryFns (PDF-MAJ-4)", async () => {
+  // The SSR prefetch is test-owned; the fixtures above are aligned to the
+  // component, and this pin reads the real source so future key/URL drift
+  // fails here instead of rendering green from the prefetched cache.
+  const pageSrc = await readFile(PAGE_SRC, 'utf8')
+  assertQueryContract(
+    pageSrc,
+    [
+      { key: "['admin-events']", url: "'/v1/admin/events'" },
+      { key: "['admin-leaderboard', selectedStageId]", url: '/v1/leaderboard/${selectedStageId}' },
+      { key: "['admin-teams', eventId]", url: '/v1/admin/events/${eventId}/teams' },
+    ],
+    'src/pages/admin/Scoreboard.tsx',
+  )
+  const liveHookSrc = await readFile(LIVE_HOOK_SRC, 'utf8')
+  assertQueryContract(
+    liveHookSrc,
+    [{ key: "['admin-live', eventId]", url: '/v1/admin/events/${eventId}/live' }],
+    'src/admin/useAdminLive.ts',
+  )
+})
+
+
+test('the standings section renders the error envelope (role=alert) when the leaderboard fetch fails with 500', async () => {
+  // PDF-MIN-29: the leaderboard failure path — a 500 error envelope must
+  // surface through the section's ErrorBanner (role="alert" exists on
+  // ErrorBanner in src/ui/components.tsx, verified) with the server's code
+  // and message, instead of rendering stale or partial standings.
+  const { load, stop } = await startHarness()
+  const savedFetch = globalThis.fetch
+  try {
+    const Scoreboard = await load('/src/pages/admin/Scoreboard.tsx')
+    const { api } = await load('/src/lib/api.ts')
+    globalThis.fetch = async () => ({
+      ok: false,
+      status: 500,
+      headers: new Map(),
+      json: async () => ({
+        error: { code: 'LEADERBOARD_DOWN', message: 'The leaderboard is temporarily unavailable.', request_id: 'req-lb-500', details: {} },
+      }),
+    })
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity, staleTime: Infinity, retryOnMount: false } },
+    })
+    await qc.prefetchQuery({ queryKey: ['admin-live', EVENT_ID], queryFn: () => api(`/v1/admin/events/${EVENT_ID}/live`) })
+    await qc.fetchQuery({ queryKey: ['admin-leaderboard', STAGE_MAIN], queryFn: () => api(`/v1/leaderboard/${STAGE_MAIN}`) }).catch(() => undefined)
+    const html = renderToString(
+      createElement(
+        QueryClientProvider,
+        { client: qc },
+        createElement(
+          MemoryRouter,
+          { initialEntries: ['/admin/scoreboard'] },
+          createElement(Routes, null, createElement(Route, { path: '/admin/scoreboard', element: createElement(Scoreboard.SnapshotSection, { eventId: EVENT_ID }) })),
+        ),
+      ),
+    )
+    const text = plainText(html)
+    assert.ok(html.includes('role="alert"'), 'the error banner renders with role="alert"')
+    assert.ok(text.includes('The leaderboard is temporarily unavailable.'), 'the server message surfaces verbatim')
+    assert.ok(text.includes('code: LEADERBOARD_DOWN'), 'the server error code surfaces')
+    assert.ok(!text.includes('Team Marina'), 'no standings rows render on a failed load')
+    assert.ok(html.includes('>Retry</button>'), 'the retry control renders')
+  } finally {
+    globalThis.fetch = savedFetch
     await stop()
   }
 })

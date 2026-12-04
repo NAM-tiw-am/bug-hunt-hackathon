@@ -1,6 +1,6 @@
-# API Inventory — Bug Hunt CTF Platform Backend
+# API Inventory: Bug Hunt CTF Platform Backend
 
-Audit date: 2026-12-01. Every route below is mounted under the `/v1` prefix by `backend/app/main.py:256-274`, except the root-level `/health`, `/readyz`, `/` and `/v1/ops/flags` defined directly in `main.py`.
+Audit date: 2026-12-01 (amended 2026-12-04: route counts, the `state.py` rows, and the test-results row re-verified against the current code, see the Counts section and the levels/state/admin tables). Every route below is mounted under the `/v1` prefix by `backend/app/main.py:256-274`, except the root-level `/health`, `/readyz`, `/` and `/v1/ops/flags` defined directly in `main.py`.
 
 Auth roles: **P** = any authenticated principal (`get_principal`); **PART** = participant-only; **STAFF** = reviewer/organizer/admin (`require_staff`); **ORG** = organizer+admin (`require_organizer`); **ADMIN** = admin only; **SU** = additionally requires recent step-up (`deps.step_up_verified`, 300 s window, organizer/admin only); **ADMIN+SU** = `admin_step_up_verified` (admin role + step-up). **NONE** = no auth. "Implemented" = yes (works as documented), partial (works with a caveat noted), stub (unreachable/fixed failure).
 
@@ -32,8 +32,8 @@ Auth roles: **P** = any authenticated principal (`get_principal`); **PART** = pa
 | Method | Path | Auth | Purpose | Implemented | Notes |
 | --- | --- | --- | --- | --- | --- |
 | GET | `/v1/time` | NONE | DB clock | yes | `state.py:26-30` |
-| GET | `/v1/state` | P | Round state + versions, ETag 304 | yes | `state.py:70-133`; **selects `kind <> 'level'`** (`state.py:84`) so returns `round: null` in level-only events |
-| GET | `/v1/config` | P | Participant-safe stage/event config | partial | `state.py:136-195`; same `kind <> 'level'` filter (`state.py:150`); 404 in level-only events |
+| GET | `/v1/state` | P | Round state + versions, ETag 304 | yes | `state.py:123-205`; selects the latest classic stage (`kind <> 'level'`, `state.py:136`) and falls back to the current level stage on a level-only event (AUD-009, `state.py:75`); `announcements_version` (`state.py:169`) counts only announcements the CALLER can see: role-derived `audience_filter` shared with the announcements read side, resolved against the latest publishable event (the read side's `caller_event` helper), not against the selected stage's event |
+| GET | `/v1/config` | P | Participant-safe stage/event config | yes | `state.py:212-274`; same classic selector with the same AUD-009 level fallback (`state.py:225`), so a level-only event no longer 404s; 404 only when the tenant has no publishable event stage at all |
 
 ## challenges.py (classic rounds)
 
@@ -53,13 +53,17 @@ Auth roles: **P** = any authenticated principal (`get_principal`); **PART** = pa
 | GET | `/v1/levels/{level_no}/workspace` | P | Enter exec node; advance pointer | yes | `levels.py:413-493` |
 | GET | `/v1/levels/{level_no}/draft` | P | Read level draft | yes | `levels.py:499-519` |
 | PUT | `/v1/levels/{level_no}/draft` | P | Write level draft | partial | `levels.py:522-567`; F-B-09: no deadline check (writable after close) |
+| POST | `/v1/levels/{level_no}/recover` | P | Reopen a level recorded as `missed` (F-B-02) | yes | `levels.py:516-565`; only a `missed` level, only while its window is open; moves the pointer back to the explain node |
 | POST | `/v1/team/repo-lock` | P (lead) | Irreversible repo choice (idempotent) | yes | `levels.py:573-689`; lead-only `:588-589` |
 | GET | `/v1/team` | P | Team roster + per-level statuses | yes | `levels.py:692-724` |
 | GET | `/v1/team/score` | P | Per-level points gated on publication | yes | `levels.py:727-839`; marker gate `:757-769` |
 | GET | `/v1/progress` | P | Pointer + progress + gates | yes | `levels.py:845-882` |
 | GET | `/v1/repo/tree` | P | Frozen repo file list | yes | `levels.py:915-943`; content gate `_require_released_stage_content` |
 | GET | `/v1/repo/files/{path}` | P | One frozen repo file (level-scoped) | yes | `levels.py:946-999`; `_safe_repo_path` + normalize |
-| POST | `/v1/uploads` | P | Stage L3/4 artifact (zip/diff/patch) | partial | `levels.py:1025-1110`; REM-045: no staged-artifact delete/status surface, no per-team quota; size capped by streaming read |
+| POST | `/v1/uploads` | P | Stage L3/4 artifact (zip/diff/patch) | partial | `levels.py:1025-1110`; size capped by streaming read (the REM-045 gap below is closed) |
+| GET | `/v1/uploads` | P | List the caller's own artifacts with lifecycle status | yes | `levels.py:1141-1183`; optional `status` filter (`staged|submitted|used|abandoned`), team quota usage included (REM-045) |
+| GET | `/v1/uploads/{artifact_id}` | P | Status of one of the caller's own artifacts | yes | `levels.py:1185-1201` (REM-045) |
+| DELETE | `/v1/uploads/{artifact_id}` | P | Delete one of the caller's own STAGED artifacts | yes | `levels.py:1203-1239`; only `staged` rows, submitted/used artifacts are immutable (REM-045) |
 | POST | `/v1/levels/{level_no}/submit` | P | Final level submission (idempotent) | partial | `levels.py:1116-1424`; F-C-03: accepts stage status `armed` (`:1217-1220`); duplicate path with workspace submit |
 | POST | `/v1/runs` | P | (Runner stub) | **stub** | `levels.py:1497-1519`; always raises RUNNER_UNAVAILABLE even when flags on |
 | GET | `/v1/runs/{run_id}` | P | (Run status stub) | **stub** | `levels.py:1522-1529`; always NOT_FOUND under current flags |
@@ -128,9 +132,9 @@ Auth roles: **P** = any authenticated principal (`get_principal`); **PART** = pa
 | GET | `/v1/admin/challenges/{challenge_id}/ground-truth/flags` | SU | Flag metadata (no codes) | yes | `admin.py:1845-1863` |
 | POST | `/v1/admin/challenges/{challenge_id}/ground-truth/flags` | SU | Add GT flag (HMAC code hash) | yes | `admin.py:1886-1951`; duplicate-key policy |
 | PATCH | `/v1/admin/challenges/{challenge_id}/ground-truth/flags/{flag_id}` | SU | Update flag metadata/code | yes | `admin.py:1954-2031` |
-| POST | `/v1/admin/challenges/{challenge_id}/ground-truth/test-results` | SU | Record functional test results | partial | `admin.py:2040-2141`; rejects `level_artifact` kinds — L3/L4 hidden tests unrecordable (design gap) |
+| POST | `/v1/admin/challenges/{challenge_id}/ground-truth/test-results` | SU | Record functional test results | yes | `admin.py:2181-2348` (per-ticket writer `admin.py:2349-2521`); aggregate counts for `bug_report`/`level_report`, per-ticket payload for `level_artifact` (AUD-002, `tests_total <= 10000`); mixed shapes 422; first-outcome-final per (stage, team, ticket, level) |
 | POST | `/v1/admin/submissions/{submission_id}/rescore` | SU | Re-run evaluator for terminal bug_report | partial | `admin.py:2162-2220`; bug_report only, unpublished stages only |
-| POST | `/v1/admin/events/{event_id}/announcements` | ORG | Create announcement | yes | `admin.py:2231-2254` |
+| POST | `/v1/admin/events/{event_id}/announcements` | ORG | Create announcement | yes | `admin.py:2609-2630`; audience persisted (AUD-008), unknown value 422 |
 | POST | `/v1/admin/events/{event_id}/time-adjustment` | SU | Per-stage/per-user time adjustment | yes | `admin.py:2265-2333`; ±3600 s cap |
 | GET | `/v1/admin/events/{event_id}/live` | ORG | Live control-room state | yes | `admin.py:2336-2405` |
 | GET | `/v1/admin/events/{event_id}/readiness` | ORG | Readiness items | yes | `admin.py:2411-2425` |
@@ -228,4 +232,4 @@ Auth roles: **P** = any authenticated principal (`get_principal`); **PART** = pa
 
 ## Counts
 
-~131 routes total: auth 9, state 3, challenges 3, levels 17, submissions 6, leaderboard 2, announcements 1, review 5, admin 41, admin_levels 5, malpractice 8, workspace 21, execution 19, public 2, app-level 4. Implemented: 118 yes / 13 partial or stub (noted above).
+146 router routes (grep-verified 2026-12-04 across `backend/app/routers/*.py`): auth 9, state 3, challenges 3, levels 21, submissions 6, leaderboard 2, announcements 1, review 5, admin 41, admin_levels 5, admin_malpractice 8, workspace 21, execution 19, public 2, plus 4 app-level endpoints in `main.py` (`/health`, `/readyz`, `/`, `/v1/ops/flags`). Implemented tally from the 2026-12-01 audit pass: 118 yes / 13 partial or stub (noted above); the four levels routes added since (recover and the three REM-045 uploads surfaces, rows added above) are not in that tally.

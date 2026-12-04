@@ -1,10 +1,10 @@
 import { useState } from 'react'
+import { Link } from 'react-router-dom'
 import { Panel, Button, Field, Chip, EmptyState, StatusChip } from '../../ui/components'
 import { fmtDateTime } from '../../lib/format'
 import { useAdmin } from '../../admin/store'
 import { Modal, ConfirmDialog, useToast } from '../../admin/ui'
 import { PlusIcon } from '../../admin/icons'
-import { api } from '../../lib/api'
 import type { AdminAccount, AdminRole, AdminStatus } from '../../admin/types'
 
 const ROLES: AdminRole[] = ['super_admin', 'admin', 'organizer', 'viewer']
@@ -16,37 +16,6 @@ export default function AdminAccounts() {
   const [adding, setAdding] = useState(false)
   const [editing, setEditing] = useState<AdminAccount | null>(null)
   const [revoking, setRevoking] = useState<AdminAccount | null>(null)
-  const [resetFor, setResetFor] = useState<AdminAccount | null>(null)
-  const [issuedToken, setIssuedToken] = useState<string | null>(null)
-  const [deliveredOutOfBand, setDeliveredOutOfBand] = useState<AdminAccount | null>(null)
-
-  async function issueReset(acct: AdminAccount) {
-    setResetFor(acct)
-    try {
-      const result = await api<{ ok: boolean; token?: string }>('/v1/auth/password/reset-request', {
-        method: 'POST',
-        body: { email: acct.email },
-      })
-      if (result?.token) {
-        setIssuedToken(result.token)
-        toast.push({ kind: 'info', title: 'Reset requested', body: 'Single-use token shown once. Hand it to the admin securely.' })
-      } else {
-        // The API accepted the request but did not return the token: it is
-        // delivered out of band. Never render a locally fabricated value in a
-        // security-sensitive flow - the server has never seen it.
-        setResetFor(null)
-        setDeliveredOutOfBand(acct)
-        toast.push({ kind: 'info', title: 'Reset requested', body: 'The platform delivered the one-time token out of band.' })
-      }
-    } catch {
-      setResetFor(null)
-      toast.push({
-        kind: 'critical',
-        title: 'Reset request failed',
-        body: 'The platform API did not accept the request. No token was issued; try again.',
-      })
-    }
-  }
 
   return (
     <div className="stack-lg">
@@ -79,7 +48,18 @@ export default function AdminAccounts() {
                   <td>{a.resetRequired ? <Chip tone="warn">change required</Chip> : <span className="muted small">-</span>}</td>
                   <td><span style={{ display: 'inline-flex', gap: 6, flexWrap: 'wrap' }}>
                     <Button size="sm" onClick={() => setEditing(a)}>Edit</Button>
-                    <Button size="sm" onClick={() => issueReset(a)}>Reset password</Button>
+                    {/* R4-H2: self-service reset routes are disabled server-side
+                        (POST /v1/auth/password/reset-request is pinned 404 in
+                        backend/tests/test_auth.py), so this console only points
+                        to the working step-up-protected reset on Participants. */}
+                    <Link
+                      to="/admin/participants"
+                      className="btn btn-sm"
+                      style={{ color: 'var(--muted)' }}
+                      title="Password resets live on the Participants page (admin-only, step-up protected)"
+                    >
+                      Password resets
+                    </Link>
                     {a.status !== 'revoked' && <Button size="sm" variant="danger" onClick={() => setRevoking(a)}>Revoke</Button>}
                   </span></td>
                 </tr>
@@ -118,32 +98,6 @@ export default function AdminAccounts() {
       {adding && <AdminForm onClose={() => setAdding(false)} onSubmit={(data) => { addAdmin(data); toast.push({ kind: 'success', title: 'Admin registered', body: data.email }); setAdding(false) }} />}
       {editing && <AdminForm initial={editing} onClose={() => setEditing(null)} onSubmit={(data) => { updateAdmin(editing.id, data); toast.push({ kind: 'success', title: 'Admin updated' }); setEditing(null) }} />}
       {revoking && <ConfirmDialog title="Revoke admin access" danger confirmLabel="Revoke" message={`Revoke ${revoking.name}? Sessions are terminated and the account can no longer access administration. Recorded in the activity log.`} onCancel={() => setRevoking(null)} onConfirm={() => { revokeAdmin(revoking.id, 'admin'); toast.push({ kind: 'warning', title: 'Access revoked', body: revoking.name }); setRevoking(null) }} />}
-
-      {resetFor && issuedToken && (
-        <Modal title="Password reset token" onClose={() => { setResetFor(null); setIssuedToken(null) }} actions={<Button onClick={() => { setResetFor(null); setIssuedToken(null) }}>Done</Button>}>
-          <p className="muted small" style={{ marginTop: 0 }}>No email is sent. This demo console has no self-service reset page: hand nothing to the account holder; instead ask another authorized admin to reset this password via the step-up-protected admin operation (POST /v1/admin/users/&#123;id&#125;/password-reset). The token below is simulated demo data only.</p>
-          <div className="panel-2" style={{ padding: 12 }}>
-            <span className="overline">One-time token</span>
-            <div className="mono" style={{ fontSize: 18, wordBreak: 'break-all', marginTop: 6, color: 'var(--signal)' }}>{issuedToken}</div>
-            <div className="muted small mono" style={{ marginTop: 6 }}>account id: {resetFor.id}</div>
-          </div>
-          <p className="muted small">No reset link: ask another authorized admin to reset this password via the step-up-protected admin operation.</p>
-        </Modal>
-      )}
-
-      {deliveredOutOfBand && (
-        <Modal
-          title="Reset requested"
-          onClose={() => setDeliveredOutOfBand(null)}
-          actions={<Button onClick={() => setDeliveredOutOfBand(null)}>Done</Button>}
-        >
-          <p className="muted small" style={{ marginTop: 0 }}>
-            A password reset was requested for {deliveredOutOfBand.name} ({deliveredOutOfBand.email}). The platform
-            delivered the single-use token out of band; this console never displays or fabricates it. A password
-            change is forced after the reset is completed.
-          </p>
-        </Modal>
-      )}
     </div>
   )
 }

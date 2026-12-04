@@ -85,7 +85,7 @@ function ShellInner({ children }: { children: ReactNode }) {
 
   return (
     <div className={`admin-shell ${navOpen ? 'nav-open' : ''}`}>
-      <aside className="admin-sidebar" aria-label="Admin navigation">
+      <aside className="admin-sidebar" id="admin-sidebar" aria-label="Admin navigation">
         <div className="admin-brand">
           <Wordmark to="/admin" />
         </div>
@@ -132,7 +132,10 @@ function ShellInner({ children }: { children: ReactNode }) {
       <div className="admin-main">
         <header className="admin-topbar">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
-            <span className="sidebar-toggle"><Button size="sm" ariaLabel="Toggle navigation" onClick={() => setNavOpen((o) => !o)}><MenuIcon size={16} /></Button></span>
+            {/* PDF-NIT-18: the toggle carries its expanded state and the
+                region it controls (a raw button because the shared Button
+                does not take aria-expanded). */}
+            <span className="sidebar-toggle"><button type="button" className="btn btn-sm" aria-label="Toggle navigation" aria-expanded={navOpen} aria-controls="admin-sidebar" onClick={() => setNavOpen((o) => !o)}><MenuIcon size={16} /></button></span>
             <span className="overline-strong">Bug Hunt CTF {'·'} Admin</span>
           </span>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>

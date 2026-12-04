@@ -21,7 +21,7 @@ import { Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { api } from '../../lib/api'
 import { useAuth } from '../../lib/auth'
-import type { AdminEvent, LiveOps, ReviewQueueResponse, Role } from '../../lib/types'
+import type { AdminEvent, ReviewQueueResponse, Role } from '../../lib/types'
 import { fmtDateTime } from '../../lib/format'
 import {
   Button,
@@ -32,6 +32,8 @@ import {
   Panel,
   StatusChip,
 } from '../../ui/components'
+import { pickDefaultEvent } from '../../admin/helpers'
+import { LIVE_POLL_MS, useAdminLive } from '../../admin/useAdminLive'
 
 const QUEUE_PAGE_SIZE = 50
 
@@ -44,7 +46,10 @@ export default function AdminEvaluations() {
   const [eventId, setEventId] = useState('')
 
   useEffect(() => {
-    if (!eventId && eventsQ.data?.events.length) setEventId(eventsQ.data.events[0].id)
+    // R4-M2: shell-preferred default (live event, else newest) instead of
+    // blind events[0]; a deliberate selection stays pinned while present.
+    const next = pickDefaultEvent(eventsQ.data?.events ?? [], eventId || null)
+    if (next && next.id !== eventId) setEventId(next.id)
   }, [eventsQ.data, eventId])
 
   return (
@@ -87,6 +92,10 @@ export default function AdminEvaluations() {
 /* ---------- review queue (monitor view) ---------- */
 
 export function ReviewQueueSection({ role }: { role: Role | null }) {
+  // PDF-NIT-17: the /admin route guard admits organizer and admin only
+  // (App.tsx RequireRole), so a reviewer never reaches this section through
+  // the admin shell. The branch stays as defense-in-depth because the section
+  // is exported and review.view does allow reviewers on the queue.
   const canView = role === 'organizer' || role === 'admin' || role === 'reviewer'
   const [statusFilter, setStatusFilter] = useState('')
   const [cursor, setCursor] = useState<string | null>(null)
@@ -126,7 +135,7 @@ export function ReviewQueueSection({ role }: { role: Role | null }) {
               <option value="decided">Decided</option>
             </select>
           </div>
-          <Chip tone="signal">auto-refresh 15s</Chip>
+          <Chip tone="signal">{`auto-refresh ${LIVE_POLL_MS / 1000}s`}</Chip>
         </div>
       }
     >
@@ -200,11 +209,9 @@ export function ReviewQueueSection({ role }: { role: Role | null }) {
 /* ---------- evaluation pipeline state ---------- */
 
 export function PipelineSection({ eventId }: { eventId: string }) {
-  const q = useQuery({
-    queryKey: ['admin-live', eventId],
-    queryFn: () => api<LiveOps>(`/v1/admin/events/${eventId}/live`),
-    refetchInterval: 15_000,
-  })
+  // PDF-MIN-15: shared observer hook instead of an inline useQuery
+  // declaration of the same ['admin-live', eventId] cache entry.
+  const q = useAdminLive(eventId, 15_000)
 
   if (q.isLoading) return <LoadingShell label="Loading pipeline state" />
   if (q.isError) return <ErrorBanner error={q.error} onRetry={() => void q.refetch()} />
@@ -214,7 +221,7 @@ export function PipelineSection({ eventId }: { eventId: string }) {
   const counts = Object.entries(live.submission_counts)
 
   return (
-    <Panel title="Evaluation pipeline" actions={<Chip tone="signal" size="lg">auto-refresh 15s</Chip>}>
+    <Panel title="Evaluation pipeline" actions={<Chip tone="signal" size="lg">{`auto-refresh ${LIVE_POLL_MS / 1000}s`}</Chip>}>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 12, marginBottom: 14 }}>
         <div className="panel-2" style={{ padding: 12 }}>
           <span className="overline" style={{ display: 'block' }}>Review backlog</span>

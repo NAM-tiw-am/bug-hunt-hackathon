@@ -50,3 +50,34 @@ test('the old float-equality check would reject values the new gate accepts', as
     }
   })
 })
+
+// Review round 4 (MAJ-6 support): the combined points gate the three ledger
+// forms share. Bounds are encoded at the call sites from the backend models;
+// the helper only combines shape + range (+ optional nonzero).
+test('pointsInputValid combines the shape gate with the call-site bounds', async () => {
+  await withHelpers(({ pointsInputValid }) => {
+    // ManualAdjustmentIn: nonzero, +/-10000, two decimals.
+    const manual = (raw) => pointsInputValid(raw, { min: -10000, max: 10000, requireNonZero: true })
+    for (const value of ['1.1', '-12.5', '10000', '-10000', '0.01', ' 8.2 ']) {
+      assert.equal(manual(value), true, `${value} must be accepted for manual adjustments`)
+    }
+    for (const value of ['0', '0.00', '10000.01', '-10000.01', '1.999', '1e3', 'abc', '']) {
+      assert.equal(manual(value), false, `${value} must be rejected for manual adjustments`)
+    }
+    // PenaltyIn: amount > 0, le 99999999.99; the 0.01 floor excludes zero.
+    const penalty = (raw) => pointsInputValid(raw, { min: 0.01, max: 99999999.99 })
+    for (const value of ['0.01', '5', '99999999.99']) {
+      assert.equal(penalty(value), true, `${value} must be accepted for penalties`)
+    }
+    for (const value of ['0', '-1', '100000000', '0.001', '']) {
+      assert.equal(penalty(value), false, `${value} must be rejected for penalties`)
+    }
+    // DisputeResolveIn.adjust_points: zero is allowed (server skips the
+    // ledger entry); magnitude stays inside the NUMERIC(10,2) domain.
+    const dispute = (raw) => pointsInputValid(raw, { min: -99999999.99, max: 99999999.99 })
+    assert.equal(dispute('0'), true, 'a zero dispute adjustment is allowed')
+    assert.equal(dispute('-0.05'), true, 'a negative dispute adjustment is allowed')
+    assert.equal(dispute('100000000'), false, 'beyond the ledger domain is rejected')
+    assert.equal(dispute('1.234'), false, 'three decimals are rejected')
+  })
+})

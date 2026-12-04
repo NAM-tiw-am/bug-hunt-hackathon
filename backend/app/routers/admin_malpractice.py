@@ -577,13 +577,16 @@ def apply_penalty(incident_id: str, body: PenaltyIn, request: Request, p: Princi
             details={
                 "points": float(points),
                 "reason": reason,
-                **({"snapshot_refresh_queued": True} if refresh_queued else {}),
+                "snapshot_refresh_queued": bool(refresh_queued),
             },
             event_scope=f"event:{row['event_id']}",
         )
+    # PDF-Q9: always carry the boolean so operators can tell "no refresh
+    # needed" (False) from "a public refresh is already queued/running"
+    # (False) and "freshly queued" (True); absence was ambiguous.
     return {
         "ok": True,
         "penalty_points": float(points),
         "status": "action_taken",
-        **({"snapshot_refresh_queued": True} if refresh_queued else {}),
+        "snapshot_refresh_queued": bool(refresh_queued),
     }

@@ -2,7 +2,6 @@ import { useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, ApiRequestError } from '../../lib/api'
-import { useAuth } from '../../lib/auth'
 import type { ReviewDetail } from '../../lib/types'
 import { DECISIONS, RUBRIC_KEYS } from '../../lib/types'
 import { fmtDateTime } from '../../lib/format'
@@ -35,7 +34,6 @@ function payloadLines(payload: Record<string, unknown> | null | undefined): stri
 export default function ReviewItem() {
   const { itemId } = useParams()
   const queryClient = useQueryClient()
-  const { user } = useAuth()
 
   const [decision, setDecision] = useState<string>('')
   const [rubric, setRubric] = useState<Record<string, number>>({
@@ -47,7 +45,10 @@ export default function ReviewItem() {
   })
   const [notes, setNotes] = useState('')
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<ApiRequestError | null>(null)
+  // The banner title depends on which action failed, so the error carries its
+  // origin (PDF-MIN-20: the claim-race refusal must not parade as a generic
+  // "claim conflict" for every failure).
+  const [error, setError] = useState<{ err: ApiRequestError; action: 'claim' | 'decision' } | null>(null)
   const [done, setDone] = useState<string | null>(null)
   const [releaseReason, setReleaseReason] = useState('')
   const [releaseFieldError, setReleaseFieldError] = useState<string | null>(null)
@@ -67,7 +68,10 @@ export default function ReviewItem() {
       await queryClient.invalidateQueries({ queryKey: ['review-item', itemId] })
       await queryClient.invalidateQueries({ queryKey: ['review-queue'] })
     } catch (err) {
-      setError(err instanceof ApiRequestError ? err : new ApiRequestError({ code: 'UNKNOWN', serverMessage: 'Claim failed.' }))
+      setError({
+        err: err instanceof ApiRequestError ? err : new ApiRequestError({ code: 'UNKNOWN', serverMessage: 'Claim failed.' }),
+        action: 'claim',
+      })
     } finally {
       setBusy(false)
     }
@@ -139,7 +143,10 @@ export default function ReviewItem() {
       await queryClient.invalidateQueries({ queryKey: ['review-queue'] })
       setDone(decision)
     } catch (err) {
-      setError(err instanceof ApiRequestError ? err : new ApiRequestError({ code: 'UNKNOWN', serverMessage: 'Decision failed.' }))
+      setError({
+        err: err instanceof ApiRequestError ? err : new ApiRequestError({ code: 'UNKNOWN', serverMessage: 'Decision failed.' }),
+        action: 'decision',
+      })
     } finally {
       setBusy(false)
     }
@@ -165,16 +172,16 @@ export default function ReviewItem() {
   const rangeStart = sub.line_start ?? null
   const rangeEnd = sub.line_end ?? null
   const fileLines = data.file ? data.file.content.replaceAll('\r\n', '\n').split('\n') : []
-  const canDecide = data.status === 'claimed'
-  // Spec 6.7 claim visibility: the detail payload carries the server-computed
-  // claimed_by_me flag; claimed_by (the holder's user id) is honored as a
-  // fallback so either contract shape drives the release control. The server
-  // re-checks ownership on the release call itself.
-  const iHoldClaim =
-    data.status === 'claimed' &&
-    (data.claimed_by_me !== undefined
-      ? data.claimed_by_me
-      : data.claimed_by != null && data.claimed_by === user?.id)
+  // PDF-NIT-17: the detail payload carries only the server-computed
+  // claimed_by_me flag (computed from the token), so claim ownership is never
+  // decided client-side. The former claimed_by fallback referenced a field the
+  // backend never returns.
+  const iHoldClaim = data.status === 'claimed' && data.claimed_by_me === true
+  // PDF-MIN-20: deciding requires the reviewer to actually hold the claim.
+  // The former status-only gate enabled the decision form for reviewers who
+  // did not hold the claim and only surfaced the refusal at submit time. The
+  // server re-checks ownership on the decision call itself.
+  const canDecide = iHoldClaim
 
   if (done) {
     return (
@@ -203,7 +210,23 @@ export default function ReviewItem() {
         {iHoldClaim && <Chip tone="ok">yours</Chip>}
       </header>
 
-      {error && <ErrorBanner error={error} title="Claim conflict" />}
+      {error && (
+        <ErrorBanner
+          error={error.err}
+          title={
+            // The only sources of these codes on this page are the claim
+            // race: IDEMPOTENCY_CONFLICT is a claim POST against another
+            // reviewer's fresh claim, and AUTH_FORBIDDEN on the decision is a
+            // claim lost between render and submit. Every other code keeps a
+            // neutral title and lets the server message carry the specifics.
+            error.err.code === 'IDEMPOTENCY_CONFLICT' || (error.action === 'decision' && error.err.code === 'AUTH_FORBIDDEN')
+              ? 'Claim was taken by another reviewer just now'
+              : error.action === 'decision'
+                ? 'Decision failed'
+                : 'Claim failed'
+          }
+        />
+      )}
 
       {data.status === 'open' && (
         <div className="banner banner-tone-signal" role="status">
@@ -298,7 +321,7 @@ export default function ReviewItem() {
 
         {/* Decision desk */}
         <Panel exhibit="EX-03" title="Decision desk" as="section">
-          {canDecide && iHoldClaim && (
+          {iHoldClaim && (
             <form
               onSubmit={(e) => {
                 e.preventDefault()
@@ -345,6 +368,14 @@ export default function ReviewItem() {
               <EmptyState
                 title="Claim required"
                 note="Claim the item (button above) to unlock the decision form. This prevents two reviewers working the same report."
+              />
+            ) : data.status === 'claimed' ? (
+              // PDF-MIN-20: a claim held elsewhere is not a closed item; say
+              // so plainly instead of leaving the reviewer to a submit-time
+              // refusal.
+              <EmptyState
+                title="Claimed by another reviewer"
+                note="Another reviewer holds the live claim, so the decision form is not available here. The item returns to the open pool when the claim is released or expires."
               />
             ) : (
               <EmptyState title="Item closed" note="A decision is already recorded for this review item." />

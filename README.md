@@ -65,7 +65,7 @@ cd frontend && npm install && npm run dev   # proxies /v1 to :8100
 Verification: `scripts/e2e_journey.py` and `scripts/four_level_journey.py`
 run the legacy and four-level journeys against a running stack; each script
 prints its own checks-passed summary (the check count grows with the seeded
-roster and each wave's coverage — trust the script summary, not a fixed
+roster and each wave's coverage; trust the script summary, not a fixed
 number here). Use the CI run for the exact candidate commit as the source of
 truth for both E2E and PostgreSQL-backed pytest pass/fail results. Collection
 is not execution.

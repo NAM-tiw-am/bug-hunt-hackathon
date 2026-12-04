@@ -9,18 +9,20 @@ ticket ids must fail closed, never silently zero-score).
 
 Source-of-truth choice (documented for reviewers):
 
-The ticket -> bug mapping is NOT stored in the database. ``gt.gt_bugs`` has a
-``code`` (BUG-NN) but no ``ticket`` column (see migration 0010; only ``level``
-was added), so tickets cannot be resolved from the gt schema at runtime. The
-runtime source of truth is therefore the FROZEN STAGE CONFIG: seed.py derives
-each level stage's ``repair_tickets`` (ticket -> base points, from the same
-organizer/gt-manifest.json ``bug['ticket']``/``bug['points']`` fields that
-``_level_max_points`` sums into ``max_points``) and freezes it into the stage
-row together with ``max_points`` and ``rule_set_hash``. Because the resolver
-reads only the app schema, it respects the trust boundary: participant-facing
-code must never read the gt schema, and the admin router (which runs on the
-app role) can validate tickets without a gt session. The evaluator's gt reads
-for L3/L4 points are unnecessary; base points come from the frozen config,
+The ticket -> bug mapping is NOT read from the database at scoring time.
+Upstream migration ``0026_level_artifact_scoring.sql`` DID add a
+``gt.gt_bugs.ticket`` column plus an ``app.submission_ticket_results`` table
+(kept for upstream migration-history compatibility), but the live scoring
+path deliberately uses neither: the live per-ticket source of truth is the
+FROZEN STAGE CONFIG. seed.py derives each level stage's ``repair_tickets``
+(ticket -> base points, from the same organizer/gt-manifest.json
+``bug['ticket']``/``bug['points']`` fields that ``_level_max_points`` sums
+into ``max_points``) and freezes it into the stage row together with
+``max_points`` and ``rule_set_hash``. Because the resolver reads only the
+app schema, it respects the trust boundary: participant-facing code must
+never read the gt schema, and the admin router (which runs on the app role)
+can validate tickets without a gt session. The evaluator's gt reads for
+L3/L4 points are unnecessary; base points come from the frozen config,
 whose sum equals the seeded stage max_points by construction (asserted by
 test_level_artifact_scoring.py).
 
@@ -92,10 +94,15 @@ def resolve_stage_tickets(session: Session, stage_id: str) -> list[TicketUnit]:
         .first()
     )
     if stage is None:
-        raise ApiError("NOT_FOUND", details={"stage_id": "No such stage."})
+        raise ApiError(
+            "NOT_FOUND",
+            message=f"No level stage {stage_id} exists, so its repair-ticket units cannot be resolved.",
+            details={"stage_id": "No such stage."},
+        )
     if stage["kind"] != "level" or int(stage["ordinal"] or 0) not in (3, 4):
         raise ApiError(
             "VALIDATION_ERROR",
+            message=f"Stage {stage_id} is not a Level 3/4 level stage; ticket units apply only to Level 3/4.",
             details={"stage_id": "Ticket units apply only to Level 3/4 level stages."},
         )
     level_no = int(stage["ordinal"])
@@ -104,6 +111,11 @@ def resolve_stage_tickets(session: Session, stage_id: str) -> list[TicketUnit]:
     if not isinstance(tickets, dict) or not tickets:
         raise ApiError(
             "NOT_FOUND",
+            message=(
+                f"Level stage {stage_id} has no frozen repair-ticket mapping in its config; "
+                "re-run the seed or record the challenge package before scoring artifacts "
+                "(AUD-002 fail-closed)."
+            ),
             details={
                 "stage_id": (
                     "This level stage has no frozen repair-ticket mapping in its config; "
@@ -114,7 +126,34 @@ def resolve_stage_tickets(session: Session, stage_id: str) -> list[TicketUnit]:
         )
     # Ticket ids are operator data from the frozen manifest; order them so
     # claim/ledger writes (and admin exports) are deterministic.
-    return [TicketUnit.for_level(str(ticket), points, level_no) for ticket, points in sorted(tickets.items())]
+    units: list[TicketUnit] = []
+    for ticket, points in sorted(tickets.items()):
+        # PDF-Q3: base points come from a frozen JSON config, not a typed
+        # column; a hand-edited or corrupt value must fail closed naming the
+        # offending ticket, never silently score NaN/0 points (the job
+        # dead-letters with an operator-readable last_error).
+        try:
+            base = float(points)
+        except (TypeError, ValueError) as err:
+            raise ApiError(
+                "VALIDATION_ERROR",
+                message=(
+                    f"Repair ticket {ticket} on stage {stage_id} has non-numeric base points "
+                    f"({points!r}); fix the frozen stage config before scoring artifacts."
+                ),
+                details={"tickets": {ticket: {"base_points": repr(points)}}},
+            ) from err
+        if base < 0:
+            raise ApiError(
+                "VALIDATION_ERROR",
+                message=(
+                    f"Repair ticket {ticket} on stage {stage_id} has negative base points "
+                    f"({points!r}); fix the frozen stage config before scoring artifacts."
+                ),
+                details={"tickets": {ticket: {"base_points": repr(points)}}},
+            )
+        units.append(TicketUnit.for_level(str(ticket), base, level_no))
+    return units
 
 
 def validate_ticket_ids(units: list[TicketUnit], ticket_ids: list[str]) -> None:

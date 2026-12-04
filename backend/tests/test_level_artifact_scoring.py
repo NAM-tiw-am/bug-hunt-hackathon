@@ -11,6 +11,7 @@ staying intact for artifact stages.
 from __future__ import annotations
 
 import json
+import time
 import uuid
 
 from app.db import app_session
@@ -480,7 +481,7 @@ def test_publication_reconciles_and_unpublished_stage_stays_hidden(client):
     assert abs(pub["total"] - ledger_total) < 0.01
 
 
-def _publish_stage(client, stage_id: str) -> None:
+def _publish_stage(client, stage_id: str, *, grace_seconds: int = 0) -> None:
     """Drive one level stage to publication: end -> evaluate -> release.
 
     The end transition goes through the real control endpoint (the seeded
@@ -488,6 +489,14 @@ def _publish_stage(client, stage_id: str) -> None:
     while the REM-006 barrier holds (open review items from other seeded
     level submissions are decided by a reviewer between attempts, exactly
     like the four-level journey script does).
+
+    PDF-MIN-21: the helper pins the stage's grace_seconds to an explicit
+    small value (default 0) instead of sleeping past the production default
+    (3 s). The auto-submit scanner fires once the ended stage's effective
+    close (min(ends_at, ended_at) + adjustments + grace_seconds) has passed,
+    so with grace_seconds=0 the wait becomes a bounded deadline poll around
+    the work that unblocks release - fast and deterministic, with no fixed
+    sleep coupled to a production constant.
     """
     from fastapi.testclient import TestClient
 
@@ -496,27 +505,34 @@ def _publish_stage(client, stage_id: str) -> None:
     ac.headers.update({"Authorization": f"Bearer {token}"})
     r = ac.post("/v1/auth/step-up", json={"password": STAFF_PW})
     assert r.status_code == 200, r.text
+    with app_session() as s:
+        s.execute(
+            text("UPDATE app.stages SET grace_seconds = :g WHERE id = CAST(:s AS uuid)"),
+            {"g": grace_seconds, "s": stage_id},
+        )
+        s.commit()
     r = ac.post(f"/v1/admin/stages/{stage_id}/control", json={"action": "end", "reason": "AUD-002 test"})
     assert r.status_code == 200, r.text
     for action in ("evaluate", "release"):
         last = None
-        for _ in range(6):
+        deadline = time.monotonic() + 2.0
+        while True:
             r = ac.post(f"/v1/admin/stages/{stage_id}/release", json={"action": action, "reason": "AUD-002 test"})
             last = r
             if r.status_code == 200:
                 break
             # the barrier holds: run the deadline scanner (it owes the
             # teammates who entered but never submitted their auto
-            # submissions), decide leftover review items, and retry. The
-            # scanner fires once the ended stage's grace window (3 s) passes.
-            import time
-
+            # submissions), decide leftover review items, and retry. With
+            # grace_seconds=0 the scanner fires as soon as the stage's
+            # effective close has passed; poll until the 2 s deadline.
             from app import auto_submit
 
-            time.sleep(3.5)
             auto_submit.scan_and_submit()
             _drain_review_queue(client)
             worker_drain()
+            if time.monotonic() >= deadline:
+                break
         assert last is not None and last.status_code == 200, (action, last.text if last else None)
     worker_drain()
 
@@ -551,7 +567,30 @@ def test_organizer_without_step_up_gets_403_and_audit_row_written(client):
             text("SELECT count(*) FROM app.level_ticket_results WHERE submission_id = CAST(:s As uuid)"),
             {"s": submission_id},
         ).scalar_one()
+        # PDF-NIT-22: the name promises an audit-row assertion - pin the
+        # audited artifact submission itself (level.submitted carries the
+        # level and kind details) and the absence of any scoring.* action
+        # for the denied recording attempt.
+        submitted = (
+            s.execute(
+                text(
+                    "SELECT details FROM audit.entries WHERE action = 'level.submitted' "
+                    "AND entity_type = 'submission' AND entity_id = :s"
+                ),
+                {"s": submission_id},
+            )
+            .mappings()
+            .all()
+        )
+        scoring_actions = s.execute(
+            text("SELECT count(*) FROM audit.entries WHERE action LIKE 'scoring.%' AND entity_id = :s"),
+            {"s": submission_id},
+        ).scalar_one()
         assert int(wrote) == 0
+    assert len(submitted) == 1, "the artifact submission must carry its level.submitted audit row"
+    assert submitted[0]["details"]["kind"] == "level_artifact"
+    assert submitted[0]["details"]["level"] == 3
+    assert int(scoring_actions) == 0, "a step-up-denied recording attempt must write no scoring audit row"
 
 
 def test_live_transition_fails_closed_when_level_content_package_is_missing(client):
@@ -918,6 +957,21 @@ def test_concurrent_same_team_artifact_accepts_serialize_without_point_loss(clie
         award_units_mod.resolve_stage_tickets = real_resolve
         evaluator_mod.claim_award_unit = real_claim
     assert not errors, errors
+    # R4-M10 remainder: self-check the divergent-order machinery itself. If a
+    # future edit stops the two workers from walking the units in different
+    # orders (or from both reaching the claim loop at all), the deadlock
+    # recipe this test simulates disappears silently and the outcome
+    # assertions below would pin nothing. claim_log records every claim
+    # attempt per thread: both workers must have attempted a FIRST claim on
+    # DIFFERENT award units (worker B walks the sorted order reversed).
+    per_thread_order: dict[int, list[str]] = {}
+    for tid, unit, _ok in claim_log:
+        per_thread_order.setdefault(tid, []).append(unit)
+    assert len(per_thread_order) == 2, f"both accept workers must reach the claim loop: {claim_log}"
+    first_attempted = [units[0] for units in per_thread_order.values()]
+    assert len(set(first_attempted)) == 2, (
+        f"the divergent-order setup stopped diverging: both workers first attempted {first_attempted}"
+    )
     worker_drain()
 
     stage_id = _level_stage_id(3)
@@ -1026,3 +1080,431 @@ def test_convergence_job_fails_closed_on_unresolvable_zero_pass_ticket(client):
                 {"s": stage_id, "rt": json.dumps(cfg["repair_tickets"])},
             )
             s.commit()
+
+
+# --- R4 remediation regressions (evaluator lock/serialization fixes) -------------
+
+
+def test_concurrent_same_team_level_reports_serialize_without_deadlock(client):
+    """R4-H4 regression: the per-team lock must cover the claim loop.
+
+    Two same-team level_report submissions whose flag lists name the SAME GT
+    bug codes in REVERSED order run their evaluate_level_submission jobs
+    concurrently (separate app_sessions, mirroring the artifact-accept
+    concurrency test above). The team FOR UPDATE must sit in the SAME
+    transaction as the claim loop: the pre-fix shape took it in the read
+    transaction, which committed before the claim transaction opened, so the
+    lock was already released when the claims began and the divergent claim
+    order could interleave into a PostgreSQL DeadlockDetected abort. With the
+    fix, one job claims every unit and the other resolves all-overlapping
+    flags to duplicate, both jobs complete without error, and the team holds
+    exactly one claim per named unit.
+    """
+    import threading
+
+    from app.evaluator_level import evaluate_level_submission
+    from flow_helpers import gt_bug_report, submit_flags
+
+    go_live(client)
+    pc = flow_client(client, TEAM1[0])
+    lock_repo(pc)
+    open_level_window(1)
+    assert enter_workspace(pc, 1).status_code == 200
+    # a second member submits the reversed-order report (one submission per
+    # participant per level, so two same-team submissions need two members)
+    pc2 = flow_client(client, TEAM1[1])
+    assert enter_workspace(pc2, 1).status_code == 200
+
+    # two overlapping codes in opposite orders per submission: BUG-01/BUG-02
+    # for the first job, BUG-02/BUG-01 for the second
+    r1 = submit_flags(pc, 1, [gt_bug_report("BUG-01"), gt_bug_report("BUG-02")])
+    assert r1.status_code == 202, r1.text
+    r2 = submit_flags(pc2, 1, [gt_bug_report("BUG-02"), gt_bug_report("BUG-01")])
+    assert r2.status_code == 202, r2.text
+    sub1, sub2 = r1.json()["submission_id"], r2.json()["submission_id"]
+    assert sub1 != sub2
+    # clear the queued jobs without running them: the concurrency window is
+    # opened by hand below
+    with app_session() as s:
+        s.execute(
+            text(
+                "DELETE FROM app.jobs WHERE kind = 'evaluate_level_submission' "
+                "AND payload ->> 'submission_id' IN (:a, :b)"
+            ),
+            {"a": sub1, "b": sub2},
+        )
+        s.commit()
+
+    barrier = threading.Barrier(2, timeout=30)
+    errors: list[Exception] = []
+
+    def worker(sid: str) -> None:
+        try:
+            barrier.wait()  # maximize the overlap of the two claim loops
+            evaluate_level_submission({"submission_id": sid, "level_no": 1})
+        except Exception as exc:  # noqa: BLE001 - any worker failure is collected and asserted below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(sub1,)), threading.Thread(target=worker, args=(sub2,))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    assert not any(t.is_alive() for t in threads), "level report evaluation deadlocked"
+    assert not errors, errors
+    worker_drain()
+
+    stage_id = _level_stage_id(1)
+    team_id = _team_id_for(TEAM1[0])
+    with app_session() as s:
+        claims = {
+            str(row[0])
+            for row in s.execute(
+                text(
+                    "SELECT award_unit_id FROM app.award_claims "
+                    "WHERE stage_id = CAST(:s As uuid) AND team_id = CAST(:t As uuid) "
+                    "AND award_unit_id IN ('BUG-01', 'BUG-02')"
+                ),
+                {"s": stage_id, "t": team_id},
+            ).all()
+        }
+        outcome_rows = (
+            s.execute(
+                text(
+                    "SELECT submission_id::text AS sid, count(*) FILTER (WHERE outcome = 'accept_full') AS accepted, "
+                    "count(*) FILTER (WHERE outcome = 'duplicate') AS dupes "
+                    "FROM app.submission_flag_results WHERE submission_id IN (CAST(:a As uuid), CAST(:b As uuid)) "
+                    "GROUP BY submission_id"
+                ),
+                {"a": sub1, "b": sub2},
+            )
+            .mappings()
+            .all()
+        )
+        outcomes = {row["sid"]: (int(row["accepted"]), int(row["dupes"])) for row in outcome_rows}
+    # convergent outcome: each named unit claimed exactly once, every other
+    # flag for that unit resolved to duplicate; no deadlock error surfaced.
+    assert claims == {"BUG-01", "BUG-02"}, claims
+    total_accepted = sum(int(v[0]) for v in outcomes.values())
+    total_dupes = sum(int(v[1]) for v in outcomes.values())
+    assert total_accepted == 2, f"exactly one accept per unit expected, got {outcomes}"
+    assert total_dupes == 2, f"the losing submission's overlapping flags must be duplicates, got {outcomes}"
+
+
+def test_reject_after_ticket_payment_nets_to_zero_and_accept_after_reject_does_not_pay(client):
+    """R4-H3/R4-M6 regression (sequential form, deliberately chosen over the
+    threaded interleaving for determinism): the reject branch must reverse
+    every awarded component and release claims, and a redelivered accept for
+    an already-rejected artifact must not pay.
+
+    The concurrent reject-vs-late-payment interleaving is the motivating
+    scenario, but its outcome depends on which transaction wins the race;
+    the sequential orderings below pin the same invariants deterministically
+    (reject AFTER payment nets the ledger to zero; accept AFTER reject does
+    not pay because _apply_level_artifact_accept re-reads the terminal
+    status under the team lock).
+    """
+    from app.evaluator import apply_level_test_results, apply_review_outcome
+
+    pc = _team_at_level(client, 3)
+    submission_id = _submit_artifact(client, pc, 3)
+    oc = _stepped_up_organizer(client)
+    # results land first, then the accept pays, then a reject arrives late
+    r = _record_tickets(oc, submission_id, [{"ticket_id": "P1-01", "tests_passed": 4, "tests_total": 4}])
+    assert r.status_code == 200, r.text
+    worker_drain()
+    _decide_open_item(client, submission_id, "accept_full", RUBRIC_ACCEPT)
+
+    stage_id = _level_stage_id(3)
+    team_id = _team_id_for(TEAM1[0])
+    with app_session() as s:
+        review_id = str(
+            s.execute(
+                text("SELECT id FROM app.reviews WHERE submission_id = CAST(:s As uuid) ORDER BY created_at DESC"),
+                {"s": submission_id},
+            ).scalar_one()
+        )
+        # A late reject lands as a NEW persisted review row (the handler reads
+        # the decision from app.reviews, never from the job payload - the
+        # persisted-decision override is itself a pinned behaviour in
+        # test_evaluator_handlers).
+        reviewer_id = s.execute(
+            text("SELECT id FROM app.users WHERE role = 'reviewer' AND email = 'reviewer2@example.com'")
+        ).scalar_one()
+        reject_review_id = str(uuid.uuid4())
+        s.execute(
+            text(
+                "INSERT INTO app.reviews (id, submission_id, reviewer_id, decision, rubric, quality, notes) "
+                "VALUES (CAST(:id As uuid), CAST(:s As uuid), CAST(:r As uuid), 'reject_invalid', "
+                "CAST(:rub As jsonb), 0, 'late reject')"
+            ),
+            {"id": reject_review_id, "s": submission_id, "r": str(reviewer_id), "rub": json.dumps(RUBRIC_ACCEPT)},
+        )
+        s.commit()
+    # 1) reject AFTER payment: the reversal branch must net the submission's
+    # ledger to exactly zero and release every claim.
+    apply_review_outcome({"submission_id": submission_id, "review_id": reject_review_id, "decision": "reject_invalid"})
+    with app_session() as s:
+        net = float(
+            s.execute(
+                text(
+                    "SELECT COALESCE(SUM(points), 0) FROM app.score_ledger_entries "
+                    "WHERE submission_id = CAST(:s As uuid)"
+                ),
+                {"s": submission_id},
+            ).scalar_one()
+        )
+        claims = int(
+            s.execute(
+                text("SELECT count(*) FROM app.award_claims WHERE submission_id = CAST(:s As uuid)"),
+                {"s": submission_id},
+            ).scalar_one()
+        )
+        state = s.execute(
+            text("SELECT status, evaluation_state FROM app.submissions WHERE id = CAST(:s As uuid)"),
+            {"s": submission_id},
+        ).one()
+    assert net == 0.0, f"a rejected artifact's ledger must net to zero, got {net}"
+    assert claims == 0, "the reject must release every award claim"
+    assert state == ("rejected_auto", "SCORED"), state
+
+    # 2) accept AFTER reject (redelivered accept job): the accept path must
+    # re-read the terminal status under the team lock and pay nothing. The
+    # persisted accept review is the ORIGINAL one from step 0 - replaying it
+    # simulates an at-least-once redelivery of the accept job.
+    apply_review_outcome({"submission_id": submission_id, "review_id": review_id, "decision": "accept_full"})
+    apply_level_test_results({"submission_id": submission_id})
+    with app_session() as s:
+        net_after = float(
+            s.execute(
+                text(
+                    "SELECT COALESCE(SUM(points), 0) FROM app.score_ledger_entries "
+                    "WHERE submission_id = CAST(:s As uuid)"
+                ),
+                {"s": submission_id},
+            ).scalar_one()
+        )
+        claims_after = int(
+            s.execute(
+                text(
+                    "SELECT count(*) FROM app.award_claims WHERE stage_id = CAST(:s As uuid) "
+                    "AND team_id = CAST(:t As uuid)"
+                ),
+                {"s": stage_id, "t": team_id},
+            ).scalar_one()
+        )
+        status_after = s.execute(
+            text("SELECT status, evaluation_state FROM app.submissions WHERE id = CAST(:s As uuid)"),
+            {"s": submission_id},
+        ).one()
+    assert net_after == 0.0, f"a redelivered accept must not pay a rejected artifact, got {net_after}"
+    assert claims_after == 0, "a redelivered accept must not re-claim released units"
+    assert status_after == ("rejected_auto", "SCORED"), status_after
+
+
+def test_redelivered_artifact_evaluation_keeps_scored_state(client):
+    """R4-M6 regression: after a review accept scores an artifact
+    (evaluation_state='SCORED'), a redelivered evaluate_level_submission job
+    must not re-park it as NEEDS_REVIEW."""
+    from app.evaluator_level import evaluate_level_submission
+
+    pc = _team_at_level(client, 3)
+    submission_id = _submit_artifact(client, pc, 3)
+    _decide_open_item(client, submission_id, "accept_full", RUBRIC_ACCEPT)
+
+    with app_session() as s:
+        before = s.execute(
+            text("SELECT status, evaluation_state FROM app.submissions WHERE id = CAST(:s As uuid)"),
+            {"s": submission_id},
+        ).one()
+    assert before == ("decided", "SCORED"), before
+
+    # at-least-once redelivery of the evaluation job (e.g. lease expiry)
+    evaluate_level_submission({"submission_id": submission_id, "level_no": 3})
+    worker_drain()
+
+    with app_session() as s:
+        after = s.execute(
+            text("SELECT status, evaluation_state FROM app.submissions WHERE id = CAST(:s As uuid)"),
+            {"s": submission_id},
+        ).one()
+    assert after == ("decided", "SCORED"), f"redelivery must not re-park a SCORED artifact: {after}"
+
+
+# --- PDF-MAJ-3 scoring-boundary regressions (floors, ticket payload bounds) ------
+
+
+def test_accept_with_below_floor_rubric_pays_at_the_floors(client):
+    """PDF-MAJ-3 (1a): an accepted artifact whose rubric sits BELOW both
+    scoring floors (review quality < 0.5, evidence < 0.6) is still paid -
+    the floors are payout floors, not gates that refuse the award.
+
+    Verified against app/evaluator._apply_level_artifact_accept (the floors
+    live there, applied through scoring.compute_award_points):
+    accept_full floors review_quality at 0.5 and the evidence axis at
+    max(axis, 0.6). Below-boundary rubric values must therefore produce the
+    FLOOR amounts exactly - never zero, never the raw below-floor value -
+    with the outcome recorded and the finalize score matching the ledger."""
+    pc = _team_at_level(client, 3)
+    submission_id = _submit_artifact(client, pc, 3)
+    # raw review quality = 0.2 * 0.4 + 0.2 * 0.6 = 0.2 (< 0.5); evidence 0.3 (< 0.6)
+    low_rubric = {
+        "functionality": 0.3,
+        "root_cause": 0.2,
+        "code_quality": 0.2,
+        "testing": 0.1,
+        "evidence": 0.3,
+    }
+    _decide_open_item(client, submission_id, "accept_full", low_rubric)
+
+    stage_id = _level_stage_id(3)
+    team_id = _team_id_for(TEAM1[0])
+    rows = _ledger_rows(stage_id, team_id)
+    assert rows, "an accepted artifact pays even with a below-floor rubric (floors are payout floors)"
+    ticket_points = _ticket_base_points()
+    code_review = {r["award_unit_id"]: r for r in rows if r["component"] == "code_review"}
+    evidence = {r["award_unit_id"]: r for r in rows if r["component"] == "evidence_report"}
+    assert set(code_review) == set(_manifest_ticket_ids()), "every ticket unit is claimed and paid"
+    for unit, row in code_review.items():
+        assert abs(row["points"] - ticket_points[unit] * 0.3 * 0.5) < 0.01, (unit, row)
+    for unit, row in evidence.items():
+        assert abs(row["points"] - ticket_points[unit] * 0.2 * 0.6) < 0.01, (unit, row)
+    with app_session() as s:
+        state = s.execute(
+            text("SELECT status, evaluation_state FROM app.submissions WHERE id = CAST(:s AS uuid)"),
+            {"s": submission_id},
+        ).one()
+        ss_total = float(
+            s.execute(
+                text("SELECT total_points FROM app.submission_scores WHERE submission_id = CAST(:s AS uuid)"),
+                {"s": submission_id},
+            ).scalar_one()
+        )
+    ledger_total = round(sum(r["points"] for r in rows), 2)
+    assert state == ("decided", "SCORED"), state
+    assert ledger_total > 0
+    assert abs(ss_total - ledger_total) < 0.01, (ss_total, ledger_total)
+
+
+def test_accept_floors_each_axis_independently_when_one_is_above_and_one_below(client):
+    """PDF-MAJ-3 (1b): the floors apply PER AXIS. An above-floor review
+    quality wins as-is while a below-floor evidence axis still pays at its
+    0.6 floor. (The audit's 'no award unless BOTH axes clear' reading was
+    checked against app/evaluator.py and app/scoring.py first: the real
+    semantics are max(axis, floor) per axis, and this test encodes those.)"""
+    pc = _team_at_level(client, 3)
+    submission_id = _submit_artifact(client, pc, 3)
+    # review quality = 0.7 * 0.4 + 0.7 * 0.6 = 0.7 (above the 0.5 floor);
+    # evidence 0.55 is below the 0.6 floor
+    mixed_rubric = {
+        "functionality": 1.0,
+        "root_cause": 0.7,
+        "code_quality": 0.7,
+        "testing": 1.0,
+        "evidence": 0.55,
+    }
+    _decide_open_item(client, submission_id, "accept_full", mixed_rubric)
+
+    stage_id = _level_stage_id(3)
+    team_id = _team_id_for(TEAM1[0])
+    rows = _ledger_rows(stage_id, team_id)
+    assert rows
+    ticket_points = _ticket_base_points()
+    code_review = {r["award_unit_id"]: r for r in rows if r["component"] == "code_review"}
+    evidence = {r["award_unit_id"]: r for r in rows if r["component"] == "evidence_report"}
+    assert set(code_review) == set(_manifest_ticket_ids())
+    for unit, row in code_review.items():
+        assert abs(row["points"] - ticket_points[unit] * 0.3 * 0.7) < 0.01, (
+            unit,
+            row,
+            "above-floor review quality must win as-is, not be floored",
+        )
+    for unit, row in evidence.items():
+        assert abs(row["points"] - ticket_points[unit] * 0.2 * 0.6) < 0.01, (
+            unit,
+            row,
+            "below-floor evidence must pay at the 0.6 floor",
+        )
+
+
+def test_duplicate_ticket_in_one_payload_rejected_with_the_duplicate_named(client):
+    """PDF-MAJ-3 (1c): one ticket appearing twice in a single tickets payload
+    is a router pre-validation 422 that NAMES the duplicate (one row per
+    ticket is the contract) - nothing recorded, nothing enqueued. The
+    adjacent test_admin_event_operations case covers CONCURRENT duplicate
+    requests; this pins the within-payload boundary."""
+    pc = _team_at_level(client, 3)
+    submission_id = _submit_artifact(client, pc, 3)
+    oc = _stepped_up_organizer(client)
+    r = _record_tickets(
+        oc,
+        submission_id,
+        [
+            {"ticket_id": "P1-01", "tests_passed": 1, "tests_total": 2},
+            {"ticket_id": "P1-01", "tests_passed": 2, "tests_total": 2},
+        ],
+    )
+    assert r.status_code == 422, r.text
+    details = r.json()["error"]["details"]["tickets"]
+    assert details["duplicate"] == ["P1-01"]
+    with app_session() as s:
+        rows = int(
+            s.execute(
+                text("SELECT count(*) FROM app.level_ticket_results WHERE submission_id = CAST(:s AS uuid)"),
+                {"s": submission_id},
+            ).scalar_one()
+        )
+        jobs = int(
+            s.execute(
+                text(
+                    "SELECT count(*) FROM app.jobs WHERE kind = 'apply_level_test_results' "
+                    "AND payload ->> 'submission_id' = :s"
+                ),
+                {"s": submission_id},
+            ).scalar_one()
+        )
+    assert rows == 0, "a duplicate-naming rejection must record nothing"
+    assert jobs == 0, "a duplicate-naming rejection must enqueue nothing"
+
+
+def test_ticket_tests_passed_above_total_rejected_with_the_ticket_named(client):
+    """PDF-MAJ-3 (1d): a per-ticket payload with tests_passed > tests_total
+    is a 422 naming the offending ticket - never a negative-fraction payment."""
+    pc = _team_at_level(client, 3)
+    submission_id = _submit_artifact(client, pc, 3)
+    oc = _stepped_up_organizer(client)
+    r = _record_tickets(oc, submission_id, [{"ticket_id": "P1-01", "tests_passed": 3, "tests_total": 2}])
+    assert r.status_code == 422, r.text
+    details = r.json()["error"]["details"]["tickets"]
+    assert details["ticket_id"] == "P1-01"
+    assert "cannot exceed" in details["message"]
+    with app_session() as s:
+        rows = int(
+            s.execute(
+                text("SELECT count(*) FROM app.level_ticket_results WHERE submission_id = CAST(:s AS uuid)"),
+                {"s": submission_id},
+            ).scalar_one()
+        )
+    assert rows == 0
+
+
+def test_ticket_tests_total_over_storage_bound_rejected(client):
+    """PDF-MAJ-3 (1e): the per-ticket tests_total carries a storage-scale
+    upper bound (TicketResultIn Field le=10_000); exceeding it must 422 as a
+    request validation error naming the field."""
+    pc = _team_at_level(client, 3)
+    submission_id = _submit_artifact(client, pc, 3)
+    oc = _stepped_up_organizer(client)
+    r = _record_tickets(oc, submission_id, [{"ticket_id": "P1-01", "tests_passed": 1, "tests_total": 10_001}])
+    assert r.status_code == 422, r.text
+    error = r.json()["error"]
+    assert error["code"] == "VALIDATION_ERROR"
+    assert any("tests_total" in e.get("loc", []) for e in error["details"]["errors"]), error["details"]
+    with app_session() as s:
+        rows = int(
+            s.execute(
+                text("SELECT count(*) FROM app.level_ticket_results WHERE submission_id = CAST(:s AS uuid)"),
+                {"s": submission_id},
+            ).scalar_one()
+        )
+    assert rows == 0

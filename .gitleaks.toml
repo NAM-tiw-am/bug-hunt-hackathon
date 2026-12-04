@@ -21,8 +21,23 @@ useDefault = true
 
 [[rules]]
 id = "generic-api-key"
-[rules.allowlist]
+# PDF-MIN-30: a single OR allowlist mixing match regexes with a path scope lets
+# any one condition allow any finding. Each intent below is its own allowlist
+# entry carrying exactly one scoping dimension, so a match-text allowance can
+# never ride on the path allowance or vice versa; the effective union (what is
+# allowed) is unchanged.
+[[rules.allowlists]]
 condition = "OR"
 regexTarget = "match"
-regexes = ['(?i)idempotency[-_]?key', 'bughunt-rekey-v1', 'tok-journey-1234567890']
+regexes = ['(?i)idempotency[-_]?key']
+[[rules.allowlists]]
+condition = "OR"
+regexTarget = "match"
+regexes = ['bughunt-rekey-v1']
+[[rules.allowlists]]
+condition = "OR"
+regexTarget = "match"
+regexes = ['tok-journey-1234567890']
+[[rules.allowlists]]
+condition = "OR"
 paths = ['^organizer/sidequest-flags\.json$']

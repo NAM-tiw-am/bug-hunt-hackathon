@@ -32,7 +32,7 @@ from ..audit import audit_verify, audit_write
 from ..config import settings
 from ..db import app_engine, app_session, gt_session, health_probe, uuid7
 from ..deps import Principal, require_organizer, step_up_verified
-from ..errors import ApiError
+from ..errors import ApiError, require_reason
 from ..jobs import enqueue, stage_release_blockers
 from ..paths import normalize_virtual_path
 from ..scoring import DEFAULT_COMPONENT_WEIGHTS, add_ledger_entry
@@ -60,15 +60,11 @@ router = APIRouter(tags=["admin"])
 def _require_reason(reason: str | None) -> str:
     """Non-empty reason helper for lifecycle mutations (REM-005).
 
-    A blank reason is rejected with ``REASON_REQUIRED``. Length is bounded so a
-    reason is meaningful but not a free-form essay.
+    Thin wrapper over the single shared guard in app.errors.require_reason
+    (PDF-NIT-7): a blank reason is rejected with ``REASON_REQUIRED``; length
+    is bounded so a reason is meaningful but not a free-form essay.
     """
-    if reason is None or not reason.strip():
-        raise ApiError("REASON_REQUIRED")
-    reason = reason.strip()
-    if len(reason) < 3 or len(reason) > 500:
-        raise ApiError("REASON_REQUIRED", details={"reason": "Reason must be 3..500 characters."})
-    return reason
+    return require_reason(reason)
 
 
 def _finalize_preflight(session, event_id: str) -> tuple[bool, list[str]]:
@@ -157,7 +153,15 @@ def _level_content_readiness_blockers(session, event_id: str) -> list[str]:
             blockers.append(f"{label}: missing the frozen repair-ticket mapping (repair_tickets)")
     if rows:
         ev_cfg = rows[0]["event_config"] or {}
-        sidequest = ev_cfg.get("sidequest") or {}
+        sidequest = ev_cfg.get("sidequest")
+        # R4-M1: a present-but-non-object sidequest config previously fell
+        # through `or {}`-style truthiness and AttributeError'd below; fail
+        # with a named blocker instead of a 500 (mirrors the repair_tickets
+        # isinstance guard).
+        if sidequest is not None and not isinstance(sidequest, dict):
+            blockers.append("event config: sidequest config must be an object")
+        if not isinstance(sidequest, dict):
+            sidequest = {}
         if not (isinstance(sidequest.get("award_units"), dict) and sidequest["award_units"]):
             blockers.append("event config: missing the side-quest award mapping (sidequest.award_units)")
         if not sidequest.get("cap_points_per_team_per_stage"):
@@ -2435,15 +2439,23 @@ def _record_level_ticket_results(s, sub, ticket_payload: list[dict], request: Re
             },
         )
 
+    # Belt and braces (MAJ-2 audit): the pre-check above already 422s on
+    # existing rows AFTER the stage row is locked FOR UPDATE, so concurrent
+    # duplicate requests serialize and the ON CONFLICT branch is unreachable
+    # in practice (pinned by the barrier test in test_admin_event_operations).
+    # Compare the RETURNING ids to the payload anyway: if a row ever fails to
+    # insert (out-of-band writer, legacy queue delivery), fail with the SAME
+    # already_recorded 422 instead of a success response that wrote zero rows.
+    inserted_ids: set[str] = set()
     for t in ticket_payload:
-        s.execute(
+        inserted = s.execute(
             text(
                 "INSERT INTO app.level_ticket_results "
                 "(id, tenant_id, event_id, stage_id, team_id, submission_id, level_no, ticket_id, "
                 "tests_passed, tests_total, recorded_by) "
                 "VALUES (CAST(:id AS uuid), CAST(:tenant AS uuid), CAST(:event AS uuid), CAST(:stage AS uuid), "
                 "CAST(:team AS uuid), CAST(:sub AS uuid), :lvl, :ticket, :passed, :total, CAST(:actor AS uuid)) "
-                "ON CONFLICT (stage_id, team_id, ticket_id, level_no) DO NOTHING"
+                "ON CONFLICT (stage_id, team_id, ticket_id, level_no) DO NOTHING RETURNING ticket_id"
             ),
             {
                 "id": str(uuid7()),
@@ -2457,6 +2469,23 @@ def _record_level_ticket_results(s, sub, ticket_payload: list[dict], request: Re
                 "passed": t["tests_passed"],
                 "total": t["tests_total"],
                 "actor": p.id,
+            },
+        ).first()
+        if inserted is not None:
+            inserted_ids.add(str(inserted[0]))
+    not_inserted = sorted({t["ticket_id"] for t in ticket_payload} - inserted_ids)
+    if not_inserted:
+        # The transaction rolls back with this raise, so no partial row set.
+        raise ApiError(
+            "VALIDATION_ERROR",
+            details={
+                "tickets": {
+                    "already_recorded": not_inserted,
+                    "message": (
+                        "Per-ticket outcomes are first-record-final. Use the manual ledger "
+                        "adjustment path (POST /v1/admin/adjustments) for corrections."
+                    ),
+                }
             },
         )
     enqueue(

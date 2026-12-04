@@ -13,6 +13,7 @@ temporary matrix files and never touch the committed role_matrix.json.
 from __future__ import annotations
 
 import json
+import pathlib
 import uuid
 from datetime import UTC, datetime
 
@@ -154,7 +155,7 @@ def _assert_no_side_effects(fixture: dict, expected_claimed_by: str | None) -> N
         audit = s.execute(
             text(
                 "SELECT count(*) FROM audit.entries WHERE entity_id = :i "
-                "AND action IN ('review.claim_released', 'review.decided')"
+                "AND action IN ('review.claimed', 'review.claim_released', 'review.decided')"
             ),
             {"i": fixture["item_id"]},
         ).scalar_one()
@@ -352,3 +353,29 @@ def test_monitor_roles_still_view_queue_and_detail(client):
         detail = staff.get(f"/v1/review/items/{fixture['item_id']}")
         assert detail.status_code == 200, detail.text
         assert detail.json()["claimed_by_me"] is (email == "reviewer1@example.com")
+
+
+def test_worker_imports_deps_to_validate_role_matrix():
+    """PDF-MIN-24: worker.py validates role_matrix.json at boot via its
+    noqa'd deps import (DEC-6 fail-closed); if that import disappears the
+    worker silently stops validating the matrix while the API keeps enforcing
+    it. AST guard in the style of test_review_decision_mapping.py."""
+    import ast
+
+    worker_path = pathlib.Path(__file__).resolve().parent.parent / "worker.py"
+    tree = ast.parse(worker_path.read_text())
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            if node.module and (node.module == "app" or node.module.startswith("app.")):
+                imported.add(node.module)
+                base = "app" if node.module == "app" else node.module
+                for alias in node.names:
+                    imported.add(f"{base}.{alias.name}")
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add(alias.name)
+    assert any(imp == "app.deps" or imp.endswith(".deps") for imp in imported), (
+        "worker.py no longer imports app.deps; the role matrix would stop "
+        "being validated at worker boot (DEC-6 fail-closed)"
+    )

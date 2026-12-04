@@ -45,7 +45,11 @@ CREATE TABLE IF NOT EXISTS app.level_ticket_results (
 );
 
 CREATE INDEX IF NOT EXISTS ix_app_level_ticket_results_submission_id ON app.level_ticket_results (submission_id);
-CREATE INDEX IF NOT EXISTS ix_app_level_ticket_results_stage_team ON app.level_ticket_results (stage_id, team_id);
+-- No separate (stage_id, team_id) index: the UNIQUE constraint index
+-- level_ticket_results_stage_id_team_id_ticket_id_level_no_key covers
+-- (stage_id, team_id, ticket_id, level_no), so its leftmost prefix already
+-- serves every stage+team lookup (PDF-NIT-2; the standalone ix_..._stage_team
+-- was redundant and was dropped from this file before the event).
 
 -- app_api holds DML only (F-D-06/07); 0024's schema-wide normalize predates this
 -- table, so this explicit quartet (with the bootstrap default privileges) is the

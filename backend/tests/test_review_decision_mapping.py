@@ -72,7 +72,13 @@ def test_router_decision_pattern_is_built_from_the_shared_vocabulary():
     """record_decision accepts exactly the decisions the mapping knows."""
     from app.routers.review import DecisionIn
 
-    assert DecisionIn.model_fields["decision"].metadata[0].pattern == EXPECTED_PATTERN
+    # PDF-NIT-23: scan the WHOLE metadata list instead of indexing [0] -
+    # pydantic stacks validators (Annotated order, extra constraints) there,
+    # and a decorator-order change must not break the pin. The field is
+    # wrong the moment NO entry carries the shared-vocabulary pattern.
+    metadata = DecisionIn.model_fields["decision"].metadata
+    assert metadata, "the decision field must carry its pattern constraint"
+    assert any(getattr(m, "pattern", None) == EXPECTED_PATTERN for m in metadata), metadata
 
 
 # --- AUD-017 import boundary ---------------------------------------------------
@@ -135,7 +141,14 @@ def test_level_submission_helpers_live_in_the_domain_module():
     from app import level_submission
     from app.routers import levels
 
-    for symbol in ("MAX_LOCATIONS", "FlagIn", "_validate_flag", "_compute_diff_from_draft", "_stage_computed_diff"):
+    for symbol in (
+        "MAX_LOCATIONS",
+        "FlagIn",
+        "FlagLocation",
+        "_validate_flag",
+        "_compute_diff_from_draft",
+        "_stage_computed_diff",
+    ):
         assert getattr(levels, symbol) is getattr(level_submission, symbol), symbol
     assert level_submission.MAX_LOCATIONS == 5
 

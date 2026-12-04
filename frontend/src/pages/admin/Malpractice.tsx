@@ -17,7 +17,7 @@
 // when the stage is already published.
 
 import { useEffect, useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, ApiRequestError } from '../../lib/api'
 import { useAuth } from '../../lib/auth'
 import {
@@ -47,7 +47,8 @@ import {
   StatusChip,
 } from '../../ui/components'
 import { Modal } from '../../admin/ui'
-import { hasAtMostTwoDecimals } from '../../admin/helpers'
+import { PAGE_SIZES, pickDefaultEvent, pointsInputValid } from '../../admin/helpers'
+import { LIVE_POLL_MS } from '../../admin/useAdminLive'
 import { adminErrorText, needsStepUp, StepUpGateHint, StepUpPanel, useStepUpWindow } from '../../components/StepUp'
 
 /* Incident status machine exactly as admin_malpractice.py enforces it
@@ -128,7 +129,10 @@ export default function AdminMalpractice() {
   const [tab, setTab] = useState<'incidents' | 'audit'>('incidents')
 
   useEffect(() => {
-    if (!eventId && eventsQ.data?.events.length) setEventId(eventsQ.data.events[0].id)
+    // R4-M2: shell-preferred default (live event, else newest) instead of
+    // blind events[0]; a deliberate selection stays pinned while present.
+    const next = pickDefaultEvent(eventsQ.data?.events ?? [], eventId || null)
+    if (next && next.id !== eventId) setEventId(next.id)
   }, [eventsQ.data, eventId])
 
   return (
@@ -196,32 +200,43 @@ export function IncidentsSection({ eventId, role }: { eventId: string; role: Rol
     queryFn: () => api<{ teams: AdminTeam[] }>(`/v1/admin/events/${eventId}/teams`),
     enabled: canView,
   })
-  const incidentsQ = useQuery({
+  // R4-M4: offset-paginated incidents (the backend accepts limit 1..100 and
+  // answers { incidents, total, limit, offset }). Pages accumulate like the
+  // disputes panel on the operations page; changing a filter builds a new
+  // key, which resets the accumulation. The first-page URL stays
+  // ?limit=50; offset is appended only from the second page on.
+  const incidentsQ = useInfiniteQuery({
     queryKey: ['admin-incidents', eventId, typeFilter, statusFilter, sevFilter, teamFilter],
-    queryFn: () => {
+    queryFn: ({ pageParam }) => {
       const params = new URLSearchParams()
       if (typeFilter) params.set('type', typeFilter)
       if (statusFilter) params.set('status', statusFilter)
       if (sevFilter) params.set('severity', sevFilter)
       if (teamFilter) params.set('team_id', teamFilter)
-      params.set('limit', '50')
+      params.set('limit', String(PAGE_SIZES.incidents))
+      if (pageParam > 0) params.set('offset', String(pageParam))
       const qs = params.toString()
       return api<IncidentsResponse>(`/v1/admin/events/${eventId}/incidents${qs ? `?${qs}` : ''}`)
     },
+    initialPageParam: 0,
+    getNextPageParam: (lastPage) =>
+      lastPage.offset + lastPage.incidents.length < lastPage.total
+        ? lastPage.offset + lastPage.incidents.length
+        : undefined,
     refetchInterval: 15_000,
     enabled: canView,
   })
 
   if (!canView) return null
 
-  const incidents = incidentsQ.data?.incidents ?? []
-  const total = incidentsQ.data?.total ?? 0
+  const incidents = incidentsQ.data?.pages.flatMap((page) => page.incidents) ?? []
+  const total = incidentsQ.data?.pages[0]?.total ?? 0
   const typeLabel = (value: string) => typesQ.data?.types.find((t) => t.value === value)?.label ?? value
 
   return (
     <Panel
       title="Incidents"
-      actions={<Chip tone="muted">auto-refresh 15s</Chip>}
+      actions={<Chip tone="muted">{`auto-refresh ${LIVE_POLL_MS / 1000}s`}</Chip>}
     >
       <div className="admin-toolbar">
         <div className="select-wrap">
@@ -295,11 +310,21 @@ export function IncidentsSection({ eventId, role }: { eventId: string; role: Rol
           </table>
         </div>
       )}
-      {incidentsQ.data && incidents.length > 0 && (
-        <p className="muted small" style={{ marginTop: 10 }}>
-          Showing {incidents.length} of {total} for the current filters. The server enforces the status machine
-          (new to under review to confirmed or dismissed to action taken).
-        </p>
+      {incidents.length > 0 && (
+        <div style={{ display: 'flex', gap: 10, alignItems: 'center', marginTop: 10, flexWrap: 'wrap' }}>
+          <span className="muted small">
+            Showing {incidents.length} of {total} for the current filters. The server enforces the status machine
+            (new to under review to confirmed or dismissed to action taken).
+          </span>
+          {/* R4-M4: offset-based Load more; disabled while the next page is
+              in flight, hidden once every row is loaded. */}
+          {incidentsQ.hasNextPage && (
+            <Button size="sm" disabled={incidentsQ.isFetchingNextPage} onClick={() => void incidentsQ.fetchNextPage()}>
+              {incidentsQ.isFetchingNextPage ? 'Loading' : 'Load more'}
+            </Button>
+          )}
+          {!incidentsQ.hasNextPage && incidentsQ.data && <span className="muted small">All {total} loaded</span>}
+        </div>
       )}
 
       {openId && <IncidentDetailModal incidentId={openId} role={role} onClose={() => setOpenId(null)} />}
@@ -371,6 +396,9 @@ export function IncidentDetailModal({
       // The contract only carries severity alongside a status write; the
       // backend accepts a same-status PATCH, which is what a pure severity
       // change uses. The server keeps enforcing the vocabulary.
+      // Q10 (intentional, no product change): no confirmation dialog before a
+      // severity edit; the write is audited with actor and previous state and
+      // is reversible through this same control.
       await setIncidentStatus(incidentId, q.data.status, severityChoice)
       setNotice(`Severity set to ${severityChoice}.`)
       setSeverityChoice('')
@@ -423,8 +451,10 @@ export function IncidentDetailModal({
       const res = await postIncidentPenalty(incidentId, { amount, reason: penaltyReason.trim() })
       setPenaltyReason('')
       setPenaltyAmount('5')
+      // PDF-NIT-15: the ledger entry is negative, so phrase the magnitude with
+      // its direction instead of printing "-5 points applied".
       setNotice(
-        `Penalty of ${res.penalty_points} points applied; the incident moved to ${statusLabel(res.status)}.` +
+        `Penalty of ${Math.abs(res.penalty_points)} points deducted; the incident moved to ${statusLabel(res.status)}.` +
           (res.snapshot_refresh_queued ? ' A public leaderboard snapshot refresh was queued.' : ''),
       )
       await refresh()
@@ -435,12 +465,9 @@ export function IncidentDetailModal({
     }
   }
 
-  const amountNum = Number(penaltyAmount)
-  const amountOk =
-    penaltyAmount.trim() !== '' &&
-    hasAtMostTwoDecimals(penaltyAmount) &&
-    amountNum > 0 &&
-    amountNum <= PENALTY_MAX
+  // PenaltyIn (backend): amount > 0, le 99999999.99, two decimals (MAJ-6);
+  // the 0.01 floor already excludes zero.
+  const amountOk = pointsInputValid(penaltyAmount, { min: 0.01, max: PENALTY_MAX })
   const reasonOk = penaltyReason.trim().length >= 1 && penaltyReason.trim().length <= 2000
   const incident = q.data
 
@@ -494,7 +521,9 @@ export function IncidentDetailModal({
                   {statusLabel(s)}
                 </Button>
               ))}
-              <span style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
+              {/* PDF-NIT-21: div wrapper - a span illegally nested the
+                  block-level .select-wrap div inside an inline element. */}
+              <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
                 <div className="select-wrap">
                   <select
                     className="select"
@@ -509,7 +538,7 @@ export function IncidentDetailModal({
                 <Button size="sm" disabled={busy !== null || !severityChoice} onClick={() => void updateSeverity()}>
                   Update severity
                 </Button>
-              </span>
+              </div>
             </div>
             <p className="muted small" style={{ marginTop: 6, marginBottom: 0 }}>
               The server records the actor and the previous state on every transition.

@@ -7,7 +7,9 @@
 //      "Checking session" / "Restoring session" shell renders and no admin
 //      request leaves the browser;
 //   2. an authenticated participant is DENIED: the EX-403 access panel, the
-//      role-explaining copy, and zero console requests;
+//      role-explaining copy, and (an SSR-tier artifact of string
+//      rendering, not a behavioral guarantee - the client tier in client/
+//      covers real fetching) zero console requests;
 //   3. an authenticated organizer is ALLOWED: the routed admin page mounts
 //      inside the real shell;
 //   4. an anonymous visitor is redirected to /login.
@@ -18,6 +20,12 @@
 // the harness plugin) with a controlled value that matches the documented
 // AuthContextValue shape. The provider's own production of that value is
 // covered by auth_provider.test.mjs (loading state, login/logout wiring).
+//
+// SSR tier: prefetch is test-owned; the query-contract test below pins the
+// routed page's real queryFn (exact queryKey literal and request-URL
+// fragment read from the page source) so key/URL drift fails this suite
+// (PDF-MAJ-4). Real fetching and event-driven flows are covered by the
+// client tier in tests/render/client/.
 
 import { test } from 'node:test'
 import { readFile } from 'node:fs/promises'
@@ -26,18 +34,22 @@ import { createElement } from 'react'
 import { renderToString } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
-import { startHarness, exposedAuthContext, clearExposedAuthContext, mockFetch, unmockFetch, assert } from './harness.mjs'
+import { startHarness, exposedAuthContext, clearExposedAuthContext, mockFetch, unmockFetch, plainText, authValue, assertQueryContract, assert } from './harness.mjs'
 
 const CHROME_SRC = fileURLToPath(new URL('../../src/components/chrome.tsx', import.meta.url))
+
+// MIN-26: zero-request claims in a string render describe an artifact, not
+// a behavioral contract (no effects run server-side); the client tier in
+// tests/render/client/ is the tier where real fetching is exercised.
+const SSR_ZERO_REQUESTS_NOTE =
+  'SSR tier: zero requests is an artifact of string rendering (no effects run), not a behavioral guarantee - the client tier in client/ covers real fetching'
+const PARTICIPANTS_SRC = fileURLToPath(new URL('../../src/pages/admin/Participants.tsx', import.meta.url))
 
 /**
  * react-dom/server inserts `<!-- -->` separators between adjacent text
  * expressions, so composed copy is asserted against a normalized copy of the
  * markup (the surrounding literal text keeps its own spaces).
  */
-function plainText(html) {
-  return html.replaceAll('<!-- -->', '')
-}
 
 const PARTICIPANT = {
   id: '44444444-4444-4444-8444-444444444444',
@@ -59,20 +71,6 @@ const ORGANIZER = {
   rules_version: 1,
 }
 
-/** A context value shaped exactly like the AuthContextValue the provider memoizes. */
-function authValue(user, status = 'authed') {
-  return {
-    user,
-    status,
-    sessionRevoked: false,
-    login: async () => {
-      throw new Error('not used in render tests')
-    },
-    logout: async () => {},
-    refreshMe: async () => {},
-    acceptRules: async () => {},
-  }
-}
 
 /** Render the whole real App at the given URL inside the given auth context value. */
 async function renderApp(harness, { value, url, queries = [] }) {
@@ -101,7 +99,9 @@ async function renderApp(harness, { value, url, queries = [] }) {
 test('the real AuthProvider boots the guard into the fail-closed restoring shell', async () => {
   // While the session restores, /admin must render the "Checking session"
   // shell only: no console chrome, no four-level controls, and no admin
-  // request may leave the browser. This is the only state the real
+  // request may leave the browser. Zero requests in a string render is
+  // an artifact (no effects run), not a behavioral guarantee - the
+  // client tier in client/ covers real fetching. This is the only state the real
   // AuthProvider can reach under renderToString (its restore runs in an
   // effect, which a server render never executes), and it is exactly the
   // fail-closed state the guard must hold.
@@ -126,7 +126,12 @@ test('the real AuthProvider boots the guard into the fail-closed restoring shell
     assert.ok(html.includes('Restoring session'), 'the restoring-session shell renders')
     assert.ok(!html.includes('Organizer console'), 'no console page may render while restoring')
     assert.ok(!html.includes('Access denied'), 'the deny panel is for known roles, not the loading state')
-    assert.equal(calls.length, 0, 'no request may leave the browser while the session is unknown')
+    assert.equal(
+      calls.length,
+      0,
+      'no request in this render while the session is unknown. '
+        + SSR_ZERO_REQUESTS_NOTE,
+    )
   } finally {
     unmockFetch()
     await harness.stop()
@@ -157,7 +162,12 @@ test('RequireRole denies an authenticated participant on /admin (EX-403, no cons
     // The routed page behind the guard never mounts: no roster copy, no shell.
     assert.ok(!html.includes('Accounts are created by administrators only'), 'the participants page must not mount')
     assert.ok(!html.includes('Select event'), 'the event selector of the guarded page must not mount')
-    assert.equal(calls.length, 0, 'a denied principal must fire zero admin requests')
+    assert.equal(
+      calls.length,
+      0,
+      'a denied principal fires no admin request in this render. '
+        + SSR_ZERO_REQUESTS_NOTE,
+    )
   } finally {
     unmockFetch()
     clearExposedAuthContext()
@@ -179,7 +189,12 @@ test('RequireRole allows an authenticated organizer into /admin and mounts the r
     // own loading surface (not an error, not a crash).
     assert.ok(html.includes('Loading events'), 'the page renders its loading shell without prefetched events')
     assert.ok(!html.includes('Access denied'), 'an allowed role must not see the deny panel')
-    assert.equal(calls.length, 0, 'queries only fire on mount effects, which a server render never runs')
+    assert.equal(
+      calls.length,
+      0,
+      'no request in this render (queries fetch on mount effects, which a server render never runs). '
+        + SSR_ZERO_REQUESTS_NOTE,
+    )
   } finally {
     unmockFetch()
     clearExposedAuthContext()
@@ -208,10 +223,27 @@ test('an anonymous visitor is navigated to /login and no console content renders
       /<Navigate\b[^>]*state=\{\{\s*from:\s*location\.pathname\s*\}\}/.test(chromeSrc),
       'the redirect must preserve the location for a post-login return',
     )
-    assert.equal(calls.length, 0, 'an anonymous principal must fire zero admin requests')
+    assert.equal(
+      calls.length,
+      0,
+      'an anonymous principal fires no admin request in this render. '
+        + SSR_ZERO_REQUESTS_NOTE,
+    )
   } finally {
     unmockFetch()
     clearExposedAuthContext()
     await harness.stop()
   }
+})
+
+test("query contract: the prefetched keys and URLs appear in the routed pages' real queryFns (PDF-MAJ-4)", async () => {
+  // The SSR prefetch is test-owned; the fixtures above are aligned to the
+  // component, and this pin reads the real source so future key/URL drift
+  // fails here instead of rendering green from the prefetched cache.
+  const src = await readFile(PARTICIPANTS_SRC, 'utf8')
+  assertQueryContract(
+    src,
+    [{ key: "['admin-events']", url: "'/v1/admin/events'" }],
+    'src/pages/admin/Participants.tsx',
+  )
 })

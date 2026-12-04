@@ -12,34 +12,15 @@ async function withModule(path, run) {
   }
 }
 
-test('parseCsv handles quoted fields, commas, escaped quotes and CRLF', async () => {
-  await withModule('/src/admin/csv.ts', ({ parseCsv }) => {
-    const csv = 'name,email,team\r\n"Doe, Jane","jane@example.com","Team, A"\r\nBob,"b""ob@example.com",TeamB'
-    const { headers, rows } = parseCsv(csv)
-    assert.deepEqual(headers, ['name', 'email', 'team'])
-    assert.equal(rows.length, 2)
-    assert.equal(rows[0].raw.name, 'Doe, Jane')
-    assert.equal(rows[0].raw.team, 'Team, A')
-    assert.equal(rows[1].raw.email, 'b"ob@example.com')
-  })
-})
-
-test('validateParticipantRow flags missing name/email and bad email', async () => {
-  await withModule('/src/admin/csv.ts', ({ validateParticipantRow }) => {
-    assert.equal(validateParticipantRow({ name: 'A', email: 'a@b.com' }).length, 0)
-    assert.ok(validateParticipantRow({ name: '', email: 'a@b.com' }).some((i) => i.field === 'name'))
-    assert.ok(validateParticipantRow({ name: 'A', email: 'not-an-email' }).some((i) => i.field === 'email'))
-    assert.ok(validateParticipantRow({ name: 'A', email: '' }).some((i) => i.field === 'email'))
-  })
-})
-
-test('normalizeParticipantRow lowercases email and picks id', async () => {
-  await withModule('/src/admin/csv.ts', ({ normalizeParticipantRow }) => {
-    const r = normalizeParticipantRow({ Name: 'A', Email: 'A@B.COM', 'participant id': 'P-1', Team: 'X' })
-    assert.equal(r.email, 'a@b.com')
-    assert.equal(r.id, 'P-1')
-    assert.equal(r.team, 'X')
-  })
+test('parseCsv tests removed with the orphaned src/admin/csv.ts module', async () => {
+  // PDF-MIN-17: csv.ts had no importers left, so the module and its three
+  // tests (parseCsv / validateParticipantRow / normalizeParticipantRow) were
+  // deleted together; this file keeps the scoring.ts coverage, which is live
+  // (imported by src/admin/store.tsx).
+  const { existsSync } = await import('node:fs')
+  const { fileURLToPath } = await import('node:url')
+  const csvPath = fileURLToPath(new URL('../src/admin/csv.ts', import.meta.url))
+  assert.equal(existsSync(csvPath), false, 'the orphaned csv module must stay deleted')
 })
 
 function team(over = {}) {

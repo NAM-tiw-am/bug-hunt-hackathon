@@ -31,6 +31,7 @@ Layout: `backend/tests/`, driven by `pytest.ini` (`testpaths = tests`, 120 s tim
 - Clears the in-process rate-limit bucket between tests.
 - Serves the app through Starlette's `TestClient` (no sockets).
 - `worker_drain()` runs pending jobs synchronously so evaluation paths are tested without the worker process.
+- `scripts/tests/test_drain_logic.py` pins the drain logic of both journey scripts (bounded polling of `GET /v1/admin/system/health` until queued==0 and running==0, timeout diagnostics with dead-letter dump, dead-at-quiet guard) with stubbed HTTP and no live stack. CI runs it directly as `python scripts/tests/test_drain_logic.py` from the repo root in the backend-e2e job (`.github/workflows/ci.yml`, right after the four-level journey); run it the same way locally.
 
 Behavioral coverage:
 

@@ -433,9 +433,9 @@ def finalize_submission_score(
             should_be_best = True
         elif total == current_total:
             # Tie-break: earlier received_at, then earlier submission id.
-            if str(current_best["submission_id"]) == submission_id:
-                should_be_best = True
-            elif current_best["received_at"] is not None and received_at is not None:
+            # (The current_best lookup excludes this submission, so a
+            # submission_id equality check here can never fire; PDF-NIT-1.)
+            if current_best["received_at"] is not None and received_at is not None:
                 if received_at < current_best["received_at"] or (
                     received_at == current_best["received_at"] and submission_id < str(current_best["submission_id"])
                 ):

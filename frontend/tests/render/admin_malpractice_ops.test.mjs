@@ -7,22 +7,35 @@
 // (organizer reads and writes; penalty is admin + step-up + confirm), the
 // exact POST/PATCH paths and bodies the controls send, and that no
 // sample-store marker survives anywhere on the page.
+//
+// SSR tier: prefetch is test-owned; the query-contract test below pins the
+// component's real queryFn (exact queryKey literals and request-URL
+// fragments read from the page source) so key/URL drift fails this suite
+// (PDF-MAJ-4). Real fetching and event-driven flows are covered by the
+// client tier in tests/render/client/.
 
 import { test } from 'node:test'
+import { readFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
 import { createElement } from 'react'
-import { startHarness, mockFetch, unmockFetch, renderWithQueries, assert } from './harness.mjs'
+import { renderToString } from 'react-dom/server'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { MemoryRouter, Routes, Route } from 'react-router-dom'
+import { startHarness, mockFetch, unmockFetch, renderWithQueries, hasText, plainText, assertQueryContract, assert } from './harness.mjs'
 
 const EVENT_ID = '11111111-1111-4111-8111-111111111111'
 const INCIDENT_ID = '44444444-4444-4444-8444-444444444444'
 const TEAM_A = '22222222-2222-4222-8222-222222222222'
 const STAGE_MAIN = '33333333-3333-4333-8333-333333333333'
 
-function hasText(html, text) {
-  const re = new RegExp(
-    text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ /g, '(?:\\s*<!--\\s*-->\\s*|\\s+)'),
-  )
-  return re.test(html)
-}
+const PAGE_SRC = fileURLToPath(new URL('../../src/pages/admin/Malpractice.tsx', import.meta.url))
+
+// MIN-26: zero-request claims in a string render describe an artifact, not
+// a behavioral contract (no effects run server-side); the client tier in
+// tests/render/client/ is the tier where real fetching is exercised.
+const SSR_ZERO_REQUESTS_NOTE =
+  'SSR tier: zero requests is an artifact of string rendering (no effects run), not a behavioral guarantee - the client tier in client/ covers real fetching'
+
 
 function eventTypesPayload() {
   return {
@@ -113,7 +126,11 @@ function incidentQueries() {
   return [
     { key: ['admin-malpractice-types'], path: '/v1/admin/malpractice/event-types' },
     { key: ['admin-teams', EVENT_ID], path: `/v1/admin/events/${EVENT_ID}/teams` },
-    { key: ['admin-incidents', EVENT_ID, '', '', '', ''], path: `/v1/admin/events/${EVENT_ID}/incidents?limit=50` },
+    // R4-M4: the incidents list is offset-paginated (useInfiniteQuery), so
+    // the first page is prefetched in the { pages, pageParams } shape the
+    // section reads. Page one keeps the bare ?limit=50 URL; offset is
+    // appended only from the second page on.
+    { key: ['admin-incidents', EVENT_ID, '', '', '', ''], path: `/v1/admin/events/${EVENT_ID}/incidents?limit=50`, infinite: true, initialPageParam: 0 },
   ]
 }
 
@@ -149,7 +166,9 @@ test('the incidents section renders the real incident list with server-side filt
     assert.ok(!html.includes('Sample local store'), 'no sample-store disclaimer may render')
     assert.ok(!html.includes('Segfault Saints'), 'no seeded fake team may render')
 
-    // Real wiring: exactly the three section GETs, no extra requests.
+    // Real wiring: exactly the three section GETs in this render (an
+    // SSR-tier artifact of string rendering, not a behavioral guarantee -
+    // the client tier in client/ covers real fetching).
     assert.equal(calls.length, 3)
     assert.deepEqual(
       calls.map((c) => c.path).sort(),
@@ -172,7 +191,9 @@ test('the incidents section stays fail-closed for roles the backend rejects', as
     const Malpractice = await load('/src/pages/admin/Malpractice.tsx')
     const calls = mockFetch(incidentRoutes())
     // require_organizer on every incident route: participants and reviewers
-    // are 403, so the section renders nothing and fires no request.
+    // are 403, so the section renders nothing and fires no request in this
+    // render (an SSR-tier artifact of string rendering, not a behavioral
+    // guarantee - the client tier in client/ covers real fetching).
     for (const role of ['participant', 'reviewer']) {
       const { html } = await renderWithQueries({
         load,
@@ -182,7 +203,12 @@ test('the incidents section stays fail-closed for roles the backend rejects', as
       })
       assert.equal(html, '', `the section must render nothing for role ${role}`)
     }
-    assert.equal(calls.length, 0, 'no incident request may leave the browser for an unauthorized role')
+    assert.equal(
+      calls.length,
+      0,
+      'no incident request in this render for an unauthorized role. '
+        + SSR_ZERO_REQUESTS_NOTE,
+    )
   } finally {
     unmockFetch()
     await stop()
@@ -409,6 +435,108 @@ test('the page mounts its sections fail-closed until the session role and event 
     assert.ok(!html.includes('Server audit entries for incident'), 'the audit tab content does not render before selection')
     assert.equal(calls.length, 1, 'only the events list is requested')
     assert.equal(calls[0].path, '/v1/admin/events')
+  } finally {
+    unmockFetch()
+    await stop()
+  }
+})
+
+test("query contract: the prefetched keys and URLs appear in the pages' real queryFns (PDF-MAJ-4)", async () => {
+  // The SSR prefetch is test-owned; the fixtures above are aligned to the
+  // component, and this pin reads the real source so future key/URL drift
+  // fails here instead of rendering green from the prefetched cache.
+  const src = await readFile(PAGE_SRC, 'utf8')
+  assertQueryContract(
+    src,
+    [
+      { key: "['admin-malpractice-types']", url: "'/v1/admin/malpractice/event-types'" },
+      { key: "['admin-teams', eventId]", url: '/v1/admin/events/${eventId}/teams' },
+      { key: "['admin-incidents', eventId, typeFilter, statusFilter, sevFilter, teamFilter]", url: '/v1/admin/events/${eventId}/incidents' },
+      { key: "['admin-incident', incidentId]", url: '/v1/admin/incidents/${incidentId}' },
+      { key: "['admin-audit', 100]", url: "'/v1/admin/audit?limit=100'" },
+    ],
+    'src/pages/admin/Malpractice.tsx',
+  )
+})
+
+
+test('the incidents section renders the error envelope (role=alert) when the incidents fetch fails with 500', async () => {
+  // PDF-MIN-29: the incidents failure path — a 500 error envelope must
+  // surface through the section's ErrorBanner (role="alert" exists on
+  // ErrorBanner in src/ui/components.tsx, verified) with the server's code
+  // and message, instead of an empty table or a crash.
+  const { load, stop } = await startHarness()
+  const savedFetch = globalThis.fetch
+  try {
+    const Malpractice = await load('/src/pages/admin/Malpractice.tsx')
+    const { api } = await load('/src/lib/api.ts')
+    globalThis.fetch = async () => ({
+      ok: false,
+      status: 500,
+      headers: new Map(),
+      json: async () => ({
+        error: { code: 'INCIDENTS_DOWN', message: 'The incident list is temporarily unavailable.', request_id: 'req-in-500', details: {} },
+      }),
+    })
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity, staleTime: Infinity, retryOnMount: false } },
+    })
+    // The incidents observer is an infinite query; the error is cached under
+    // the exact key the section declares so the render surfaces it.
+    await qc.prefetchQuery({ queryKey: ['admin-malpractice-types'], queryFn: () => api('/v1/admin/malpractice/event-types') })
+    await qc
+      .fetchQuery({ queryKey: ['admin-incidents', EVENT_ID, '', '', '', ''], queryFn: () => api(`/v1/admin/events/${EVENT_ID}/incidents?limit=50`) })
+      .catch(() => undefined)
+    const html = renderToString(
+      createElement(
+        QueryClientProvider,
+        { client: qc },
+        createElement(
+          MemoryRouter,
+          { initialEntries: ['/admin/malpractice'] },
+          createElement(Routes, null, createElement(Route, { path: '/admin/malpractice', element: createElement(Malpractice.IncidentsSection, { eventId: EVENT_ID, role: 'admin' }) })),
+        ),
+      ),
+    )
+    const text = plainText(html)
+    assert.ok(html.includes('role="alert"'), 'the error banner renders with role="alert"')
+    assert.ok(text.includes('The incident list is temporarily unavailable.'), 'the server message surfaces verbatim')
+    assert.ok(text.includes('code: INCIDENTS_DOWN'), 'the server error code surfaces')
+    assert.ok(!text.includes('Team Marina'), 'no incident rows render on a failed load')
+    assert.ok(html.includes('>Retry</button>'), 'the retry control renders')
+  } finally {
+    globalThis.fetch = savedFetch
+    await stop()
+  }
+})
+
+test('the incidents section renders its empty state when the server answers no incidents (no crash)', async () => {
+  // PDF-MIN-29: the incidents empty path — an empty first page must render
+  // the section's empty state with the filter toolbar still usable.
+  const { load, stop } = await startHarness()
+  try {
+    const Malpractice = await load('/src/pages/admin/Malpractice.tsx')
+    mockFetch([
+      { match: '/v1/admin/malpractice/event-types', body: eventTypesPayload() },
+      { match: `/v1/admin/events/${EVENT_ID}/teams`, body: teamsPayload() },
+      { match: `/v1/admin/events/${EVENT_ID}/incidents?limit=50`, body: { incidents: [], total: 0, limit: 50, offset: 0 } },
+    ])
+    const { html } = await renderWithQueries({
+      load,
+      element: createElement(Malpractice.IncidentsSection, { eventId: EVENT_ID, role: 'admin' }),
+      queries: [
+        { key: ['admin-malpractice-types'], path: '/v1/admin/malpractice/event-types' },
+        { key: ['admin-teams', EVENT_ID], path: `/v1/admin/events/${EVENT_ID}/teams` },
+        { key: ['admin-incidents', EVENT_ID, '', '', '', ''], path: `/v1/admin/events/${EVENT_ID}/incidents?limit=50`, infinite: true, initialPageParam: 0 },
+      ],
+      routerPath: '/admin/malpractice',
+    })
+    const text = plainText(html)
+    assert.ok(text.includes('No incidents'), 'the empty state renders')
+    assert.ok(!text.includes('Asha Verma'), 'no incident rows render')
+    assert.ok(html.includes('aria-label="Filter by status"'), 'the filter toolbar still renders')
+    assert.ok(!text.includes('Loading incidents'), 'loading is over')
+    assert.ok(!html.includes('role="alert"') || !text.includes('temporarily unavailable'), 'empty data is not an error')
   } finally {
     unmockFetch()
     await stop()

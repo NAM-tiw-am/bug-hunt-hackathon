@@ -47,6 +47,8 @@ This job keeps the original `Backend tests (pytest + coverage)` check name so br
 
 ### Job 5: backend-e2e
 
+Like Job 4, this job's name is a frozen branch-protection required check: `Backend e2e journey (46 checks against the live stack)` on `main`, matched by exact string (see the `NOTE` above the job in `.github/workflows/ci.yml`). The name must stay stable; dynamic check counts belong in step names or script summaries, never in the job name.
+
 PostgreSQL 17 service on port 5433, the shared `scripts/ci_bootstrap_db.sh` for roles and schemas and `scripts/migrate.sh` for migrations as in the shard runners (same cached virtualenv), `python seed.py --reset`, API on `127.0.0.1:8100` and `worker.py`, a health wait loop, then `python scripts/e2e_journey.py`, then a `python seed.py --reset` re-seed step and `python scripts/four_level_journey.py` (each journey is contracted to run against the freshly seeded demo dataset; the legacy journey leaves the event live with levels submitted, so the four-level journey would otherwise start from a dirty database). Both scripts exit nonzero when a check fails. The job is active, not a future item.
 
 ### Job 6: frontend-quality

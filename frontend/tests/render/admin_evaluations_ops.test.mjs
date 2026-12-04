@@ -10,6 +10,12 @@
 //   - pages/admin/Setup.tsx is deleted: it was orphaned on this branch (no
 //     importer, no route in App.tsx, no sidebar entry in AdminShell), and its
 //     event-day score operation now lives on the wired scoreboard page.
+//
+// SSR tier: prefetch is test-owned; the query-contract test below pins the
+// component's real queryFn (exact queryKey literals and request-URL
+// fragments read from the page source) so key/URL drift fails this suite
+// (PDF-MAJ-4). Real fetching and event-driven flows are covered by the
+// client tier in tests/render/client/.
 
 import { test } from 'node:test'
 import { readFile, readdir } from 'node:fs/promises'
@@ -17,21 +23,23 @@ import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { createElement } from 'react'
-import { startHarness, mockFetch, unmockFetch, renderWithQueries, assert } from './harness.mjs'
+import { startHarness, mockFetch, unmockFetch, renderWithQueries, hasText, grepSrc, assertQueryContract, assert } from './harness.mjs'
 
 const SRC_ROOT = fileURLToPath(new URL('../../src', import.meta.url))
 const APP_SRC = join(SRC_ROOT, 'App.tsx')
+const PAGE_SRC = join(SRC_ROOT, 'pages/admin/Evaluations.tsx')
+const LIVE_HOOK_SRC = join(SRC_ROOT, 'admin/useAdminLive.ts')
+
+// MIN-26: zero-request claims in a string render describe an artifact, not
+// a behavioral contract (no effects run server-side); the client tier in
+// tests/render/client/ is the tier where real fetching is exercised.
+const SSR_ZERO_REQUESTS_NOTE =
+  'SSR tier: zero requests is an artifact of string rendering (no effects run), not a behavioral guarantee - the client tier in client/ covers real fetching'
 
 const EVENT_ID = '11111111-1111-4111-8111-111111111111'
 const STAGE_MAIN = '33333333-3333-4333-8333-333333333333'
 const SUBMISSION_A = '99999999-9999-4999-8999-999999999999'
 
-function hasText(html, text) {
-  const re = new RegExp(
-    text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ /g, '(?:\\s*<!--\\s*-->\\s*|\\s+)'),
-  )
-  return re.test(html)
-}
 
 function queuePayload() {
   return {
@@ -93,26 +101,6 @@ function livePayload() {
   }
 }
 
-/** Every .ts/.tsx file under src/ containing any of the given needles. */
-async function grepSrc(needles) {
-  const hits = []
-  async function walk(dir) {
-    for (const entry of await readdir(dir, { withFileTypes: true })) {
-      const full = join(dir, entry.name)
-      if (entry.isDirectory()) {
-        await walk(full)
-        continue
-      }
-      if (!/\.(ts|tsx)$/.test(entry.name)) continue
-      const text = await readFile(full, 'utf8')
-      for (const needle of needles) {
-        if (text.includes(needle)) hits.push(`${full} contains ${needle}`)
-      }
-    }
-  }
-  await walk(SRC_ROOT)
-  return hits
-}
 
 test('the review queue section renders the real queue as a monitor view for organizers', async () => {
   const { load, stop } = await startHarness()
@@ -180,7 +168,12 @@ test('the review queue renders for admins and stays hidden for roles the role ma
       routerPath: '/admin/evaluations',
     })
     assert.equal(participantHtml, '', 'the queue section must render nothing for a participant')
-    assert.equal(calls.length, 1, 'no extra queue request may leave the browser')
+    assert.equal(
+      calls.length,
+      1,
+      'no extra queue request in this render. '
+        + SSR_ZERO_REQUESTS_NOTE,
+    )
   } finally {
     unmockFetch()
     await stop()
@@ -267,5 +260,28 @@ test('the rewired pages no longer import the demo store', async () => {
     offenders,
     [],
     'Malpractice, Scoreboard and Evaluations must not import the demo store',
+  )
+})
+
+test("query contract: the prefetched keys and URLs appear in the pages' real queryFns (PDF-MAJ-4)", async () => {
+  // The SSR prefetch is test-owned; the fixtures above are aligned to the
+  // component (the monitor view fetches /v1/review/queue?limit=50, matching
+  // QUEUE_PAGE_SIZE), and this pin reads the real source so future key/URL
+  // drift fails here instead of rendering green from the prefetched cache.
+  const src = await readFile(PAGE_SRC, 'utf8')
+  assertQueryContract(
+    src,
+    [
+      { key: "['admin-events']", url: "'/v1/admin/events'" },
+      { key: "['admin-review-queue', statusFilter, cursor]", url: '`/v1/review/queue?${params.toString()}`' },
+      { key: "params.set('limit', String(QUEUE_PAGE_SIZE))" },
+    ],
+    'src/pages/admin/Evaluations.tsx',
+  )
+  const liveHookSrc = await readFile(LIVE_HOOK_SRC, 'utf8')
+  assertQueryContract(
+    liveHookSrc,
+    [{ key: "['admin-live', eventId]", url: '/v1/admin/events/${eventId}/live' }],
+    'src/admin/useAdminLive.ts',
   )
 })

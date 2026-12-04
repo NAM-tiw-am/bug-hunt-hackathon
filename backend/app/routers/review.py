@@ -15,16 +15,16 @@ from __future__ import annotations
 import base64
 import json
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
 from ..audit import audit_write
-from ..db import app_session, uuid7
+from ..db import app_session, db_now, uuid7
 from ..deps import Principal, require_matrix_action
-from ..errors import ApiError
+from ..errors import ApiError, require_reason
 from ..jobs import enqueue
 from ..review_decisions import (
     LEGAL_REVIEW_DECISIONS,
@@ -208,19 +208,16 @@ def claim_item(item_id: str, request: Request, p: Principal = _claim_guard):
         # reviewers resolve the backlog that blocks its re-release (migration
         # 0011 deliberately does not backfill old rows).
         if row["results_published_at"] is not None:
-            raise ApiError(
-                "VALIDATION_ERROR", details={"decision": "Results have already been published for this stage."}
-            )
+            raise ApiError("VALIDATION_ERROR", details={"claim": "Results have already been published for this stage."})
         if row["status"] == "decided":
             raise ApiError("VALIDATION_ERROR", details={"claim": "Item already decided."})
         if row["reason"] == "needs_second_review" or _submission_has_open_second_review(s, str(row["submission_id"])):
             prior_review = s.execute(
                 text(
-                    "SELECT 1 FROM app.reviews WHERE submission_id = "
-                    "(SELECT submission_id FROM app.review_items WHERE id = CAST(:i AS uuid)) "
+                    "SELECT 1 FROM app.reviews WHERE submission_id = CAST(:sid AS uuid) "
                     "AND reviewer_id = CAST(:u AS uuid) LIMIT 1"
                 ),
-                {"i": item_id, "u": p.id},
+                {"sid": str(row["submission_id"]), "u": p.id},
             ).first()
             if prior_review is not None:
                 raise ApiError("AUTH_FORBIDDEN", message="A second review must be completed by a different reviewer.")
@@ -230,13 +227,17 @@ def claim_item(item_id: str, request: Request, p: Principal = _claim_guard):
                 return {"ok": True}
             # Different reviewer's active claim: conflict if fresh, takeover if stale.
             claimed_at = row["claimed_at"]
-            claim_fresh = claimed_at is not None and datetime.now(UTC) - claimed_at < timedelta(
-                minutes=CLAIM_TIMEOUT_MIN
-            )
+            # PDF-Q5: claimed_at is written by PostgreSQL now(); compare it
+            # against the same DB clock (TIM-01/02) so app/DB skew cannot
+            # widen or shrink the 10-minute takeover boundary.
+            claim_fresh = claimed_at is not None and db_now(s) - claimed_at < timedelta(minutes=CLAIM_TIMEOUT_MIN)
             if claim_fresh:
                 # REM-012: another reviewer's active claim is a conflict, not a soft validation error.
                 raise ApiError("IDEMPOTENCY_CONFLICT")
             # A claim older than CLAIM_TIMEOUT_MIN is stale and may be taken over.
+            # PDF-Q14 policy: a reviewer releasing their OWN stale claim stays
+            # allowed with no age ceiling (claimer-only release, DEC-6); the
+            # age ceiling governs only cross-reviewer takeover, not self-release.
         s.execute(
             text(
                 "UPDATE app.review_items SET status='claimed', claimed_by = CAST(:u AS uuid), claimed_at = now() "
@@ -298,10 +299,9 @@ def release_claim(item_id: str, body: ReleaseIn, request: Request, p: Principal 
 
     DEC-6: reviewer-only; organizers/admins are monitor-only on the queue.
     """
-    reason = body.reason.strip()
-    if not reason or len(reason) < 3:
-        # REM-005: blank/short reasons are rejected for lifecycle mutations.
-        raise ApiError("REASON_REQUIRED", details={"reason": "Reason must be 3..500 characters."})
+    # REM-005: blank/short reasons are rejected for lifecycle mutations
+    # (single shared helper with admin._require_reason; PDF-NIT-7).
+    reason = require_reason(body.reason, field="reason")
     with app_session() as s:
         tid = require_tenant(s, p.tenant_id)
         row = (
@@ -533,8 +533,8 @@ def record_decision(item_id: str, body: DecisionIn, request: Request, p: Princip
                 "VALIDATION_ERROR",
                 details={
                     "decision": (
-                        "Artifact submissions are scored by the stage's repair-ticket plan; "
-                        "unplanned_valid applies only to bug_report submissions."
+                        "unplanned_valid is not available for level artifact submissions; "
+                        "the stage's repair-ticket plan scores them."
                     )
                 },
             )
@@ -599,7 +599,7 @@ def record_decision(item_id: str, body: DecisionIn, request: Request, p: Princip
             # without waiting for the async apply_review_outcome worker.
             s.execute(
                 text(
-                    "UPDATE app.review_items SET status=:decided "
+                    "UPDATE app.review_items SET status=:decided, claimed_by=NULL, claimed_at=NULL "
                     "WHERE submission_id = CAST(:sid AS uuid) AND status <> :decided"
                 ),
                 {"sid": str(row["submission_id"]), "decided": REVIEW_ITEM_DECIDED_STATUS},

@@ -23,7 +23,7 @@ from ..db import app_session, db_now
 from ..deps import Principal, get_principal, require_role
 from ..errors import ApiError
 from ..feature_flags import is_enabled as _flag_enabled
-from .announcements import audience_filter
+from .announcements import audience_filter, caller_event
 
 router = APIRouter(tags=["state"])
 
@@ -159,12 +159,19 @@ def round_state(
         # read side's own audience_filter so the vocabulary can never drift
         # between the visible rows and the version count.
         ann_audience = audience_filter(p)
+        # PDF-MIN-6: resolve the event exactly like the announcements read
+        # side does (shared helper), so the version counts the same rows
+        # GET /v1/announcements returns. The stage selected above is the
+        # tenant's most significant stage; when the tenant has multiple
+        # publishable events the read side defaults to the LATEST one, and a
+        # stage-scoped count would track a different event's rows.
+        ann_event = caller_event(s, p, None)
         ann_v = s.execute(
             text(
                 "SELECT count(*) FROM app.announcements WHERE event_id = CAST(:e AS uuid) "  # nosec B608  # the f-string interpolates audience_filter(p), the same role-derived constant list the announcements read side interpolates; event id bound via :e
                 f"AND audience IN {ann_audience}"
             ),
-            {"e": str(stage["event_id"])},
+            {"e": ann_event},
         ).scalar_one()
         lb = s.execute(
             text(

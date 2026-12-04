@@ -14,6 +14,7 @@ import {
   ConfirmButton,
 } from '../../ui/components'
 import { adminErrorText, needsStepUp, StepUpGateHint, StepUpPanel, useStepUpWindow } from '../../components/StepUp'
+import { pickDefaultEvent } from '../../admin/helpers'
 
 interface Team {
   id: string
@@ -105,7 +106,10 @@ export default function AdminParticipants() {
   const previousResetTarget = useRef<string | null>(null)
 
   useEffect(() => {
-    if (!eventId && eventsQ.data?.events.length) setEventId(eventsQ.data.events[0].id)
+    // R4-M2: shell-preferred default (live event, else newest) instead of
+    // blind events[0]; a deliberate selection stays pinned while present.
+    const next = pickDefaultEvent(eventsQ.data?.events ?? [], eventId || null)
+    if (next && next.id !== eventId) setEventId(next.id)
   }, [eventsQ.data, eventId])
 
   useEffect(() => {

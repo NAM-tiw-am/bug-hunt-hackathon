@@ -270,7 +270,12 @@ def test_warning_and_confirmed_penalty_write_audited_ledger_entry(client: TestCl
         json={"amount": 10, "reason": "Confirmed misconduct", "confirm": True},
     )
     assert applied.status_code == 200, applied.text
-    assert applied.json() == {"ok": True, "penalty_points": -10.0, "status": "action_taken"}
+    assert applied.json() == {
+        "ok": True,
+        "penalty_points": -10.0,
+        "status": "action_taken",
+        "snapshot_refresh_queued": False,
+    }
     duplicate = admin.post(
         f"/v1/admin/incidents/{incident_id}/penalty",
         json={"amount": 10, "reason": "Confirmed misconduct", "confirm": True},
@@ -482,7 +487,12 @@ def test_unpublished_stage_penalty_does_not_queue_public_refresh(client: TestCli
     )
     assert applied.status_code == 200, applied.text
     # The exact pre-AUD-021 response shape is pinned: no extra key.
-    assert applied.json() == {"ok": True, "penalty_points": -10.0, "status": "action_taken"}
+    assert applied.json() == {
+        "ok": True,
+        "penalty_points": -10.0,
+        "status": "action_taken",
+        "snapshot_refresh_queued": False,
+    }
 
     with app_session() as s:
         public_jobs = s.execute(
@@ -493,7 +503,7 @@ def test_unpublished_stage_penalty_does_not_queue_public_refresh(client: TestCli
             {"s": stage_id},
         ).scalar_one()
     assert int(public_jobs) == 0
-    assert "snapshot_refresh_queued" not in _penalty_audit_details(incident_id)
+    assert _penalty_audit_details(incident_id)["snapshot_refresh_queued"] is False
 
     worker_drain()
 
@@ -737,3 +747,44 @@ def test_incident_routes_are_tenant_scoped(client: TestClient):
             {"id": incident_id},
         ).scalar_one()
     assert (int(notes), int(warnings), int(ledger)) == (0, 0, 0)
+
+
+def test_published_stage_penalty_reports_false_when_refresh_already_queued(client: TestClient):
+    """PDF-Q9: the response ALWAYS carries snapshot_refresh_queued so operators
+    can tell "no refresh needed" (unpublished stage, False) from "a public
+    refresh is already queued/running" (dedupe, False) and "freshly queued"
+    (True); the key used to be omitted entirely in the dedupe case."""
+    participant = participant_client(client, "p1.team1@example.com")
+    assert participant.post("/v1/malpractice/events", json={"type": "ctrl_shift_i"}).status_code == 200
+    incident = _confirmed_incident(client, participant)
+    incident_id = incident["id"]
+    stage_id = incident["roundId"]
+    assert stage_id is not None
+    with app_session() as s:
+        s.execute(
+            text("UPDATE app.stages SET status = 'released', results_published_at = now() WHERE id = CAST(:s AS uuid)"),
+            {"s": stage_id},
+        )
+        from app.jobs import enqueue as _enqueue
+
+        _enqueue(s, "refresh_leaderboard", {"stage_id": stage_id, "visibility": "public"})
+
+    admin = _stepped_up_admin(client)
+    applied = admin.post(
+        f"/v1/admin/incidents/{incident_id}/penalty",
+        json={"amount": 10, "reason": "Confirmed misconduct", "confirm": True},
+    )
+    assert applied.status_code == 200, applied.text
+    assert applied.json()["snapshot_refresh_queued"] is False
+    assert _penalty_audit_details(incident_id)["snapshot_refresh_queued"] is False
+    with app_session() as s:
+        queued = int(
+            s.execute(
+                text(
+                    "SELECT count(*) FROM app.jobs WHERE kind = 'refresh_leaderboard' "
+                    "AND payload ->> 'stage_id' = :s AND payload ->> 'visibility' = 'public'"
+                ),
+                {"s": stage_id},
+            ).scalar_one()
+        )
+    assert queued == 1  # the pre-existing job only: the dedupe queued nothing

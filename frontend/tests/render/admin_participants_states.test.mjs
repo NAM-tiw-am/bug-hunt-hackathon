@@ -18,18 +18,30 @@
 // (harness exposeAuthContext) because renderToString never runs effects, so
 // the real provider cannot reach the authed state in a server render; its
 // own wiring is covered by auth_provider.test.mjs.
+//
+// SSR tier: prefetch is test-owned; the query-contract test below pins the
+// component's real queryFn (exact queryKey literal and request-URL fragment
+// read from the page source) so key/URL drift fails this suite (PDF-MAJ-4).
+// Real fetching and event-driven flows are covered by the client tier in
+// tests/render/client/.
 
 import { test } from 'node:test'
+import { readFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
 import { createElement } from 'react'
 import { renderToString } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, Routes, Route } from 'react-router-dom'
-import { startHarness, exposedAuthContext, clearExposedAuthContext, mockFetch, unmockFetch, assert } from './harness.mjs'
+import { startHarness, exposedAuthContext, clearExposedAuthContext, mockFetch, unmockFetch, plainText, authValue, assertQueryContract, assert } from './harness.mjs'
 
-/** react-dom/server text-separator normalization (see other render suites). */
-function plainText(html) {
-  return html.replaceAll('<!-- -->', '')
-}
+const PAGE_SRC = fileURLToPath(new URL('../../src/pages/admin/Participants.tsx', import.meta.url))
+
+// MIN-26: zero-request claims in a string render describe an artifact, not
+// a behavioral contract (no effects run server-side); the client tier in
+// tests/render/client/ is the tier where real fetching is exercised.
+const SSR_ZERO_REQUESTS_NOTE =
+  'SSR tier: zero requests is an artifact of string rendering (no effects run), not a behavioral guarantee - the client tier in client/ covers real fetching'
+
 
 const ADMIN = {
   id: '55555555-5555-4555-8555-555555555555',
@@ -49,18 +61,6 @@ const ORGANIZER = {
   team: null,
   rules_accepted: true,
   rules_version: 1,
-}
-
-function authValue(user, status = 'authed') {
-  return {
-    user,
-    status,
-    sessionRevoked: false,
-    login: async () => {},
-    logout: async () => {},
-    refreshMe: async () => {},
-    acceptRules: async () => {},
-  }
 }
 
 async function renderPage(harness, { value, queries = [] }) {
@@ -116,7 +116,12 @@ test('the Participants page renders its loading shell before the events list res
     assert.ok(!html.includes('Register participant'), 'no event-scoped registration panel while loading')
     assert.ok(!html.includes('Registered participant roster'), 'no roster panel while loading')
     assert.ok(!html.includes('Connection problem'), 'pending is not an error')
-    assert.equal(calls.length, 0, 'no fetch fires: queries fetch on mount effects, which SSR never runs')
+    assert.equal(
+      calls.length,
+      0,
+      'no fetch in this render (queries fetch on mount effects, which SSR never runs). '
+        + SSR_ZERO_REQUESTS_NOTE,
+    )
   } finally {
     unmockFetch()
     await harness.stop()
@@ -238,4 +243,16 @@ test('the admin-only registration panels follow the session role (admin yes, org
     clearExposedAuthContext()
     await harness.stop()
   }
+})
+
+test("query contract: the prefetched keys and URLs appear in the pages' real queryFns (PDF-MAJ-4)", async () => {
+  // The SSR prefetch is test-owned; the fixtures above are aligned to the
+  // component, and this pin reads the real source so future key/URL drift
+  // fails here instead of rendering green from the prefetched cache.
+  const src = await readFile(PAGE_SRC, 'utf8')
+  assertQueryContract(
+    src,
+    [{ key: "['admin-events']", url: "'/v1/admin/events'" }],
+    'src/pages/admin/Participants.tsx',
+  )
 })

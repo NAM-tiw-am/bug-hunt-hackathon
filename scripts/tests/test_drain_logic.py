@@ -5,11 +5,19 @@ Not collected by pytest (scripts/ is outside the test path); the backend-e2e
 CI job is the live-stack gate for scripts/e2e_journey.py.
 
 Stubs the HTTP layer for scripts/e2e_journey.py live_ops/drain_jobs
-(_drain_diagnostics) and scripts/four_level_journey.py jobs_drained/
-_print_dead_letters and asserts: two-poll drained streak, busy reset,
-timeout -> AssertionError with expected-vs-observed diagnostics, dead-letter
-gate at drain completion (absolute + baseline-relative), loud control-room
+(_drain_diagnostics, _queue_explicitly_empty, _global_dead_count) and
+scripts/four_level_journey.py jobs_drained/_print_dead_letters and asserts:
+two-poll drained streak gated by the explicit empty-queue confirm read,
+busy reset + streak ordering, timeout -> AssertionError with
+expected-vs-observed diagnostics, dead-letter gate at drain completion
+(absolute + baseline-relative), loud control-room and health-payload
 failures, quiet polling (record=False), correct status keys.
+
+Single pytest worker assumption (PDF-Q22): the cases below mutate module
+globals (ej._DEAD_BASELINE, the stubbed callables on flj) and run on shared
+state, so collection by parallel pytest workers is not supported; the file
+is executed directly (ci.yml backend-e2e) and sits outside the pytest
+testpaths.
 """
 
 import contextlib
@@ -31,6 +39,10 @@ class FakeResp:
     def json(self):
         return self._payload
 
+    @property
+    def text(self):
+        return str(self._payload)
+
     def raise_for_status(self):
         if self.status_code >= 400:
             raise RuntimeError(f"http {self.status_code}")
@@ -39,16 +51,25 @@ class FakeResp:
 class LiveSeqClient:
     """Returns queued /live responses, repeating the last one forever."""
 
-    def __init__(self, seq):
+    def __init__(self, seq, health=None):
         self.seq = list(seq)
         self.last = seq[-1]
         self.live_calls = 0
+        # Explicit empty-queue confirm reads (drain_jobs ->
+        # _queue_explicitly_empty) pop from `health`, then repeat the default
+        # clean read forever.
+        self.health = list(health or [])
+        self.health_last = FakeResp({"jobs": {"queued": 0, "running": 0}})
+        self.health_calls = 0
 
     def get(self, url):
         if "/live" in url:
             self.live_calls += 1
             r = self.seq.pop(0) if self.seq else self.last
             return r
+        if "/system/health" in url:
+            self.health_calls += 1
+            return self.health.pop(0) if self.health else self.health_last
         raise AssertionError("unexpected url " + url)
 
 
@@ -155,12 +176,13 @@ flj_live = {
     }
 }
 
-# Case 6: quiet (queued==0 AND running==0) -> True, poll is quiet (record=False).
+# Case 6b (the duplicate "Case 6" label above is taken by the e2e case):
+# quiet (queued==0 AND running==0) -> True, poll is quiet (record=False).
 flj_health = [{"jobs": {"queued": 0, "running": 0, "done": 4}}]
 flj_last = [{"jobs": {"queued": 0, "running": 0}}]
 assert flj.jobs_drained("tok", "ev") is True
 assert poll_log == [("/v1/admin/system/health", False)]
-print("flj case6 ok: quiet -> True; single poll with record=False")
+print("flj case6b ok: quiet -> True; single poll with record=False")
 
 # Case 7: the old latent bug is gone -> waits for queued, not just running.
 flj_health = [
@@ -243,5 +265,58 @@ out = buf.getvalue()
 assert "FAIL: drain t12 found dead-lettered jobs" in out
 assert "dead letter: evaluate_level deadbeef err=dead boom" in out
 print("flj case12 ok: quiet with dead letters prints FAIL + dead letters, exits 1")
+
+# Case 13 (R4-M8a): the age-0 window is not an empty-queue proof. Two quiet
+# polls followed by a confirm read that still shows queued work must NOT
+# count as drained; the streak restarts and only the next streak plus a
+# clean explicit read completes the drain.
+fc = LiveSeqClient(
+    [_live_view(0, 0), _live_view(0, 0), _live_view(0, 0), _live_view(0, 0)],
+    health=[FakeResp({"jobs": {"queued": 1, "running": 0}})],
+)
+ej.drain_jobs(fc, "ev", label="t13", timeout_s=30.0)
+assert fc.live_calls == 4 and fc.health_calls == 2
+print("e2e case13 ok: age-0 streak gated by the explicit empty-queue confirm read")
+
+# Case 14 (R4-M8a ordering): a quiet poll followed by a busy poll is not a
+# drained streak; only consecutive quiet polls count and the busy poll resets.
+fc = LiveSeqClient([_live_view(0, 0), _live_view(3, 0), _live_view(0, 0), _live_view(3, 0)])
+try:
+    ej.drain_jobs(fc, "ev", label="t14", timeout_s=0.3)
+    raise AssertionError("expected AssertionError")
+except AssertionError as exc:
+    assert "timed out" in str(exc)
+print("e2e case14 ok: quiet-then-busy never completes the drained streak")
+
+
+# Case 15 (R4-M9): the pre-run baseline gate fails loud on a malformed health
+# payload instead of reading a silent 0 (port of four_level's validation).
+class _OneShotClient:
+    def __init__(self, resp):
+        self.resp = resp
+
+    def get(self, url):
+        return self.resp
+
+
+class _BrokenJsonResp:
+    status_code = 200
+    text = "<html>502 from the gateway</html>"
+
+    def json(self):
+        raise ValueError("expecting value")
+
+
+try:
+    ej._global_dead_count(_OneShotClient(_BrokenJsonResp()))
+    raise AssertionError("expected RuntimeError")
+except RuntimeError as exc:
+    assert "non-JSON" in str(exc)
+try:
+    ej._global_dead_count(_OneShotClient(FakeResp({"error": {"code": "AUTH_BAD_TOKEN"}})))
+    raise AssertionError("expected RuntimeError")
+except RuntimeError as exc:
+    assert "no jobs object" in str(exc)
+print("e2e case15 ok: malformed health payloads fail the baseline snapshot loudly")
 
 print("\nALL DRAIN LOGIC CASES PASSED")

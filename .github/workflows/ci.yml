@@ -85,6 +85,9 @@ jobs:
   # its own PostgreSQL service (and therefore its own bughunt_test database),
   # so the slow work happens at the same time without cross-shard interference.
   # The shard paths below are literals defined in this file, not user input.
+  # PDF-Q13: THIS matrix block is the shard map reviewers should check PR-body
+  # test-count claims against; it is the single source of truth for which
+  # files run in which job.
   backend-test-shards:
     name: Backend tests (${{ matrix.group }})
     runs-on: ubuntu-latest
@@ -285,8 +288,10 @@ jobs:
   # ------------------------------------------------------------- backend e2e ---
   # NOTE: this job's name is the branch-protection required check
   # "Backend e2e journey (46 checks against the live stack)" on main, and
-  # required checks are matched by exact string. The name must stay stable;
-  # put dynamic check counts in step names or script summaries, never here.
+  # required checks are matched by exact string. The name is FROZEN: renaming
+  # it requires updating branch protection FIRST, and the hardcoded count will
+  # drift as checks are added (docs say to trust the script summary). Put
+  # dynamic check counts in step names or script summaries, never here.
   backend-e2e:
     name: Backend e2e journey (46 checks against the live stack)
     runs-on: ubuntu-latest
@@ -381,6 +386,15 @@ jobs:
           python seed.py --reset
       - name: Run four-level journey with per-ticket L3/L4 scoring assertions
         run: python scripts/four_level_journey.py
+      # PDF-NIT-35: a hung or failing journey used to leave no server-side
+      # diagnostics (the health step above tails /tmp/api.log only on the boot
+      # path). Dump the last 100 log lines whenever any earlier step failed.
+      - name: Dump API log tail (on failure)
+        if: failure()
+        run: tail -n 100 /tmp/api.log 2>/dev/null || true
+      - name: Dump worker log tail (on failure)
+        if: failure()
+        run: tail -n 100 /tmp/worker.log 2>/dev/null || true
       - name: Drain-logic regression test (stubbed HTTP, no stack needed)
         run: python scripts/tests/test_drain_logic.py
 

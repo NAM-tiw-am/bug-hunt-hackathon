@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, ApiRequestError } from '../../lib/api'
-import type { AdminEvent, Assignment, LiveOps } from '../../lib/types'
+import type { AdminEvent, Assignment } from '../../lib/types'
 import { fmtBytes, fmtDateTime } from '../../lib/format'
 import {
   Button,
@@ -15,6 +15,8 @@ import {
 } from '../../ui/components'
 import { FileIcon } from '../../ui/icons'
 import { needsStepUp, StepUpGateHint, StepUpPanel, useStepUpWindow } from '../../components/StepUp'
+import { pickDefaultEvent } from '../../admin/helpers'
+import { useAdminLive } from '../../admin/useAdminLive'
 
 const KNOWN_KEY = 'bhctf.admin.challenge_ids'
 
@@ -43,14 +45,15 @@ export default function AdminChallenges() {
   })
   const [eventId, setEventId] = useState<string | null>(null)
   useEffect(() => {
-    if (!eventId && eventsQ.data && eventsQ.data.events.length > 0) setEventId(eventsQ.data.events[0].id)
+    // R4-M2: shell-preferred default (live event, else newest) instead of
+    // blind events[0]; a deliberate selection stays pinned while present.
+    const next = pickDefaultEvent(eventsQ.data?.events ?? [], eventId)
+    if (next && next.id !== eventId) setEventId(next.id)
   }, [eventsQ.data, eventId])
 
-  const liveQ = useQuery({
-    queryKey: ['admin-live', eventId],
-    queryFn: () => api<LiveOps>(`/v1/admin/events/${eventId}/live`),
-    enabled: !!eventId,
-  })
+  // PDF-MIN-15: shared observer hook (a null event id keeps it disabled)
+  // instead of an inline useQuery on the same ['admin-live', ...] cache entry.
+  const liveQ = useAdminLive(eventId)
   const assignedQ = useQuery({
     queryKey: ['admin-assignments'],
     queryFn: () => api<{ assignments: Assignment[] }>('/v1/assignments'),

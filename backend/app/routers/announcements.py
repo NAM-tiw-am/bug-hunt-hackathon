@@ -38,8 +38,12 @@ def audience_filter(p: Principal) -> str:
     return _AUDIENCE_STAFF
 
 
-def _caller_event(s, p: Principal, event_id: str | None) -> str:
+def caller_event(s, p: Principal, event_id: str | None) -> str:
     """Resolve the event whose announcements the caller may read.
+
+    Public (PDF-MIN-6): routers/state.py imports this same resolver so the
+    /state announcements_version counts the exact event whose rows
+    GET /v1/announcements returns (one source for both).
 
     With an explicit ``event_id`` the event must belong to the caller's
     tenant (REM-001). Without one we fall back to the caller's tenant's
@@ -72,7 +76,7 @@ def list_announcements(
     cursor: str | None = None,
 ):
     with app_session() as s:
-        eid = _caller_event(s, p, event_id)
+        eid = caller_event(s, p, event_id)
         clauses = ["a.event_id = CAST(:eid AS uuid)", f"a.audience IN {audience_filter(p)}"]
         binds: dict = {"eid": eid, "n": limit}
         if cursor:

@@ -401,17 +401,23 @@ ARTIFACT_EVALUABLE_STATUSES = ("received", "needs_review", "in_review")
 
 
 def _requeue_artifact_claim_attempts(session, rejected_sub) -> int:
-    """AUD-002 stranding recovery: re-run award-unit claiming for teammates.
+    """AUD-002 stranding recovery: re-park sibling artifacts for review (R4-M6).
 
-    The first-evaluated artifact of a team claims the stage's entire
-    repair-ticket set; when that submission is later rejected, its claims are
-    released, but artifacts teammates submitted in the meantime were evaluated
-    against the full claim set and hold nothing — the freed units would stay
-    stranded (rescore refuses non-bug_report kinds). After a rejected artifact
-    releases its claims, every OTHER still-evaluable artifact submission of the
-    same stage and team re-runs evaluate_level_submission, which is idempotent
-    (existing claims are pre-read, the review-item insert is deduped) and
-    re-claims the freed units.
+    The first-evaluated artifact of a team parks for review holding no
+    claims; when a reviewer ACCEPTS it, it claims the stage's entire
+    repair-ticket set. If that submission is later rejected (or the accept is
+    superseded), its claims are released - but sibling artifacts of the same
+    team were evaluated against the full claim set and hold nothing, so the
+    freed units would stay stranded: after the merge that removed eval-time
+    claiming, an evaluate_level_submission job for a sibling CANNOT re-claim
+    anything by itself (its handler only parks the artifact for review).
+
+    What this requeue actually does: it re-PARKS every other still-evaluable
+    artifact submission of the same stage and team (a fresh review item via
+    evaluate_level_submission, which is idempotent: existing claims are
+    pre-read, the review-item insert is deduped). Recovery of the freed
+    units therefore relies on a sibling's later review ACCEPT - an accepted
+    sibling claims the now-free units through _apply_level_artifact_accept.
 
     Returns the number of submissions a job was enqueued for.
     """
@@ -460,7 +466,11 @@ def _requeue_artifact_claim_attempts(session, rejected_sub) -> int:
                 "stage_id": stage_id,
                 "team_id": team_id,
                 "requeued_submissions": requeued,
-                "reason": "rejected artifact released award-unit claims; sibling artifacts re-run their claim attempt",
+                "reason": (
+                    "rejected artifact released award-unit claims; sibling artifacts "
+                    "re-parked for review (a sibling's later review accept claims the "
+                    "freed units; eval-time claiming no longer exists)"
+                ),
             },
             event_scope=f"event:{rejected_sub['event_id']}",
         )
@@ -486,8 +496,9 @@ def _apply_level_artifact_accept(session, sub, decision: str, rubric: dict) -> N
       accept_partial x0.5; root_cause 0.6 + code_quality 0.4);
     - evidence_report: base x w_er x max(rubric evidence axis, 0.6) — the
       same treatment the unplanned_valid branch gives the evidence axis;
-      artifacts have no alias evidence, and a missing axis falls back to the
-      0.6 default so the component is never silently dropped;
+      artifacts have no alias evidence, and the evidence axis is FLOORED at
+      0.6 (a missing axis is scored as the 0.6 default, a higher axis wins
+      as-is), so the component is never silently dropped;
     - functional_test: paid here only for tickets whose per-ticket results
       already exist (results-before-review ordering); passed=0 pays nothing.
       The results-after-review ordering is converged by the
@@ -521,6 +532,49 @@ def _apply_level_artifact_accept(session, sub, decision: str, rubric: dict) -> N
         text("SELECT id FROM app.teams WHERE id = CAST(:tid AS uuid) FOR UPDATE"),
         {"tid": str(sub["team_id"])},
     )
+    submission_id = str(sub["id"])
+    # R4-H3: re-read the submission status UNDER the lock. A concurrent
+    # reject of this same submission (or of a sibling whose claims were
+    # released and re-judged) may have committed a terminal rejection
+    # between the caller's read and this lock; claiming and paying tickets
+    # for an already-rejected submission would leave award claims and ledger
+    # rows the reject path can no longer reverse (it already ran). Skip the
+    # claim/payment entirely in that case - the job still completes, so
+    # at-least-once delivery stays safe - but still finalize so the
+    # submission's score row reflects the (zero) ledger truth.
+    current_status = session.execute(
+        text("SELECT status FROM app.submissions WHERE id = CAST(:sid AS uuid)"),
+        {"sid": submission_id},
+    ).scalar_one_or_none()
+    if current_status in ("rejected_auto", "rejected"):
+        # Terminal reject statuses: REVIEW_DECISION_OUTCOMES maps
+        # reject_invalid to 'rejected_auto'; 'rejected' is kept in the guard
+        # for any future manual-reject status so this skip stays correct.
+        # Still enqueue the convergence job (deduped like the accept path) so
+        # any per-ticket results recorded before the reject are converged by
+        # the holder-aware payment loop under its own locks - it sees no
+        # claims (the reject released them) and pays nothing.
+        pending_convergence = session.execute(
+            text(
+                "SELECT 1 FROM app.jobs WHERE kind = 'apply_level_test_results' "
+                "AND payload ->> 'submission_id' = :sid AND status IN ('queued', 'running') LIMIT 1"
+            ),
+            {"sid": submission_id},
+        ).first()
+        if not pending_convergence:
+            jobs.enqueue(session, "apply_level_test_results", {"submission_id": submission_id})
+        finalize_submission_score(
+            session,
+            submission_id=submission_id,
+            stage_id=str(sub["stage_id"]),
+            team_id=str(sub["team_id"]),
+            event_id=str(sub["event_id"]),
+            author_id=str(sub["author_id"]),
+            tenant_id=str(sub["tenant_id"]),
+            received_at=sub["received_at"],
+            kind=sub["kind"],
+        )
+        return
     stage_id = str(sub["stage_id"])
     units = resolve_stage_tickets(session, stage_id)
     weights = (sub["event_config"] or {}).get("scoring", {}).get("weights", DEFAULT_COMPONENT_WEIGHTS)
@@ -630,8 +684,20 @@ def _apply_level_artifact_accept(session, sub, decision: str, rubric: dict) -> N
     # it saw no claims and paid nothing; this job runs strictly after THIS
     # commit, sees the claims, and pays any missing functional_test component.
     # Re-runs are exactly-once (dedupe_award + _has_component), so double
-    # enqueue with the router's job cannot double-pay.
-    jobs.enqueue(session, "apply_level_test_results", {"submission_id": submission_id})
+    # enqueue with the router's job cannot double-pay. R4: the enqueue is
+    # deduped against a queued/running job for the same submission (the same
+    # NOT-EXISTS guard _requeue_artifact_claim_attempts uses), so repeated
+    # at-least-once redelivery of the accept cannot stack unbounded no-op
+    # convergence jobs behind the release barrier.
+    pending_convergence = session.execute(
+        text(
+            "SELECT 1 FROM app.jobs WHERE kind = 'apply_level_test_results' "
+            "AND payload ->> 'submission_id' = :sid AND status IN ('queued', 'running') LIMIT 1"
+        ),
+        {"sid": submission_id},
+    ).first()
+    if not pending_convergence:
+        jobs.enqueue(session, "apply_level_test_results", {"submission_id": submission_id})
     finalize_submission_score(
         session,
         submission_id=submission_id,
@@ -673,6 +739,18 @@ def apply_review_outcome(payload: dict) -> None:
             return
         decision = review["decision"]
         rubric = review["rubric"] or {}
+        # R4-H3: serialize every review-outcome branch on the team row. The
+        # reject branch reverses ledger rows and releases claims while the
+        # accept branches claim and pay, and apply_level_test_results /
+        # _apply_level_artifact_accept pay the same components: without this
+        # lock a reject can interleave with a late per-ticket payment and the
+        # rejected submission's ledger stops netting to zero. Lock order
+        # matches every other team locker: stage FOR SHARE above, then teams
+        # FOR UPDATE here, before any decision branch runs.
+        session.execute(
+            text("SELECT id FROM app.teams WHERE id = CAST(:tid AS uuid) FOR UPDATE"),
+            {"tid": str(sub["team_id"])},
+        )
         if decision in ("accept_full", "accept_partial"):
             if sub["kind"] == "level_artifact":
                 # AUD-002: an accepted L3/L4 artifact claims and pays its own
@@ -692,10 +770,16 @@ def apply_review_outcome(payload: dict) -> None:
                 # the artifact evaluator parked it there while the review
                 # was pending. No consumer today, but admin filters keyed on
                 # evaluation_state would otherwise show accepted artifacts as
-                # unfinished forever.
+                # unfinished forever. R4-H3: the status write is guarded so a
+                # redelivered accept cannot resurrect a submission that a
+                # later, terminal reject already moved to rejected_auto
+                # (_apply_level_artifact_accept skipped payment for exactly
+                # that reason; flipping the status back to 'decided' would
+                # hide the rejection from release-time accounting).
                 session.execute(
                     text(
-                        "UPDATE app.submissions SET status=:st, evaluation_state='SCORED' WHERE id = CAST(:sid AS uuid)"
+                        "UPDATE app.submissions SET status=:st, evaluation_state='SCORED' "
+                        "WHERE id = CAST(:sid AS uuid) AND status <> 'rejected_auto'"
                     ),
                     {"st": REVIEW_DECISION_OUTCOMES[decision].submission_status, "sid": submission_id},
                 )
@@ -811,16 +895,31 @@ def apply_review_outcome(payload: dict) -> None:
                         "sid": submission_id,
                     },
                 )
+            # R4-M6: terminal reject must also mark the evaluation finished:
+            # without evaluation_state='SCORED' a rejected submission stays in
+            # its pre-review state (EVALUATING/NEEDS_REVIEW) forever and admin
+            # filters keyed on evaluation_state show decided work as pending.
             session.execute(
-                text("UPDATE app.submissions SET status=:st WHERE id = CAST(:sid AS uuid)"),
+                text("UPDATE app.submissions SET status=:st, evaluation_state='SCORED' WHERE id = CAST(:sid AS uuid)"),
                 {"st": REVIEW_DECISION_OUTCOMES[decision].submission_status, "sid": submission_id},
             )
             # AUD-002 stranding recovery: the released claims freed award
-            # units that sibling artifacts evaluated against the full claim
-            # set can never pick up on their own; give them a fresh
-            # evaluation so they re-claim against the now-free units.
+            # units that sibling artifacts cannot pick up on their own
+            # (eval-time claiming is gone); re-park them for review so a
+            # sibling's later accept claims the now-free units.
             if sub["kind"] == "level_artifact" and claim_rows:
                 _requeue_artifact_claim_attempts(session, sub)
+        elif decision == "duplicate":
+            # R4-M6: terminal duplicate must also mark the evaluation
+            # finished. The router already wrote the mapped status when the
+            # decision was recorded, but without this branch a redelivered
+            # worker delivery left evaluation_state stuck in its pre-review
+            # value (EVALUATING/NEEDS_REVIEW) forever, so admin filters keyed
+            # on evaluation_state showed decided work as pending.
+            session.execute(
+                text("UPDATE app.submissions SET status=:st, evaluation_state='SCORED' WHERE id = CAST(:sid AS uuid)"),
+                {"st": REVIEW_DECISION_OUTCOMES[decision].submission_status, "sid": submission_id},
+            )
         elif decision == "unplanned_valid":
             # REM-012: a valid-but-unkeyed defect is treated as an accept and scored on
             # the spot (code_review + evidence_report from the reviewer rubric); the
@@ -919,10 +1018,34 @@ def apply_test_results(payload: dict) -> None:
     """Organizer-recorded functional test results for every claimed award unit."""
     submission_id = payload["submission_id"]
     passed, total = int(payload["tests_passed"]), int(payload["tests_total"])
+    # PDF-Q1 (defense in depth): the router validates tests_total with
+    # Field(gt=0), but at-least-once delivery can replay a payload that
+    # bypassed or predated that validation; a zero total would divide by
+    # zero below. Fail closed with a readable error instead.
+    if total <= 0:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            message="tests_total must be a positive integer for aggregate test results.",
+            details={"tests_total": total},
+        )
     with app_session() as session:
         sub = _submission(session, submission_id)
         if sub is None:
             return
+        # R4 (defense in depth): the admin router dispatches level_artifact
+        # submissions to the per-ticket path (apply_level_test_results) and
+        # refuses the aggregate payload; a mis-routed or hand-crafted job must
+        # not fall through to the aggregate loop, whose single fraction would
+        # apply to every claimed ticket unit at once.
+        if sub["kind"] == "level_artifact":
+            raise ApiError(
+                "VALIDATION_ERROR",
+                message=(
+                    "Aggregate test results do not apply to level_artifact submissions; "
+                    "record per-ticket outcomes (apply_level_test_results) instead."
+                ),
+                details={"submission_id": submission_id, "kind": sub["kind"]},
+            )
         stage = session.execute(
             text("SELECT status, results_published_at FROM app.stages WHERE id = CAST(:s AS uuid) FOR SHARE"),
             {"s": str(sub["stage_id"])},
@@ -1014,13 +1137,29 @@ def apply_level_test_results(payload: dict) -> None:
             return
         if sub["kind"] != "level_artifact":
             return
+        # R4-H3: serialize the payment loop on the team row, before any
+        # payment is made. This handler pays the same functional_test
+        # components the accept path (_apply_level_artifact_accept) and the
+        # reject path (apply_review_outcome's reversal branch) write; without
+        # the lock a late payment could interleave with a reject and leave a
+        # rejected submission's ledger not netting to zero. Lock order matches
+        # every other team locker: stage FOR SHARE above, then teams FOR
+        # UPDATE here.
+        session.execute(
+            text("SELECT id FROM app.teams WHERE id = CAST(:tid AS uuid) FOR UPDATE"),
+            {"tid": str(sub["team_id"])},
+        )
         units = resolve_stage_tickets(session, str(sub["stage_id"]))
         unit_by_ticket = {u.ticket_id: u for u in units}
+        # ORDER BY ticket_id keeps the payment loop (and its ledger writes)
+        # deterministic under redelivery, mirroring the sorted iteration of
+        # every other claim/pay loop.
         all_results = (
             session.execute(
                 text(
                     "SELECT ticket_id, tests_passed, tests_total FROM app.level_ticket_results "
-                    "WHERE stage_id = CAST(:s AS uuid) AND team_id = CAST(:t AS uuid) AND level_no = :lvl"
+                    "WHERE stage_id = CAST(:s AS uuid) AND team_id = CAST(:t AS uuid) AND level_no = :lvl "
+                    "ORDER BY ticket_id"
                 ),
                 {"s": str(sub["stage_id"]), "t": str(sub["team_id"]), "lvl": int(sub["stage_ordinal"])},
             )
@@ -1051,23 +1190,13 @@ def apply_level_test_results(payload: dict) -> None:
             )
         results = [r for r in all_results if int(r["tests_passed"]) >= 1]
         weights = (sub["event_config"] or {}).get("scoring", {}).get("weights", DEFAULT_COMPONENT_WEIGHTS)
-        unresolvable: list[str] = []
         paid_submissions: set[str] = set()
         for row in results:
-            unit = unit_by_ticket.get(row["ticket_id"])
-            if unit is None:
-                # The router validated tickets against the same resolver; a
-                # mismatch here means the stage config changed between the
-                # recorded rows and this run. Fail closed with a retryable
-                # raise (NOT a silent skip): the batch rolls back, the job
-                # retries and dead-letters, and the release barrier (which
-                # counts apply_level_test_results) surfaces the anomaly to
-                # the operator. A silent continue would look like success
-                # while the team silently loses the component.
-                # (Unreachable after the pre-validation above; kept as
-                # defense in depth.)
-                unresolvable.append(row["ticket_id"])
-                continue
+            # The pre-validation above already failed closed on every
+            # unresolvable ticket id (including zero-pass rows), so every
+            # row here resolves; the historical in-loop duplicate of that
+            # raise was unreachable and is removed (PDF-NIT-3).
+            unit = unit_by_ticket[row["ticket_id"]]
             # Review fix (wave 1, cycle 2): award payments attach to the
             # submission that HOLDS the claim, regardless of which team
             # submission the results were recorded against (result rows are
@@ -1109,23 +1238,6 @@ def apply_level_test_results(payload: dict) -> None:
                 dedupe_award=True,
             )
             paid_submissions.add(holder_id)
-        if unresolvable:
-            # Review fix (wave 1, cycle 1): make the fail-closed intent real.
-            # The message carries the offending ids so a dead job's
-            # last_error is operator-readable (cycle 2, nit 6).
-            raise ApiError(
-                "VALIDATION_ERROR",
-                message=f"Unresolvable ticket ids: {', '.join(sorted(set(unresolvable)))}",
-                details={
-                    "tickets": {
-                        "unresolvable": sorted(set(unresolvable)),
-                        "message": (
-                            "Recorded ticket ids are no longer in the stage's frozen "
-                            "repair-ticket set; the stage config changed after recording."
-                        ),
-                    }
-                },
-            )
         # Review fix (wave 1, cycle 2): finalize every submission that gained
         # a payment (the holder may differ from the payload submission), plus
         # the payload submission itself so its total stays fresh even when

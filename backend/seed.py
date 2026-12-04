@@ -124,23 +124,26 @@ PARTICIPANT_FILES_B = _load_participant_files(CHALLENGE_DIR_B)
 
 
 def _load_sidequest_flags() -> list[dict]:
-    """Side quest codes live in plaintext in organizer-restricted storage;
-    seed derives the runtime HMAC so verification matches whatever
-    JWT_SECRET the deployment runs under. organizer/sidequest-flags.json
-    keeps baked hashes plus a secret fingerprint for ops verification."""
+    """Side quest codes live in plaintext in untracked organizer-restricted
+    storage generated at packaging time; seed derives the runtime HMAC so
+    verification matches whatever JWT_SECRET the deployment runs under.
+    organizer/sidequest-flags.json keeps baked hashes plus a secret fingerprint
+    for ops verification."""
     path = ORGANIZER_DIR / "sidequest-flags.json"
     if not path.exists():
         raise SystemExit(
-            "organizer/sidequest-flags.json is missing; run python scripts/build_marina_challenge.py first"
+            "organizer/sidequest-flags.json is missing; run python scripts/build_marina_challenge.py --flags-only first"
         )
-    # Seeding derives the HMAC from plaintext at runtime (organizer-restricted
-    # storage), so side quest verification matches whatever JWT_SECRET the
-    # deployment runs under. organizer/sidequest-flags.json keeps the baked
-    # hashes plus a secret fingerprint for ops verification only.
+    # Seeding derives the HMAC from plaintext at runtime (untracked
+    # organizer-restricted storage produced by the packaging step), so side
+    # quest verification matches whatever JWT_SECRET the deployment runs
+    # under. organizer/sidequest-flags.json keeps the baked hashes plus a
+    # secret fingerprint for ops verification only.
     plaintext_path = ORGANIZER_DIR / "sidequest-plaintext.json"
     if not plaintext_path.exists():
         raise SystemExit(
-            "organizer/sidequest-plaintext.json is missing; run python scripts/build_marina_challenge.py first"
+            "organizer/sidequest-plaintext.json is missing; "
+            "run python scripts/build_marina_challenge.py --flags-only first"
         )
     data = json.loads(plaintext_path.read_text())
     return [
@@ -292,41 +295,6 @@ def _level3_workspace_brief() -> str:
             "organizer/l3-workspace-brief.md is missing; run python scripts/build_marina_challenge.py first"
         )
     return brief.read_text(encoding="utf-8")
-
-
-def _load_sidequest_flags() -> list[dict]:
-    """Side quest codes live in plaintext in untracked organizer-restricted
-    storage generated at packaging time; seed derives the runtime HMAC so
-    verification matches whatever JWT_SECRET the deployment runs under.
-    organizer/sidequest-flags.json keeps baked hashes plus a secret fingerprint
-    for ops verification."""
-    path = ORGANIZER_DIR / "sidequest-flags.json"
-    if not path.exists():
-        raise SystemExit(
-            "organizer/sidequest-flags.json is missing; run python scripts/build_marina_challenge.py --flags-only first"
-        )
-    # Seeding derives the HMAC from plaintext at runtime (untracked
-    # organizer-restricted storage produced by the packaging step), so side
-    # quest verification matches whatever JWT_SECRET the deployment runs
-    # under. organizer/sidequest-flags.json keeps the baked hashes plus a
-    # secret fingerprint for ops verification only.
-    plaintext_path = ORGANIZER_DIR / "sidequest-plaintext.json"
-    if not plaintext_path.exists():
-        raise SystemExit(
-            "organizer/sidequest-plaintext.json is missing; "
-            "run python scripts/build_marina_challenge.py --flags-only first"
-        )
-    data = json.loads(plaintext_path.read_text())
-    return [
-        {
-            "flag_key": f["flag_key"],
-            "plaintext": f["plaintext"],
-            "points": int(f["points"]),
-            "max_awards": int(f["max_awards"]),
-            "position_label": f["position_label"],
-        }
-        for f in data["flags"]
-    ]
 
 
 def _load_flag1() -> tuple[str, str, int, int, str]:

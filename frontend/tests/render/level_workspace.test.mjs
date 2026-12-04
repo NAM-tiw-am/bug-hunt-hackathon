@@ -16,18 +16,26 @@
 // through the app's api() module with the mocked fetch, the real AuthProvider
 // (its restoring state is the workspace's SSR boot state), and the router at
 // /level/3/run so useParams supplies the level number.
+//
+// SSR tier: prefetch is test-owned; the query-contract test below pins the
+// page's real queryFns (exact queryKey literals and request-URL fragments
+// read from the page source) so key/URL drift fails this suite (PDF-MAJ-4).
+// Real fetching and event-driven flows are covered by the client tier in
+// tests/render/client/.
 
 import { test } from 'node:test'
+import { readFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
 import { createElement } from 'react'
 import { renderToString } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, Routes, Route } from 'react-router-dom'
-import { startHarness, mockFetch, unmockFetch, assert } from './harness.mjs'
+import { startHarness, mockFetch, unmockFetch, plainText, assertQueryContract, assert } from './harness.mjs'
 
-/** react-dom/server text-separator normalization (see other render suites). */
-function plainText(html) {
-  return html.replaceAll('<!-- -->', '')
-}
+const PAGE_SRC = fileURLToPath(new URL('../../src/pages/participant/LevelWorkspace.tsx', import.meta.url))
+const SESSION_HOOKS_SRC = fileURLToPath(new URL('../../src/lib/event-session.ts', import.meta.url))
+const API_LEVELS_SRC = fileURLToPath(new URL('../../src/lib/api-levels.ts', import.meta.url))
+
 
 function levelSummary(levelNo, participantStatus, stageStatus = 'active') {
   return {
@@ -320,4 +328,35 @@ test('LevelWorkspace surfaces a rejected workspace fetch as the connection banne
     unmockFetch()
     await harness.stop()
   }
+})
+
+test("query contract: the prefetched keys and URLs appear in the pages' real queryFns (PDF-MAJ-4)", async () => {
+  // The SSR prefetch is test-owned; the fixtures above are aligned to the
+  // component, and this pin reads the real source so future key/URL drift
+  // fails here instead of rendering green from the prefetched cache.
+  const pageSrc = await readFile(PAGE_SRC, 'utf8')
+  assertQueryContract(
+    pageSrc,
+    [{ key: "['level-workspace', n]" }],
+    'src/pages/participant/LevelWorkspace.tsx',
+  )
+  const sessionSrc = await readFile(SESSION_HOOKS_SRC, 'utf8')
+  assertQueryContract(
+    sessionSrc,
+    [
+      { key: "['levels']" },
+      { key: "['progress']" },
+    ],
+    'src/lib/event-session.ts',
+  )
+  const apiLevelsSrc = await readFile(API_LEVELS_SRC, 'utf8')
+  assertQueryContract(
+    apiLevelsSrc,
+    [
+      { key: "'/v1/levels'" },
+      { key: "'/v1/progress'" },
+      { key: '/v1/levels/${level}/workspace' },
+    ],
+    'src/lib/api-levels.ts',
+  )
 })

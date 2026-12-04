@@ -28,7 +28,10 @@ def refresh_public_snapshot_if_published(s, stage_id: str) -> bool:
     against an already queued or running public refresh.
     """
     published = s.execute(
-        text("SELECT results_published_at FROM app.stages WHERE id = CAST(:s AS uuid)"),
+        # FOR SHARE (PDF-MIN-8): serializes against the publisher's stage-row
+        # FOR UPDATE in the same transaction the caller already opened, so a
+        # publication committing mid-correction cannot slip past this read.
+        text("SELECT results_published_at FROM app.stages WHERE id = CAST(:s AS uuid) FOR SHARE"),
         {"s": stage_id},
     ).first()
     if published is None or published[0] is None:

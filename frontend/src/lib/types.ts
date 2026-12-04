@@ -262,8 +262,6 @@ export interface ReviewDetail {
    * decides claim ownership on its own.
    */
   claimed_by_me?: boolean
-  /** User id of the reviewer holding the live claim, or null when unclaimed. */
-  claimed_by?: string | null
   submission: {
     id: string
     kind: SubmissionKind

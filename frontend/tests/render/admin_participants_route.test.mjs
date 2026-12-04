@@ -8,6 +8,12 @@
 //   2. the route table mounts the real page and nothing in src references the
 //      removed twin or its CSV wizard,
 //   3. the admin sidebar label matches the mounted page.
+//
+// SSR tier: prefetch is test-owned; the query-contract test below pins the
+// component's real queryFn (exact queryKey literal and request-URL fragment
+// read from the page source) so key/URL drift fails this suite (PDF-MAJ-4).
+// Real fetching and event-driven flows are covered by the client tier in
+// tests/render/client/.
 
 import { test } from 'node:test'
 import { readFile, readdir } from 'node:fs/promises'
@@ -18,31 +24,12 @@ import { createElement } from 'react'
 import { renderToString } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
-import { startHarness, mockFetch, unmockFetch, assert } from './harness.mjs'
+import { startHarness, mockFetch, unmockFetch, grepSrc, assertQueryContract, assert } from './harness.mjs'
 
 const SRC_ROOT = fileURLToPath(new URL('../../src', import.meta.url))
 const APP_SRC = join(SRC_ROOT, 'App.tsx')
+const PAGE_SRC = join(SRC_ROOT, 'pages/admin/Participants.tsx')
 
-/** Every .ts/.tsx file under src/ containing any of the given needles. */
-async function grepSrc(needles) {
-  const hits = []
-  async function walk(dir) {
-    for (const entry of await readdir(dir, { withFileTypes: true })) {
-      const full = join(dir, entry.name)
-      if (entry.isDirectory()) {
-        await walk(full)
-        continue
-      }
-      if (!/\.(ts|tsx)$/.test(entry.name)) continue
-      const text = await readFile(full, 'utf8')
-      for (const needle of needles) {
-        if (text.includes(needle)) hits.push(`${full} contains ${needle}`)
-      }
-    }
-  }
-  await walk(SRC_ROOT)
-  return hits
-}
 
 test('the routed participants page is the API-backed roster, not the sample store twin', async () => {
   const { load, stop } = await startHarness()
@@ -59,7 +46,9 @@ test('the routed participants page is the API-backed roster, not the sample stor
               id: '11111111-1111-4111-8111-111111111111',
               slug: 'fall-back',
               name: 'Fall Back 2026',
-              status: 'Live',
+              // lowercase enum, exactly what the API answers (NIT-27: this
+              // fixture used to carry an uppercase 'Live' the API never sends)
+              status: 'live',
               starts_at: null,
               ends_at: null,
               timezone: 'Asia/Kolkata',
@@ -156,4 +145,16 @@ test('the admin sidebar labels the participants section to match the mounted pag
     unmockFetch()
     await stop()
   }
+})
+
+test("query contract: the prefetched keys and URLs appear in the pages' real queryFns (PDF-MAJ-4)", async () => {
+  // The SSR prefetch is test-owned; the fixtures above are aligned to the
+  // component, and this pin reads the real source so future key/URL drift
+  // fails here instead of rendering green from the prefetched cache.
+  const src = await readFile(PAGE_SRC, 'utf8')
+  assertQueryContract(
+    src,
+    [{ key: "['admin-events']", url: "'/v1/admin/events'" }],
+    'src/pages/admin/Participants.tsx',
+  )
 })

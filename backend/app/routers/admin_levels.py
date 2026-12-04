@@ -241,7 +241,20 @@ def admin_bootstrap_levels(event_id: str, request: Request, p: Principal = Depen
     """Create the four level stages for an event if they are missing
     (kind='level', ordinals 1..4, synthetic draft windows)."""
     with app_session() as s:
-        require_event_in_tenant(s, event_id, p.tenant_id)  # REM-001 tenant scope
+        event = require_event_in_tenant(s, event_id, p.tenant_id)  # REM-001 tenant scope
+        # PDF-MIN-9: the four-level content readiness gate runs only on the
+        # live transition; bootstrapping after go-live would mint level stages
+        # that never passed it. Plain read: bootstrap is an organizer op.
+        if event["status"] not in ("draft", "configured", "ready"):
+            raise ApiError(
+                "VALIDATION_ERROR",
+                details={
+                    "status": (
+                        "cannot bootstrap level stages after go-live; the content readiness "
+                        "gate only runs on the live transition"
+                    )
+                },
+            )
         created = 0
         names = {
             1: "Level 1: Find the Bugs",

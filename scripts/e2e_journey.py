@@ -50,10 +50,10 @@ def check(name: str, ok: bool, detail: str = "") -> None:
 
 def login(client: httpx.Client, email: str, password: str) -> str:
     """Log in, retrying briefly while the per-IP login limiter is saturated."""
-    deadline = time.time() + 60
+    deadline = time.monotonic() + 60
     while True:
         r = client.post(f"{BASE}/v1/auth/login", json={"email": email, "password": password})
-        if r.status_code != 429 or time.time() > deadline:
+        if r.status_code != 429 or time.monotonic() > deadline:
             r.raise_for_status()
             return r.json()["access_token"]
         time.sleep(3)
@@ -68,16 +68,81 @@ _DEAD_BASELINE: int | None = None
 
 
 def _global_dead_count(staff: httpx.Client) -> int:
-    """Current GLOBAL dead-letter count (system health jobs.dead)."""
+    """Current GLOBAL dead-letter count (system health jobs.dead).
+
+    Fails loud on a non-200 or malformed health response: a silent 0 here
+    would zero the baseline and re-introduce the stale-dead-letter first-drain
+    failure this snapshot exists to prevent (R4-M9; same contract as
+    four_level_journey._global_dead_count)."""
     r = staff.get(f"{BASE}/v1/admin/system/health")
-    r.raise_for_status()
-    jobs = r.json().get("jobs", {}) or {}
+    if r.status_code != 200:
+        raise RuntimeError(f"system health unavailable for dead-letter baseline: [{r.status_code}] {r.text[:160]}")
+    try:
+        body = r.json()
+    except ValueError as err:
+        raise RuntimeError(f"system health returned a non-JSON body: {r.text[:160]}") from err
+    jobs = body.get("jobs") if isinstance(body, dict) else None
+    if not isinstance(jobs, dict):
+        raise RuntimeError(f"system health body has no jobs object: {r.text[:160]}")
     return int(jobs.get("dead", 0))
 
 
 def _dead_allowed() -> int:
     """Dead letters that may pre-exist without failing a drain (see above)."""
     return _DEAD_BASELINE if _DEAD_BASELINE is not None else 0
+
+
+def _queue_explicitly_empty(oc: httpx.Client) -> bool:
+    """Explicit empty-queue read confirming the drained streak (R4-M8a).
+
+    oldest_queued_age_s is int()-truncated server-side (COALESCE over
+    now() - created_at), so a job enqueued under a second ago also reads 0
+    and a burst of rapid enqueues can hold two consecutive age-0 polls. The
+    system health endpoint reports the live queued/running row counts
+    instead, so its zero is an actual empty queue (the same predicate
+    four_level_journey.jobs_drained waits on). A failing read counts as
+    "not empty" so the drain keeps polling until its own timeout fires.
+    """
+    if oc is None:
+        # Offline harness contract (scripts/architecture/test_harness_units.py):
+        # live_ops is scripted and no client exists, so the explicit read is
+        # unavailable and the age-0 streak alone is the drain predicate there.
+        return True
+    r = oc.get(f"{BASE}/v1/admin/system/health")
+    if r.status_code != 200:
+        return False
+    try:
+        jobs = (r.json() or {}).get("jobs")
+    except ValueError:
+        return False
+    if not isinstance(jobs, dict):
+        return False
+    try:
+        return int(jobs.get("queued", 0)) == 0 and int(jobs.get("running", 0)) == 0
+    except (TypeError, ValueError):
+        return False
+
+
+# REM-003 step-up elevation lasts STEP_UP_WINDOW_S = 300s server-side
+# (backend/app/deps.py); the late release and dispute blocks can start
+# minutes after the boot confirmation. Track the last confirmation with a
+# monotonic timestamp and re-confirm once most of the window has elapsed
+# (R4-M8c; 180s is 60% of the 300s window).
+_STEPUP_RECONFIRM_AFTER_S = 180.0
+_last_step_up_monotonic: float = 0.0
+
+
+def confirm_step_up(oc: httpx.Client) -> None:
+    """One organizer step-up confirmation; raises if the endpoint fails."""
+    global _last_step_up_monotonic
+    oc.post(f"{BASE}/v1/auth/step-up", json={"password": STAFF_PW}).raise_for_status()
+    _last_step_up_monotonic = time.monotonic()
+
+
+def ensure_step_up(oc: httpx.Client) -> None:
+    """Re-confirm organizer step-up when the elevation may be near expiry."""
+    if time.monotonic() - _last_step_up_monotonic > _STEPUP_RECONFIRM_AFTER_S:
+        confirm_step_up(oc)
 
 
 def live_ops(oc: httpx.Client, event_id: str) -> dict:
@@ -117,7 +182,13 @@ def drain_jobs(oc: httpx.Client, event_id: str, *, label: str = "worker drain", 
         }
         streak["drained"] = streak["drained"] + 1 if observation["oldest_queued_age_s"] == 0 else 0
         if streak["drained"] >= 2:
-            break
+            # The age-0 window: a job enqueued under a second ago also reads
+            # 0, so the streak alone is not an empty-queue proof while jobs
+            # are still being enqueued. Confirm with the explicit read; any
+            # queued or running work restarts the streak (R4-M8a).
+            if _queue_explicitly_empty(oc):
+                break
+            streak["drained"] = 0
         if time.monotonic() >= deadline:
             diagnostics = _drain_diagnostics(oc, event_id, observation)
             raise AssertionError(
@@ -232,7 +303,7 @@ def four_level_journey(oc: httpx.Client, event_id: str) -> None:
     long-lived client would be evicted by its own later logins.
     """
     print("== four-level journey ==")
-    oc.post(f"{BASE}/v1/auth/step-up", json={"password": STAFF_PW})
+    confirm_step_up(oc)
 
     lead = participant(TEAM1[0])
     non_lead = participant(TEAM1[1])
@@ -384,6 +455,9 @@ def four_level_journey(oc: httpx.Client, event_id: str) -> None:
             )
         drain_jobs(oc, event_id, label="review queue clear")
 
+    # R4-M8c: the queue clears and drains above can outlive the 300s step-up
+    # window; re-confirm the organizer elevation before the late release block.
+    ensure_step_up(oc)
     r = oc.post(f"{BASE}/v1/admin/stages/{l1_stage}/control", json={"action": "end", "reason": "e2e four-level end"})
     check("four-level: level 1 ended", r.status_code == 200, r.text[:150])
     r = oc.post(f"{BASE}/v1/admin/stages/{l1_stage}/release", json={"action": "evaluate", "reason": "e2e four-level"})
@@ -437,8 +511,7 @@ def main() -> int:
     org_token = login(c, "organizer@example.com", STAFF_PW)
     oc = httpx.Client(timeout=15, headers={"Authorization": f"Bearer {org_token}"})
     # REM-003/005: lifecycle routes are step-up gated and require an audited reason.
-    r = oc.post(f"{BASE}/v1/auth/step-up", json={"password": STAFF_PW})
-    r.raise_for_status()
+    confirm_step_up(oc)
     events = oc.get(f"{BASE}/v1/admin/events").json()["events"]
     event_id = events[0]["id"]
     # Snapshot pre-existing (stale, other-session) dead letters BEFORE journey
@@ -582,10 +655,10 @@ def main() -> int:
     # Both reports can produce review work. Release must not proceed while
     # either submission has an unresolved review item.
     expected_review_submissions = {receipt1["submission_id"], receipt5["submission_id"]}
-    deadline = time.time() + 15
+    deadline = time.monotonic() + 15
     queue = []
     review_items = []
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         queue = rc.get(f"{BASE}/v1/review/queue").json()["items"]
         review_items = [q for q in queue if q["submission_id"] in expected_review_submissions]
         if any(q["submission_id"] == receipt1["submission_id"] for q in review_items):
@@ -626,8 +699,9 @@ def main() -> int:
     )
 
     # --- 7. organizer records functional test results (step-up) ---------------
-    r = oc.post(f"{BASE}/v1/auth/step-up", json={"password": STAFF_PW})
-    check("organizer step-up ok", r.status_code == 200, r.text[:150])
+    # confirm_step_up raises on failure (louder than the recorded check it
+    # replaces) and stamps the monotonic clock the late blocks re-confirm from.
+    confirm_step_up(oc)
     r = oc.post(
         f"{BASE}/v1/admin/challenges/{fid}/ground-truth/test-results",
         json={"submission_id": receipt1["submission_id"], "tests_passed": 1, "tests_total": 1},
@@ -642,10 +716,10 @@ def main() -> int:
     # REM-058: CTF flag submissions share the per-file report cooldown, so the
     # correct flag retries until the cooldown window passes (bounded wait).
     flag_ok = {"kind": "ctf_flag", "flag_code": flag1_plaintext(), "title": "admin gate bypass flag"}
-    deadline = time.time() + 45
+    deadline = time.monotonic() + 45
     while True:
         r = pc.post(f"{BASE}/v1/submissions", json=flag_ok, headers={"Idempotency-Key": str(uuid.uuid4())})
-        if r.status_code == 202 or time.time() > deadline:
+        if r.status_code == 202 or time.monotonic() > deadline:
             break
         time.sleep(5)
     check("correct flag submitted", r.status_code == 202, r.text[:150])
@@ -667,7 +741,10 @@ def main() -> int:
         if not items:
             break
         for item in items:
-            rc.post(f"{BASE}/v1/review/items/{item['review_item_id']}/claim").raise_for_status()
+            claimed = rc.post(f"{BASE}/v1/review/items/{item['review_item_id']}/claim")
+            if claimed.status_code == 404:
+                continue  # another queue refresh removed a stale item (same skip as the section 6 sibling)
+            claimed.raise_for_status()
             rc.post(
                 f"{BASE}/v1/review/items/{item['review_item_id']}/decision",
                 json={
@@ -682,6 +759,9 @@ def main() -> int:
                 },
             ).raise_for_status()
         drain_jobs(oc, event_id, label="review queue clear")
+    # R4-M8c: the review queue clear above can take minutes; re-confirm the
+    # organizer elevation before the late release block.
+    ensure_step_up(oc)
     r = oc.post(f"{BASE}/v1/admin/stages/{stage_id}/control", json={"action": "end", "reason": "e2e rehearsal end"})
     check("stage ended", r.status_code == 200, r.text[:150])
     r = oc.post(f"{BASE}/v1/admin/stages/{stage_id}/release", json={"action": "evaluate", "reason": "e2e"})
@@ -717,7 +797,8 @@ def main() -> int:
     ex = oc.get(f"{BASE}/v1/admin/events/{event_id}/export/results")
     check("results CSV export", ex.status_code == 200 and "team" in ex.text.lower()[:200], ex.text[:120])
 
-    # dispute
+    # dispute (the organizer resolve below is step-up gated; R4-M8c)
+    ensure_step_up(oc)
     r = pc.post(
         f"{BASE}/v1/submissions/{receipt5['submission_id']}/dispute",
         json={"statement": "This duplicate of the delete-bug report was scored as needs_review; please confirm."},

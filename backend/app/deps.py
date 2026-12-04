@@ -13,7 +13,6 @@ import pathlib
 import threading
 import time
 import uuid
-from datetime import UTC
 
 import jwt
 from fastapi import Depends, Request
@@ -25,7 +24,7 @@ from starlette.websockets import WebSocket
 
 from . import security
 from .config import cors_origins
-from .db import app_session
+from .db import app_session, db_now
 from .errors import ApiError
 
 log = logging.getLogger(__name__)
@@ -257,8 +256,11 @@ def require_organizer(p: Principal = Depends(get_principal)) -> Principal:
 
 # --- DEC-6: data-driven role matrix ----------------------------------------
 #
-# Which roles may perform which actions lives in role_matrix.json next to this
-# file (JSON, not YAML: the backend carries no yaml dependency). The file is
+# Per DEC-6 the matrix in role_matrix.json next to this file governs the
+# review-queue actions ONLY (review.claim/decide/release/view). Other
+# privileged routes use the dedicated dependencies above (require_organizer,
+# admin_step_up_verified, require_staff); the JSON format itself carries no
+# comment syntax, so the scope note lives here. The file is
 # read and validated exactly once, at module import - i.e. at process boot -
 # and a malformed matrix (bad JSON, duplicate action, unknown role, empty
 # action list) raises RoleMatrixError and refuses to boot the process instead
@@ -423,7 +425,7 @@ def step_up_verified(request: Request, p: Principal = Depends(get_principal)) ->
     """
     if p.role not in ("organizer", "admin"):
         raise ApiError("AUTH_FORBIDDEN")
-    from datetime import datetime, timedelta
+    from datetime import timedelta
 
     with app_session() as s:
         row = s.execute(
@@ -431,7 +433,10 @@ def step_up_verified(request: Request, p: Principal = Depends(get_principal)) ->
             {"sid": p.session_id},
         ).first()
         step_up_at = row[0] if row else None
-    now = datetime.now(UTC)
+        # PDF-Q5: step_up_at is written by PostgreSQL now(); compare it against
+        # the DB clock (TIM-01/02) so app/DB skew cannot widen the step-up
+        # window. Same alignment as review.claim_item's claim-freshness check.
+        now = db_now(s)
     if step_up_at is None or step_up_at < now - timedelta(seconds=STEP_UP_WINDOW_S):
         raise ApiError("ADMIN_STEP_UP_REQUIRED")
     return p
