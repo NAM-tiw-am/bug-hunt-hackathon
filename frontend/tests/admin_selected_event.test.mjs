@@ -13,7 +13,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
+import { readFile, readdir } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 
 const ADMIN_PAGE_DIR = fileURLToPath(new URL('../src/pages/admin/', import.meta.url))
@@ -136,4 +136,22 @@ test('no admin page defaults the event with a blind events[0] fallback (issue #1
       `must be removed from the admin pages — the SelectedEventProvider owns the default now:\n  ` +
       `${offenders.join('\n  ')}`,
   )
+})
+
+
+test('admin pages do not own a duplicate events-list query or GET', async () => {
+  const files = (await readdir(ADMIN_PAGE_DIR)).filter((file) => file.endsWith('.tsx'))
+  const duplicateQueries = []
+  const directListGets = []
+  const queryKeyRe = /queryKey\s*:\s*\[\s*['"]admin-events['"]/
+  const listGetRe = /api(?:<[^>]+>)?\(\s*['"]\/v1\/admin\/events['"]\s*\)/
+
+  for (const file of files) {
+    const src = await readPage(file)
+    if (queryKeyRe.test(src)) duplicateQueries.push(file)
+    if (listGetRe.test(src)) directListGets.push(file)
+  }
+
+  assert.deepEqual(duplicateQueries, [], \`admin pages must not declare duplicate ['admin-events'] query keys: \${duplicateQueries.join(', ')}\`)
+  assert.deepEqual(directListGets, [], \`admin pages must not fetch the events list directly: \${directListGets.join(', ')}\`)
 })
