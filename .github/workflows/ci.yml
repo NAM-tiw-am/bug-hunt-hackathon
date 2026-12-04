@@ -341,11 +341,15 @@ jobs:
     env:
       CI_DB: bughunt
       PGPORT: 5433
+      # Seed/operator defaults. The three runtime processes below each get
+      # their OWN role DSN inline (app_api / admin_api+gt_author /
+      # evaluator_app+gt_reader); DATABASE_URL_GT is deliberately NOT set at
+      # job level — seed derives the gt_author DSN itself, and the
+      # participant process must never see a GT variable (fail-closed boot).
       DATABASE_URL_APP: postgresql+psycopg://app_api:app_api_dev@127.0.0.1:5433/bughunt
-      DATABASE_URL_GT: postgresql+psycopg://gt_admin:gt_admin_dev@127.0.0.1:5433/bughunt
       # F-D-06/07 (DB-5): seed.py --reset runs its TRUNCATE statements on the
       # privileged owner connection (pgadmin, trust auth in the service
-      # container); the app_api runtime role no longer holds TRUNCATE.
+      # container); no runtime role holds TRUNCATE.
       DATABASE_URL_ADMIN: postgresql+psycopg://pgadmin@127.0.0.1:5433/bughunt
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (actions/checkout)
@@ -384,22 +388,55 @@ jobs:
         run: |
           cd backend
           python seed.py --reset
-      - name: Start API and worker
+      - name: Start the split stack (participant :8100, staff :8101, evaluator worker)
         run: |
           cd backend
-          python -m uvicorn app.main:app --host 127.0.0.1 --port 8100 > /tmp/api.log 2>&1 &
-          python worker.py > /tmp/worker.log 2>&1 &
-      - name: Wait for API health
+          # Participant API — its startup validation fails closed if ANY GT/
+          # admin env name reaches it, so those are stripped (env -u) exactly
+          # like scripts/run_dev.sh does. VERIFICATION_SECRET (PR #71 review /
+          # D-005) is set on ALL THREE processes — the audit-chain family keys
+          # off it, and a worker-only setting would mint chain links the APIs
+          # cannot verify (mixed roots break release-time chain verification).
+          nohup env -u DATABASE_URL_GT -u DATABASE_URL_ADMIN \
+            DATABASE_URL_APP="postgresql+psycopg://app_api:app_api_dev@127.0.0.1:5433/bughunt" \
+            VERIFICATION_SECRET="dev-verification-secret-not-for-production-0123456789abcdef" \
+            python -m uvicorn app.participant_app:app --host 127.0.0.1 --port 8100 > /tmp/participant-api.log 2>&1 &
+          # Staff/admin API — app side on admin_api, GT authoring on gt_author
+          # (REM-002 Wave 3 role matrix; passwords are the ci_bootstrap_db.sh
+          # dev defaults, re-synced from the *_PASSWORD envs when set).
+          nohup env -u DATABASE_URL_ADMIN \
+            DATABASE_URL_APP="postgresql+psycopg://admin_api:admin_api_dev@127.0.0.1:5433/bughunt" \
+            DATABASE_URL_GT="postgresql+psycopg://gt_author:gt_author_dev@127.0.0.1:5433/bughunt" \
+            VERIFICATION_SECRET="dev-verification-secret-not-for-production-0123456789abcdef" \
+            python -m uvicorn app.staff_app:app --host 127.0.0.1 --port 8101 > /tmp/staff-api.log 2>&1 &
+          # Evaluator worker — app side on evaluator_app, GT read-only on
+          # gt_reader (identity pinning refuses any other pair).
+          # VERIFICATION_SECRET (PR #71 review / D-005): the worker's keyed
+          # outputs (receipt codes, flag hashes, audit-chain links) derive
+          # from the verification root, and its boot gate requires the
+          # variable in every environment — the dev-marked default matches
+          # scripts/run_dev.sh (the production gate refuses this spelling).
+          nohup env -u DATABASE_URL_ADMIN \
+            DATABASE_URL_APP="postgresql+psycopg://evaluator_app:evaluator_app_dev@127.0.0.1:5433/bughunt" \
+            DATABASE_URL_GT="postgresql+psycopg://gt_reader:gt_reader_dev@127.0.0.1:5433/bughunt" \
+            VERIFICATION_SECRET="dev-verification-secret-not-for-production-0123456789abcdef" \
+            python evaluator_worker.py > /tmp/worker.log 2>&1 &
+      - name: Wait for API health (both origins)
         run: |
-          for i in $(seq 1 30); do
-            curl -f http://127.0.0.1:8100/health >/dev/null 2>&1 && exit 0
-            sleep 1
-          done
-          echo "API did not become healthy" >&2
-          tail -n 50 /tmp/api.log
-          exit 1
+          wait_for() {
+            local port="$1" log="$2"
+            for i in $(seq 1 30); do
+              curl -f "http://127.0.0.1:$port/health" >/dev/null 2>&1 && return 0
+              sleep 1
+            done
+            echo "API on port $port did not become healthy" >&2
+            tail -n 50 "$log" >&2
+            exit 1
+          }
+          wait_for 8100 /tmp/participant-api.log
+          wait_for 8101 /tmp/staff-api.log
       - name: Run e2e journey (exits nonzero on any failure, see docstring in scripts/e2e_journey.py)
-        run: python scripts/e2e_journey.py
+        run: python scripts/e2e_journey.py --base http://127.0.0.1:8100 --staff-base http://127.0.0.1:8101
         # the journey script itself exits nonzero on failure
       # The four-level journey (scripts/four_level_journey.py) is contracted to
       # run against a freshly seeded database: it drives event -> ready -> live
@@ -413,13 +450,18 @@ jobs:
           cd backend
           python seed.py --reset
       - name: Run four-level journey with per-ticket L3/L4 scoring assertions
-        run: python scripts/four_level_journey.py
+        run: python scripts/four_level_journey.py --base http://127.0.0.1:8100 --staff-base http://127.0.0.1:8101
       # PDF-NIT-35: a hung or failing journey used to leave no server-side
-      # diagnostics (the health step above tails /tmp/api.log only on the boot
-      # path). Dump the last 100 log lines whenever any earlier step failed.
-      - name: Dump API log tail (on failure)
+      # diagnostics (the health step above tails the split-stack API logs only
+      # on the boot path). Dump the last 100 log lines whenever any earlier
+      # step failed. REM-002 split stack: the participant API (:8100) and the
+      # staff API (:8101) each keep their own log, so both are tailed here,
+      # alongside the evaluator worker's log.
+      - name: Dump API log tails (on failure)
         if: failure()
-        run: tail -n 100 /tmp/api.log 2>/dev/null || true
+        run: |
+          tail -n 100 /tmp/participant-api.log 2>/dev/null || true
+          tail -n 100 /tmp/staff-api.log 2>/dev/null || true
       - name: Dump worker log tail (on failure)
         if: failure()
         run: tail -n 100 /tmp/worker.log 2>/dev/null || true
@@ -539,6 +581,19 @@ jobs:
       GT_ADMIN_PASSWORD: smoke-gt-admin-password
       SCHEDULER_PASSWORD: smoke-scheduler-password
       JWT_SECRET: smoke-jwt-secret-0123456789abcdef0123456789abcdef
+      # VERIFICATION_SECRET (PR #71 review / D-005): docker-compose.yml marks
+      # it required on all three services (${VAR:?} interpolation), so this
+      # job must provide a dev-marked value too or every compose subcommand
+      # (build/up/logs/down) fails at interpolation time. Same dev marker the
+      # e2e job and scripts/run_dev.sh use; the production gate refuses this
+      # spelling by rule.
+      VERIFICATION_SECRET: smoke-verification-secret-not-for-production-0123456789abcdef
+      # JWT_SECRET_STAFF (REM-002): the staff-api service requires its own
+      # signing root (${VAR:?}); dev-marked like the participant root above.
+      JWT_SECRET_STAFF: smoke-jwt-secret-staff-not-for-production-0123456789abcdef
+      # STAFF_FRONTEND_ORIGIN (REM-002 Wave 4): the staff-api's CORS origin for
+      # the staff SPA; the compose staff-frontend service serves it on :5174.
+      STAFF_FRONTEND_ORIGIN: http://localhost:5174
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (actions/checkout)
       - name: Build the backend image

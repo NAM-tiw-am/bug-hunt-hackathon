@@ -19,6 +19,13 @@ CATALOG: dict[str, tuple[int, str]] = {
     "AUTH_SESSION_REVOKED": (401, "Your session ended. Please sign in again."),
     "AUTH_RATE_LIMITED": (429, "Too many attempts. Try again in {n} seconds."),
     "AUTH_FORBIDDEN": (403, "You do not have access to this."),
+    # PR-71 review finding 4 (P2): the shared login route refuses a VALID
+    # credential on the portal that does not serve its role. 403 + a dedicated
+    # code (not a 401) because the caller just proved password ownership: the
+    # response is a portal handoff the frontend renders as a notice with the
+    # target portal URL (details.portal / details.portal_url), never a generic
+    # failure. Raise sites specialize the message per direction.
+    "AUTH_WRONG_PORTAL": (403, "This account signs in on a different portal."),
     "RULES_NOT_ACCEPTED": (403, "Please accept the current rules to continue."),
     "ROUND_NOT_ACTIVE": (409, "This round is not active."),
     "ROUND_PAUSED": (409, "The round is paused. Your timer is stopped."),
