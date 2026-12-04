@@ -707,6 +707,12 @@ def main(reset: bool) -> None:
                 # The explicit ledger truncation keeps the intent visible even
                 # though the CASCADE above usually already includes it.
                 "TRUNCATE app.score_ledger_entries RESTART IDENTITY CASCADE",
+                # 0030: authored side-quest revisions are append-only for every
+                # runtime role (the row trigger rejects DELETE), so the reset
+                # clears them here under the same replica-role bypass the
+                # append-only ledger uses. Referenced rows (events, stages,
+                # users) are deleted later in the app-role pass.
+                "DELETE FROM app.sidequest_revisions",
             ):
                 s.execute(text(stmt))
         # The reset now spans three transactions (privileged TRUNCATEs above,
