@@ -310,7 +310,7 @@ test('a failed refresh preserves a cross-tab selection absent from cached events
       assert.equal(page.$('#guard-selection').textContent, EVENT_B.id)
       route.status = 503
       route.body = { error: { code: 'SERVICE_UNAVAILABLE', message: 'Events are temporarily unavailable.', request_id: 'events-fail', details: {} } }
-      await click(page.$('button').find((button) => button.textContent === 'Refresh events'))
+      await click(page.$$('button').find((button) => button.textContent === 'Refresh events'))
       await waitFor(() => page.text().includes('Could not load events'), 'failed refresh should render the retry banner')
       assert.equal(page.$('#guard-selection').textContent, EVENT_B.id, 'a failed refresh is not evidence that B disappeared')
       assert.ok(page.$$('button').some((button) => button.textContent === 'Retry'))
