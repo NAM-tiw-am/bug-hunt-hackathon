@@ -1748,7 +1748,7 @@ export default function AdminDashboard() {
             )}
           </div>
         )}
-        {!eventsLoading && events.length === 0 && (
+        {!eventsLoading && !eventsError && events.length === 0 && (
           <p className="muted small">No events exist yet. Create one below to unlock the rest of the console.</p>
         )}
       </header>

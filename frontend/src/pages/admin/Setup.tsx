@@ -304,7 +304,7 @@ export default function AdminSetup() {
       {eventsError && <ErrorBanner error={eventsError} onRetry={() => void refetchEvents()} />}
       {error && <div className="banner banner-tone-danger" role="alert">{error}</div>}
       {notice && <div className="banner banner-tone-ok" role="status">{notice}</div>}
-      {!eventsLoading && events.length === 0 && <EmptyState title="No events yet" note="Create an event in Operations before setting up its stages and teams." />}
+      {!eventsLoading && !eventsError && events.length === 0 && <EmptyState title="No events yet" note="Create an event in Operations before setting up its stages and teams." />}
 
       {eventId && (
         <>

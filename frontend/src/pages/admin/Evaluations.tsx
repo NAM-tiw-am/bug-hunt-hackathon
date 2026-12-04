@@ -71,7 +71,7 @@ export default function AdminEvaluations() {
       </div>
       {eventsLoading && <LoadingShell label="Loading events" />}
       {eventsError && <ErrorBanner error={eventsError} onRetry={() => void refetchEvents()} />}
-      {!eventsLoading && events.length === 0 && (
+      {!eventsLoading && !eventsError && events.length === 0 && (
         <EmptyState title="No events yet" note="Create an event under live operations to see its pipeline state." />
       )}
 
