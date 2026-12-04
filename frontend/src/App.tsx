@@ -159,7 +159,7 @@ export default function App() {
         }
       >
         <Route index element={<AdminOverview />} />
-        {/* Route paths are stable so notification deep-links keep working:
+        {/* Route paths are stable so existing bookmarks/links keep resolving:
             /admin/participants serves the real roster page and /admin/event-config
             the real setup page. */}
         <Route path="participants" element={<AdminParticipants />} />

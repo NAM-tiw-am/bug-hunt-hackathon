@@ -1,4 +1,4 @@
-Status: describes the implementation as of 2026-12-02
+Status: describes the implementation as of 2026-12-04
 
 # Deployment Runbook
 
@@ -28,6 +28,7 @@ Steps:
 3. Seed (dev only, known credentials): `cd backend && python seed.py` (add `--reset` to clear first).
    - Prints seeded staff/participant credentials (`Dev-only!Passw0rd!`). No invitation tokens are generated.
    - Never run against a live deployment.
+   - By default the seed ingests the clean challenge sources (`challenge-app/` and `challenge-app-option-b/`), which carry no planted defects, while the seeded ground truth (anchor hashes and line ranges) was resolved against the generated injected trees. For a dev-profile event that participants will actually play, set `MARINA_CHALLENGE_DIR` and `MARINA_CHALLENGE_DIR_B` to the generated injected trees (e.g. `../challenge-app-injected` and `../challenge-app-option-b-injected`) before seeding; seed.py warns when the served tree does not resolve the ground-truth anchors. Seeding the clean sources is expected for local development and automated tests.
    - Shortcut: `bash scripts/run_dev.sh` performs steps 1-4 (add `--no-seed` / `--reset-seed`).
 4. API + worker:
    - `cd backend && python -m uvicorn app.main:app --host 127.0.0.1 --port 8100`.
@@ -139,6 +140,7 @@ For releases that apply migrations `0006_remove_legacy_account_tokens.sql`, `000
    - Stage config and rule_set_hash were fixed at stage creation.
    - After this, changes require a reason and a new revision (DAT-04).
 3. T-30: verify the challenge is sealed and published, ground truth entered, assignment row exists (check `GET /v1/assignments` as a test participant).
+   - The ingested participant files must come from the generated injected trees, not the clean sources, for both options: a challenge built from the clean trees gives participants nothing to find, and the ground-truth coordinates would reference files participants never see. The seed-time anchor warning covers the seed path; challenge uploads via the admin API must likewise use the injected trees.
 4. T-15: check all readiness items (`GET .../readiness`).
    - Any `unchecked` item blocks going live.
    - Confirm the 50-user load test gate (readiness item `load_test_50`) is checked.

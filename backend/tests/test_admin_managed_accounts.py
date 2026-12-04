@@ -293,6 +293,15 @@ def test_staff_directory_ledger_read_and_admin_session_revocation(client):
     assert refused.status_code == 403
     assert refused.json()["error"]["code"] == "ADMIN_STEP_UP_REQUIRED"
 
+    # An organizer is denied even with a fresh step-up: this revocation path is
+    # admin-only, not step-up-only. Mutation guard — if admin_step_up_verified
+    # ever started accepting organizers, any staff role could kill arbitrary
+    # tenant sessions (including participants').
+    org.post("/v1/auth/step-up", json={"password": STAFF_PW}).raise_for_status()
+    refused_organizer = org.post(f"/v1/admin/sessions/{session_id}/revoke")
+    assert refused_organizer.status_code == 403
+    assert refused_organizer.json()["error"]["code"] == "AUTH_FORBIDDEN"
+
     revoked = admin.post(f"/v1/admin/sessions/{session_id}/revoke")
     assert revoked.status_code == 200, revoked.text
     assert revoked.json()["ok"] is True

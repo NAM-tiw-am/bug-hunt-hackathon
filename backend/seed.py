@@ -513,6 +513,64 @@ def anchor_hash(path: Path, lineno: int) -> str:
     return hashlib.sha256(window.encode()).hexdigest()
 
 
+def _gt_anchor_alignment(base_dir: Path, bugs: list) -> tuple[int, int]:
+    """Re-validate manifest GT primary anchors against the tree about to be served.
+
+    Manifest bugs carry pre-resolved 3-line locations whose anchor hashes were
+    resolved against the generated injected tree at build time: the hash covers
+    the stored [line_start, line_end] window, centered on the defective line.
+    This recomputes each primary anchor hash against the participant tree
+    seeding is about to ingest, so a clean-source tree (the default when
+    MARINA_CHALLENGE_DIR / MARINA_CHALLENGE_DIR_B are unset) is detected instead
+    of silently scoring participants against coordinates for files they never
+    see. Returns (matched, checked); only primary anchors with a resolved line
+    range and hash are checked.
+    """
+    matched = checked = 0
+    for bug in bugs:
+        for loc in bug["locations"]:
+            if not loc.get("primary") or loc.get("line_start") is None or not loc.get("anchor_hash"):
+                continue
+            checked += 1
+            path = base_dir / loc["file_path"]
+            if not path.is_file():
+                continue
+            try:
+                lines = path.read_text(encoding="utf-8").splitlines()
+            except (OSError, UnicodeDecodeError):
+                continue
+            # Same 3-line window anchor_hash() hashes, expressed through the
+            # stored range (line_start is the defective line minus one).
+            window = "\n".join(lines[max(0, int(loc["line_start"]) - 1) : int(loc["line_end"])])
+            if hashlib.sha256(window.encode()).hexdigest() == loc["anchor_hash"]:
+                matched += 1
+    return matched, checked
+
+
+def _warn_on_unplanted_challenge_trees() -> None:
+    """Warn when a served participant tree does not carry the planted defects.
+
+    The GT manifests describe the generated injected trees. Seeding with the
+    clean sources (default env) gives participants a defect-free app while the
+    GT coordinates reference injected-tree lines, so a live event would have
+    nothing to find. The warning never blocks seeding: dev/test profiles
+    legitimately seed clean trees.
+    """
+    for label, base_dir, bugs in (
+        ("option A", CHALLENGE_DIR, GT_BUGS),
+        ("option B", CHALLENGE_DIR_B, GT_BUGS_B),
+    ):
+        matched, checked = _gt_anchor_alignment(base_dir, bugs)
+        if checked and matched < checked:
+            print(
+                f"WARNING: {label}: only {matched}/{checked} ground-truth anchors resolve in the served "
+                f"participant tree ({base_dir.name}); it does not carry the planted defects. For a live "
+                "event, point MARINA_CHALLENGE_DIR / MARINA_CHALLENGE_DIR_B at the generated injected "
+                "trees so participants hunt the defects the GT coordinates describe (dev/test seeding of "
+                "the clean sources is fine)."
+            )
+
+
 def _target_db_name() -> str:
     """Database name from the app connection URL, without query parameters."""
     name = (settings.database_url_app.rsplit("/", 1)[-1] or "").lower()
@@ -1006,6 +1064,7 @@ def main(reset: bool) -> None:
             details={"users": len(users), "teams": len(teams)},
         )
 
+    _warn_on_unplanted_challenge_trees()
     with gt_session() as g:
         _seed_ground_truth(g, challenge_id, CHALLENGE_DIR, GT_BUGS, list(GT_FLAGS) + list(SIDEQUEST_FLAGS))
         _seed_ground_truth(g, challenge_b_id, CHALLENGE_DIR_B, GT_BUGS_B, GT_FLAGS_B)
@@ -1034,7 +1093,7 @@ def main(reset: bool) -> None:
                 "c": challenge_b_id,
                 "p": json.dumps(
                     {
-                        "bugs": [b["code"] if isinstance(b, dict) else b[0] for b in GT_BUGS_B],
+                        "bugs": [b["code"] for b in GT_BUGS_B],
                         "flags": [f["flag_key"] if isinstance(f, dict) else f[0] for f in GT_FLAGS_B],
                         "levels": sorted({int(b["level"]) for b in GT_BUGS_B}),
                     }
