@@ -2,3 +2,5 @@ fastapi>=0.110,<1
 uvicorn>=0.27,<1
 httpx>=0.27,<1
 pytest>=7.4,<9
+# opentelemetry-api 1.46.0 breaks fastapi telemetry get_logger (_mount_prefix); require the fix
+opentelemetry-api>=1.46.1
