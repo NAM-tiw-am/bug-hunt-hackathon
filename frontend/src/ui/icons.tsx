@@ -224,3 +224,14 @@ export function ReceiptIcon(props: IconProps) {
     props,
   )
 }
+
+export function SidequestIcon(props: IconProps) {
+  return svg(
+    <>
+      {/* pennant quest flag on a pole with a small base */}
+      <path d="M6 3.5v17" />
+      <path d="M6 4.5h11.5l-3 4 3 4H6" />
+    </>,
+    props,
+  )
+}

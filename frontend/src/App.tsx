@@ -35,6 +35,7 @@ import AdminSetup from './pages/admin/Setup'
 import AdminAccounts from './pages/admin/AdminAccounts'
 import AdminNotificationCentre from './pages/admin/NotificationCentre'
 import AdminChallengeTools from './pages/admin/ChallengesTabs'
+import AdminSidequestEditor from './pages/admin/SidequestEditor'
 import AdminLogin from './pages/admin/AdminLogin'
 import Dashboard from './pages/participant/Dashboard'
 
@@ -174,6 +175,8 @@ export default function App() {
         <Route path="notifications" element={<AdminNotificationCentre />} />
         <Route path="operations" element={<AdminDashboard />} />
         <Route path="challenges" element={<AdminChallengeTools />} />
+        {/* ADM-GAP-06D: structured side-quest authoring with versioned revisions */}
+        <Route path="sidequest" element={<AdminSidequestEditor />} />
       </Route>
 
       <Route path="*" element={<NotFound />} />
