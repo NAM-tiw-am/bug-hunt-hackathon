@@ -40,7 +40,17 @@ export function resolveSelection(input: {
   dataRequestId: number
 }): SelectionResolution {
   const { events, eventId, persistedId, pending, dataRequestId } = input
-  if (events.length === 0) return { action: 'keep', clearPending: false }
+  if (events.length === 0) {
+    // A create response can arrive before the refetch that includes the new
+    // event. A request that started before that create cannot authoritatively
+    // report an empty list, so hold the optimistic selection until a newer one.
+    if (pending && dataRequestId <= pending.afterRequestId) return { action: 'hold' }
+    // A definitive empty result means the selected event no longer exists.
+    // Clear the stale selection so pages do not query a deleted event; keep an
+    // already-empty selection untouched to avoid redundant writes.
+    if (!eventId) return { action: 'keep', clearPending: false }
+    return { action: 'set', id: '' }
+  }
 
   if (eventId && events.some((event) => event.id === eventId)) {
     return { action: 'keep', clearPending: pending?.id === eventId }
