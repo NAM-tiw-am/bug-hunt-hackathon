@@ -70,7 +70,7 @@ function validateFlagForm(
 export default function GroundTruthFlags() {
   // Event context (F2): the picker and every event-scoped query follow the
   // same selected event as the shell and the other admin surfaces.
-  const { eventId, setEventId, events, isLoading: eventsLoading } = useSelectedEvent()
+  const { eventId, setEventId, events, isLoading: eventsLoading, error: eventsError, refetch: refetchEvents } = useSelectedEvent()
   const [challengeId, setChallengeId] = useState('')
   const [stepUpUntil, setStepUpUntil] = useState<number | null>(null)
   const { nowMs, elevated } = useStepUpWindow(stepUpUntil)
@@ -181,6 +181,7 @@ export default function GroundTruthFlags() {
       </header>
 
       {eventsLoading && <LoadingShell label="Loading events" />}
+      {eventsError && <ErrorBanner error={eventsError} onRetry={() => void refetchEvents()} />}
 
       <div className="grid-2">
         <Field label="Event" htmlFor="flags-event" required>

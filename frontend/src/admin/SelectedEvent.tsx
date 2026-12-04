@@ -29,6 +29,10 @@ interface SelectedEventContextValue {
   eventId: string
   setEventId: (id: string) => void
   isLoading: boolean
+  /** The events query error, so a page can surface a retry path on an outage. */
+  error: Error | null
+  /** Refetch the events list (paired with `error` for the retry control). */
+  refetch: () => void
 }
 
 const SelectedEventContext = createContext<SelectedEventContextValue>({
@@ -37,6 +41,8 @@ const SelectedEventContext = createContext<SelectedEventContextValue>({
   eventId: '',
   setEventId: () => {},
   isLoading: false,
+  error: null,
+  refetch: () => {},
 })
 
 export function SelectedEventProvider({ children }: { children: ReactNode }) {
@@ -77,8 +83,10 @@ export function SelectedEventProvider({ children }: { children: ReactNode }) {
       eventId,
       setEventId,
       isLoading: eventsQ.isLoading,
+      error: eventsQ.error,
+      refetch: eventsQ.refetch,
     }),
-    [events, eventId, eventsQ.isLoading],
+    [events, eventId, eventsQ.isLoading, eventsQ.error, eventsQ.refetch],
   )
 
   return <SelectedEventContext.Provider value={value}>{children}</SelectedEventContext.Provider>

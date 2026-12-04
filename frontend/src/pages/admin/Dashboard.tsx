@@ -1722,7 +1722,7 @@ export default function AdminDashboard() {
   // follow the same selected event as the shell and the other admin surfaces
   // instead of defaulting to the first seeded event. onCreated below selects
   // the just-created event through the shared context.
-  const { event: selected, eventId, setEventId, events, isLoading: eventsLoading } = useSelectedEvent()
+  const { event: selected, eventId, setEventId, events, isLoading: eventsLoading, error: eventsError, refetch: refetchEvents } = useSelectedEvent()
 
   return (
     <div className="stack-lg">
@@ -1752,6 +1752,8 @@ export default function AdminDashboard() {
           <p className="muted small">No events exist yet. Create one below to unlock the rest of the console.</p>
         )}
       </header>
+
+      {eventsError && <ErrorBanner error={eventsError} onRetry={() => void refetchEvents()} />}
 
       <EventsSection selectedId={eventId} onCreated={(createdId) => setEventId(createdId)} />
 

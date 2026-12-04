@@ -127,11 +127,11 @@ test('the Participants page renders its loading shell before the events list res
   }
 })
 
-// F2: the events query (and its error surface) moved to the shared
-// SelectedEvent provider, so the page no longer owns an events error banner;
-// a failed events fetch degrades to the empty state below, consistent with
-// Overview/Infrastructure. The provider's own wiring is covered by the
-// route/guard suites' query-contract pins.
+// F2: the events query moved to the shared SelectedEvent provider, which also
+// exposes its error/refetch. A page renders the connection banner with a Retry
+// control when the events fetch fails (see the rejected-fetch test below); an
+// empty list is not an error and degrades to the empty state. The provider's
+// own wiring is covered by the route/guard suites' query-contract pins.
 test('an empty events list renders only the selector placeholder and no roster panels', async () => {
   const harness = await startHarness()
   try {
@@ -149,6 +149,31 @@ test('an empty events list renders only the selector placeholder and no roster p
     assert.ok(!html.includes('Registered participant roster'), 'no roster panel without a selected event')
     assert.ok(!html.includes('No teams'), 'no teams empty-state without a selected event')
     assert.equal(calls.length, 1, 'exactly the events list GET fired')
+  } finally {
+    unmockFetch()
+    await harness.stop()
+  }
+})
+
+test('a rejected events fetch surfaces the connection banner with the NETWORK code and Retry', async () => {
+  const harness = await startHarness()
+  try {
+    // No route matches /v1/admin/events: the harness rejects the fetch, which
+    // api() normalizes to a NETWORK ApiRequestError the shared context exposes.
+    const calls = mockFetch([])
+    const { html } = await renderPage(harness, {
+      queries: [{ key: ['admin-events'], path: '/v1/admin/events', reject: true }],
+    })
+    assert.ok(html.includes('Connection problem'), 'the connection banner title renders')
+    assert.ok(html.includes('Cannot reach the platform API. Check your connection and retry.'), 'the network message renders')
+    assert.ok(html.includes('>Retry</button>'), 'the retry control renders')
+    // The error path must not leak a half-loaded roster or selector data.
+    assert.ok(!html.includes('Loading events'), 'the loading shell is replaced by the error surface')
+    assert.ok(!html.includes('Register participant'), 'no registration panel renders on error')
+    assert.equal((html.match(/<option/g) ?? []).length, 1, 'the selector carries only its placeholder option on error')
+    // The rejected request is still on the wire log (recorded before matching).
+    assert.equal(calls.length, 1, 'the rejected events GET was attempted once')
+    assert.equal(calls[0].path, '/v1/admin/events')
   } finally {
     unmockFetch()
     await harness.stop()

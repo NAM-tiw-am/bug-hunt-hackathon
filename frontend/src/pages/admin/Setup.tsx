@@ -56,7 +56,7 @@ export default function AdminSetup() {
   // Event context (F2): the picker, the header and every event-scoped panel
   // follow the same selected event as the shell and the other admin surfaces
   // instead of defaulting to the first seeded event.
-  const { event: selectedEvent, eventId, setEventId, events, isLoading: eventsLoading } = useSelectedEvent()
+  const { event: selectedEvent, eventId, setEventId, events, isLoading: eventsLoading, error: eventsError, refetch: refetchEvents } = useSelectedEvent()
   const [stageId, setStageId] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -301,6 +301,7 @@ export default function AdminSetup() {
       </header>
 
       {eventsLoading && <LoadingShell label="Loading events" />}
+      {eventsError && <ErrorBanner error={eventsError} onRetry={() => void refetchEvents()} />}
       {error && <div className="banner banner-tone-danger" role="alert">{error}</div>}
       {notice && <div className="banner banner-tone-ok" role="status">{notice}</div>}
       {!eventsLoading && events.length === 0 && <EmptyState title="No events yet" note="Create an event in Operations before setting up its stages and teams." />}
