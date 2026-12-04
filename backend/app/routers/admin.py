@@ -79,12 +79,16 @@ def _finalize_preflight(session, event_id: str) -> tuple[bool, list[str]]:
     # Review items are open -> claimed -> decided; 'in_review' is a submission
     # status, not a review-item status, so counting IN ('open','in_review')
     # let a claimed (assigned but undecided) item through. Anything not yet
-    # decided blocks finalization, matching jobs.stage_release_blockers.
+    # decided blocks finalization, matching jobs.stage_release_blockers --
+    # including its auto_accept_confirm exclusion: that item is auto-decided
+    # in the publication transaction, so blocking on it here would wedge the
+    # release the auto-decision is waiting for (PR #114 review F3b).
     open_reviews = session.execute(
         text(
             "SELECT count(*) FROM app.review_items ri "
             "JOIN app.submissions s ON s.id = ri.submission_id "
-            "WHERE s.event_id = CAST(:e AS uuid) AND ri.status <> 'decided'"
+            "WHERE s.event_id = CAST(:e AS uuid) AND ri.status <> 'decided' "
+            "AND COALESCE(ri.reason, '') <> 'auto_accept_confirm'"
         ),
         {"e": event_id},
     ).scalar_one()
@@ -1036,8 +1040,12 @@ def requeue_dead_job(job_id: str, request: Request, p: Principal = Depends(step_
             raise ApiError("VALIDATION_ERROR", details={"job_id": f"Job is {row['status']}, not dead."})
         s.execute(
             text(
+                # lease_owner is cleared with lease_until like every other
+                # requeue path (jobs.py fail/retry/requeue_expired_leases): a
+                # stale owner on a queued row is junk that would show up in
+                # operator job views.
                 "UPDATE app.jobs SET status='queued', attempts=0, run_after=now(), lease_until=NULL, "
-                "last_error=NULL, updated_at=now() WHERE id = CAST(:j AS uuid)"
+                "lease_owner=NULL, last_error=NULL, updated_at=now() WHERE id = CAST(:j AS uuid)"
             ),
             {"j": job_id},
         )

@@ -34,6 +34,24 @@ RETRY_BACKOFF_S = [10, 60, 300, 900]
 # this worker's still-running leases (db.requeue_owned_leases).
 WORKER_ID = f"{platform.node()}:{os.getpid()}"
 
+# Submission-scoped evaluation job kinds (their payload carries submission_id)
+# that count as unfinished evaluation work. Shared verbatim with the
+# participant score card's "evaluating" arm (routers/levels.py) so the two
+# surfaces cannot drift apart: the card used to match ANY
+# submission_id-bearing job kind while the barrier restricted to this list,
+# an agreement that held only because every existing kind happened to be
+# listed (PR #114 review F3a/F3c). A new evaluation job kind that carries a
+# submission_id must be added here -- otherwise it will neither block release
+# nor surface on the card, silently breaking that agreement.
+SUBMISSION_JOB_KINDS = (
+    "evaluate_submission",
+    "evaluate_level_submission",
+    "verify_flag",
+    "apply_review_outcome",
+    "apply_test_results",
+    "apply_level_test_results",
+)
+
 
 def stage_release_blockers(session: Session, stage_id: str) -> dict[str, int]:
     """Return work that must finish before participant feedback can be published.
@@ -55,13 +73,18 @@ def stage_release_blockers(session: Session, stage_id: str) -> dict[str, int]:
             text(
                 "SELECT count(*) FROM app.jobs j "
                 "WHERE j.status IN ('queued', 'running', 'dead') AND ("
-                "  (j.kind IN ('evaluate_submission', 'evaluate_level_submission', "
-                "               'verify_flag', 'apply_review_outcome', 'apply_test_results', "
-                "               'apply_level_test_results') "
+                # SUBMISSION_JOB_KINDS is shared with the participant card's
+                # "evaluating" arm (routers/levels.py) -- keep both arms
+                # identical on kind coverage (review F3a/F3c).
+                "  (j.kind = ANY(:submission_kinds) "
                 "   AND EXISTS (SELECT 1 FROM app.submissions s "
                 "               WHERE s.id::text = j.payload ->> 'submission_id' "
                 "                 AND s.stage_id = CAST(:s AS uuid))) "
                 "  OR (j.kind = 'create_review_item' "
+                # A queued auto-accept confirmation is bookkeeping publish was
+                # designed NOT to wait for (its review item is auto-decided in
+                # the publication transaction); the card's job arm ignores it
+                # for the same reason.
                 "      AND COALESCE(j.payload ->> 'reason', '') <> 'auto_accept_confirm' "
                 "      AND EXISTS (SELECT 1 FROM app.submissions s "
                 "                  WHERE s.id::text = j.payload ->> 'submission_id' "
@@ -71,7 +94,7 @@ def stage_release_blockers(session: Session, stage_id: str) -> dict[str, int]:
                 "      AND COALESCE(j.payload ->> 'publish', 'false') <> 'true')"
                 ")"
             ),
-            {"s": stage_id, "stage_id": stage_id},
+            {"s": stage_id, "stage_id": stage_id, "submission_kinds": list(SUBMISSION_JOB_KINDS)},
         ).scalar_one()
     )
     unresolved_submissions = int(
@@ -254,7 +277,14 @@ def requeue_expired_leases(session: Session, *, now: datetime | None = None) -> 
     now = now or db_now(session)
     # F-A/lease-requeue: a job that outlives its lease is re-claimed forever
     # unless attempts are counted. Increment attempts and route to 'dead' once
-    # max_attempts is reached, mirroring fail().
+    # max_attempts is reached, mirroring fail()'s post-claim threshold.
+    # Budget asymmetry (deliberate, fail-closed): one lease-expiry cycle costs
+    # TWO attempts for one execution -- claim_next increments at claim, this
+    # sweep increments again on expiry -- so a pure lease-expiry loop
+    # dead-letters after fewer executions than the fail() path (e.g. at the
+    # 3rd execution for max_attempts=5). A job that keeps losing its lease is
+    # wedged, not progressing; spending the budget faster is the safe
+    # direction (review F7).
     res = session.execute(
         text(
             "UPDATE app.jobs SET "
