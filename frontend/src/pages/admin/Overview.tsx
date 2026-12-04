@@ -1,13 +1,13 @@
-import { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { api } from '../../lib/api'
-import type { AdminEvent, AuditEntry, LiveOps, ReadinessItem, SystemHealth } from '../../lib/types'
+import type { AuditEntry, LiveOps, ReadinessItem, SystemHealth } from '../../lib/types'
 import { Panel, Chip, Button, StatusChip, EmptyState } from '../../ui/components'
 import { FlagIcon, ClockIcon } from '../../ui/icons'
 import { fmtDateTime } from '../../lib/format'
 import { StatTile } from '../../admin/ui'
 import { PlusIcon } from '../../admin/icons'
+import { useSelectedEvent } from '../../admin/SelectedEvent'
 
 const EVENT_TONE: Record<string, 'ok' | 'warn' | 'signal' | 'info' | 'muted'> = {
   draft: 'info',
@@ -28,14 +28,10 @@ const EVENT_TONE: Record<string, 'ok' | 'warn' | 'signal' | 'info' | 'muted'> = 
  */
 export default function Overview() {
   const navigate = useNavigate()
-  const eventsQ = useQuery({
-    queryKey: ['admin-events'],
-    queryFn: () => api<{ events: AdminEvent[] }>('/v1/admin/events'),
-  })
-  const [eventId, setEventId] = useState('')
-  useEffect(() => {
-    if (!eventId && eventsQ.data?.events.length) setEventId(eventsQ.data.events[0].id)
-  }, [eventsQ.data, eventId])
+  // Event context (F2): the header chip and every event-scoped tile follow
+  // the same selected event as the shell and the sidebar picker, instead of
+  // implicitly reading "the first event returned".
+  const { event, eventId, events, isLoading: eventsLoading } = useSelectedEvent()
 
   const liveQ = useQuery({
     queryKey: ['admin-live', eventId],
@@ -49,9 +45,19 @@ export default function Overview() {
     queryFn: () => api<{ items: ReadinessItem[] }>(`/v1/admin/events/${eventId}/readiness`),
     enabled: !!eventId,
   })
-  const incidentsQ = useQuery({
-    queryKey: ['admin-shell-incidents', eventId],
-    queryFn: () => api<{ incidents: { status: string }[] }>(`/v1/admin/events/${eventId}/incidents?limit=100&offset=0`),
+  // Open incidents (F3): like the shell badge, read the server's per-status
+  // totals instead of counting a newest-100 window client-side — the tile has
+  // to stay correct exactly when the incident feed is busiest.
+  const newIncidentsQ = useQuery({
+    queryKey: ['admin-shell-open-incidents', eventId, 'new'],
+    queryFn: () => api<{ total: number }>(`/v1/admin/events/${eventId}/incidents?status=new&limit=1&offset=0`),
+    enabled: !!eventId,
+    refetchInterval: 30_000,
+    retry: false,
+  })
+  const reviewIncidentsQ = useQuery({
+    queryKey: ['admin-shell-open-incidents', eventId, 'under_review'],
+    queryFn: () => api<{ total: number }>(`/v1/admin/events/${eventId}/incidents?status=under_review&limit=1&offset=0`),
     enabled: !!eventId,
     refetchInterval: 30_000,
     retry: false,
@@ -68,15 +74,12 @@ export default function Overview() {
     retry: false,
   })
 
-  const event = eventsQ.data?.events.find((e) => e.id === eventId) ?? eventsQ.data?.events[0] ?? null
   const live = liveQ.data
   const stages = live?.stages ?? []
   const activeStage = stages.find((s) => s.status === 'active' || s.status === 'paused') ?? null
   const readinessItems = readinessQ.data?.items ?? []
   const unchecked = readinessItems.filter((i) => i.state === 'unchecked').length
-  const incidents = incidentsQ.data?.incidents ?? []
-  const openIncidents = incidents.filter((i) => i.status === 'new' || i.status === 'under_review').length
-  const totalIncidents = incidentsQ.data ? incidents.length : 0
+  const openIncidents = (newIncidentsQ.data?.total ?? 0) + (reviewIncidentsQ.data?.total ?? 0)
   const serverHealthy = healthQ.data ? healthQ.data.databases.app === 'ok' || healthQ.data.databases.app === 'up' : null
   const auditEntries = auditQ.data?.entries ?? []
 
@@ -101,7 +104,7 @@ export default function Overview() {
         <StatTile label="Stages" value={stages.length} sub={activeStage ? `active: ${activeStage.name}` : 'none active'} />
         <StatTile label="Review backlog" value={live ? live.review_backlog : '...'} tone={live && live.review_backlog > 10 ? 'warn' : 'ok'} sub="open or claimed items" />
         <StatTile label="Oldest queued job" value={live ? `${live.job_queue.oldest_queued_age_s}s` : '...'} sub={live ? `dead letters: ${live.job_queue.dead_letters}` : 'worker queue'} />
-        <StatTile label="Open incidents" value={openIncidents} tone={openIncidents > 0 ? 'warn' : 'ok'} sub={`${totalIncidents} total in latest window`} />
+        <StatTile label="Open incidents" value={openIncidents} tone={openIncidents > 0 ? 'warn' : 'ok'} sub="new + under review" />
         <StatTile label="Readiness" value={readinessItems.length === 0 ? '...' : unchecked === 0 ? 'all checked' : `${unchecked} unchecked`} tone={unchecked > 0 ? 'warn' : 'ok'} sub="go-live gate" />
         <StatTile
           label="Server health"
@@ -173,7 +176,7 @@ export default function Overview() {
         </div>
       </div>
 
-      {!event && eventsQ.data && (
+      {!event && !eventsLoading && events.length === 0 && (
         <EmptyState title="No event yet" note="Create the event record under Live Operations; every other console section operates on one event." />
       )}
     </div>
