@@ -56,11 +56,23 @@ cd backend && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 # 4. seed demo data (dev-only credentials, printed at the end)
 cd backend && .venv/bin/python seed.py --reset
 
-# 5. API + worker + frontend
-cd backend && .venv/bin/python -m uvicorn app.main:app --port 8100 &
-cd backend && .venv/bin/python worker.py &
-cd frontend && npm ci && npm run dev   # proxies /v1 to :8100
+# 5. API + worker: one guarded command. Re-runs the DB and migrate steps
+#    idempotently (seed skipped via --no-seed), then starts the API on :8100 and
+#    the worker. It REFUSES to start if :8100 is already in use, so a stale
+#    server can never silently keep serving an old build. Run from the repo root.
+scripts/run_dev.sh --no-seed   # --no-seed: step 4 already seeded
+
+# 6. frontend (separate terminal; proxies /v1 to :8100)
+cd frontend && npm ci && npm run dev
 ```
+
+If the site loads but looks like an **older build** (missing pages, 404s, the
+coding arena absent, or slightly different colors): a **stale API server is
+still bound to :8100**. `scripts/run_dev.sh` now refuses to start in that case
+and prints the offending listener (with its PID when the process is yours). Stop
+it (`kill <pid>`), re-run the script, then hard-refresh the browser
+(Ctrl/Cmd+Shift+R). The frontend is a current Vite dev server, so old colors are
+a browser cache, not a code problem.
 
 Verification: `scripts/e2e_journey.py` and `scripts/four_level_journey.py`
 run the legacy and four-level journeys against a running stack; each script
