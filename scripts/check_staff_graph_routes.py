@@ -74,9 +74,30 @@ def staff_served_paths() -> set[str]:
     """
     sys.path.insert(0, str(BACKEND))
     try:
-        from app.config import iter_route_signatures
+        # Import ORDER matters for the deferral gate below: on a tree that
+        # does not carry the backend split (slice 4) yet, the staff_app
+        # import fails FIRST with ModuleNotFoundError("app.staff_app") -
+        # exactly the "split backend absent" signature. (With the
+        # iter_route_signatures import first, a pre-split tree would raise a
+        # plain ImportError "cannot import name" that is indistinguishable
+        # from a genuine post-split breakage.)
         from app.staff_app import create_staff_app
+        from app.config import iter_route_signatures
     except ModuleNotFoundError as exc:
+        if exc.name in ("app", "app.staff_app"):
+            # DEFERRAL (slice ordering): the split backend (slice 4) is not
+            # on this tree yet, so there is no staff app and no staff route
+            # table to compare the built artifact against - the scan has no
+            # subject. Exit 0 loudly so the frontend slices stay green; the
+            # gate self-opens once slice 4 lands and this branch is updated.
+            print(
+                "DEFERRED: the split backend (slice 4) is not merged yet; "
+                f"the import failed with: {exc}. There is no staff route table to "
+                "compare the built artifact against, so the staff-graph route scan "
+                "activates when this branch is updated after slice 4 lands.",
+                flush=True,
+            )
+            raise SystemExit(0) from exc
         # Engines are lazy and no database is needed, but the IMPORT chain
         # needs the backend Python dependencies (the CI frontend-quality job
         # installs them next to the frontend build for exactly this scan).
