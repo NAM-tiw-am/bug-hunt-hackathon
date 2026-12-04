@@ -397,6 +397,8 @@ jobs:
         run: tail -n 100 /tmp/worker.log 2>/dev/null || true
       - name: Drain-logic regression test (stubbed HTTP, no stack needed)
         run: python scripts/tests/test_drain_logic.py
+      - name: run_dev health-wait logic test (stubbed curl, no stack needed)
+        run: bash scripts/tests/test_run_dev_health.sh
 
   # ---------------------------------------------------------- frontend ----
   frontend-quality:
