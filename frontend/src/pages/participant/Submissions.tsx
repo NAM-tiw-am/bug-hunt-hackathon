@@ -1,6 +1,7 @@
 import { Link, useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { api } from '../../lib/api'
+import type { LevelsResponse } from '../../lib/api-levels'
 import type { SubmissionRow } from '../../lib/types'
 import { fmtDateTime } from '../../lib/format'
 import { Chip, EmptyState, ErrorBanner, LoadingShell, Panel } from '../../ui/components'
@@ -12,6 +13,10 @@ export default function Submissions() {
     queryKey: ['submissions'],
     queryFn: () => api<{ submissions: SubmissionRow[] }>('/v1/submissions'),
     refetchInterval: 15_000,
+  })
+  const levelsQ = useQuery({
+    queryKey: ['levels'],
+    queryFn: () => api<LevelsResponse>('/v1/levels'),
   })
 
   const rows = q.data?.submissions ?? []
@@ -41,7 +46,14 @@ export default function Submissions() {
         <EmptyState
           title="No submissions yet"
           note="File your first bug report from the workspace. Receipts and statuses appear here immediately after the server acknowledges them."
-          action={<Link to="/app/workspace" className="btn btn-sm">Open workspace</Link>}
+          action={
+            <Link
+              to={levelsQ.data?.pointer?.level_no ? `/level/${levelsQ.data.pointer.level_no}/run` : '/dashboard'}
+              className="btn btn-sm"
+            >
+              Open workspace
+            </Link>
+          }
         />
       )}
 
