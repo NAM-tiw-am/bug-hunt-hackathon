@@ -1448,3 +1448,33 @@ def test_roster_cursor_emitted_on_first_page(client):
     second_email = second_body["participants"][0]["email"]
     assert second_email != first_email
     assert {first_email, second_email} == {"cursor-0@example.com", "cursor-1@example.com"}
+
+
+def test_stage_start_stamps_starts_at_for_the_content_gate(client):
+    """REM-014 regression (e2e journey): the repo-content gate treats a NULL
+    starts_at as a closed gate even while the stage is active. A manual start
+    IS the moment the round begins, so the start action must stamp starts_at
+    (alongside started_at) instead of leaving the gate shut behind it. This
+    keeps the fail-closed gate intact for armed/never-started stages."""
+    organizer = _staff(client, step_up=True)
+    event_id = _create_event(organizer)
+    stage_id = _create_stage(organizer, event_id)
+    for action in ("seal", "arm", "start"):
+        _control(organizer, stage_id, action)
+
+    from app.db import app_session
+
+    with app_session() as session:
+        row = (
+            session.execute(
+                text("SELECT status, starts_at, started_at, ends_at FROM app.stages WHERE id = CAST(:s AS uuid)"),
+                {"s": stage_id},
+            )
+            .mappings()
+            .one()
+        )
+    assert row["status"] == "active"
+    assert row["starts_at"] is not None, "a manually started round must record its start time"
+    assert row["started_at"] is not None
+    assert row["ends_at"] is not None
+    assert row["ends_at"] > row["starts_at"]
