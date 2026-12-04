@@ -53,14 +53,14 @@ The REM register in `docs/remediation/README.md` (with `scripts/findings/REM-*.j
 - [x] F-D-01: **closed**; the D1 Dockerfile/Compose/systemd deployment artifacts landed in commit `43125fc`; `scripts/run_dev.sh` remains a local-development helper that uses nohup, not the production supervisor.
 - [x] F-D-02: **closed**; `backend/app/auto_submit.py::_auto_submit_one` now computes the slow draft/diff/artifact work before acquiring the stage row lock; the lock covers the final transactional checks and insert.
 - [x] F-D-03: **closed**; `backend/app/db.py::_with_timeouts` applies statement, lock and idle-in-transaction timeouts to both engines in addition to the connection timeout.
-- [ ] F-D-06/07: **residual only**; the production/non-dev and explicit `BHCTF_ALLOW_RESET=1` guard for `seed.py --reset` is closed (AUD-011; do not redo). Still harden the `app_api` grants on migrations 0017/0019 (they include TRUNCATE), move ledger immutability beyond a trigger-only convention, and choose a privileged reset path or fresh test DB for append-only `audit.entries`. See AUD-039 / DB-5 below.
+- [x] F-D-06/07: **closed (STALE-ITEM CORRECTION 2026-12-04)**; the three residuals previously listed here are already done; line 45 contradicted DB-5 / line 50. Verified against current source: (1) `app_api` grants hardened on migrations 0017/0019 **and** everything: migration `0024_app_api_grant_normalize.sql` runs after all `GRANT ALL` in `migrate.sh` order and revokes-all + re-grants the DML quartet (SELECT/INSERT/UPDATE/DELETE); the raw `0017`/`0019` `GRANT ALL` text remains but end-state is safe; `scripts/dev_db.sh` + `scripts/ci_bootstrap_db.sh` are REVOKE-based and re-runnable; `test_seed_reset_safety.py::test_app_api_grants_are_dml_only_on_every_app_table` asserts no TRUNCATE/REFERENCES/TRIGGER. (Raw-file hardening of 0017/0019 itself is NOT done, but is moot given 0024.) (2) ledger immutability is beyond trigger-only: `0002` row-level BEFORE UPDATE/DELETE trigger + `0023_ledger_truncate_guard.sql` statement-level BEFORE TRUNCATE trigger + no TRUNCATE grant to `app_api`; only superuser `SET LOCAL session_replication_role = replica` bypasses. (3) `audit.entries` append-only + privileged reset: `seed.py --reset` TRUNCATEs `audit.entries RESTART IDENTITY` + restarts `audit.entries_seq` on a privileged `DATABASE_URL_ADMIN` connection (`_admin_session`, `session_replication_role=replica`), not `app_api`. See AUD-039 / DB-5 (§5/§7); `test_seed_reset_safety.py`.
 - [x] F-D-08: **closed**; `scripts/migrate.sh` now applies each migration file transactionally under an advisory lock; migration 0001 is rerunnable. Keep the migration runner's tests as the regression guard.
 - [x] F-D-01: process supervision is still nohup via `scripts/run_dev.sh`; no compose/systemd/Dockerfile. Landed: `Dockerfile`, `docker-compose.yml` (postgres, one-shot db-init, api and worker as separate services with `restart: unless-stopped`, API healthcheck, 300 s worker drain window) and `deploy/systemd/bughunt-{api,worker}.service` (`Restart=on-failure`, hardened); documented in `docs/DEPLOYMENT_RUNBOOK.md` section 6 and linked from the README. `run_dev.sh` stays as the local-dev path. Image build and stack boot remain runtime-unverified (no container runtime in the authoring environment).
-- [x] F-D-02: auto-submit still holds the stage row lock across diff and artifact I/O (`backend/app/auto_submit.py`).
+- [x] F-D-02: shrink auto-submit lock scope. (Corrected stale duplicate: an earlier `[x]` line here read "auto-submit still holds the stage row lock across diff and artifact I/O", which contradicts line 43 and source. Verified `backend/app/auto_submit.py::_auto_submit_one` does draft read + `_auto_payload_for` diff/artifact staging in a separate session **before** `app.stages ... FOR UPDATE`, lock held only for read-check-insert; F-D-02 comment in code; see §9 DB-2.)
 - [x] F-D-03: no PostgreSQL statement/lock/idle timeouts; only `connect_timeout` is set (`backend/app/db.py`).
 - [x] F-D-06/07: `seed.py --reset` TRUNCATE guard + explicit flags, `app_api` GRANT ALL narrowed (no TRUNCATE), ledger protection moved beyond trigger-only (landed with DB-5, see §5). (was: being worked on by Archit)
 - [x] F-D-08: `scripts/migrate.sh` still runs migrations per-statement without a single transaction or advisory lock; 0001 is not re-runnable.
-- [ ] **PR #84 review follow-up:** CI has no container smoke job (`docker build`, then `docker compose up --wait` with secrets set, then a `/health` check plus a database-backed endpoint read, because the health probe only runs `SELECT clock_timestamp()` and would stay green through a bootstrap/grant failure); the container path is validated statically and structurally only. One ubuntu-latest CI job closes the runtime-unverified gap permanently.
+- [ ] **PR #84 review follow-up:** CI has no container smoke job (`docker build`, then `docker compose up --wait` with secrets set, then a `/health` check plus a database-backed endpoint read, because the health probe only runs `SELECT clock_timestamp()` and would stay green through a bootstrap/grant failure); the container path is validated statically and structurally only. One ubuntu-latest CI job closes the runtime-unverified gap permanently. **[Deployment/container-CI; out of scope per current focus on code.]**
 
 ## 5. P3: polish
 
@@ -124,15 +124,8 @@ items above. Track and land it as a single unit of work (its own commit series
 and tests), not as scattered one-line fixes. Revalidate line numbers against the
 current tree before starting.
 
-- [ ] **DB-1. Connection/session timeouts (F-D-03).** Add `statement_timeout`,
-  `lock_timeout`, and `idle_in_transaction_session_timeout` per engine in
-  `backend/app/db.py` (only `connect_timeout` is set today). Decide which routes
-  legitimately run long (worker execution attempts run outside transactions, so a
-  global timeout is safe).
-- [ ] **DB-2. Shrink the auto-submit lock scope (F-D-02).** In
-  `backend/app/auto_submit.py::_auto_submit_one`, compute the draft read, whole-repo
-  diff, and artifact staging *before* taking the stage row `FOR UPDATE`, reducing
-  the critical section to read-check-insert.
+- [x] **DB-1. Connection/session timeouts (F-D-03).** **STALE-CORRECTION 2026-12-04:** already implemented; `[ ]` contradicted §4 F-D-03. `backend/app/db.py::_with_timeouts` appends `-c statement_timeout=... -c lock_timeout=... -c idle_in_transaction_session_timeout=...` to both engines in addition to `connect_timeout`; values `db_statement_timeout_ms=30000`, `db_lock_timeout_ms=10000`, `db_idle_in_transaction_timeout_ms=60000` in `config.py`. The "decide which routes legitimately run long" question is satisfied by the global-timeout rationale in code: worker execution attempts run outside transactions, so a global timeout is safe.
+- [x] **DB-2. Shrink the auto-submit lock scope (F-D-02).** **STALE-CORRECTION 2026-12-04:** already implemented; `[ ]` contradicted §4 F-D-02. `backend/app/auto_submit.py::_auto_submit_one` computes draft read + `_auto_payload_for` whole-repo diff + artifact staging in a separate session *before* taking the stage row `FOR UPDATE`, reducing the critical section to read-check-insert (F-D-02 code comment); phase-1 artifacts left unused are reaped.
 - [ ] **DB-3. Queue terminal-state correctness.** Make `requeue_expired_leases`
   (`backend/app/jobs.py`) honor `attempts`/`max_attempts` so a lease-expiry loop
   reaches `dead`; fix the participant "evaluating" vs organizer "blocked" mismatch
@@ -165,9 +158,7 @@ current tree before starting.
   on the ledger, and the reset runs its TRUNCATEs + the `audit.entries` cleanup on
   the new privileged `DATABASE_URL_ADMIN` connection. Tests:
   `tests/test_seed_reset_safety.py`.
-- [ ] **DB-6. Migration robustness (F-D-08).** Run each migration file in a single
-  transaction under an advisory lock and make 0001 re-runnable (verify current
-  state first (§3 marks F-D-08 partially landed).
+- [x] **DB-6. Migration robustness (F-D-08).** **STALE-CORRECTION 2026-12-04:** already implemented; `[ ]` contradicted §4 F-D-08. `scripts/migrate.sh` runs each migration file in a single `BEGIN`/`COMMIT` under `pg_advisory_lock`, `ON_ERROR_STOP=1`, and applies files in order; migration `0001_init.sql` is re-runnable (`CREATE ... IF NOT EXISTS`, `CREATE SCHEMA IF NOT EXISTS`, `CREATE SEQUENCE IF NOT EXISTS`, `CREATE INDEX IF NOT EXISTS`).
 - [ ] **DB-7. Upload read-before-size-check.** Replace the unbounded
   `await file.read()` before the cap in the admin upload route with a bounded
   stream read (also a memory-spike fix).
