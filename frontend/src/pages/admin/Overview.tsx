@@ -46,8 +46,8 @@ export default function Overview() {
     enabled: !!eventId,
   })
   // Open incidents (F3): like the shell badge, read the server's per-status
-  // totals instead of counting a newest-100 window client-side — the tile has
-  // to stay correct exactly when the incident feed is busiest.
+  // totals instead of counting a newest-100 window client-side, so the tile
+  // stays correct exactly when the incident feed is busiest.
   const newIncidentsQ = useQuery({
     queryKey: ['admin-shell-open-incidents', eventId, 'new'],
     queryFn: () => api<{ total: number }>(`/v1/admin/events/${eventId}/incidents?status=new&limit=1&offset=0`),
