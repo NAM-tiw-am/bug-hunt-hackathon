@@ -283,11 +283,11 @@ class BodyLimitMiddleware:
         # Same route-aware error code the HTTP guard and
         # BodySizeLimitMiddleware emit: one code per route regardless of
         # which guard sheds the body or which transport carried it. The
-        # hardcoded SUBMISSION_INVALID this replaces answered SUBMISSION_INVALID
+        # hardcoded SUBMISSION_INVALID this replaced answered SUBMISSION_INVALID
         # for every streamed over-cap body while the same body with a declared
         # Content-Length got PAYLOAD_TOO_LARGE (or SUBMISSION_INVALID only on
-        # the workspace route) -- the exact split the TODO's DB-7 pre-fix
-        # symptom text describes.
+        # the workspace route) -- the exact declared/chunked code split the
+        # pre-fix DB-7 symptom text describes.
         error_code = _body_size_error_code(scope.get("method", ""), scope.get("path", ""))
         received = 0
 
