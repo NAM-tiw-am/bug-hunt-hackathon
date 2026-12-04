@@ -79,12 +79,16 @@ def _finalize_preflight(session, event_id: str) -> tuple[bool, list[str]]:
     # Review items are open -> claimed -> decided; 'in_review' is a submission
     # status, not a review-item status, so counting IN ('open','in_review')
     # let a claimed (assigned but undecided) item through. Anything not yet
-    # decided blocks finalization, matching jobs.stage_release_blockers.
+    # decided blocks finalization, matching jobs.stage_release_blockers --
+    # including its auto_accept_confirm exclusion: that item is auto-decided
+    # in the publication transaction, so blocking on it here would wedge the
+    # release the auto-decision is waiting for (PR #114 review F3b).
     open_reviews = session.execute(
         text(
             "SELECT count(*) FROM app.review_items ri "
             "JOIN app.submissions s ON s.id = ri.submission_id "
-            "WHERE s.event_id = CAST(:e AS uuid) AND ri.status <> 'decided'"
+            "WHERE s.event_id = CAST(:e AS uuid) AND ri.status <> 'decided' "
+            "AND COALESCE(ri.reason, '') <> 'auto_accept_confirm'"
         ),
         {"e": event_id},
     ).scalar_one()

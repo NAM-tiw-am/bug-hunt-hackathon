@@ -337,6 +337,88 @@ def test_dead_job_states_agree_between_participant_card_and_release_barrier(clie
     assert _level_row()["evaluation_status"] == "complete"
 
 
+def test_auto_accept_confirm_work_agrees_between_card_and_barrier(client):
+    """Review F3b/F3c: work publish was designed NOT to block on -- an open
+    review item and a queued create_review_item job, both with reason
+    auto_accept_confirm -- neither trips the release barrier nor sticks the
+    participant card on "evaluating". The card's arms used to count both (no
+    kind filter on jobs, no reason filter on items), an asymmetry that held
+    only because publish auto-decides those items in the publication
+    transaction."""
+    from app.db import app_session
+    from app.jobs import enqueue
+    from fastapi.testclient import TestClient
+
+    pc = participant_client(client, "p1.team1@example.com")
+    token = login(client, "organizer@example.com")["access_token"]
+    organizer = TestClient(client.app)
+    organizer.headers.update({"Authorization": f"Bearer {token}"})
+    organizer.post("/v1/auth/step-up", json={"password": STAFF_PW}).raise_for_status()
+
+    with app_session() as s:
+        level_stage_id = str(
+            s.execute(
+                text(
+                    "SELECT st.id FROM app.users u "
+                    "JOIN app.team_members tm ON tm.user_id = u.id "
+                    "JOIN app.teams t ON t.id = tm.team_id "
+                    "JOIN app.stages st ON st.event_id = t.event_id "
+                    "WHERE u.email = 'p1.team1@example.com' AND st.kind = 'level' AND st.ordinal = 1 LIMIT 1"
+                )
+            ).scalar_one()
+        )
+        # No deadline: the barrier's pending-auto-submit arm stays out of the
+        # picture so the aac arms are the only thing under test.
+        s.execute(text("UPDATE app.stages SET ends_at = NULL WHERE id = CAST(:s AS uuid)"), {"s": level_stage_id})
+
+    _set_stage(level_stage_id, status="released", published=False)
+    fixture = _insert_review_fixture(level_stage_id, status="received", with_item=False)
+    with app_session() as s:
+        s.execute(
+            text(
+                "INSERT INTO app.review_items (id, submission_id, status, priority, reason) "
+                "VALUES (CAST(:id AS uuid), CAST(:sub AS uuid), 'open', 5, 'auto_accept_confirm')"
+            ),
+            {"id": str(uuid.uuid4()), "sub": fixture["submission_id"]},
+        )
+        enqueue(s, "create_review_item", {"submission_id": fixture["submission_id"], "reason": "auto_accept_confirm"})
+
+    # Barrier side: auto-accept bookkeeping is not release work (pre-fix the
+    # queued aac job here answered 422 with pending_scoring_jobs=1).
+    accepted = organizer.post(
+        f"/v1/admin/stages/{level_stage_id}/release", json={"action": "release", "reason": "Publish"}
+    )
+    assert accepted.status_code == 200, accepted.text
+    worker_drain()
+
+    # Card side: the published card reads complete, not "evaluating" -- the
+    # aac review item (auto-decided at publish) and the queued aac
+    # create_review_item job (no-ops at the post-publication gate) are not
+    # in-flight evaluation work.
+    board = pc.get("/v1/team/score")
+    assert board.status_code == 200, board.text
+    row = next(row for row in board.json()["levels"] if row["level_no"] == 1)
+    assert row["evaluation_status"] == "complete", row
+
+
+def test_submission_job_kind_list_is_the_shared_card_and_barrier_contract():
+    """Review F3a: the card's job arm and stage_release_blockers must use the
+    SAME kind list (app.jobs.SUBMISSION_JOB_KINDS). Pinning the membership
+    forces a conscious reconciliation when an evaluation kind is renamed or a
+    new submission_id-bearing kind appears -- such a kind missing from the
+    list would silently break the card/barrier agreement the DB-3 test pins."""
+    from app.jobs import SUBMISSION_JOB_KINDS
+
+    assert set(SUBMISSION_JOB_KINDS) == {
+        "evaluate_submission",
+        "evaluate_level_submission",
+        "verify_flag",
+        "apply_review_outcome",
+        "apply_test_results",
+        "apply_level_test_results",
+    }
+
+
 def test_score_surfaces_stay_hidden_in_legacy_released_state(client):
     """Leaderboard, results, and team score stay hidden for released stages with a NULL marker."""
     from app.db import app_session
