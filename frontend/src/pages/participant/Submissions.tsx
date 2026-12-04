@@ -1,7 +1,8 @@
 import { Link, useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { api } from '../../lib/api'
-import type { LevelsResponse } from '../../lib/api-levels'
+import { fetchLevels } from '../../lib/api-levels'
+import { nodePath } from '../../lib/guards'
 import type { SubmissionRow } from '../../lib/types'
 import { fmtDateTime } from '../../lib/format'
 import { Chip, EmptyState, ErrorBanner, LoadingShell, Panel } from '../../ui/components'
@@ -14,14 +15,26 @@ export default function Submissions() {
     queryFn: () => api<{ submissions: SubmissionRow[] }>('/v1/submissions'),
     refetchInterval: 15_000,
   })
+  // F-G-17 residual: fetch through the shared fetchLevels client so the
+  // endpoint path stays in api-levels.ts, and reuse the ['levels'] cache the
+  // level routes keep coherent.
   const levelsQ = useQuery({
     queryKey: ['levels'],
-    queryFn: () => api<LevelsResponse>('/v1/levels'),
+    queryFn: fetchLevels,
   })
 
   const rows = q.data?.submissions ?? []
   const bugReports = rows.filter((r) => r.kind === 'bug_report').length
   const flags = rows.filter((r) => r.kind === 'ctf_flag').length
+
+  // Route the empty-state CTA through the shared nodePath derivation so it
+  // lands on the participant's current node (explain stays readable, done
+  // falls back to the dashboard) instead of a raw /level/N/run URL.
+  const pointer = levelsQ.data?.pointer ?? null
+  const workspaceTarget = pointer ? nodePath(pointer.level_no, pointer.node) : '/dashboard'
+  // While the levels query is pending or failed there is no honest target:
+  // hide the CTA instead of rendering "Open workspace" pointing elsewhere.
+  const showWorkspaceCta = !levelsQ.isPending && !levelsQ.isError
 
   return (
     <div className="stack-lg">
@@ -42,17 +55,18 @@ export default function Submissions() {
       {q.isLoading && <LoadingShell label="Loading submissions" />}
       {q.isError && <ErrorBanner error={q.error} onRetry={() => void q.refetch()} />}
 
+      {levelsQ.isError && rows.length === 0 && (
+        <ErrorBanner error={levelsQ.error} onRetry={() => void levelsQ.refetch()} />
+      )}
+
       {q.data && rows.length === 0 && (
         <EmptyState
           title="No submissions yet"
           note="File your first bug report from the workspace. Receipts and statuses appear here immediately after the server acknowledges them."
           action={
-            <Link
-              to={levelsQ.data?.pointer?.level_no ? `/level/${levelsQ.data.pointer.level_no}/run` : '/dashboard'}
-              className="btn btn-sm"
-            >
-              Open workspace
-            </Link>
+            showWorkspaceCta ? (
+              <Link to={workspaceTarget} className="btn btn-sm">Open workspace</Link>
+            ) : undefined
           }
         />
       )}
