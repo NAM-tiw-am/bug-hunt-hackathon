@@ -124,6 +124,13 @@ export function setRefreshCookie(req: Request, res: Response, rawToken: string):
     sameSite: 'lax',
     path: '/v1/auth/refresh',
   })
+  // Readable companion cookie: the client echoes it back as the x-csrf-token
+  // header, which csrfProtect in server.ts compares against this value.
+  res.cookie('csrf-token', crypto.randomBytes(32).toString('base64url'), {
+    httpOnly: false,
+    sameSite: 'lax',
+    path: '/',
+  })
 }
 
 export function clearRefreshCookie(req: Request, res: Response): void {
@@ -133,6 +140,11 @@ export function clearRefreshCookie(req: Request, res: Response): void {
     secure: isHttps,
     sameSite: 'lax',
     path: '/v1/auth/refresh',
+  })
+  res.clearCookie('csrf-token', {
+    httpOnly: false,
+    sameSite: 'lax',
+    path: '/',
   })
 }
 

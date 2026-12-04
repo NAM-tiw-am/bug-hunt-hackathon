@@ -4,6 +4,7 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import express from 'express'
 import cookieParser from 'cookie-parser'
+import rateLimit from 'express-rate-limit'
 import { WebSocketServer } from 'ws'
 import type { WebSocket } from 'ws'
 import { HttpApiError, requestContextMiddleware, sendApiError } from './server/auth.js'
@@ -15,6 +16,21 @@ import { store } from './server/store.js'
 const PORT = Number(process.env.PORT || 3000)
 const IS_PROD = process.env.NODE_ENV === 'production'
 
+// Double-submit CSRF check: when the client holds a csrf-token cookie it must echo
+// the same value in the x-csrf-token header. Requests without the cookie pass
+// through so first visits bootstrap cleanly.
+function csrfProtect(req: express.Request, res: express.Response, next: express.NextFunction): void {
+  const cookieToken = req.cookies?.['csrf-token']
+  if (typeof cookieToken === 'string' && cookieToken.length > 0) {
+    const headerToken = String(req.headers['x-csrf-token'] ?? '')
+    if (cookieToken !== headerToken) {
+      sendApiError(req, res, 'AUTH_FORBIDDEN', {}, 'CSRF token mismatch.')
+      return
+    }
+  }
+  next()
+}
+
 async function startServer() {
   const app = express()
   app.set('trust proxy', 1)
@@ -22,6 +38,12 @@ async function startServer() {
   app.use(requestContextMiddleware)
   app.use(express.json({ limit: '5mb' }))
   app.use(cookieParser())
+  app.use(csrfProtect)
+
+  // Generous global rate limit; this mock server only serves local demo traffic
+  // and must never throttle normal demo or test flows.
+  const apiLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 3000, standardHeaders: 'draft-8', legacyHeaders: false })
+  app.use(apiLimiter)
 
   // Health endpoints matching backend/app/main.py
   app.get('/health', (_req, res) => {

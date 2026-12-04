@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
 import express from 'express'
+import rateLimit from 'express-rate-limit'
 import { store } from './store.js'
 import { appendAudit, requireAuth, requireRulesAccepted, sendApiError } from './auth.js'
 import type { RequestWithAuth } from './auth.js'
@@ -16,9 +17,14 @@ export function registerWorkspaceNotifier(
 export function parseMultipartFile(req: express.Request): { filename: string; buffer: Buffer } | null {
   const ct = String(req.headers['content-type'] || '')
   const match = ct.match(/boundary=(?:"([^"]+)"|([^;\s]+))/i)
-  if (!match || !Buffer.isBuffer(req.body)) return null
+  if (!match) return null
+  // Explicit type rejection: tampered request bodies that arrive as arrays or
+  // strings must never reach the buffer parsing below.
+  const body = req.body
+  if (Array.isArray(body)) return null
+  if (!Buffer.isBuffer(body)) return null
+  const raw = body
   const boundary = match[1] || match[2]
-  const raw = req.body as Buffer
   const delim = Buffer.from(`--${boundary}`)
   let idx = raw.indexOf(delim)
   while (idx !== -1) {
@@ -107,6 +113,8 @@ function getOrCreateTeamWorkspace(teamId: string, eventId: string, levelNo: numb
 
 export function createParticipantRouter() {
   const router = express.Router()
+  const participantLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 3000, standardHeaders: 'draft-8', legacyHeaders: false })
+  router.use(participantLimiter)
 
   function getMemberContext(req: express.Request, res: express.Response) {
     const r = req as RequestWithAuth

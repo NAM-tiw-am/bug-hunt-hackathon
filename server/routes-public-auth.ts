@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
 import express from 'express'
+import rateLimit from 'express-rate-limit'
 import { store, RULES_MD } from './store.js'
 import {
   appendAudit,
@@ -19,6 +20,8 @@ import type { Role, UserRecord } from './types.js'
 
 export function createPublicAuthRouter() {
   const router = express.Router()
+  const publicAuthLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 3000, standardHeaders: 'draft-8', legacyHeaders: false })
+  router.use(publicAuthLimiter)
 
   router.get('/time', (_req, res) => {
     const now = Date.now()

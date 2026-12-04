@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
 import express from 'express'
+import rateLimit from 'express-rate-limit'
 import { store } from './store.js'
 import {
   appendAudit,
@@ -56,6 +57,8 @@ function buildLeaderboardRows(stageId: string, eventId: string) {
 
 export function createStaffRouter() {
   const router = express.Router()
+  const staffLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 3000, standardHeaders: 'draft-8', legacyHeaders: false })
+  router.use(staffLimiter)
 
   /* ---------------- Reviewer Queue & Decisions ---------------- */
 
