@@ -96,6 +96,17 @@ export function StatusChip({ value, size = 'sm' }: { value: string | null | unde
 
 /* ---------------- panel ---------------- */
 
+/**
+ * Wrong-portal gate (review-audit round 1): one predicate decides which
+ * treatment an error gets on BOTH sign-in pages, so the two gates can never
+ * drift apart (the previous copy-pasted conditions could silently render
+ * neither the notice nor the banner for a non-ApiRequestError carrying the
+ * code).
+ */
+export function isWrongPortal(error: unknown): error is ApiRequestError {
+  return error instanceof ApiRequestError && error.code === 'AUTH_WRONG_PORTAL'
+}
+
 export function PortalHandoffNotice({ error }: { error: ApiRequestError }) {
   // PR #71 review finding 4: the server answers a VALID credential whose role
   // the portal does not serve with 403 AUTH_WRONG_PORTAL and points at the
@@ -126,7 +137,7 @@ export function PortalHandoffNotice({ error }: { error: ApiRequestError }) {
       {portalUrl ? (
         <div className="small">
           Continue at{' '}
-          <a className="mono" href={portalUrl}>
+          <a className="mono" href={portalUrl} rel="noopener noreferrer">
             {portalUrl}
           </a>
           .
