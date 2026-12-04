@@ -4,7 +4,18 @@
 // Review-audit round 1 hardening: BACKEND_ORIGIN is validated (parseable
 // http(s) URL) and fetch failures return a structured 502 instead of an
 // unhandled exception - a probe must never crash the Function.
-export const onRequest: PagesFunction = async (context) => {
+//
+// Stack review P2 (PR #127) spot-check: unlike functions/v1/[[path]].ts this
+// Function forwards a FIXED /health path - no client-controlled path reaches
+// the origin - so the staff-route blocklist class of issue cannot arise here.
+
+// Pages project environment; see functions/v1/[[path]].ts for the rationale
+// for modeling BACKEND_ORIGIN as optional.
+interface Env {
+  BACKEND_ORIGIN?: string
+}
+
+export const onRequest: PagesFunction<Env> = async (context) => {
   const origin = context.env.BACKEND_ORIGIN
   if (!origin) {
     return new Response(JSON.stringify({ status: 'error', reason: 'BACKEND_ORIGIN not set' }), {
