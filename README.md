@@ -110,8 +110,10 @@ Traceability:
 `docs/AUTONOMOUS_DECISION_LOG.md`, `docs/ONE_SHOT_ACCEPTANCE_CRITERIA.md`,
 `docs/KNOWNS_LIMITATIONS_AND_FOLLOWUPS.md`. Design:
 `docs/FRONTEND_DESIGN_DIRECTION.md`. AI tooling:
-`docs/AI_TOOLING_RESEARCH_AND_DECISION.md`. Proposed admin-console
-capability gaps: `docs/ADMIN_CONSOLE_GAPS_SPEC.md`.
+`docs/AI_TOOLING_RESEARCH_AND_DECISION.md`. Admin-console capability gaps
+(the console now wires every operator action to the real API; the remaining
+rows are requirements, not implemented features):
+`docs/ADMIN_CONSOLE_GAPS_SPEC.md`.
 
 ## Status and limits (honest)
 
