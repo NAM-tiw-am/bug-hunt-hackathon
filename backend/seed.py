@@ -1033,7 +1033,7 @@ def main(reset: bool) -> None:
                 "c": challenge_b_id,
                 "p": json.dumps(
                     {
-                        "bugs": [b["code"] if isinstance(b, dict) else b[0] for b in GT_BUGS_B],
+                        "bugs": [b["code"] for b in GT_BUGS_B],
                         "flags": [f["flag_key"] if isinstance(f, dict) else f[0] for f in GT_FLAGS_B],
                         "levels": sorted({int(b["level"]) for b in GT_BUGS_B}),
                     }
