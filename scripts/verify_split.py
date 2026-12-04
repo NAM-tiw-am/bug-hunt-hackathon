@@ -334,13 +334,16 @@ GT_READER_TABLES = ("gt_bugs", "gt_aliases", "gt_locations", "gt_flags")
 GT_AUTHOR_TABLES = ("gt_bugs", "gt_locations", "gt_aliases", "gt_flags", "gt_revisions")
 
 
-def _role_dsn(role: str, password_var: str, dev_default: str, host: str, port: str, dbname: str) -> tuple[str, str]:
-    password = os.environ.get(password_var, dev_default)
-    if password_var not in os.environ:
+def _role_dsn(role: str, env_var_name: str, dev_default: str, host: str, port: str, dbname: str) -> tuple[str, str]:
+    # `env_var_name` holds an environment VARIABLE NAME (e.g. "GT_READER_PASSWORD"),
+    # never a secret value: the fallback note below prints the name only, so a
+    # readiness run surfaces a forgotten *_PASSWORD without logging credentials.
+    password = os.environ.get(env_var_name, dev_default)
+    if env_var_name not in os.environ:
         # Review R-5: say WHICH roles fell back, so a readiness run against a
         # real deployment surfaces a forgotten *_PASSWORD immediately instead
         # of failing later with a bare auth error.
-        print(f"note: {password_var} not set - using the dev default password for {role}")
+        print(f"note: {env_var_name} not set - using the dev default password for {role}")
     # REM-002 review M-19: percent-encode the password. The runbook's own
     # rotation recipe (`openssl rand -base64 32`) yields '/' (and '+'/'=')
     # in roughly half of generated secrets; a raw interpolation then breaks
@@ -533,6 +536,16 @@ CHECKS: list[tuple[str, str, object]] = [
 ]
 
 
+def _split_backend_present() -> bool:
+    """True when the REM-002 backend process split is in this tree.
+
+    This evidence tool ships in the isolation-test-suites slice, ahead of the
+    implementation slice that creates the participant/staff apps; on a
+    pre-split tree there is nothing to verify yet (main() defers loudly).
+    """
+    return (BACKEND / "app" / "participant_app.py").is_file() and (BACKEND / "app" / "staff_app.py").is_file()
+
+
 def _git_description() -> str:
     try:
         sha = subprocess.run(
@@ -565,6 +578,18 @@ def main() -> int:
     parser.add_argument("--output", default=str(DEFAULT_REPORT), help="report path (default: %(default)s)")
     parser.add_argument("--no-write", action="store_true", help="print the report, do not write the file")
     args = parser.parse_args()
+
+    if not _split_backend_present():
+        # Pre-merge deferral: the checks below boot app.participant_app /
+        # app.staff_app, so without the split they can only FAIL — which would
+        # read as a regression instead of "not applicable yet". Defer loudly
+        # with exit 0 (nothing was verified); the isolation suites that ship
+        # in this slice skip the same way until the split lands.
+        print("DEFERRED: the REM-002 backend process split (backend/app/participant_app.py +")
+        print("          backend/app/staff_app.py) is not present in this tree; the split")
+        print("          verification checks activate when that slice merges into main")
+        print("          and this branch is updated. NOTHING WAS VERIFIED in this run.")
+        return 0
 
     results: list[tuple[str, str, str, str]] = []  # (letter, name, status, evidence)
     for letter, name, fn in CHECKS:

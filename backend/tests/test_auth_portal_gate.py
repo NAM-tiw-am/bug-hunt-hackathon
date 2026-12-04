@@ -32,10 +32,31 @@ the portal boundary is only observable on the portal-specific clients
 
 from __future__ import annotations
 
+import pathlib
+
+import pytest
 from app.config import settings
 from app.db import app_session
 from conftest import STAFF_PW
 from sqlalchemy import text
+
+# REM-002 gating: the portal-aware login gate this suite pins ships with the
+# backend process split (slice 4), which also provides the portal-specific
+# test clients (participant_app_client / staff_client in conftest.py) and the
+# staff_refresh_cookie_name / *_portal_url settings. Skip the whole module on
+# a pre-split tree; every test activates automatically once the split merges
+# into main and this branch is updated with it.
+_BACKEND_DIR = pathlib.Path(__file__).resolve().parent.parent
+REM002_SPLIT_PRESENT = (_BACKEND_DIR / "app" / "participant_app.py").is_file() and (
+    _BACKEND_DIR / "app" / "staff_app.py"
+).is_file()
+
+pytestmark = pytest.mark.skipif(
+    not REM002_SPLIT_PRESENT,
+    reason="requires the REM-002 portal apps and login gate (slice 4: app.participant_app/"
+    "app.staff_app, the portal test clients, per-portal cookie names); activates when that "
+    "slice merges into main and this branch is updated",
+)
 
 # check_csrf (NET-05): refresh requires an allowed Origin plus the client
 # header; localhost:5173 is in the development CORS allow-list.

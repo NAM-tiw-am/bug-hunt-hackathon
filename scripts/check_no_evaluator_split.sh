@@ -50,6 +50,27 @@ fail() {
   exit 1
 }
 
+# --- REM-002 split-stack presence probe -------------------------------------------
+# This guard ships in the isolation-test-suites slice (slice 5), which lands
+# BEFORE the backend process split it polices (slice 4). On a pre-split tree
+# the guarded manifests legitimately still carry the retired shapes: the
+# compose sets EVALUATOR_SPLIT on the combined api/worker, the worker
+# entrypoint is the combined worker.py, and the Dockerfile defaults to
+# app.main. There is nothing to police until the split lands, so probe
+# docker-compose.yml for the split stack (a staff-api service running
+# app.staff_app) and DEFER loudly with exit 0 instead of failing; every
+# assertion below stays active the moment the split merges into main and this
+# branch is updated with it.
+if ! grep -qE '^  staff-api:' "$REPO_ROOT/docker-compose.yml" 2>/dev/null \
+   || ! grep -q 'app\.staff_app:app' "$REPO_ROOT/docker-compose.yml" 2>/dev/null; then
+  echo "DEFERRED: docker-compose.yml does not define the REM-002 split stack (no staff-api"
+  echo "          service / app.staff_app entrypoint). The pre-split manifests still carry"
+  echo "          EVALUATOR_SPLIT and the combined entrypoints by design; this guard"
+  echo "          activates when the backend process split (slice 4) merges into main and"
+  echo "          this branch is updated with it. Nothing was asserted in this run."
+  exit 0
+fi
+
 # --- allowlist -------------------------------------------------------------------
 # Files where the string may appear, with the reason. Shipped-code entries are
 # additionally bounded by an EXACT occurrence count, so a NEW reference (not

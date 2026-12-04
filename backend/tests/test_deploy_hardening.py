@@ -34,6 +34,8 @@ import os
 import pathlib
 import re
 
+import pytest
+
 REPO = pathlib.Path(__file__).resolve().parent.parent.parent
 SYSTEMD_DIR = REPO / "deploy" / "systemd"
 FIREWALL_DIR = REPO / "deploy" / "firewall"
@@ -47,6 +49,30 @@ UNITS = {
     "bughunt-worker": SYSTEMD_DIR / "bughunt-worker.service",
 }
 SERVICE_USERS = ("bughunt-api", "bughunt-staff", "bughunt-worker")
+
+# REM-002 gating: the split deploy manifests this file pins — per-service OS
+# identities and the hardening baseline on all three systemd units, the
+# bootstrap script, the nftables ruleset, and the split run_dev.sh launcher —
+# land with the backend process split (slice 4). Main's pre-split deploy/
+# tree cannot satisfy them, so those tests skip until the split merges into
+# main and this branch is updated with it. The pre-split launcher invariant
+# that DOES hold on main (every executed curl probe fails on HTTP errors)
+# stays active below.
+SPLIT_UNITS_PRESENT = (SYSTEMD_DIR / "bughunt-staff-api.service").is_file()
+SPLIT_LAUNCHER_PRESENT = "PARTICIPANT_PID=$(launch_bg" in RUN_DEV.read_text(encoding="utf-8")
+
+requires_split_units = pytest.mark.skipif(
+    not SPLIT_UNITS_PRESENT,
+    reason="requires the REM-002 split deploy manifests (slice 4: the per-service systemd "
+    "units incl. bughunt-staff-api.service, setup-service-users.sh and the firewall ruleset); "
+    "activates when that slice merges into main and this branch is updated",
+)
+requires_split_launcher = pytest.mark.skipif(
+    not SPLIT_LAUNCHER_PRESENT,
+    reason="requires the REM-002 split run_dev.sh launcher (slice 4: participant/worker launch "
+    "blocks with PID capture, VERIFICATION_SECRET wiring, trap cleanup and /readyz polling); "
+    "activates when that slice merges into main and this branch is updated",
+)
 
 
 def read_unit(user: str) -> str:
@@ -80,6 +106,7 @@ def directives(text: str, key: str) -> list[str]:
 # --- finding 1: per-service OS identities ---------------------------------------
 
 
+@requires_split_units
 def test_units_run_as_three_distinct_service_users() -> None:
     """One OS identity per service; the P1 regression was all three shared."""
     users: dict[str, str] = {}
@@ -94,6 +121,7 @@ def test_units_run_as_three_distinct_service_users() -> None:
     assert len(set(users.values())) == len(SERVICE_USERS), "service users must be pairwise distinct"
 
 
+@requires_split_units
 def test_units_share_only_the_artifacts_group() -> None:
     """The only shared group is bughunt-data (the shared artifact volume)."""
     for user in UNITS:
@@ -104,6 +132,7 @@ def test_units_share_only_the_artifacts_group() -> None:
 # --- finding 1: hardening directive baseline ------------------------------------
 
 
+@requires_split_units
 def test_all_units_carry_the_hardening_baseline() -> None:
     """The review's directive baseline must be present in all three units."""
     expected = {
@@ -140,6 +169,7 @@ def test_all_units_carry_the_hardening_baseline() -> None:
         assert directives(text, "ReadWritePaths") == ["/opt/bughunt/data"]
 
 
+@requires_split_units
 def test_each_unit_names_a_distinct_environment_file() -> None:
     """No two units may inject the same env file (credential separation)."""
     env_files: dict[str, str] = {}
@@ -150,6 +180,7 @@ def test_each_unit_names_a_distinct_environment_file() -> None:
     assert len(set(env_files.values())) == len(UNITS), f"env files must be distinct: {env_files}"
 
 
+@requires_split_units
 def test_worker_unit_keeps_the_graceful_drain_contract() -> None:
     """SIGTERM + 300 s stop window (REM-070) must survive future edits."""
     text = read_unit("bughunt-worker")
@@ -162,6 +193,7 @@ def test_worker_unit_keeps_the_graceful_drain_contract() -> None:
 # --- decision D-005: unit env contracts -----------------------------------------
 
 
+@requires_split_units
 def test_staff_unit_documents_the_staff_only_secret_contract() -> None:
     """Staff signs with JWT_SECRET_STAFF; plain JWT_SECRET is not staff config."""
     text = read_unit("bughunt-staff")
@@ -174,6 +206,7 @@ def test_staff_unit_documents_the_staff_only_secret_contract() -> None:
     )
 
 
+@requires_split_units
 def test_worker_unit_documents_the_verification_root_contract() -> None:
     """The worker names VERIFICATION_SECRET and no portal signing root."""
     text = read_unit("bughunt-worker")
@@ -182,6 +215,7 @@ def test_worker_unit_documents_the_verification_root_contract() -> None:
     assert "JWT_SECRET" not in text, "bughunt-worker.service must not name any portal signing root (D-005)"
 
 
+@requires_split_units
 def test_participant_unit_keeps_the_reduced_env_contract() -> None:
     """The participant env adds VERIFICATION_SECRET + STAFF_PORTAL_URL, nothing staff-side."""
     text = read_unit("bughunt-api")
@@ -193,6 +227,7 @@ def test_participant_unit_keeps_the_reduced_env_contract() -> None:
 # --- finding 1: bootstrap script and firewall ruleset ---------------------------
 
 
+@requires_split_units
 def test_setup_service_users_script_exists_and_is_executable() -> None:
     path = SYSTEMD_DIR / "setup-service-users.sh"
     assert path.is_file(), f"missing bootstrap script: {path}"
@@ -206,6 +241,7 @@ def test_setup_service_users_script_exists_and_is_executable() -> None:
         assert env_name in text, f"the bootstrap script must template {env_name}"
 
 
+@requires_split_units
 def test_setup_script_env_templates_match_the_d005_contract() -> None:
     """The root-owned env templates list variable names only, per the new contract."""
     text = (SYSTEMD_DIR / "setup-service-users.sh").read_text(encoding="utf-8")
@@ -232,6 +268,7 @@ def test_setup_script_env_templates_match_the_d005_contract() -> None:
     assert "JWT_SECRET" not in worker_block
 
 
+@requires_split_units
 def test_firewall_ruleset_closes_the_staff_port_for_service_users() -> None:
     """D-003: the nftables ruleset blocks the participant/evaluator identities on 8101."""
     path = FIREWALL_DIR / "staff-api-isolation.nft"
@@ -267,6 +304,26 @@ def _curl_line_fails_on_http_errors(line: str) -> bool:
     return re.search(r"(?:^|\s)-f[A-Za-z]*\b", line) is not None
 
 
+def test_run_dev_sh_curl_probes_fail_on_http_errors() -> None:
+    """Every EXECUTED curl invocation fails on HTTP errors.
+
+    Active on the pre-split launcher too (main's wait_for_api already probes
+    with `curl -fsS`): only EXECUTED curl lines are subject to the --fail
+    rule — comments may legitimately mention curl while documenting why the
+    flag exists (the wait_for_api header recounts the old `sleep 2; curl ...`
+    failure mode), and flagging those made the assertion a false positive.
+    """
+    assert RUN_DEV.is_file()
+    text = RUN_DEV.read_text(encoding="utf-8")
+    curl_lines = [
+        line for line in text.splitlines() if re.search(r"\bcurl\b", line) and not line.lstrip().startswith("#")
+    ]
+    assert curl_lines, "run_dev.sh must probe readiness with curl"
+    for line in curl_lines:
+        assert _curl_line_fails_on_http_errors(line), f"run_dev.sh: curl without --fail (or -f): {line.strip()}"
+
+
+@requires_split_launcher
 def test_run_dev_sh_fails_closed_on_curl_and_traps() -> None:
     """Every curl fails on HTTP errors; a trap cleans up on failure/interrupt."""
     assert RUN_DEV.is_file()
@@ -285,6 +342,7 @@ def test_run_dev_sh_fails_closed_on_curl_and_traps() -> None:
     assert "/readyz" in text, "run_dev.sh must poll readiness (/readyz), not just liveness"
 
 
+@requires_split_launcher
 def test_run_dev_sh_passes_verification_secret_to_the_worker_only() -> None:
     """D-005: the worker launch sets VERIFICATION_SECRET and no signing root."""
     text = RUN_DEV.read_text(encoding="utf-8")

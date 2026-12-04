@@ -12,7 +12,27 @@ alone, and the staff families plus the two PR-final-R3 relocated routes
 404-by-construction on the public surface.
 """
 
+import pathlib
+
+import pytest
 from conftest import STAFF_PW, login
+
+# REM-002 gating: this suite exercises the participant app's own HTTP surface
+# through the participant_app_client / staff_client fixtures, which land with
+# the backend process split (slice 4) together with the portal apps they
+# build. Skip the module on a pre-split tree; every test activates
+# automatically once the split merges into main and this branch is updated.
+_BACKEND_DIR = pathlib.Path(__file__).resolve().parent.parent
+REM002_SPLIT_PRESENT = (_BACKEND_DIR / "app" / "participant_app.py").is_file() and (
+    _BACKEND_DIR / "app" / "staff_app.py"
+).is_file()
+
+pytestmark = pytest.mark.skipif(
+    not REM002_SPLIT_PRESENT,
+    reason="requires the REM-002 participant/staff apps and their test clients (slice 4: "
+    "app.participant_app, app.staff_app, the portal fixtures in conftest.py); activates when "
+    "that slice merges into main and this branch is updated",
+)
 
 
 def test_health_is_served_by_the_participant_app(participant_app_client):

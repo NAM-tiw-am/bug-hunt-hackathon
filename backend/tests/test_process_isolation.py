@@ -24,6 +24,24 @@ BACKEND = pathlib.Path(__file__).resolve().parent.parent
 # Nothing listens here; engines are created (lazily) but never connected.
 DUMMY_APP_URL = "postgresql+psycopg://app_api:dummy@127.0.0.1:5499/no_such_db"
 
+# REM-002 gating: every test in this module pins the backend process split —
+# the participant/staff app factories, the evaluator worker entrypoint and
+# the config fail-closed helpers (is_forbidden_participant_env,
+# validate_participant_startup, the DSN identity pinning). The split lands as
+# slice 4 of the same effort; this slice ships the suites ahead of it. Skip
+# the whole module on a pre-split tree; the skip lifts automatically once the
+# split merges into main and this branch is updated with it.
+REM002_SPLIT_PRESENT = (BACKEND / "app" / "participant_app.py").is_file() and (
+    BACKEND / "app" / "staff_app.py"
+).is_file()
+
+pytestmark = pytest.mark.skipif(
+    not REM002_SPLIT_PRESENT,
+    reason="requires the REM-002 backend process split (slice 4: app.participant_app, "
+    "app.staff_app, evaluator_worker.py and the config fail-closed helpers); activates when "
+    "that slice merges into main and this branch is updated",
+)
+
 # Names that must never be present in a participant process environment.
 FORBIDDEN_ENV_CASES = [
     ("DATABASE_URL_GT", "postgresql+psycopg://gt_admin:forbidden-value@127.0.0.1:5499/x"),

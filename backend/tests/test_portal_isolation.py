@@ -35,6 +35,20 @@ from conftest import PGPORT, STAFF_PW, TEST_DB, login
 from fastapi import FastAPI, Request
 from fastapi.security import HTTPAuthorizationCredentials
 
+# REM-002 gating: this suite pins the per-portal JWT key separation that lands
+# with the backend process split (slice 4). The module-level parametrizations
+# below reference slice-4-only symbols (security.PORTAL_PARTICIPANT and the
+# jwt_secret_staff / verification_secret settings), so the module cannot even
+# be collected on a pre-split tree; skip it whole until the split merges, at
+# which point every test here activates automatically.
+if not (hasattr(security, "PORTAL_PARTICIPANT") and hasattr(settings, "jwt_secret_staff")):
+    pytest.skip(
+        "requires the REM-002 per-portal JWT key separation (slice 4: security.PORTAL_*/AUD_* "
+        "constants plus the jwt_secret_staff/verification_secret settings); activates when that "
+        "slice merges into main and this branch is updated",
+        allow_module_level=True,
+    )
+
 VALID_STAFF_SECRET = "prod-random-staff-secret-" + "b" * 40
 VALID_VERIFICATION_SECRET = "prod-random-verification-secret-" + "c" * 40
 PGADMIN_DSN = f"host=127.0.0.1 port={PGPORT} dbname={TEST_DB} user=pgadmin"

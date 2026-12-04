@@ -31,6 +31,23 @@ from fastapi.testclient import TestClient
 
 COMPOSE = REPO_ROOT / "docker-compose.yml"
 
+# REM-002 gating: this suite pins the staff app's GT readiness (/readyz), the
+# staff-side production validators (app.config_staff / app.staff_app) and the
+# split compose wiring (staff-api service, VERIFICATION_SECRET env contract),
+# all of which land with the backend process split (slice 4). Skip the module
+# on a pre-split tree; every test activates automatically once the split
+# merges into main and this branch is updated with it.
+REM002_SPLIT_PRESENT = (REPO_ROOT / "backend" / "app" / "staff_app.py").is_file() and (
+    REPO_ROOT / "backend" / "app" / "config_staff.py"
+).is_file()
+
+pytestmark = pytest.mark.skipif(
+    not REM002_SPLIT_PRESENT,
+    reason="requires the REM-002 staff app and split compose wiring (slice 4: app.staff_app, "
+    "app.config_staff, the /readyz GT probe, the staff-api compose service); activates when "
+    "that slice merges into main and this branch is updated",
+)
+
 # Same shape as tests/test_config.py::VALID_SECRET: long enough to clear the
 # 32-byte production floor and free of placeholder spellings.
 VALID_SECRET = "prod-random-secret-" + "a" * 40

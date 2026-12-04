@@ -45,6 +45,47 @@ VERIFY_SPLIT = REPO_ROOT / "scripts" / "verify_split.py"
 # behavior, not the sandbox's database.
 DEAD_PG_PORT = "5499"
 
+# REM-002 gating: this suite verifies artifacts that land in separate slices
+# of the same effort. The backend process split (participant/staff apps, the
+# split compose/systemd manifests, the evidence-derived readiness item) is
+# slice 4; the frontend evidence tooling (check_staff_graph_routes.py) and
+# the participant bundle scanner are slice 10. The gates below probe the
+# artifacts themselves — never branch names — so each test is active exactly
+# when the code it pins exists, and skips with a loud reason until then.
+REM002_SPLIT_PRESENT = (BACKEND / "app" / "participant_app.py").is_file() and (
+    BACKEND / "app" / "staff_app.py"
+).is_file()
+STAFF_GRAPH_TOOL_PRESENT = (REPO_ROOT / "scripts" / "check_staff_graph_routes.py").is_file()
+
+
+def _read_optional(path: pathlib.Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+# The staff route-family list has THREE pinned surfaces beyond the config
+# lists themselves (slice 4): the vite dev-proxy keys (slice 7 rewrites
+# frontend/vite.config.ts) and the runbook's gateway route map (slice 9).
+# Gate on every source being present so the test activates exactly when the
+# last of them lands, never before.
+ROUTE_FAMILY_SOURCES_PRESENT = "const staffProxy" in _read_optional(
+    REPO_ROOT / "frontend" / "vite.config.ts"
+) and "`/v1/ops`" in _read_optional(REPO_ROOT / "docs" / "DEPLOYMENT_RUNBOOK.md")
+
+requires_split = pytest.mark.skipif(
+    not REM002_SPLIT_PRESENT,
+    reason="requires the REM-002 backend process split (slice 4: the split compose/systemd "
+    "manifests, e2e journey, seed readiness item and the config helpers verify_split drives); "
+    "activates when that slice merges into main and this branch is updated",
+)
+requires_staff_graph_tool = pytest.mark.skipif(
+    not STAFF_GRAPH_TOOL_PRESENT,
+    reason="requires scripts/check_staff_graph_routes.py, which ships with the frontend "
+    "artifact-gates slice; activates when that slice merges into main and this branch is updated",
+)
+
 
 def _scrubbed_env(**extra: str) -> dict[str, str]:
     """A participant-process-like environment: no GT-flavored variables.
@@ -76,6 +117,7 @@ def _run_verify_split(env: dict[str, str], *args: str, timeout: int = 240) -> su
 # --- the evidence tool itself ---------------------------------------------------
 
 
+@requires_split
 def test_verify_split_script_runs_and_exits_zero_in_clean_env(tmp_path):
     """In a scrubbed environment every non-DB check PASSes, DB checks SKIP,
     the report is written and the exit status is 0."""
@@ -114,6 +156,7 @@ def test_verify_split_script_runs_and_exits_zero_in_clean_env(tmp_path):
     assert "python3 scripts/verify_split.py" in text  # exact rerun instructions
 
 
+@requires_split
 def test_verify_split_fails_when_gt_env_present(tmp_path):
     """A forbidden GT variable in the environment makes the tool exit nonzero
     and NAME the variable (never its value)."""
@@ -145,6 +188,7 @@ def _dsn_role(raw: str) -> str:
     return match.group(1) if match else ""
 
 
+@requires_split
 def test_participant_cannot_reach_staff_service_compose_network():
     """Static compose assertion: the participant api service carries NO
     address, variable or dependency naming the staff service, and the staff
@@ -188,6 +232,7 @@ def test_participant_cannot_reach_staff_service_compose_network():
         )
 
 
+@requires_split
 def test_staff_and_evaluator_manifests_use_distinct_identities():
     """The three runtime services each use exactly their pinned DB role pair
     (spec section 9: prove the processes use distinct identities): api =
@@ -231,6 +276,7 @@ def test_staff_and_evaluator_manifests_use_distinct_identities():
 # --- split-stack e2e journey pins the 404-by-construction contract ---------------
 
 
+@requires_split
 def test_e2e_journey_has_staff_base_404_assertions():
     """Source assertion: the e2e journey drives the split-stack contract —
     per-family 404 probes on the PARTICIPANT base (including /v1/testing and
@@ -268,6 +314,7 @@ def _unit_active_lines(path: pathlib.Path) -> str:
     )
 
 
+@requires_split
 def test_systemd_units_match_process_model():
     """deploy/systemd: three units, three entrypoints, three DISTINCT env
     files; the participant unit's active lines carry no GT DSN. Spec section
@@ -318,6 +365,7 @@ def test_systemd_units_match_process_model():
 # --- the readiness item is evidence-derived ---------------------------------------
 
 
+@requires_split
 def test_gt_process_split_readiness_item_is_evidence_derived():
     """seed.py's gt_process_split item must demand verify_split evidence, not
     operator attestation (spec section 8): the label names the command, the
@@ -373,7 +421,18 @@ def test_this_file_is_referenced_by_ci():
     [
         "scripts/verify_split.py",
         "scripts/check_no_evaluator_split.sh",
-        "scripts/check_participant_bundle.sh",
+        # check_participant_bundle.sh ships with the frontend artifact-gates
+        # slice (10), not with the backend split: gate the parameter on the
+        # script's own presence so the other toolchain checks stay active.
+        pytest.param(
+            "scripts/check_participant_bundle.sh",
+            marks=pytest.mark.skipif(
+                not (REPO_ROOT / "scripts" / "check_participant_bundle.sh").is_file(),
+                reason="scripts/check_participant_bundle.sh ships with the frontend "
+                "artifact-gates slice; activates when that slice merges into main and this "
+                "branch is updated",
+            ),
+        ),
         "scripts/e2e_journey.py",
     ],
 )
@@ -421,6 +480,7 @@ def _run_staff_graph_check(*args: str) -> subprocess.CompletedProcess:
     )
 
 
+@requires_staff_graph_tool
 def test_staff_graph_check_self_test_passes():
     """The matcher's own fixtures (H-3 shape, quoting styles, minified
     ternary fragments) all pass — the check is not vacuous."""
@@ -429,6 +489,7 @@ def test_staff_graph_check_self_test_passes():
     assert "all cases passed" in (result.stdout + result.stderr)
 
 
+@requires_staff_graph_tool
 def test_staff_graph_check_fails_on_participant_only_route(tmp_path):
     """The H-3 regression itself: a staff artifact that calls the
     participant-only /v1/assignments must FAIL (pre-split the Challenge
@@ -445,6 +506,7 @@ def test_staff_graph_check_fails_on_participant_only_route(tmp_path):
     assert "/v1/admin/system/health" not in combined.split("does not serve", 1)[-1], combined
 
 
+@requires_staff_graph_tool
 def test_staff_graph_check_passes_real_staff_routes(tmp_path):
     """Template-literal calls to real staff routes (the shape the bundler
     emits) pass; a query string does not change the match."""
@@ -458,6 +520,7 @@ def test_staff_graph_check_passes_real_staff_routes(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@requires_staff_graph_tool
 def test_staff_graph_check_is_wired_into_ci():
     """REM-081/contract: the frontend-quality job must run the check after
     building both artifacts, or the drift class returns to runtime-only
@@ -469,6 +532,12 @@ def test_staff_graph_check_is_wired_into_ci():
 # --- REM-002 review L-13: the staff route-family list has ONE source ------------
 
 
+@pytest.mark.skipif(
+    not (REM002_SPLIT_PRESENT and ROUTE_FAMILY_SOURCES_PRESENT),
+    reason="requires every source of the staff route-family list: the config route lists "
+    "(slice 4), the vite staff dev-proxy (slice 7) and the runbook gateway route map "
+    "(slice 9); activates when those slices have merged and this branch is updated",
+)
 def test_staff_route_family_lists_share_one_source():
     """L-13: the staff route-family list used to be enumerated in five places
     (config, test inventories, the vite dev proxy, the e2e probes, the

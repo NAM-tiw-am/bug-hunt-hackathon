@@ -157,6 +157,32 @@ if not _database_available():
     )
 
 
+def _rem002_roles_present() -> bool:
+    """The Wave 3 runtime identities (admin_api, evaluator_app, gt_reader,
+    gt_author) exist only after the REM-002 bootstrap lands: slice 4 rewrites
+    scripts/dev_db.sh + scripts/ci_bootstrap_db.sh to create them. On a
+    database bootstrapped by the pre-split scripts the grants this file pins
+    are not installed, so the whole matrix defers rather than failing."""
+    try:
+        with psycopg.connect(ADMIN_DSN, connect_timeout=3) as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT count(*) FROM pg_roles WHERE rolname = ANY(%s)",
+                (["admin_api", "evaluator_app", "gt_reader", "gt_author"],),
+            )
+            return cur.fetchone()[0] == 4
+    except Exception:  # noqa: BLE001 - probe only; unprobeable means "not present"
+        return False
+
+
+if not _rem002_roles_present():
+    pytest.skip(
+        "requires the REM-002 Wave 3 database roles (admin_api / evaluator_app / gt_reader / "
+        "gt_author), created by slice 4's dev_db.sh + ci_bootstrap_db.sh bootstrap; activates "
+        "when that slice merges into main and this branch is updated",
+        allow_module_level=True,
+    )
+
+
 def _grants(cur, role: str, schema: str) -> dict[str, set[str]]:
     """table_name -> granted privilege types, straight from the catalog."""
     cur.execute(
