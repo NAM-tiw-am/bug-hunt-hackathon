@@ -231,14 +231,20 @@ test('Overview renders audit and health from the API with no sample-store marker
   const { load, stop } = await startHarness()
   try {
     const Overview = (await load('/src/pages/admin/Overview.tsx')).default
+    const { SelectedEventProvider } = await load('/src/admin/SelectedEvent.tsx')
     const calls = mockFetch([
+      { match: '/v1/admin/events?limit=200', body: { events: [], requestId: 0 } },
       { match: '/v1/admin/audit?limit=12', body: auditPayload() },
       { match: '/v1/admin/system/health', body: healthPayload() },
     ])
     const { html } = await renderWithQueries({
       load,
-      element: createElement(Overview),
+      // PR #110/#111 contract: useSelectedEvent throws without its provider,
+      // so the page renders inside the real provider (effects never run under
+      // SSR, so the selection stays unresolved and the tiles stay empty).
+      element: createElement(SelectedEventProvider, null, createElement(Overview)),
       queries: [
+        { key: ['admin-events'], path: '/v1/admin/events?limit=200' },
         { key: ['admin-audit', 'overview', 12], path: '/v1/admin/audit?limit=12' },
         { key: ['admin-health'], path: '/v1/admin/system/health' },
       ],
@@ -263,7 +269,7 @@ test('Overview renders audit and health from the API with no sample-store marker
     )
     assert.deepEqual(
       calls.map((c) => c.path).sort(),
-      ['/v1/admin/audit?limit=12', '/v1/admin/system/health'],
+      ['/v1/admin/audit?limit=12', '/v1/admin/events?limit=200', '/v1/admin/system/health'],
       'only the prefetched API routes are requested',
     )
   } finally {
@@ -276,16 +282,26 @@ test('Infrastructure renders only real health, execution and toolchain signals',
   const { load, stop } = await startHarness()
   try {
     const { AuthProvider } = await load('/src/lib/auth.tsx')
+    const { SelectedEventProvider } = await load('/src/admin/SelectedEvent.tsx')
     const Infrastructure = (await load('/src/pages/admin/Infrastructure.tsx')).default
     const calls = mockFetch([
+      { match: '/v1/admin/events?limit=200', body: { events: [], requestId: 0 } },
       { match: '/v1/admin/system/health', body: healthPayload() },
       { match: '/v1/admin/execution/health', body: executionHealthPayload() },
       { match: '/v1/admin/execution/toolchains', body: toolchainsPayload() },
     ])
     const { html } = await renderWithQueries({
       load,
-      element: createElement(AuthProvider, null, createElement(Infrastructure)),
+      // Same provider contract as the Overview test above: the page renders
+      // inside the real SelectedEventProvider; SSR keeps the selection
+      // unresolved, so the live-ops panel stays in its loading state.
+      element: createElement(
+        AuthProvider,
+        null,
+        createElement(SelectedEventProvider, null, createElement(Infrastructure)),
+      ),
       queries: [
+        { key: ['admin-events'], path: '/v1/admin/events?limit=200' },
         { key: ['admin-health'], path: '/v1/admin/system/health' },
         { key: ['admin-execution-health'], path: '/v1/admin/execution/health' },
         { key: ['admin-execution-toolchains'], path: '/v1/admin/execution/toolchains' },
@@ -311,7 +327,12 @@ test('Infrastructure renders only real health, execution and toolchain signals',
     )
     assert.deepEqual(
       calls.map((c) => c.path).sort(),
-      ['/v1/admin/execution/health', '/v1/admin/execution/toolchains', '/v1/admin/system/health'],
+      [
+        '/v1/admin/events?limit=200',
+        '/v1/admin/execution/health',
+        '/v1/admin/execution/toolchains',
+        '/v1/admin/system/health',
+      ],
       'only the prefetched API routes are requested',
     )
   } finally {
