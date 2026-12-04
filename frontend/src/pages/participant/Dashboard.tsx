@@ -16,8 +16,8 @@
 
 import { useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { useQuery } from '@tanstack/react-query'
-import { isDoneStatus } from '../../lib/api-levels'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { isDoneStatus, recoverLevel } from '../../lib/api-levels'
 import {
   deriveResume,
   levelStatusLabel,
@@ -164,7 +164,50 @@ function LevelListCard({
   progressQ: ReturnType<typeof useProgressQuery>
 }) {
   const navigate = useNavigate()
+  const queryClient = useQueryClient()
   const pointer = progressQ.data?.pointer ?? null
+  const [recovering, setRecovering] = useState<number | null>(null)
+  const [recoverFailure, setRecoverFailure] = useState<{ levelNo: number; err: ApiRequestError } | null>(null)
+
+  // F-B-02 frontend wiring: POST /v1/levels/{n}/recover reopens a level the
+  // deadline auto-submit recorded as missed. On success the levels, progress
+  // and team queries invalidate, so the pointer-derived resume card follows
+  // the reopened level; server errors (ROUND_ENDED when the window or grace
+  // closed, VALIDATION_ERROR for a non-missed level) surface verbatim with a
+  // Retry control.
+  async function runRecover(levelNo: number) {
+    setRecoverFailure(null)
+    setRecovering(levelNo)
+    try {
+      await recoverLevel(levelNo)
+      void queryClient.invalidateQueries({ queryKey: ['levels'] })
+      void queryClient.invalidateQueries({ queryKey: ['progress'] })
+      void queryClient.invalidateQueries({ queryKey: ['team'] })
+    } catch (err) {
+      const apiErr =
+        err instanceof ApiRequestError
+          ? err
+          : new ApiRequestError({
+              code: 'RECOVER_FAILED',
+              serverMessage: 'The level could not be reopened. Try again.',
+              status: 0,
+              network: true,
+            })
+      setRecoverFailure({ levelNo, err: apiErr })
+    } finally {
+      setRecovering(null)
+    }
+  }
+
+  const recoverFailureBanner =
+    recoverFailure === null ? null : (
+      <ErrorBanner
+        error={recoverFailure.err}
+        title="Could not reopen the level"
+        onRetry={() => void runRecover(recoverFailure.levelNo)}
+      />
+    )
+
   return (
     <Panel exhibit="EX-03" title="Level status">
       {!levelsQ.data && !levelsQ.isError && <LoadingShell label="Loading levels" />}
@@ -174,6 +217,7 @@ function LevelListCard({
           {levelsQ.data.levels.map((l) => {
             const isCurrent = pointer !== null && pointer.level_no === l.level_no && pointer.node !== 'done'
             const done = isDoneStatus(l.participant_status)
+            const missed = l.participant_status === 'missed'
             return (
               <div key={l.level_no} className="kv-row" style={{ alignItems: 'center' }}>
                 <span style={{ display: 'flex', gap: 10, alignItems: 'center', minWidth: 0 }}>
@@ -185,6 +229,11 @@ function LevelListCard({
                 </span>
                 <span style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                   <StatusChip value={l.participant_status} />
+                  {missed && (
+                    <Button size="sm" onClick={() => void runRecover(l.level_no)} disabled={recovering !== null}>
+                      {recovering === l.level_no ? 'Recovering...' : 'Recover'}
+                    </Button>
+                  )}
                   {isCurrent && pointer?.node === 'exec' && (
                     <Button size="sm" onClick={() => navigate(`/level/${l.level_no}/run`)}>
                       Open workspace
@@ -200,6 +249,7 @@ function LevelListCard({
               </div>
             )
           })}
+          {recoverFailureBanner}
         </div>
       )}
     </Panel>
