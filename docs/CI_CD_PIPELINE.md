@@ -6,7 +6,7 @@ Ownership note: the CI workflow is owned by the orchestrator track. This documen
 
 Deployment reality (verified 2026-11-28 from the repository only):
 
-- The workflow file exists and defines seven logical jobs. Eight of them are the separate runner jobs expanded from the `backend-test-shards` matrix, so fourteen runners appear on a GitHub Actions run.
+- The workflow file exists and defines eight logical jobs. Eight of them are the separate runner jobs expanded from the `backend-test-shards` matrix, so fifteen runners appear on a GitHub Actions run. The `backend-test-matrix-guard` job was split out of the coverage job on 2026-12-04 so registration drift fails in seconds; it is a required check in its own right.
 - Upstream `main` run [#95](https://github.com/architgore050/bug-hunt-hackathon/actions/runs/46141529709) completed successfully on commit `05796da64df844e8156dea4ad2b740397dd4e4b8` across the previous six-job workflow. That is not evidence that the sharded workflow or this branch is green; the exact commit's run must be checked.
 - The job list below matches the committed file. A remote run is not implied by the job definitions.
 
@@ -26,6 +26,10 @@ Runs `gitleaks/gitleaks-action` with `fetch-depth: 0` so PR commits are availabl
 ### Job 2: backend-quality
 
 Runs `ruff check .`, `ruff format --check .`, `bandit -q -r backend/app -ll` and `pip-audit` on Python 3.12 with both runtime and dev requirements installed. Dependencies come from a backend virtualenv cached under `backend/.venv` and keyed on `backend/requirements*.txt`; the same cache is restored by the test shards and the e2e job, so the install runs once per requirements change instead of once per job.
+
+### Job 2b: backend-test-matrix-guard (required check)
+
+Runs in seconds, independent of the shards, and is a required check in its own right (`Backend test matrix guard`). It fails fast when the shard matrix and `backend/tests` disagree in either direction: a `test_*.py` file that no shard runs (REM-081), or a shard entry with no matching file (which would otherwise make pytest fail with "file not found"). Moving the guard out of the coverage job means a registration mistake is reported immediately instead of after the whole matrix has run, and the `Backend tests (pytest + coverage)` check now reflects only the coverage gate.
 
 ### Job 3: backend-test-shards (eight matrix runners)
 
@@ -47,9 +51,9 @@ This job keeps the original `Backend tests (pytest + coverage)` check name so br
 
 ### Job 5: backend-e2e
 
-Like Job 4, this job's name is a frozen branch-protection required check: `Backend e2e journey (46 checks against the live stack)` on `main`, matched by exact string (see the `NOTE` above the job in `.github/workflows/ci.yml`). The name must stay stable; dynamic check counts belong in step names or script summaries, never in the job name.
+Like Job 4, this job's name is a frozen branch-protection required check: `Backend e2e journey (live stack)` on `main`, matched by exact string (see the `NOTE` above the job in `.github/workflows/ci.yml`). The name was renamed from a hardcoded-count name to this capability-based label on 2026-12-04 because hardcoded counts drift. The branch-protection required-check string was flipped to the new name via the API the same day: the granular `required_status_checks/contexts` endpoints accepted the add/remove, while the full-protection PATCH/PUT shapes still return 404 on this repo. The name must stay stable; dynamic check counts belong in step names or script summaries, never in the job name.
 
-PostgreSQL 17 service on port 5433, the shared `scripts/ci_bootstrap_db.sh` for roles and schemas and `scripts/migrate.sh` for migrations as in the shard runners (same cached virtualenv), `python seed.py --reset`, API on `127.0.0.1:8100` and `worker.py`, a health wait loop, then `python scripts/e2e_journey.py`, then a `python seed.py --reset` re-seed step and `python scripts/four_level_journey.py` (each journey is contracted to run against the freshly seeded demo dataset; the legacy journey leaves the event live with levels submitted, so the four-level journey would otherwise start from a dirty database). Both scripts exit nonzero when a check fails. The job is active, not a future item.
+PostgreSQL 17 service on port 5433, the shared `scripts/ci_bootstrap_db.sh` for roles and schemas and `scripts/migrate.sh` for migrations as in the shard runners (same cached virtualenv), `python seed.py --reset`, API on `127.0.0.1:8100` and `worker.py`, a health wait loop, then `python scripts/e2e_journey.py`, then a `python seed.py --reset` re-seed step and `python scripts/four_level_journey.py` (each journey is contracted to run against the freshly seeded demo dataset; the legacy journey leaves the event live with levels submitted, so the four-level journey would otherwise start from a dirty database). Both scripts exit nonzero when a check fails. Two stubbed regression steps close the job after the four-level journey, `python scripts/tests/test_drain_logic.py` and then `bash scripts/tests/test_run_dev_health.sh`; neither needs a live stack. The job is active, not a future item.
 
 ### Job 6: frontend-quality
 
@@ -61,7 +65,7 @@ Greps for em dashes in frontend source and for TODO/Lorem/XXX in platform code. 
 
 ### E2E journey gate
 
-The e2e journey needs the API, worker and a seeded database; Job 5 provides them. Treat its checks as a required gate before event readiness (the script prints the checks-passed summary; the count grows with each wave's coverage, so trust the summary, not a fixed number here). It exercises the legacy v1 journey plus the four-level flow (repo lock, level gates, L1-L4 submissions, artifacts, publication). `scripts/four_level_journey.py` walks the same four-level flow standalone with per-ticket L3/L4 scoring assertions and runs as the final journey step of Job 5, after the re-seed described above (only the stubbed drain-logic test follows it).
+The e2e journey needs the API, worker and a seeded database; Job 5 provides them. Treat its checks as a required gate before event readiness (the script prints the checks-passed summary; the count grows with each wave's coverage, so trust the summary, not a fixed number here). It exercises the legacy v1 journey plus the four-level flow (repo lock, level gates, L1-L4 submissions, artifacts, publication). `scripts/four_level_journey.py` walks the same four-level flow standalone with per-ticket L3/L4 scoring assertions and runs as the final journey step of Job 5, after the re-seed described above (only the two stubbed regression tests follow it: `scripts/tests/test_drain_logic.py` and `scripts/tests/test_run_dev_health.sh`).
 
 ### Advisory CodeQL workflow: `.github/workflows/codeql.yml`
 
@@ -71,7 +75,7 @@ Actions are pinned to full commit SHAs with version comments, matching `ci.yml`:
 
 ## 2. Secrets needed
 
-- No repository secrets are required by the seven required jobs or the advisory CodeQL workflow. The secret scan and CodeQL read the automatically provided `GITHUB_TOKEN`; backend test shards use the conftest-provided test secret and dev role credentials scoped to their own throwaway service database; frontend jobs need nothing.
+- No repository secrets are required by the eight required jobs or the advisory CodeQL workflow. The secret scan and CodeQL read the automatically provided `GITHUB_TOKEN`; backend test shards use the conftest-provided test secret and dev role credentials scoped to their own throwaway service database; frontend jobs need nothing.
 - If deployment automation is added later (image build/push, Pages deploy, SSH to the VM), introduce exactly the tokens those steps need (`GH_TOKEN`/deploy key, Cloudflare API token, registry credentials) as GitHub Actions secrets, least-privilege, and never echo them.
 - Secret hygiene (SEC-04 area): no production JWT secret in CI; the production `JWT_SECRET` lives only in the VM env file.
 
@@ -87,11 +91,11 @@ Actions are pinned to full commit SHAs with version comments, matching `ci.yml`:
 The first real CI run MUST be verified on GitHub, not assumed from the committed workflow:
 
 1. `.github/workflows/ci.yml` is committed; on any change to it, observe the next Actions run on the exact commit.
-2. Open the Actions tab; all seven logical jobs must be green on the actual runner (Ubuntu-latest). Confirm that fourteen runner jobs appear: eight shard runners plus secret scan, backend quality, coverage gate, e2e, frontend quality and source hygiene.
+2. Open the Actions tab; all eight logical jobs must be green on the actual runner (Ubuntu-latest). Confirm that fifteen runner jobs appear: eight shard runners plus secret scan, backend quality, matrix guard, coverage gate, e2e, frontend quality and source hygiene.
    - Common first-run failures to expect and fix: service-container health timing, Node/Python version mismatches, linter strictness differences, missing `psql` in the backend jobs, coverage artifacts not uploaded or not combining.
 3. Record the green run URL and date in the readiness evidence alongside `runbooks`.
    - The master docs' rule applies: the live event must never be the first full run of any pipeline.
-4. Branch protection: once green, require all seven logical jobs (secret scan, backend quality, the eight backend test shards, the backend coverage gate, backend e2e, frontend quality and source hygiene) before merging to main, so the event branch cannot regress silently. The sharded runners are separate check names; the coverage gate keeps the original backend tests check name. Do not add the three advisory `CodeQL (advisory) / Analyze (...)` checks to the required list.
+4. Branch protection: once green, require all eight logical jobs (secret scan, backend quality, the matrix guard, the eight backend test shards, the backend coverage gate, backend e2e, frontend quality and source hygiene) before merging to main, so the event branch cannot regress silently. The sharded runners are separate check names; the coverage gate keeps the original backend tests check name. Do not add the three advisory `CodeQL (advisory) / Analyze (...)` checks to the required list.
 
 ## 5. Release flow (manual, documented)
 

@@ -685,7 +685,7 @@ def main(reset: bool) -> None:
                 "app.advisory_budget, app.advisory_provider_registry, "
                 "app.execution_worker_capabilities, app.toolchain_profiles CASCADE",
                 # v3.6 workspace tables reference teams/events/submissions and
-                # must clear before them (migration 0015/0016). TRUNCATE, not
+                # must clear before them (migration 0017_workspace_tables.sql). TRUNCATE, not
                 # DELETE: workspace_receipts/workspace_revisions are append-only
                 # (row-level triggers reject DELETE), and a seed reset is a
                 # wholesale re-provision, not an event-time mutation. The
