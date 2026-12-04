@@ -277,7 +277,14 @@ def requeue_expired_leases(session: Session, *, now: datetime | None = None) -> 
     now = now or db_now(session)
     # F-A/lease-requeue: a job that outlives its lease is re-claimed forever
     # unless attempts are counted. Increment attempts and route to 'dead' once
-    # max_attempts is reached, mirroring fail().
+    # max_attempts is reached, mirroring fail()'s post-claim threshold.
+    # Budget asymmetry (deliberate, fail-closed): one lease-expiry cycle costs
+    # TWO attempts for one execution -- claim_next increments at claim, this
+    # sweep increments again on expiry -- so a pure lease-expiry loop
+    # dead-letters after fewer executions than the fail() path (e.g. at the
+    # 3rd execution for max_attempts=5). A job that keeps losing its lease is
+    # wedged, not progressing; spending the budget faster is the safe
+    # direction (review F7).
     res = session.execute(
         text(
             "UPDATE app.jobs SET "

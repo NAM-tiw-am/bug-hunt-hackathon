@@ -435,7 +435,9 @@ def create_app() -> FastAPI:
             try:
                 cl_int = int(cl)
             except ValueError:
-                return _apply_security_headers(_error_response(request_id, 400, "VALIDATION_ERROR", "Invalid Content-Length."))
+                return _apply_security_headers(
+                    _error_response(request_id, 400, "VALIDATION_ERROR", "Invalid Content-Length.")
+                )
             if cl_int > limit:
                 return _apply_security_headers(_error_response(request_id, 413, error_code, "Request body too large."))
 

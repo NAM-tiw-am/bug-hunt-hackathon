@@ -136,7 +136,11 @@ current tree before starting.
   both halves were already implemented at `main` (`[ ]` contradicted the landed
   AUD-020 closure); this item closes with the missing participant-side regression
   test. Lease-wedge half: `backend/app/jobs.py::requeue_expired_leases` increments
-  `attempts` and routes to `dead` at `max_attempts` (same convention as `fail`),
+  `attempts` and routes to `dead` at `max_attempts` (same post-claim dead-letter
+  threshold as `fail`, with a deliberate budget asymmetry: a lease-expiry cycle
+  costs two attempt increments per execution -- claim + sweep -- so a pure
+  lease-expiry loop dead-letters after fewer executions than the `fail()` path;
+  conservative/fail-closed, noted in the sweep's comment),
   tested by `test_requeue_expired_leases_counts_attempts_and_leaves_live_leases`
   and `test_expired_lease_dead_letters_at_max_attempts` plus
   `test_retry_backoff_saturates_and_dead_letters_at_max_attempts`
@@ -154,7 +158,17 @@ current tree before starting.
   pins the whole loop on a level stage: dead job keeps the card `not_released`
   and the release 422-blocked, a requeued job keeps blocking, the published card
   reads `complete`, and a dead job on an already-published stage never reads
-  `evaluating`.
+  `evaluating`; the requeued run on the published stage is also drained through
+  the publication-marker gate and asserted `done`. Review round (2026-12-04,
+  same PR): the card's job arm and the barrier now share one kind list
+  (`jobs.SUBMISSION_JOB_KINDS`) and both ignore `auto_accept_confirm` work the
+  publication transaction decides anyway (card jobs/items and the finalize
+  preflight), pinned by `test_submission_job_kind_list_is_the_shared_card_and_barrier_contract`
+  and `test_auto_accept_confirm_work_agrees_between_card_and_barrier`; the
+  previously untested barrier running arm (`test_running_job_blocks_release_and_shows_on_card`)
+  and the requeue endpoint's attempts/lease/error reset
+  (`test_requeue_resets_attempts_lease_and_error_fields`, endpoint also clears
+  `lease_owner` now) are covered in the same file.
 - [ ] **DB-4. Constraint and index hardening.** **Devansh's DB-4 remainder implemented in PR #103 (upstream — closed; the living DB-4 PR is devansh1012007#72 — DB-4 complete incl. Wave 3 tenant-scoped email + the minor-bug sweep — OPEN; not yet in `main`):** participant pointer/progress/draft reads, writes, locks, joins and conflict paths are keyed on trusted `(event_id, user)`, and migration `0026_db4_constraint_hardening.sql` adds the `gt.gt_revisions` FK + `(challenge_version_id, revision_no)` unique, the two verified-missing execution-plane FKs, a partial `review_items` status index, a seed reset-order fix and a grant-drift REVOKE. Archit retains the migration-0003 event-ID uniqueness DDL (his PRs #93/#99, already in `main`). Wave 3 (tenant-local email uniqueness) was gated on owner answers and is now implemented in devansh1012007#72 (migration `0028` + slug-based tenant login), pending owner ratification (DECISIONS.md D-6). See PR #103 body (living PR: devansh1012007#72). **Does not close DB-4 in `main` until devansh1012007#72 merges.** Tenant-scope `app.users.email`
   uniqueness; add FK + `(challenge_version_id, revision_no)` unique to
   `gt.gt_revisions`; add missing FKs on the 0019 execution plane
@@ -187,21 +201,33 @@ current tree before starting.
   landed AUD-024 closure): `backend/app/routers/admin.py::upload_files` reads the
   upload in 64 KiB chunks and raises as soon as the 512 KiB cap is crossed, and
   `backend/app/main.py` streams every request body through route-aware byte
-  counters (`BodyLimitMiddleware`/`BodySizeLimitMiddleware`,
-  `tests/test_body_size_limit.py`). Regression evidence:
-  `test_admin_upload_aborts_reading_past_the_size_cap` (route stops reading
-  shortly after the cap instead of buffering 5 MiB),
-  `test_chunked_admin_upload_over_cap_is_rejected_before_buffering` (413 while
-  the body is still streaming), and the new
+  counters (`BodyLimitMiddleware` — unit tests in `tests/test_body_size_limit.py`;
+  `BodySizeLimitMiddleware` — unit tests in `tests/test_body_size_limits.py`).
+  Regression evidence: `test_admin_upload_aborts_reading_past_the_size_cap`
+  (`tests/test_admin_challenge_scoring.py`; route stops reading shortly after
+  the cap instead of buffering 5 MiB),
+  `test_chunked_admin_upload_over_cap_is_rejected_before_buffering`
+  (`tests/test_body_size_limit.py`; 413 while the body is still streaming), and
+  the new
   `test_admin_upload_boundary_exactly_at_cap_succeeds_one_byte_over_rejected`
-  (max-size file succeeds on the declared and chunked transports; cap+1 is
-  rejected by the route cap with VALIDATION_ERROR and stores nothing). The
+  (`tests/test_admin_challenge_scoring.py`; max-size file succeeds on the
+  declared and chunked transports; cap+1 is rejected by the route cap with
+  VALIDATION_ERROR on both transports and stores nothing). The
   boundary test exposed one real residual, fixed in the same slice: the HTTP
   guard's `_body_size_limit` lacked the admin-file multipart headroom that
   `_route_body_limit` carried, so an upload at the documented cap was 413'd on
   both transports (declared: `PAYLOAD_TOO_LARGE`, chunked: `SUBMISSION_INVALID`)
   before the route cap could apply; `_body_size_limit` now delegates
-  to `_route_body_limit` (one route table, `backend/app/main.py`).
+  to `_route_body_limit` (one route table, `backend/app/main.py`). Review round
+  (2026-12-04, same PR) closed the remaining adjacent inconsistencies the
+  "one route table" framing surfaced: `BodyLimitMiddleware` sheds with the same
+  route-aware `_body_size_error_code` (the declared/chunked code split above
+  no longer exists for genuinely over-cap bodies; pinned end-to-end in
+  `test_body_size_limit.py` / `test_body_size_limits.py`), the early-shed
+  426/400/413 responses carry the REM-026 security-header baseline
+  (`_apply_security_headers`), the shadowed duplicate `_BodyTooLarge`
+  definition is gone (the BaseException choice is pinned by test), and the
+  malformed-`content-length` status is documented as 400.
 - [x] **DB-8. Per-family key re-key path (F-A-02).** Landed: each keyed family
   (jwt signing, session-lease JWTs, successor encryption, receipts, flag hashes,
   IP hashes, audit chain, execution receipts) derives HKDF-SHA256 key material
