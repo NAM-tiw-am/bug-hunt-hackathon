@@ -41,7 +41,6 @@ const SHELL_SRC = join(SRC_ROOT, 'admin/AdminShell.tsx')
 const OVERVIEW_SRC = join(SRC_ROOT, 'pages/admin/Overview.tsx')
 const INFRA_SRC = join(SRC_ROOT, 'pages/admin/Infrastructure.tsx')
 const ACCOUNTS_SRC = join(SRC_ROOT, 'pages/admin/AdminAccounts.tsx')
-const NOTIFICATIONS_SRC = join(SRC_ROOT, 'pages/admin/NotificationCentre.tsx')
 const ANNOUNCEMENTS_HOOK_SRC = join(SRC_ROOT, 'admin/useStaffAnnouncements.ts')
 
 const REMOVED_FILES = [
