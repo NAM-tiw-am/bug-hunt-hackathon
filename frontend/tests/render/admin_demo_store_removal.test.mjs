@@ -16,8 +16,8 @@
 //      mounts, so the organizer sidebar can never link a dead page again.
 //
 // SSR tier: prefetch is test-owned; the query-contract test pins the pages'
-// real queryFn literals (PDF-MAJ-4). Real fetching flows live in
-// tests/render/client/.
+// real queryFn literals AND the shared provider's ['admin-events'] literals
+// (PDF-MAJ-4). Real fetching flows live in tests/render/client/.
 
 import { test } from 'node:test'
 import { readFile } from 'node:fs/promises'
@@ -38,6 +38,7 @@ import {
 const SRC_ROOT = fileURLToPath(new URL('../../src', import.meta.url))
 const APP_SRC = join(SRC_ROOT, 'App.tsx')
 const SHELL_SRC = join(SRC_ROOT, 'admin/AdminShell.tsx')
+const SELECTED_EVENT_SRC = join(SRC_ROOT, 'admin/SelectedEvent.tsx')
 const OVERVIEW_SRC = join(SRC_ROOT, 'pages/admin/Overview.tsx')
 const INFRA_SRC = join(SRC_ROOT, 'pages/admin/Infrastructure.tsx')
 const ACCOUNTS_SRC = join(SRC_ROOT, 'pages/admin/AdminAccounts.tsx')
@@ -58,13 +59,21 @@ const REMOVED_FILES = [
 // Path-shaped needles carry the closing quote of an import specifier so an
 // innocent future sibling (an `/admin/data-export` route, an
 // `admin/dataExport` module, an `EventConfigurator` component) cannot trip
-// the pin; the basename needles have no innocent overlap today.
+// the pin; the basename needles have no innocent overlap today. Each
+// path-shaped needle also carries a twin spelled with the deleted file's real
+// extension, so an import written with an explicit extension
+// (`from 'admin/store.tsx'`) cannot slip past the quote anchor.
 const REMOVED_MODULE_NEEDLES = [
   "admin/data'",
+  "admin/data.ts'",
   "admin/store'",
+  "admin/store.tsx'",
   "admin/types'",
+  "admin/types.ts'",
   "admin/scoring'",
+  "admin/scoring.ts'",
   "admin/csv'",
+  "admin/csv.ts'",
   'CsvImportWizard',
   'EventConfig',
   'ParticipantsTeams',
@@ -267,6 +276,15 @@ test('Overview renders audit and health from the API with no sample-store marker
       ],
       'pages/admin/Overview.tsx',
     )
+    // The ['admin-events'] prefetch above feeds the shared provider, not the
+    // page, so pin the provider's own queryFn literals too: without this pin,
+    // a drifted key or URL would silently stop matching the fixture and the
+    // page would still render its unresolved-selection state here.
+    assertQueryContract(
+      await readFile(SELECTED_EVENT_SRC, 'utf8'),
+      [{ key: "'admin-events'", url: '/v1/admin/events?' }],
+      'admin/SelectedEvent.tsx',
+    )
     assert.deepEqual(
       calls.map((c) => c.path).sort(),
       ['/v1/admin/audit?limit=12', '/v1/admin/events?limit=200', '/v1/admin/system/health'],
@@ -324,6 +342,13 @@ test('Infrastructure renders only real health, execution and toolchain signals',
         { key: "'admin-execution-toolchains'", url: '/v1/admin/execution/toolchains' },
       ],
       'pages/admin/Infrastructure.tsx',
+    )
+    // Same provider pin as the Overview test: the ['admin-events'] prefetch
+    // is fixture-owned, so the provider's real queryFn literals are pinned.
+    assertQueryContract(
+      await readFile(SELECTED_EVENT_SRC, 'utf8'),
+      [{ key: "'admin-events'", url: '/v1/admin/events?' }],
+      'admin/SelectedEvent.tsx',
     )
     assert.deepEqual(
       calls.map((c) => c.path).sort(),
