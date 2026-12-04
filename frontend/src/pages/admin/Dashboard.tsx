@@ -39,7 +39,7 @@ import {
   StepUpPanel,
   useStepUpWindow,
 } from '../../components/StepUp'
-import { PAGE_SIZES, pointsInputValid } from '../../admin/helpers'
+import { PAGE_SIZES, pointsInputValid, nextAuditLimit, refreshEventsAfterCreate } from '../../admin/helpers'
 import { useAdminLive } from '../../admin/useAdminLive'
 import { useSelectedEvent } from '../../admin/SelectedEvent'
 
@@ -150,9 +150,12 @@ function EventsSection({
       // to hunt for it in the picker (R4-M2).
       // A pending pre-create list request can otherwise be reused by
       // invalidateQueries. Cancel it first so the next result is post-create.
-      await queryClient.cancelQueries({ queryKey: ['admin-events'] })
-      onCreated(created.event_id)
-      await queryClient.invalidateQueries({ queryKey: ['admin-events'] })
+      await refreshEventsAfterCreate(
+        () => queryClient.cancelQueries({ queryKey: ['admin-events'] }),
+        onCreated,
+        () => queryClient.invalidateQueries({ queryKey: ['admin-events'] }),
+        created.event_id,
+      )
     } catch (err) {
       setError(adminErrorText(err))
     } finally {
@@ -842,7 +845,7 @@ function AuditSection() {
             <Button
               size="sm"
               disabled={limit >= PAGE_SIZES.auditCap}
-              onClick={() => setLimit((l) => Math.min(PAGE_SIZES.auditCap, l + PAGE_SIZES.audit))}
+              onClick={() => setLimit((l) => nextAuditLimit(l))}
               title={limit >= PAGE_SIZES.auditCap ? `The audit view is capped at ${PAGE_SIZES.auditCap} entries; use the action filter to narrow it` : undefined}
             >
               Load more
