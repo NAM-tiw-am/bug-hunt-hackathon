@@ -34,7 +34,7 @@ Steps:
    - `cd backend && python -m uvicorn app.main:app --host 127.0.0.1 --port 8100`.
    - `cd backend && python worker.py`.
    - `run_dev.sh` nohups both into `logs/api.log` and `logs/worker.log`.
-5. Frontend: `cd frontend && npm install && npm run dev`.
+5. Frontend: `cd frontend && npm ci && npm run dev`.
    - Vite on 5173 (strictPort), proxying `/v1` and `/health` to 8100 so the refresh cookie is first-party.
 6. Verify:
    - `curl http://127.0.0.1:8100/health` must show `database_app: up` and `database_gt: up`.

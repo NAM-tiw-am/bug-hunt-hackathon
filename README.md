@@ -59,7 +59,7 @@ cd backend && .venv/bin/python seed.py --reset
 # 5. API + worker + frontend
 cd backend && .venv/bin/python -m uvicorn app.main:app --port 8100 &
 cd backend && .venv/bin/python worker.py &
-cd frontend && npm install && npm run dev   # proxies /v1 to :8100
+cd frontend && npm ci && npm run dev   # proxies /v1 to :8100
 ```
 
 Verification: `scripts/e2e_journey.py` and `scripts/four_level_journey.py`

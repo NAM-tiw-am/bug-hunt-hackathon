@@ -248,12 +248,6 @@ export interface TeamPointsResponse {
   released_total: number | null
 }
 
-export interface RepoTreeResponse {
-  level_no: number
-  repo_option: string
-  files: ChallengeFile[]
-}
-
 export interface RepoFileResponse {
   path: string
   lang: string
@@ -328,11 +322,6 @@ export function lockRepoWithKey(option: string, key: string): Promise<RepoLockRe
     body: { option, confirm: true },
     idempotencyKey: key,
   })
-}
-
-export function fetchRepoTree(level?: number): Promise<RepoTreeResponse> {
-  const suffix = level ? `?level=${level}` : ''
-  return api<RepoTreeResponse>(`/v1/repo/tree${suffix}`)
 }
 
 export function fetchRepoFile(path: string, level?: number): Promise<RepoFileResponse> {
