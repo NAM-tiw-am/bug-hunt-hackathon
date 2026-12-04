@@ -760,7 +760,10 @@ def test_admin_upload_boundary_exactly_at_cap_succeeds_one_byte_over_rejected(cl
     declared Content-Length transport and the chunked (streaming) transport
     the bounded route read exists for; one byte over is rejected by the
     route cap itself (VALIDATION_ERROR), not by a transport 413, proving the
-    endpoint saw the body instead of a guard short-circuit."""
+    endpoint saw the body instead of a guard short-circuit -- on BOTH
+    transports (the declared leg was the review's suggested follow-up; the
+    cap+1 multipart body still fits under the 640 KiB transport cap, so the
+    route's own cap is what answers)."""
     organizer = _staff(client, step_up=True)
     event_id = _create_event(organizer)
     challenge_id = _create_challenge(organizer, event_id)
@@ -776,6 +779,11 @@ def test_admin_upload_boundary_exactly_at_cap_succeeds_one_byte_over_rejected(cl
         ).encode()
         tail = f"\r\n--{boundary}--\r\n".encode()
         body = head + file_bytes + tail
+        # Premise: a generator body travels chunked, i.e. without a
+        # Content-Length header. True for httpx 0.28.x (the pinned test
+        # client); on a client that declares a length for generator bodies
+        # the request takes the declared path instead -- same caps, same
+        # outcomes, different guard.
         return (body[i : i + 64 * 1024] for i in range(0, len(body), 64 * 1024))
 
     # Declared Content-Length: the early guard must honor the route's
@@ -799,7 +807,13 @@ def test_admin_upload_boundary_exactly_at_cap_succeeds_one_byte_over_rejected(cl
     assert one_over.status_code == 422, one_over.text
     assert one_over.json()["error"]["code"] == "VALIDATION_ERROR"
 
-    # The rejected attempt must not have stored anything: the declared and
+    # Same cap+1 rejection on the declared transport: the transport guard
+    # (640 KiB total) does not fire, so the route cap must.
+    one_over_declared = _upload(organizer, challenge_id, "over-declared.js", at_cap + b"x")
+    assert one_over_declared.status_code == 422, one_over_declared.text
+    assert one_over_declared.json()["error"]["code"] == "VALIDATION_ERROR"
+
+    # The rejected attempts must not have stored anything: the declared and
     # chunked at-cap uploads upserted their own paths, nothing else.
     from app.db import app_session
 
@@ -813,4 +827,4 @@ def test_admin_upload_boundary_exactly_at_cap_succeeds_one_byte_over_rejected(cl
                 {"c": challenge_id},
             )
         ]
-    assert paths == ["at-cap.js", "chunked.js"]
+    assert paths == ["at-cap.js", "chunked.js"], paths
