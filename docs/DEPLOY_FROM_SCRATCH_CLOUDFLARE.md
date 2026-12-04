@@ -89,6 +89,19 @@ on every push to `main` and expects:
 
 The SPA is a static build plus a Pages Function that proxies `/v1/*` and `/health` to the backend, so the browser sees a single origin (the refresh cookie stays first-party and the CSRF `Origin` check passes).
 
+> **Production prerequisites (stack review P2, REM-002 / PR #128):** the Pages
+> proxy must front the **split participant backend** (participant API only -
+> the REM-002 process split), **not the pre-split combined backend**. Until the
+> split lands, the combined `api` process still mounts the staff route families
+> under `/v1` (`/v1/admin/*`, `/v1/review/*`, `/v1/ops/*`, `/v1/testing/*`, plus
+> staff auth/execution routes - see the `include_router` list in
+> `backend/app/main.py`), so it **must not be published through the proxy**:
+> everything in this guide before the split lands is a rehearsal/staging deploy
+> on trusted networks, not a production exposure. The staff-route blocklist in
+> `functions/v1/[[path]].ts` (it 404s those families at the proxy) is
+> **defense-in-depth against misconfiguration - it is not permission to expose
+> the combined backend.**
+
 1. Build both artifacts (participant + staff):
    ```bash
    cd frontend
@@ -202,6 +215,12 @@ For a quick throwaway tunnel instead of a named one:
 
 ## 6. Security notes
 
+- **Production prerequisites (stack review P2):** go live only with the split
+  participant backend behind `BACKEND_ORIGIN` (REM-002 / PR #128). The
+  pre-split combined backend serves the staff API families and must not be
+  published through this proxy; the staff-route blocklist in
+  `functions/v1/[[path]].ts` is defense-in-depth, not an exposure license
+  (see the callout in §2).
 - The participant API container holds NO GT credential by design; do not add GT-flavored env vars to the `api` service.
 - The staff API and staff frontend are not exposed via this tunnel. If you need an admin origin, put it behind Cloudflare Access and a separate hostname.
 - Keep `JWT_SECRET`, role passwords, and the tunnel credentials JSON out of Git. The tunnel credentials file under `~/.cloudflared/` is a secret.
