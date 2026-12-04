@@ -55,12 +55,16 @@ const REMOVED_FILES = [
   'pages/admin/AdminPasswordReset.tsx',
 ]
 
+// Path-shaped needles carry the closing quote of an import specifier so an
+// innocent future sibling (an `/admin/data-export` route, an
+// `admin/dataExport` module, an `EventConfigurator` component) cannot trip
+// the pin; the basename needles have no innocent overlap today.
 const REMOVED_MODULE_NEEDLES = [
-  'admin/data',
-  'admin/store',
-  'admin/types',
-  'admin/scoring',
-  'admin/csv',
+  "admin/data'",
+  "admin/store'",
+  "admin/types'",
+  "admin/scoring'",
+  "admin/csv'",
   'CsvImportWizard',
   'EventConfig',
   'ParticipantsTeams',
@@ -217,7 +221,7 @@ test('every sidebar target in AdminShell is a route App.tsx mounts', async () =>
     }
     const suffix = target.replace(/^\//, '')
     assert.ok(
-      new RegExp(`path=["']${suffix}["']`).test(appSrc),
+      new RegExp(`path=["']${suffix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}["']`).test(appSrc),
       `the sidebar link /admin${target} must have a mounted route (path="${suffix}") in App.tsx`,
     )
   }
