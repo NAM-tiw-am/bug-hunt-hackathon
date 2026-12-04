@@ -96,6 +96,41 @@ def test_chunked_workspace_patch_over_cap_keeps_submission_invalid(client):
     assert r.json()["error"]["code"] == "SUBMISSION_INVALID"
 
 
+def test_early_shed_413_and_400_carry_the_security_header_baseline(client):
+    """Review F6: the early returns in request_context_middleware (declared
+    over-cap 413, malformed Content-Length 400) previously returned before the
+    post-call_next header block, so the same logical failure shipped without
+    the security-header baseline a streamed 413 gets. Both paths now share
+    _apply_security_headers."""
+    from app.config import settings
+
+    baseline = {
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, no-store",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "no-referrer",
+    }
+    over = client.post(
+        "/v1/auth/login",
+        content=b" " * (settings.max_body_bytes + 1),
+        headers={"Content-Type": "application/json"},
+    )
+    assert over.status_code == 413, over.text
+    assert over.json()["error"]["code"] == "PAYLOAD_TOO_LARGE"
+    for name, value in baseline.items():
+        assert over.headers[name] == value, name
+
+    malformed = client.post(
+        "/v1/auth/login",
+        content=b"{}",
+        headers={"Content-Type": "application/json", "Content-Length": "abc"},
+    )
+    assert malformed.status_code == 400, malformed.text
+    assert malformed.json()["error"]["code"] == "VALIDATION_ERROR"
+    for name, value in baseline.items():
+        assert malformed.headers[name] == value, name
+
+
 def test_chunked_body_under_cap_is_processed_normally(client):
     """Streaming requests within the cap must not be falsely rejected."""
     payload = json.dumps({"email": "organizer@example.com", "password": STAFF_PW}).encode()
