@@ -4,6 +4,7 @@ import { api, ApiRequestError } from '../../lib/api'
 import type { LiveOps, SystemHealth } from '../../lib/types'
 import { Panel, Chip, StatusChip, KVRow, Button, EmptyState, LoadingShell } from '../../ui/components'
 import { useAuth } from '../../lib/auth'
+import { useSelectedEvent } from '../../admin/SelectedEvent'
 import { fmtDateTime } from '../../lib/format'
 import { adminErrorText, needsStepUp, StepUpGateHint, StepUpPanel, useStepUpWindow } from '../../components/StepUp'
 
@@ -51,12 +52,7 @@ interface IntegrityReport {
 export default function Infrastructure() {
   const { user } = useAuth()
   const isAdmin = user?.role === 'admin'
-  const eventsQ = useQuery({
-    queryKey: ['admin-events'],
-    queryFn: () => api<{ events: { id: string; name: string }[] }>('/v1/admin/events'),
-    staleTime: 30_000,
-  })
-  const eventId = eventsQ.data?.events[0]?.id ?? null
+  const { eventId } = useSelectedEvent()
 
   const healthQ = useQuery({ queryKey: ['admin-health'], queryFn: () => api<SystemHealth>('/v1/admin/system/health'), refetchInterval: 10_000, retry: false })
   const liveQ = useQuery({ queryKey: ['admin-live', eventId], queryFn: () => api<LiveOps>(`/v1/admin/events/${eventId}/live`), enabled: !!eventId, refetchInterval: 10_000, retry: false })
