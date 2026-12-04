@@ -176,10 +176,11 @@ current tree before starting.
   `test_admin_upload_boundary_exactly_at_cap_succeeds_one_byte_over_rejected`
   (max-size file succeeds on the declared and chunked transports; cap+1 is
   rejected by the route cap with VALIDATION_ERROR and stores nothing). The
-  boundary test exposed one real residual, fixed in the same slice: the HTTP
-  guard's `_body_size_limit` lacked the admin-file multipart headroom that
-  `_route_body_limit` carried, so a declared-length upload at the documented cap
-  was 413'd before the route cap could apply; `_body_size_limit` now delegates
+  exposed one real residual, fixed in the same slice: the HTTP guard's
+  `_body_size_limit` lacked the admin-file multipart headroom that
+  `_route_body_limit` carried, so an upload at the documented cap was 413'd on
+  both transports (declared: `PAYLOAD_TOO_LARGE`, chunked: `SUBMISSION_INVALID`)
+  before the route cap could apply; `_body_size_limit` now delegates
   to `_route_body_limit` (one route table, `backend/app/main.py`).
 - [x] **DB-8. Per-family key re-key path (F-A-02).** Landed: each keyed family
   (jwt signing, session-lease JWTs, successor encryption, receipts, flag hashes,

@@ -64,7 +64,9 @@ def _body_size_limit(method: str, path: str) -> int:
     (which carries the cache-miss/recovery window) gets the 8 MiB workspace
     cap so that window is actually reachable over the wire -- the service's
     32 KiB normal-admission check stays authoritative for non-recovery
-    bodies; everything else uses the global request cap.
+    bodies; POST admin challenge-file uploads get ``max_admin_file_body_bytes``
+    (640 KiB multipart headroom) so the route's 512 KiB per-file cap stays
+    authoritative; everything else uses the global request cap.
     """
     return _route_body_limit(path, method)
 
