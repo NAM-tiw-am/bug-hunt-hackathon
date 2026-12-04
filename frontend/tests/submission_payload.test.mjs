@@ -7,7 +7,7 @@ import { createServer } from 'vite'
 test('submission payload renders markup-looking input as inert text', async () => {
   const server = await createServer({
     configFile: './vite.config.ts',
-    server: { middlewareMode: true },
+    server: { middlewareMode: true, ws: false },
     appType: 'custom',
     logLevel: 'error',
   })

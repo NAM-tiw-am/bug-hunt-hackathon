@@ -9,7 +9,7 @@ let viteServer
 test.before(async () => {
   viteServer = await createServer({
     configFile: './vite.config.ts',
-    server: { middlewareMode: true, appType: 'custom', hmr: false },
+    server: { middlewareMode: true, appType: 'custom', hmr: false, ws: false },
     logLevel: 'error',
     optimizeDeps: { noDiscovery: true },
   })
