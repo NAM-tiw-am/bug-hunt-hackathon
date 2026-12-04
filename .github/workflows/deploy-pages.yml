@@ -24,6 +24,17 @@ jobs:
       # review R-X: name it once, here.
       PAGES_PROJECT: bughunt-frontend
     steps:
+      # Stack review P1 (carried from PR #131, identical guard): the
+      # dispatch-selected branch and the hardcoded --branch=main deployment
+      # target must never be allowed to disagree. GITHUB_REF needs no
+      # checkout, so this fails fast before any install/build/deploy work.
+      - name: Guard production deployment to the main branch
+        run: |
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::Production deployment is restricted to refs/heads/main (this run is ${GITHUB_REF}). A workflow_dispatch from a non-main branch would build that branch and publish it as the production 'main' environment. Merge the change into main and let the push trigger deploy it."
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (actions/checkout)
         with:
           fetch-depth: 0
