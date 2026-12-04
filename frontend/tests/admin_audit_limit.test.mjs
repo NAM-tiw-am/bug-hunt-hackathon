@@ -123,9 +123,9 @@ test('the exported nextAuditLimit helper implements the Load-more clamp (issue #
     const { nextAuditLimit } = await load('/src/admin/helpers.ts')
     for (let n = audit; n <= auditCap; n++) {
       const next = nextAuditLimit(n)
-      assert.ok(next <= auditCap, \`nextAuditLimit(\${n}) exceeds backend cap\`)
-      assert.ok(next >= n, \`nextAuditLimit(\${n}) must not shrink the view\`)
-      assert.ok(Number.isInteger(next), \`nextAuditLimit(\${n}) must stay an integer\`)
+      assert.ok(next <= auditCap, `nextAuditLimit(${n}) exceeds backend cap`)
+      assert.ok(next >= n, `nextAuditLimit(${n}) must not shrink the view`)
+      assert.ok(Number.isInteger(next), `nextAuditLimit(${n}) must stay an integer`)
     }
     let limit = audit
     let clicks = 0
@@ -134,8 +134,8 @@ test('the exported nextAuditLimit helper implements the Load-more clamp (issue #
       assert.ok(clicks <= auditCap, 'Load more must reach the cap in bounded clicks')
       const before = limit
       limit = nextAuditLimit(limit)
-      assert.ok(limit > before, \`click \${clicks} must grow the view\`)
-      assert.ok(limit <= auditCap, \`click \${clicks} exceeds backend cap\`)
+      assert.ok(limit > before, `click ${clicks} must grow the view`)
+      assert.ok(limit <= auditCap, `click ${clicks} exceeds backend cap`)
     }
     assert.equal(limit, auditCap)
   } finally {
