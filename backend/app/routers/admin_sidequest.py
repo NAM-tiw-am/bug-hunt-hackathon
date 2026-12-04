@@ -265,9 +265,6 @@ def import_sidequest_package(
 
 
 @router.get("/admin/events/{event_id}/sidequest/revisions")
-
-
-@router.get("/admin/events/{event_id}/sidequest/revisions")
 def list_sidequest_revisions(event_id: str, p: Principal = Depends(require_organizer)):
     """Revision metadata plus which revision the frozen stage config carries."""
     with app_session() as s:
