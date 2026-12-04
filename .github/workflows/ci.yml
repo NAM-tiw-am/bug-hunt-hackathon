@@ -291,12 +291,11 @@ jobs:
   # matched by exact string. The name is capability-based since 2026-12-04:
   # it was renamed from the old hardcoded-count name to this label because
   # hardcoded counts drift as checks are added (the old count went stale as
-  # soon as the four-level journey landed). The required-check string itself
-  # still lists the old name: the classic protection write API rejects all
-  # writes on this repo (404), so flipping the string is an owner action in
-  # Settings > Branches; the stale context does not block merges (PR #115
-  # stayed mergeable with only the new name reporting). Dynamic check counts
-  # stay in step names or script summaries, never here.
+  # soon as the four-level journey landed). The required-check string was
+  # flipped to this name via the API on 2026-12-04: the granular
+  # required_status_checks/contexts endpoints accepted the add/remove even
+  # though the full-protection PATCH/PUT shapes return 404 on this repo.
+  # Dynamic check counts stay in step names or script summaries, never here.
   backend-e2e:
     name: Backend e2e journey (live stack)
     runs-on: ubuntu-latest
