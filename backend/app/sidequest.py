@@ -144,7 +144,7 @@ class SidequestContent(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def _deadline_matches_mode(self) -> "SidequestContent":
+    def _deadline_matches_mode(self) -> SidequestContent:
         if self.deadline_mode == "explicit":
             if not (self.explicit_deadline or "").strip():
                 raise ValueError("explicit_deadline is required when deadline_mode is 'explicit'")
@@ -153,7 +153,7 @@ class SidequestContent(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def _reject_automated_evaluation(self) -> "SidequestContent":
+    def _reject_automated_evaluation(self) -> SidequestContent:
         # The mode allow-list is enforced here (not as a pydantic Literal) so
         # the one mode organizers are most likely to reach for gets a message
         # that names the reason instead of a bare enum error.

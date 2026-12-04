@@ -168,6 +168,7 @@ jobs:
               tests/test_admin_challenge_scoring.py tests/test_admin_levels.py
               tests/test_admin_scoring_operations.py tests/test_admin_setup_scoring.py
               tests/test_admin_managed_accounts.py tests/test_storage_adapter.py
+              tests/test_sidequest_authoring.py tests/test_sidequest_admin_api.py
               tests/test_storage_sessions.py
               tests/test_rules_version_bump.py
           - group: flow-and-workers

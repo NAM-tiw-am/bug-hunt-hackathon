@@ -17,12 +17,8 @@ import json
 import uuid
 
 import pytest
-from conftest import STAFF_PW, login
-from fastapi.testclient import TestClient
-from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError
-
 from app.db import app_session
+from app.routers.admin import _level_content_readiness_blockers
 from app.sidequest import (
     SIDEQUEST_CONTENT_SCHEMA_VERSION,
     SidequestContent,
@@ -32,7 +28,11 @@ from app.sidequest import (
     stage_config_block,
     validate_stage_config_sidequest,
 )
-from app.routers.admin import _level_content_readiness_blockers
+from conftest import STAFF_PW, login
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 VALID_CONTENT = {
     "schema_version": SIDEQUEST_CONTENT_SCHEMA_VERSION,
@@ -67,7 +67,7 @@ class TestSidequestContentSchema:
         assert parsed.scope == "team"
 
     def test_unknown_fields_are_rejected(self):
-        with pytest.raises(Exception):
+        with pytest.raises(ValidationError):
             SidequestContent.model_validate(_content(award_units={"SQ-1": 30}))
 
     def test_automated_evaluation_mode_is_not_publishable(self):
@@ -79,7 +79,7 @@ class TestSidequestContentSchema:
 
     def test_blank_core_fields_are_rejected(self):
         for field in ("title", "participant_instructions", "objective", "eligibility", "appeal_handling"):
-            with pytest.raises(Exception):
+            with pytest.raises(ValidationError):
                 SidequestContent.model_validate(_content(**{field: "   "}))
 
     def test_deadline_mode_explicit_requires_a_timestamp(self):
@@ -97,9 +97,9 @@ class TestSidequestContentSchema:
             )
 
     def test_max_points_bounds_and_precision(self):
-        with pytest.raises(Exception):
+        with pytest.raises(ValidationError):
             SidequestContent.model_validate(_content(max_points="0"))
-        with pytest.raises(Exception):
+        with pytest.raises(ValidationError):
             SidequestContent.model_validate(_content(max_points="10.555"))
         parsed = SidequestContent.model_validate(_content(max_points="100"))
         assert str(parsed.max_points) == "100"
@@ -472,7 +472,7 @@ class TestLiveTransitionHttp:
                 {"e": event_id},
             ).scalar_one()
         tenant_id, user_id = _tenant_and_user()
-        revision_id = _insert_revision(str(stage_id), 20, tenant_id, event_id, str(user_id), status="published")
+        _insert_revision(str(stage_id), 20, tenant_id, event_id, str(user_id), status="published")
 
         response = organizer.post(
             f"/v1/admin/events/{event_id}/status", json={"status": "live", "reason": "sidequest gate live"}

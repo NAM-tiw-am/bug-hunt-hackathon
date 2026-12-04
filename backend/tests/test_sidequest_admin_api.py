@@ -14,11 +14,9 @@ import threading
 import uuid
 
 import pytest
+from app.db import app_session
 from conftest import STAFF_PW, login, participant_client
 from fastapi.testclient import TestClient
-from sqlalchemy import text
-
-from app.db import app_session
 from flow_helpers import (
     TEAM1,
     advance_team,
@@ -27,6 +25,7 @@ from flow_helpers import (
     go_live,
     open_level_window,
 )
+from sqlalchemy import text
 
 # The authored side-quest document used by the API tests. Values are TEST
 # FIXTURES: max_points mirrors the frozen dev cap (100) so the scoring
@@ -467,7 +466,7 @@ class TestPublishRaces:
         set_event_sidequest_scoring(organizer, event_id)
         _authored_revision(organizer, event_id)
         token = organizer.headers["Authorization"]
-        barrier, results, worker = self._two_workers(client, token)
+        _barrier, results, worker = self._two_workers(client, token)
 
         def call(c):
             return c.post(
@@ -501,7 +500,7 @@ class TestPublishRaces:
         set_event_sidequest_scoring(organizer, event_id)
         _authored_revision(organizer, event_id)
         token = organizer.headers["Authorization"]
-        barrier, results, worker = self._two_workers(client, token)
+        _barrier, results, worker = self._two_workers(client, token)
 
         def publish(c):
             return c.post(
@@ -548,7 +547,6 @@ class TestPublishRaces:
         assert stage_block["content"] == participant_view(row["content"])
         assert stage_block["content_fingerprint"] == content_fingerprint(stage_block["content"])
         # if the edit won, the published content IS the edited content
-        objectives = {response.json().get("content_fingerprint") for response in results}
         fetched = organizer.get(f"/v1/admin/events/{event_id}/sidequest/revisions/1").json()
         assert fetched["content"]["objective"] in ("Racing edit objective", API_CONTENT["objective"])
 
