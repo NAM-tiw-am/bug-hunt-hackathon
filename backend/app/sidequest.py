@@ -43,9 +43,15 @@ SIDEQUEST_CONTENT_SCHEMA_VERSION = 1
 # config. Once the Level 3 stage has started (active/paused) participants are
 # already working against the published content, and after it has ended the
 # recorded scores would no longer match what participants saw: a mid-run or
-# post-run mutation is rejected ("prepare a new revision before the relevant
-# level starts"; never silently mutate a live rubric).
+# post-run mutation is rejected, so corrections go into a new revision and
+# publishing happens only before the level starts ("never silently mutate a
+# live rubric").
 PUBLISHABLE_STAGE_STATUSES = frozenset({"draft", "sealed", "armed"})
+
+# Upper bound for one free-text list entry (allowed file, deliverable, review
+# state). These strings ship verbatim in the participant workspace payload,
+# so a revision cannot carry an unbounded item.
+_MAX_LIST_ITEM_LENGTH = 200
 
 EvaluationMode = Literal["manual_review", "organizer_test_result"]
 DeadlineMode = Literal["level_window", "explicit"]
@@ -121,6 +127,8 @@ class SidequestContent(BaseModel):
         cleaned = [item.strip() for item in items]
         if any(not item for item in cleaned):
             raise ValueError("items must not be blank")
+        if any(len(item) > _MAX_LIST_ITEM_LENGTH for item in cleaned):
+            raise ValueError(f"items must be at most {_MAX_LIST_ITEM_LENGTH} characters")
         if len(set(cleaned)) != len(cleaned):
             raise ValueError("items must not repeat")
         return cleaned
@@ -211,7 +219,11 @@ def validate_stage_config_sidequest(block: object) -> list[str]:
     problems: list[str] = []
     if not isinstance(block, dict):
         return ["sidequest block must be an object"]
-    if not block.get("version") or not isinstance(block.get("version"), int) or block["version"] < 1:
+    if (
+        not isinstance(block.get("version"), int)
+        or isinstance(block.get("version"), bool)
+        or block["version"] < 1
+    ):
         problems.append("sidequest block is missing its revision version")
     published_at = block.get("published_at")
     if not (isinstance(published_at, str) and published_at.strip()):

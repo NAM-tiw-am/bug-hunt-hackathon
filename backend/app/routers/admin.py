@@ -194,7 +194,12 @@ def _level_content_readiness_blockers(session, event_id: str) -> list[str]:
         )
         stage_block = (l3_row["config"] or {}).get("sidequest")
         label = f"Level 3 stage ({l3_row['name']})"
-        if latest is None:
+        if stage_block is not None and not isinstance(stage_block, dict):
+            # A hand-edited non-object block is already named by the
+            # completeness pass above; without this guard the version
+            # comparison below would turn it into an AttributeError 500.
+            blockers.append(f"{label}: the stage config sidequest block must be an object")
+        elif latest is None:
             if stage_block is not None:
                 blockers.append(
                     f"{label}: the stage config carries a side-quest block but no published "

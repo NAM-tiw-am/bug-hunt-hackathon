@@ -21,8 +21,6 @@ Guards (AGENTS.md invariants):
 
 from __future__ import annotations
 
-import json
-
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import text
@@ -34,6 +32,7 @@ from ..errors import ApiError
 from ..sidequest import (
     PUBLISHABLE_STAGE_STATUSES,
     SidequestContent,
+    canonical_content,
     content_fingerprint,
     participant_view,
     scoring_consistency_problems,
@@ -155,7 +154,7 @@ def create_sidequest_revision(
                 "e": event_id,
                 "s": str(stage["id"]),
                 "v": int(version_no),
-                "c": _canonical(content),
+                "c": canonical_content(content),
                 "fp": fingerprint,
                 "reason": body.reason,
                 "u": p.id,
@@ -248,11 +247,6 @@ def update_sidequest_revision(
     with app_session() as s:
         require_event_in_tenant(s, event_id, p.tenant_id)  # REM-001 tenant scope
         row = _revision_tenant_scoped(s, event_id, version_no)
-        if row["status"] != "draft":
-            raise ApiError(
-                "SIDEQUEST_REVISION_FROZEN",
-                details={"version_no": f"revision {version_no} is published and frozen."},
-            )
         if (
             body.if_unchanged_fingerprint is not None
             and body.if_unchanged_fingerprint != row["content_fingerprint"]
@@ -263,13 +257,23 @@ def update_sidequest_revision(
             )
         content = body.content.model_dump(mode="json")
         fingerprint = content_fingerprint(content)
-        s.execute(
+        # The status='draft' predicate rides in the UPDATE itself (not just the
+        # pre-read above): a publish committing between the read and this write
+        # must surface as SIDEQUEST_REVISION_FROZEN, not as a 500 from the
+        # immutability trigger re-evaluating the now-published row.
+        updated = s.execute(
             text(
                 "UPDATE app.sidequest_revisions SET content = CAST(:c AS jsonb), "
-                "content_fingerprint = :fp WHERE id = CAST(:id AS uuid)"
+                "content_fingerprint = :fp WHERE id = CAST(:id AS uuid) AND status = 'draft' "
+                "RETURNING id"
             ),
-            {"c": _canonical(content), "fp": fingerprint, "id": str(row["id"])},
-        )
+            {"c": canonical_content(content), "fp": fingerprint, "id": str(row["id"])},
+        ).first()
+        if updated is None:
+            raise ApiError(
+                "SIDEQUEST_REVISION_FROZEN",
+                details={"version_no": f"revision {version_no} is published and frozen."},
+            )
         audit_write(
             s,
             actor_id=p.id,
@@ -320,28 +324,39 @@ def publish_sidequest_revision(
                 "SIDEQUEST_REVISION_FROZEN",
                 details={"version_no": f"revision {version_no} is already published."},
             )
-        content = row["content"]
-        problems = scoring_consistency_problems(content, (event["config"] or {}).get("sidequest"))
+        problems = scoring_consistency_problems(row["content"], (event["config"] or {}).get("sidequest"))
         if problems:
             raise ApiError("VALIDATION_ERROR", details={"max_points": problems[0]})
-        fingerprint = content_fingerprint(content)
         published_at = s.execute(text("SELECT now()")).scalar_one()
-        # draft -> published is the ONE update the immutability trigger allows
-        s.execute(
+        # draft -> published is the ONE update the immutability trigger allows.
+        # The status='draft' predicate and RETURNING keep the flip atomic: a
+        # draft edit committing between the unlocked read above and this write
+        # is the content that gets frozen AND shipped (the block is built from
+        # the RETURNING row), so the provenance record can never disagree with
+        # the participant package; a concurrent publish loses here with 409.
+        flipped = s.execute(
             text(
                 "UPDATE app.sidequest_revisions SET status = 'published', "
                 "published_by = CAST(:u AS uuid), published_at = :pa, frozen_at = :pa "
-                "WHERE id = CAST(:id AS uuid)"
+                "WHERE id = CAST(:id AS uuid) AND status = 'draft' "
+                "RETURNING content, content_fingerprint"
             ),
             {"u": p.id, "pa": published_at, "id": str(row["id"])},
-        )
+        ).mappings().first()
+        if flipped is None:
+            raise ApiError(
+                "SIDEQUEST_REVISION_FROZEN",
+                details={"version_no": f"revision {version_no} was published by another action."},
+            )
+        content = flipped["content"]
+        fingerprint = flipped["content_fingerprint"]
         block = stage_config_block(content, int(version_no), published_at)
         s.execute(
             text(
                 "UPDATE app.stages SET config = jsonb_set(COALESCE(config, '{}'::jsonb), "
                 "'{sidequest}', CAST(:b AS jsonb)) WHERE id = CAST(:s AS uuid)"
             ),
-            {"b": _canonical(block), "s": str(stage["id"])},
+            {"b": canonical_content(block), "s": str(stage["id"])},
         )
         audit_write(
             s,
@@ -397,8 +412,3 @@ def preview_sidequest_revision(
         "audience": "participant",
         "preview": {**participant_view(content), "status": row["status"], "version_no": row["version_no"]},
     }
-
-
-def _canonical(content: dict) -> str:
-    """Canonical JSON text for JSONB storage (matches the fingerprint input)."""
-    return json.dumps(content, sort_keys=True, separators=(",", ":"), allow_nan=False)

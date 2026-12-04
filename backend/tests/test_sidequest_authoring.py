@@ -423,6 +423,16 @@ class TestReadinessGate:
         finally:
             _clear_sidequest_block(stage_id)
 
+    def test_non_object_stage_block_is_a_named_blocker_not_a_500(self, seeded_db):
+        # A hand-edited non-object block must fail closed with a named
+        # diagnostic on the live transition, never as an AttributeError 500
+        # from the version comparison.
+        event_id, stage_id = _seeded_event_ids()
+        _set_stage_sidequest_block(stage_id, "junk-string")
+        with app_session() as session:
+            blockers = _level_content_readiness_blockers(session, event_id)
+        assert any("must be an object" in blocker for blocker in blockers)
+
 
 class TestLiveTransitionHttp:
     def _bootstrap_event(self, organizer: TestClient) -> str:

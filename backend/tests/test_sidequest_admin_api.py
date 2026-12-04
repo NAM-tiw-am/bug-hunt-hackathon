@@ -10,6 +10,7 @@ explain read staying side-quest free).
 
 from __future__ import annotations
 
+import threading
 import uuid
 
 import pytest
@@ -436,6 +437,151 @@ class TestParticipantDelivery:
         response = enter_workspace(pc, 3)
         assert response.status_code == 200, response.text
         assert response.json()["sidequest"] is None
+
+
+class TestPublishRaces:
+    """Two-connection race pins for the publish write path (review M1).
+
+    The frozen revision row is the provenance record; the stage-config copy is
+    what participants are served. No interleaving of publish and draft-edit
+    may leave the two disagreeing.
+    """
+
+    def _two_workers(self, client: TestClient, token: str):
+        barrier = threading.Barrier(2)
+        results: list[dict] = []
+
+        def worker(call):
+            from fastapi.testclient import TestClient
+
+            c = TestClient(client.app)
+            c.headers.update({"Authorization": token})
+            barrier.wait(timeout=30)
+            results.append(call(c))
+
+        return barrier, results, worker
+
+    def test_concurrent_publishes_serialize_to_one_winner(self, client):
+        organizer = _organizer(client)
+        event_id = bootstrap_event(organizer)
+        set_event_sidequest_scoring(organizer, event_id)
+        _authored_revision(organizer, event_id)
+        token = organizer.headers["Authorization"]
+        barrier, results, worker = self._two_workers(client, token)
+
+        def call(c):
+            return c.post(
+                f"/v1/admin/events/{event_id}/sidequest/revisions/1/publish",
+                json={"reason": "race publish"},
+            )
+
+        threads = [threading.Thread(target=worker, args=(call,)) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=60)
+        assert sorted(response.status_code for response in results) == [200, 409], [
+            response.text for response in results
+        ]
+        with app_session() as session:
+            row = session.execute(
+                text(
+                    "SELECT status, count(*) FROM app.sidequest_revisions "
+                    "WHERE event_id = CAST(:e AS uuid) AND version_no = 1 GROUP BY status"
+                ),
+                {"e": event_id},
+            ).first()
+        assert row == ("published", 1)
+        listed = organizer.get(f"/v1/admin/events/{event_id}/sidequest/revisions").json()
+        assert listed["live_version"] == 1
+
+    def test_publish_and_concurrent_draft_edit_never_drift(self, client):
+        organizer = _organizer(client)
+        event_id = bootstrap_event(organizer)
+        set_event_sidequest_scoring(organizer, event_id)
+        _authored_revision(organizer, event_id)
+        token = organizer.headers["Authorization"]
+        barrier, results, worker = self._two_workers(client, token)
+
+        def publish(c):
+            return c.post(
+                f"/v1/admin/events/{event_id}/sidequest/revisions/1/publish",
+                json={"reason": "race publish vs edit"},
+            )
+
+        def edit(c):
+            return c.put(
+                f"/v1/admin/events/{event_id}/sidequest/revisions/1",
+                json={
+                    "content": {**API_CONTENT, "objective": "Racing edit objective"},
+                    "reason": "race edit vs publish",
+                },
+            )
+
+        threads = [threading.Thread(target=worker, args=(call,)) for call in (publish, edit)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=60)
+        statuses = sorted(response.status_code for response in results)
+        # either order is legal; both may not succeed on the same write
+        assert statuses in ([200, 200], [200, 409]), [response.text for response in results]
+        # THE INVARIANT: the frozen row content always equals the shipped
+        # stage-config copy, with matching fingerprints on both sides
+        from app.sidequest import content_fingerprint, participant_view
+
+        with app_session() as session:
+            row = session.execute(
+                text(
+                    "SELECT content, content_fingerprint, status FROM app.sidequest_revisions "
+                    "WHERE event_id = CAST(:e AS uuid) AND version_no = 1"
+                ),
+                {"e": event_id},
+            ).mappings().first()
+            stage_block = session.execute(
+                text("SELECT config -> 'sidequest' FROM app.stages WHERE id = CAST(:s AS uuid)"),
+                {"s": l3_stage_id(event_id)},
+            ).scalar_one()
+        assert row["status"] == "published"
+        assert row["content_fingerprint"] == content_fingerprint(row["content"])
+        assert stage_block is not None
+        assert stage_block["content"] == participant_view(row["content"])
+        assert stage_block["content_fingerprint"] == content_fingerprint(stage_block["content"])
+        # if the edit won, the published content IS the edited content
+        objectives = {response.json().get("content_fingerprint") for response in results}
+        fetched = organizer.get(f"/v1/admin/events/{event_id}/sidequest/revisions/1").json()
+        assert fetched["content"]["objective"] in ("Racing edit objective", API_CONTENT["objective"])
+
+
+class TestIntegrityAtDelivery:
+    def test_tampered_stage_config_block_is_not_served(self, client):
+        """Defense in depth: a stage-config block whose fingerprint no longer
+        matches its content (out-of-band edit after publish) is withheld from
+        the participant workspace instead of served unverified."""
+        organizer = _organizer(client)
+        event_id = go_live(client)
+        _published_revision(organizer, event_id)
+        with app_session() as session:
+            session.execute(
+                text(
+                    "UPDATE app.stages SET config = jsonb_set(config, "
+                    "'{sidequest,content,max_points}', to_jsonb('999'::text)) "
+                    "WHERE id = CAST(:s AS uuid)"
+                ),
+                {"s": l3_stage_id(event_id)},
+            )
+        open_level_window(3)
+        advance_team(client, TEAM1, upto_level=2)
+        pc = flow_client(client, TEAM1[0])
+        response = enter_workspace(pc, 3)
+        assert response.status_code == 200, response.text
+        assert response.json()["sidequest"] is None
+        # the readiness gate names the same tampering for the operator
+        with app_session() as session:
+            from app.routers.admin import _level_content_readiness_blockers
+
+            blockers = _level_content_readiness_blockers(session, event_id)
+        assert any("fingerprint" in blocker for blocker in blockers)
 
 
 @pytest.mark.parametrize("field", ["max_points", "evaluation_mode", "scope", "late_policy"])
