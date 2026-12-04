@@ -236,10 +236,12 @@ def test_dead_job_states_agree_between_participant_card_and_release_barrier(clie
     levels.py), while the organizer release barrier still counts the same job
     as unfinished work (fail-closed, queued/running/dead, jobs.py
     stage_release_blockers). The step-up requeue endpoint is the recovery
-    path: requeued work is active again, so the card reports "evaluating" and
-    the barrier keeps blocking until the job finishes, after which the card
-    settles on "complete" instead of staying stuck on "evaluating" (the
-    original dead-job symptom the AUD-020 closure removed).
+    path: requeued work is active again, so the barrier keeps blocking while
+    the unpublished card stays not_released, and the published card settles
+    on "complete" once the job finishes. The final phase also pins both arms
+    of the evaluations rule on a published stage: a queued late job reads
+    "evaluating", the same job once dead reads "complete" (the original
+    dead-job symptom the AUD-020 closure removed).
 
     The whole flow runs on the participant's LEVEL 1 stage: /v1/team/score
     derives its per-level rows from kind='level' stages only, so a fixture on
@@ -321,13 +323,16 @@ def test_dead_job_states_agree_between_participant_card_and_release_barrier(clie
     worker_drain()
     assert _level_row()["evaluation_status"] == "complete"
 
-    # A dead job on an already-published stage (reachable: the requeue
-    # endpoint only checks status='dead', and a requeued run on a published
-    # stage dead-letters through the late-mutation refusals). The card pins
-    # the AUD-020 rule itself: a dead job is not active evaluation work, so
-    # the published card stays complete, never "evaluating".
+    # A late requeue on an already-published stage (reachable: the requeue
+    # endpoint only checks status='dead'; the requeued run then no-ops
+    # through the post-publication handler guards). This pins the
+    # evaluations rule on both arms: a queued job IS active work, so the
+    # published card reads "evaluating"; a dead job is not, so the card
+    # reads "complete" again.
     with app_session() as s:
         late_job = enqueue(s, "apply_level_test_results", {"submission_id": fixture["submission_id"]})
+    assert _level_row()["evaluation_status"] == "evaluating"
+    with app_session() as s:
         s.execute(text("UPDATE app.jobs SET status='dead' WHERE id = CAST(:id AS uuid)"), {"id": late_job})
     assert _level_row()["evaluation_status"] == "complete"
 
