@@ -13,7 +13,7 @@ export function Wordmark({ to = '/' }: { to?: string }) {
   )
 }
 
-function roleLabel(role: string): string {
+export function roleLabel(role: string): string {
   if (role === 'participant') return 'Participant'
   if (role === 'reviewer') return 'Reviewer'
   if (role === 'organizer') return 'Organizer'
@@ -152,8 +152,21 @@ export function ConsoleShell({ area, children, aside }: { area: '/app' | '/revie
   )
 }
 
-/** Route guard: waits for session restore, then enforces the role. */
-export function RequireRole({ roles, children }: { roles: string[]; children: ReactNode }) {
+/**
+ * Route guard: waits for session restore, then enforces the role.
+ * `loginPath` selects the sign-in page unauthenticated visitors are bounced
+ * to: the participant app uses the default '/login'; the staff app passes
+ * '/admin/login' (REM-002 Wave 4: two artifacts, one shared guard).
+ */
+export function RequireRole({
+  roles,
+  children,
+  loginPath = '/login',
+}: {
+  roles: string[]
+  children: ReactNode
+  loginPath?: string
+}) {
   const { user, status } = useAuth()
   const location = useLocation()
 
@@ -172,7 +185,7 @@ export function RequireRole({ roles, children }: { roles: string[]; children: Re
   }
 
   if (!user) {
-    return <Navigate to="/login" replace state={{ from: location.pathname }} />
+    return <Navigate to={loginPath} replace state={{ from: location.pathname }} />
   }
 
   if (!roles.includes(user.role)) {
