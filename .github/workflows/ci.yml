@@ -136,12 +136,17 @@ jobs:
             tests: >-
               tests/test_admin_5_1_followups.py
               tests/test_feature_flags.py tests/test_penalty_snapshot_refresh.py
+          # Stack review P1 (PR #128): the auth shard also carries the
+          # subprocess process-identity pin tests, which extend the
+          # config-validation coverage (test_config.py); they boot each
+          # entrypoint in its own interpreter and need no database.
           - group: auth
             tests: >-
               tests/test_auth.py tests/test_auth_http_lifecycle.py
               tests/test_auth_security_primitives.py tests/test_root.py
               tests/test_auth_session_ownership.py tests/test_virtual_paths.py
               tests/test_argon2_bound.py tests/test_config.py
+              tests/test_process_identity.py
               tests/test_flag_hygiene.py tests/test_per_family_rekey.py
               tests/test_packaging_flag_bootstrap.py
           - group: evaluator
