@@ -16,6 +16,12 @@
 # secret, with plaintexts generated at packaging time and kept untracked. The
 # path scope (anchored to the single tracked file at the repo root) is
 # intentional; a real key in any other file, or under any other rule, still fails.
+#
+# Slice-order note (review-audit round 1): the fixture files these entries
+# cover (backend/tests/test_process_isolation.py, test_portal_isolation.py)
+# land with the isolation-test-suites slice (slice 5 of the PR #117 split,
+# PR #129) - the entries are INERT until then, by design: the config must
+# land here so slice 5's secret scan is green the moment it arrives.
 # The prod-secret filler literal is a synthetic value inside the REM-002
 # process-isolation test fixture (backend/tests/test_process_isolation.py,
 # test_participant_app_boots_in_production_config): dummy filler env assigned
