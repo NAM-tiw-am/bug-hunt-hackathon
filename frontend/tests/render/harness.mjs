@@ -153,7 +153,7 @@ export function clearExposedAuthContext() {
 export async function startHarness({ exposeAuthContext = false } = {}) {
   const server = await createServer({
     configFile: './vite.config.ts',
-    server: { middlewareMode: true },
+    server: { middlewareMode: true, ws: false },
     appType: 'custom',
     logLevel: 'error',
     plugins: exposeAuthContext ? [exposeAuthContextPlugin()] : [],
