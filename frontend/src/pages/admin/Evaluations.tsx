@@ -16,12 +16,12 @@
 // This page is read-only by design: organizers are monitor-only on the queue;
 // reviewers work claims and decisions under /review.
 
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { api } from '../../lib/api'
 import { useAuth } from '../../lib/auth'
-import type { AdminEvent, ReviewQueueResponse, Role } from '../../lib/types'
+import type { ReviewQueueResponse, Role } from '../../lib/types'
 import { fmtDateTime } from '../../lib/format'
 import {
   Button,
@@ -32,25 +32,16 @@ import {
   Panel,
   StatusChip,
 } from '../../ui/components'
-import { pickDefaultEvent } from '../../admin/helpers'
+import { useSelectedEvent } from '../../admin/SelectedEvent'
 import { LIVE_POLL_MS, useAdminLive } from '../../admin/useAdminLive'
 
 const QUEUE_PAGE_SIZE = 50
 
 export default function AdminEvaluations() {
   const { user } = useAuth()
-  const eventsQ = useQuery({
-    queryKey: ['admin-events'],
-    queryFn: () => api<{ events: AdminEvent[] }>('/v1/admin/events'),
-  })
-  const [eventId, setEventId] = useState('')
-
-  useEffect(() => {
-    // R4-M2: shell-preferred default (live event, else newest) instead of
-    // blind events[0]; a deliberate selection stays pinned while present.
-    const next = pickDefaultEvent(eventsQ.data?.events ?? [], eventId || null)
-    if (next && next.id !== eventId) setEventId(next.id)
-  }, [eventsQ.data, eventId])
+  // Event context (F2): the picker and every event-scoped query follow the
+  // same selected event as the shell and the other admin surfaces.
+  const { events, eventId, setEventId, isLoading: eventsLoading, error: eventsError, refetch: refetchEvents } = useSelectedEvent()
 
   return (
     <div className="stack-lg">
@@ -72,15 +63,15 @@ export default function AdminEvaluations() {
         <div className="select-wrap">
           <select id="evaluations-event" className="select" value={eventId} onChange={(e) => setEventId(e.target.value)}>
             <option value="">Select event</option>
-            {(eventsQ.data?.events ?? []).map((e) => (
+            {events.map((e) => (
               <option key={e.id} value={e.id}>{e.name} ({e.status})</option>
             ))}
           </select>
         </div>
       </div>
-      {eventsQ.isLoading && <LoadingShell label="Loading events" />}
-      {eventsQ.isError && <ErrorBanner error={eventsQ.error} onRetry={() => void eventsQ.refetch()} />}
-      {eventsQ.data && eventsQ.data.events.length === 0 && (
+      {eventsLoading && <LoadingShell label="Loading events" />}
+      {eventsError && <ErrorBanner error={eventsError} onRetry={() => void refetchEvents()} />}
+      {!eventsLoading && events.length === 0 && (
         <EmptyState title="No events yet" note="Create an event under live operations to see its pipeline state." />
       )}
 

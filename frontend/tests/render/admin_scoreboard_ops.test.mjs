@@ -426,11 +426,18 @@ test("query contract: the prefetched keys and URLs appear in the pages' real que
   assertQueryContract(
     pageSrc,
     [
-      { key: "['admin-events']", url: "'/v1/admin/events'" },
       { key: "['admin-leaderboard', selectedStageId]", url: '/v1/leaderboard/${selectedStageId}' },
       { key: "['admin-teams', eventId]", url: '/v1/admin/events/${eventId}/teams' },
     ],
     'src/pages/admin/Scoreboard.tsx',
+  )
+  // F2: the events query moved to the shared SelectedEvent provider, so the
+  // events pin reads that module (the page consumes it through useSelectedEvent()).
+  const selectedEventSrc = await readFile(fileURLToPath(new URL('../../src/admin/SelectedEvent.tsx', import.meta.url)), 'utf8')
+  assertQueryContract(
+    selectedEventSrc,
+    [{ key: "['admin-events']", url: "'/v1/admin/events'" }],
+    'src/admin/SelectedEvent.tsx',
   )
   const liveHookSrc = await readFile(LIVE_HOOK_SRC, 'utf8')
   assertQueryContract(
