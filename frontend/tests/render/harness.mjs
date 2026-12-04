@@ -153,6 +153,13 @@ export function clearExposedAuthContext() {
 export async function startHarness({ exposeAuthContext = false } = {}) {
   const server = await createServer({
     configFile: './vite.config.ts',
+    // `ws: false` is load-bearing in Vite 8: middlewareMode alone still spins
+    // up a real WebSocket server per call site (hmr: false does NOT stop it —
+    // only config.server.ws === false short-circuits createWebSocketServer),
+    // and those per-suite ws servers were the teardown-flake source swept out
+    // of frontend/tests in PR #124. Keep it on every middlewareMode
+    // createServer call site, including new suites; the
+    // vite_middleware_ws_guard test enforces that policy tree-wide.
     server: { middlewareMode: true, ws: false },
     appType: 'custom',
     logLevel: 'error',
