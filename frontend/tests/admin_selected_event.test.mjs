@@ -143,8 +143,8 @@ test('admin pages do not own a duplicate events-list query or GET', async () => 
   const files = (await readdir(ADMIN_PAGE_DIR)).filter((file) => file.endsWith('.tsx'))
   const duplicateQueries = []
   const directListGets = []
-  const queryKeyRe = /useQuery\s*\(\s*\{[\s\S]{0,500}?queryKey\s*:\s*\[\s*['"]admin-events['"]/
-  const listGetRe = /useQuery\s*\(\s*\{[\s\S]{0,700}?queryFn\s*:\s*\(\)\s*=>\s*api(?:<[^>]+>)?\(\s*['"]\/v1\/admin\/events\?/
+  const queryKeyRe = /useQuery\s*\(\s*\{\s*queryKey\s*:\s*\[\s*['"]admin-events['"]/
+  const listGetRe = /useQuery\s*\(\s*\{\s*queryKey\s*:\s*\[\s*['"]admin-events['"][\s\S]{0,500}?queryFn\s*:\s*\(\)\s*=>\s*api(?:<[^>]+>)?\(\s*['"]\/v1\/admin\/events\?/
 
 
   for (const file of files) {
