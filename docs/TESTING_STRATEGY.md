@@ -147,10 +147,11 @@ Re-run the role tests against PRODUCTION after any database grant change; this i
 
 ## 6. CI wiring
 
-See `CI_CD_PIPELINE.md`. The committed workflow has seven logical jobs: secret scan, backend quality, eight backend test shards, the backend coverage gate, backend e2e, frontend quality and source hygiene. Contract:
+See `CI_CD_PIPELINE.md`. The committed workflow has eight logical jobs: secret scan, backend quality, the matrix guard, eight backend test shards, the backend coverage gate, backend e2e, frontend quality and source hygiene. Contract:
 
 - `secret-scan`: gitleaks over the full pull-request commit range.
 - `backend-quality`: Ruff lint/format, Bandit and pip-audit.
+- `backend-test-matrix-guard`: fails in seconds when the shard matrix and `backend/tests` disagree in either direction (a file no shard runs, or a shard entry with no matching file). Required check in its own right.
 - `backend-test-shards`: eight pytest runners, each with its own PostgreSQL 17 service container and migrations (conftest is service-compatible: it calls `dev_db.sh`/`migrate.sh`, which need `psql` on PATH and `PGPORT=5433`).
 - `backend-tests`: combines the eight shard coverage artifacts and enforces the 80% combined branch and statement gate (4 points below the 84% combined total measured locally with `--cov=app --cov-branch`); this keeps the original backend tests check name.
 - `backend-e2e`: seeded PostgreSQL 17, API and worker, then the journey.

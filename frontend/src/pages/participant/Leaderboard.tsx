@@ -48,7 +48,7 @@ export default function Leaderboard() {
     return (
       <EmptyState
         title="No stage to rank"
-        note="The leaderboard activates when the event has a configured stage. Check the lobby for round status."
+        note="The leaderboard activates when the event has a configured stage. Check the dashboard for round status."
       />
     )
   }

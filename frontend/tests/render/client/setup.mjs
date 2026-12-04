@@ -125,9 +125,25 @@ export async function mountPage(element, { queryClient, path, route } = {}) {
   }
 }
 
-/** Flush pending microtasks inside the act environment. */
+/**
+ * Flush pending work inside the act environment until it stays quiet.
+ *
+ * Reaching a settled DOM here crosses several macrotask phases: react-query
+ * v5 batches observer notifications behind setTimeout(0) (query-core's
+ * systemSetTimeoutZero), react-dom's concurrent scheduler drains through its
+ * own port, and the provider's selection effects then queue further updates.
+ * A single microtask yield let the act scope resolve before that chain
+ * landed, so waitFor() needed dozens of iterations to observe each step -
+ * and occasionally exhausted its budget entirely (the flaky "initial list
+ * should select A" failures). Pumping the event loop a fixed number of times
+ * INSIDE the act scope keeps the scope alive across the whole chain, so every
+ * deferred update lands deterministically within one or two flushes (and
+ * inside act, so React logs no stray "not wrapped in act" warnings).
+ */
 export async function flush() {
-  await act(async () => {})
+  await act(async () => {
+    for (let i = 0; i < 10; i++) await new Promise((resolve) => setImmediate(resolve))
+  })
 }
 
 /**
