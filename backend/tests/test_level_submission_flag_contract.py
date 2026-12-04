@@ -1,9 +1,9 @@
-"""Regression test for the level-submission flag contract ordering (TODO §9.1).
+"""Regression test for the level-submission flag contract ordering.
 
 ``_validate_flag`` must check the ``level_no >= 3`` kind contract FIRST, so a
 flags payload on a level-artifact stage reports the kind error, never a field
 error (the router gates kind per level; the ordering keeps the error honest
-for future callers).
+for future callers). This backs the §9.1 flag-contract checklist item.
 
 The kind-contract guard runs before every field check and before any session
 use, so these tests pass ``s=None``: the function must raise before touching
@@ -11,7 +11,6 @@ the session in every case asserted here, which also proves the ordering.
 """
 
 import pytest
-
 from app.errors import ApiError
 from app.level_submission import FlagIn, _validate_flag
 
