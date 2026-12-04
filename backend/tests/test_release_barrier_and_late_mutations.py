@@ -309,6 +309,7 @@ def test_dead_job_states_agree_between_participant_card_and_release_barrier(clie
     # fail-closed in every non-terminal state).
     requeued = organizer.post(f"/v1/admin/jobs/{job_id}/requeue")
     assert requeued.status_code == 200, requeued.text
+    assert requeued.json() == {"ok": True, "kind": "apply_level_test_results"}, requeued.text
     assert _level_row()["evaluation_status"] == "not_released"
     still_blocked = _release()
     assert still_blocked.status_code == 422, still_blocked.text
@@ -334,6 +335,23 @@ def test_dead_job_states_agree_between_participant_card_and_release_barrier(clie
     assert _level_row()["evaluation_status"] == "evaluating"
     with app_session() as s:
         s.execute(text("UPDATE app.jobs SET status='dead' WHERE id = CAST(:id AS uuid)"), {"id": late_job})
+    assert _level_row()["evaluation_status"] == "complete"
+
+    # The docstring's remaining claim, now exercised (review follow-up): a
+    # dead job REQUEUED on the published stage (the endpoint only checks
+    # status='dead') drains through the publication-marker gate --
+    # results_published_at IS NOT NULL returns before any kind or state work
+    # -- and lands as done without touching the published card or ledger.
+    requeued_late = organizer.post(f"/v1/admin/jobs/{late_job}/requeue")
+    assert requeued_late.status_code == 200, requeued_late.text
+    assert requeued_late.json() == {"ok": True, "kind": "apply_level_test_results"}, requeued_late.text
+    assert _level_row()["evaluation_status"] == "evaluating"
+    worker_drain()
+    with app_session() as s:
+        late_status = s.execute(
+            text("SELECT status FROM app.jobs WHERE id = CAST(:id AS uuid)"), {"id": late_job}
+        ).scalar_one()
+    assert late_status == "done", late_status
     assert _level_row()["evaluation_status"] == "complete"
 
 
@@ -417,6 +435,133 @@ def test_submission_job_kind_list_is_the_shared_card_and_barrier_contract():
         "apply_test_results",
         "apply_level_test_results",
     }
+
+
+def test_requeue_resets_attempts_lease_and_error_fields(client):
+    """The requeue endpoint's attempts=0 reset was untested suite-wide (the
+    DB-3 report's 'Intentionally left out' list). A realistic dead-letter --
+    attempts exhausted by lease expiry, lease fields and last_error set --
+    comes back as a clean queued job: attempts 0, lease and error fields
+    cleared, run_after reset so the worker picks it up immediately."""
+    from app.db import app_session
+    from app.jobs import enqueue
+    from fastapi.testclient import TestClient
+
+    pc = participant_client(client, "p1.team1@example.com")
+    token = login(client, "organizer@example.com")["access_token"]
+    organizer = TestClient(client.app)
+    organizer.headers.update({"Authorization": f"Bearer {token}"})
+    organizer.post("/v1/auth/step-up", json={"password": STAFF_PW}).raise_for_status()
+
+    fixture = _insert_review_fixture(pc._stage_id, status="received", with_item=False)
+    with app_session() as s:
+        job_id = enqueue(s, "apply_level_test_results", {"submission_id": fixture["submission_id"]})
+        # Shape the row exactly like the lease sweep leaves a wedged job
+        # (attempts at the dead-letter threshold, stale lease, error text).
+        s.execute(
+            text(
+                "UPDATE app.jobs SET status='dead', attempts=max_attempts, lease_until=now(), "
+                "lease_owner='wedge', last_error='lease expired' WHERE id = CAST(:id AS uuid)"
+            ),
+            {"id": job_id},
+        )
+
+    requeued = organizer.post(f"/v1/admin/jobs/{job_id}/requeue")
+    assert requeued.status_code == 200, requeued.text
+    assert requeued.json() == {"ok": True, "kind": "apply_level_test_results"}, requeued.text
+
+    with app_session() as s:
+        row = (
+            s.execute(
+                text(
+                    "SELECT status, attempts, (lease_until IS NULL) AS lease_cleared, "
+                    "(lease_owner IS NULL) AS owner_cleared, (last_error IS NULL) AS error_cleared, "
+                    "run_after <= now() AS runnable FROM app.jobs WHERE id = CAST(:id AS uuid)"
+                ),
+                {"id": job_id},
+            )
+            .mappings()
+            .one()
+        )
+    assert row["status"] == "queued", row
+    assert row["attempts"] == 0, row
+    assert row["lease_cleared"] and row["owner_cleared"] and row["error_cleared"], row
+    assert row["runnable"], row
+
+
+def test_running_job_blocks_release_and_shows_on_card(client):
+    """The barrier's running arm was untested suite-wide (the DB-3 report's
+    'Intentionally left out' list). A leased (running, unexpired) evaluation
+    job is active work: the release barrier blocks with pending_scoring_jobs=1
+    while the unpublished card stays not_released; once the lease expires, the
+    DB-3 lease sweep requeues it (attempts+1) and it still blocks until the
+    work actually finishes."""
+    from app.db import app_session
+    from app.jobs import enqueue, requeue_expired_leases
+    from fastapi.testclient import TestClient
+
+    pc = participant_client(client, "p1.team1@example.com")
+    token = login(client, "organizer@example.com")["access_token"]
+    organizer = TestClient(client.app)
+    organizer.headers.update({"Authorization": f"Bearer {token}"})
+    organizer.post("/v1/auth/step-up", json={"password": STAFF_PW}).raise_for_status()
+
+    with app_session() as s:
+        level_stage_id = str(
+            s.execute(
+                text(
+                    "SELECT st.id FROM app.users u "
+                    "JOIN app.team_members tm ON tm.user_id = u.id "
+                    "JOIN app.teams t ON t.id = tm.team_id "
+                    "JOIN app.stages st ON st.event_id = t.event_id "
+                    "WHERE u.email = 'p1.team1@example.com' AND st.kind = 'level' AND st.ordinal = 1 LIMIT 1"
+                )
+            ).scalar_one()
+        )
+        s.execute(text("UPDATE app.stages SET ends_at = NULL WHERE id = CAST(:s AS uuid)"), {"s": level_stage_id})
+
+    _set_stage(level_stage_id, status="released", published=False)
+    fixture = _insert_review_fixture(level_stage_id, status="received", with_item=False)
+    with app_session() as s:
+        job_id = enqueue(s, "apply_level_test_results", {"submission_id": fixture["submission_id"]})
+        s.execute(
+            text(
+                "UPDATE app.jobs SET status='running', lease_until = now() + interval '10 minutes', "
+                "lease_owner='probe' WHERE id = CAST(:id AS uuid)"
+            ),
+            {"id": job_id},
+        )
+
+    def _release():
+        return organizer.post(
+            f"/v1/admin/stages/{level_stage_id}/release", json={"action": "release", "reason": "Publish"}
+        )
+
+    blocked = _release()
+    assert blocked.status_code == 422, blocked.text
+    assert blocked.json()["error"]["details"]["release_blocked"]["pending_scoring_jobs"] == 1, blocked.text
+    board = pc.get("/v1/team/score")
+    assert board.status_code == 200, board.text
+    row = next(item for item in board.json()["levels"] if item["level_no"] == 1)
+    assert row["evaluation_status"] == "not_released", row
+
+    # Expire the lease: the sweep requeues the wedged job (DB-3 lease-wedge
+    # half, attempts+1) and the barrier keeps blocking on the now-queued work.
+    with app_session() as s:
+        s.execute(
+            text("UPDATE app.jobs SET lease_until = now() - interval '1 second' WHERE id = CAST(:id AS uuid)"),
+            {"id": job_id},
+        )
+    with app_session() as session:
+        swept = requeue_expired_leases(session)
+    assert swept == 1, swept
+    still_blocked = _release()
+    assert still_blocked.status_code == 422, still_blocked.text
+
+    worker_drain()
+    accepted = _release()
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["release_pending"] is True
 
 
 def test_score_surfaces_stay_hidden_in_legacy_released_state(client):

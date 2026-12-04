@@ -1040,8 +1040,12 @@ def requeue_dead_job(job_id: str, request: Request, p: Principal = Depends(step_
             raise ApiError("VALIDATION_ERROR", details={"job_id": f"Job is {row['status']}, not dead."})
         s.execute(
             text(
+                # lease_owner is cleared with lease_until like every other
+                # requeue path (jobs.py fail/retry/requeue_expired_leases): a
+                # stale owner on a queued row is junk that would show up in
+                # operator job views.
                 "UPDATE app.jobs SET status='queued', attempts=0, run_after=now(), lease_until=NULL, "
-                "last_error=NULL, updated_at=now() WHERE id = CAST(:j AS uuid)"
+                "lease_owner=NULL, last_error=NULL, updated_at=now() WHERE id = CAST(:j AS uuid)"
             ),
             {"j": job_id},
         )
