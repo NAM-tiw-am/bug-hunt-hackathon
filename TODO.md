@@ -131,10 +131,29 @@ current tree before starting.
 
 - [x] **DB-1. Connection/session timeouts (F-D-03).** **STALE-CORRECTION 2026-12-04:** already implemented; `[ ]` contradicted §4 F-D-03. `backend/app/db.py::_with_timeouts` appends `-c statement_timeout=... -c lock_timeout=... -c idle_in_transaction_session_timeout=...` to both engines in addition to `connect_timeout`; values `db_statement_timeout_ms=30000`, `db_lock_timeout_ms=10000`, `db_idle_in_transaction_timeout_ms=60000` in `config.py`. The "decide which routes legitimately run long" question is satisfied by the global-timeout rationale in code: worker execution attempts run outside transactions, so a global timeout is safe.
 - [x] **DB-2. Shrink the auto-submit lock scope (F-D-02).** **STALE-CORRECTION 2026-12-04:** already implemented; `[ ]` contradicted §4 F-D-02. `backend/app/auto_submit.py::_auto_submit_one` computes draft read + `_auto_payload_for` whole-repo diff + artifact staging in a separate session *before* taking the stage row `FOR UPDATE`, reducing the critical section to read-check-insert (F-D-02 code comment); phase-1 artifacts left unused are reaped.
-- [ ] **DB-3. Queue terminal-state correctness.** Make `requeue_expired_leases`
-  (`backend/app/jobs.py`) honor `attempts`/`max_attempts` so a lease-expiry loop
-  reaches `dead`; fix the participant "evaluating" vs organizer "blocked" mismatch
-  for dead jobs.
+- [x] **DB-3. Queue terminal-state correctness.** **STALE-CORRECTION 2026-12-04:**
+  both halves were already implemented at `main` (`[ ]` contradicted the landed
+  AUD-020 closure); this item closes with the missing participant-side regression
+  test. Lease-wedge half: `backend/app/jobs.py::requeue_expired_leases` increments
+  `attempts` and routes to `dead` at `max_attempts` (same convention as `fail`),
+  tested by `test_requeue_expired_leases_counts_attempts_and_leaves_live_leases`
+  and `test_expired_lease_dead_letters_at_max_attempts` plus
+  `test_retry_backoff_saturates_and_dead_letters_at_max_attempts`
+  (`tests/test_worker_jobs.py`). Reconciliation half: the consistent rule is
+  dead = not active evaluation work, but still unfinished publication work:
+  the participant `/v1/team/score` evaluations query counts only
+  `queued`/`running` jobs as `evaluating` (`backend/app/routers/levels.py`),
+  while the organizer release barrier counts `queued`/`running`/`dead`
+  fail-closed (`jobs.py::stage_release_blockers`) and the step-up requeue
+  endpoint (`backend/app/routers/admin.py`) is the recovery path. Organizer-side
+  evidence: `test_dead_job_blocks_release_until_requeued` and
+  `test_dead_level_ticket_convergence_job_blocks_release_until_requeued`
+  (`tests/test_release_barrier_and_late_mutations.py`). New participant-side
+  agreement regression: `test_dead_job_states_agree_between_participant_card_and_release_barrier`
+  pins the whole loop on a level stage: dead job keeps the card `not_released`
+  and the release 422-blocked, a requeued job keeps blocking, the published card
+  reads `complete`, and a dead job on an already-published stage never reads
+  `evaluating`.
 - [ ] **DB-4. Constraint and index hardening.** **Devansh's DB-4 remainder implemented in PR #103 (IN PROGRESS — PR closed but work ongoing on the branch; not yet in `main`):** participant pointer/progress/draft reads, writes, locks, joins and conflict paths are keyed on trusted `(event_id, user)`, and migration `0026_db4_constraint_hardening.sql` adds the `gt.gt_revisions` FK + `(challenge_version_id, revision_no)` unique, the two verified-missing execution-plane FKs, a partial `review_items` status index, a seed reset-order fix and a grant-drift REVOKE. Archit retains the migration-0003 event-ID uniqueness DDL (his PRs #93/#99, already in `main`). Wave 3 (tenant-local email uniqueness) is gated on owner answers; CI was blocked by an account-level Actions hold. See PR #103 body. **Does not close DB-4 in `main` until #103 merges.** Tenant-scope `app.users.email`
   uniqueness; add FK + `(challenge_version_id, revision_no)` unique to
   `gt.gt_revisions`; add missing FKs on the 0019 execution plane

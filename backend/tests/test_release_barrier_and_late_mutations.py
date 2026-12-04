@@ -227,6 +227,111 @@ def test_dead_job_blocks_release_until_requeued(client):
     assert audit == 1
 
 
+def test_dead_job_states_agree_between_participant_card_and_release_barrier(client):
+    """DB-3: the participant card and the organizer console agree about a dead job.
+
+    The consistent terminal-state rule: a dead job is not active evaluation
+    work, so the participant score card never reports "evaluating" because of
+    it (the /v1/team/score evaluations query counts only queued/running jobs,
+    levels.py), while the organizer release barrier still counts the same job
+    as unfinished work (fail-closed, queued/running/dead, jobs.py
+    stage_release_blockers). The step-up requeue endpoint is the recovery
+    path: requeued work is active again, so the card reports "evaluating" and
+    the barrier keeps blocking until the job finishes, after which the card
+    settles on "complete" instead of staying stuck on "evaluating" (the
+    original dead-job symptom the AUD-020 closure removed).
+
+    The whole flow runs on the participant's LEVEL 1 stage: /v1/team/score
+    derives its per-level rows from kind='level' stages only, so a fixture on
+    the event's main stage would never reach the card.
+    """
+    from app.db import app_session
+    from app.jobs import enqueue
+    from fastapi.testclient import TestClient
+
+    pc = participant_client(client, "p1.team1@example.com")
+    token = login(client, "organizer@example.com")["access_token"]
+    organizer = TestClient(client.app)
+    organizer.headers.update({"Authorization": f"Bearer {token}"})
+    step_up = organizer.post("/v1/auth/step-up", json={"password": STAFF_PW})
+    assert step_up.status_code == 200, step_up.text
+
+    with app_session() as s:
+        level_stage_id = str(
+            s.execute(
+                text(
+                    "SELECT st.id FROM app.users u "
+                    "JOIN app.team_members tm ON tm.user_id = u.id "
+                    "JOIN app.teams t ON t.id = tm.team_id "
+                    "JOIN app.stages st ON st.event_id = t.event_id "
+                    "WHERE u.email = 'p1.team1@example.com' AND st.kind = 'level' AND st.ordinal = 1 LIMIT 1"
+                )
+            ).scalar_one()
+        )
+        # A no-deadline level stage owes no auto-submit work (the
+        # pending-participants arm of the barrier requires ends_at), so
+        # publication can proceed once the scoring job itself is finished.
+        s.execute(text("UPDATE app.stages SET ends_at = NULL WHERE id = CAST(:s AS uuid)"), {"s": level_stage_id})
+
+    def _level_row() -> dict:
+        board = pc.get("/v1/team/score")
+        assert board.status_code == 200, board.text
+        return next(row for row in board.json()["levels"] if row["level_no"] == 1)
+
+    def _release():
+        return organizer.post(
+            f"/v1/admin/stages/{level_stage_id}/release", json={"action": "release", "reason": "Publish"}
+        )
+
+    # A received (not needs_review/in_review) submission with no review item,
+    # so the ONLY unfinished work is the (dead) scoring job itself.
+    fixture = _insert_review_fixture(level_stage_id, status="received", with_item=False)
+    _set_stage(level_stage_id, status="released", published=False)
+    with app_session() as s:
+        job_id = enqueue(s, "apply_level_test_results", {"submission_id": fixture["submission_id"]})
+        s.execute(text("UPDATE app.jobs SET status='dead' WHERE id = CAST(:id AS uuid)"), {"id": job_id})
+
+    # Dead + unpublished: the card does not fake progress, and the organizer
+    # sees the same job as a release blocker. Neither console claims results
+    # are ready.
+    assert _level_row()["evaluation_status"] == "not_released"
+    blocked = _release()
+    assert blocked.status_code == 422, blocked.text
+    blockers = blocked.json()["error"]["details"]["release_blocked"]
+    assert blockers["pending_scoring_jobs"] == 1, blockers
+    assert blockers["unresolved_submissions"] == 0, blockers
+    assert blockers["open_review_items"] == 0, blockers
+
+    # Requeued (queued again, still unpublished): the work is active now, and
+    # the barrier keeps blocking on it (at-least-once delivery stays
+    # fail-closed in every non-terminal state).
+    requeued = organizer.post(f"/v1/admin/jobs/{job_id}/requeue")
+    assert requeued.status_code == 200, requeued.text
+    assert _level_row()["evaluation_status"] == "not_released"
+    still_blocked = _release()
+    assert still_blocked.status_code == 422, still_blocked.text
+    assert still_blocked.json()["error"]["details"]["release_blocked"]["pending_scoring_jobs"] == 1
+
+    # Drained and published through the normal flow: the card completes; it
+    # is not stuck on "evaluating" by the job that used to be dead.
+    worker_drain()
+    accepted = _release()
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["release_pending"] is True
+    worker_drain()
+    assert _level_row()["evaluation_status"] == "complete"
+
+    # A dead job on an already-published stage (reachable: the requeue
+    # endpoint only checks status='dead', and a requeued run on a published
+    # stage dead-letters through the late-mutation refusals). The card pins
+    # the AUD-020 rule itself: a dead job is not active evaluation work, so
+    # the published card stays complete, never "evaluating".
+    with app_session() as s:
+        late_job = enqueue(s, "apply_level_test_results", {"submission_id": fixture["submission_id"]})
+        s.execute(text("UPDATE app.jobs SET status='dead' WHERE id = CAST(:id AS uuid)"), {"id": late_job})
+    assert _level_row()["evaluation_status"] == "complete"
+
+
 def test_score_surfaces_stay_hidden_in_legacy_released_state(client):
     """Leaderboard, results, and team score stay hidden for released stages with a NULL marker."""
     from app.db import app_session
