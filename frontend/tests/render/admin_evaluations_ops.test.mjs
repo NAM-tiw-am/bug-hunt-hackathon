@@ -216,11 +216,12 @@ test('the evaluations page mounts fail-closed until the session role and event a
   try {
     const AdminEvaluations = (await load('/src/pages/admin/Evaluations.tsx')).default
     const { AuthProvider } = await load('/src/lib/auth.tsx')
+    const { SelectedEventProvider } = await load('/src/admin/SelectedEvent.tsx')
     const calls = mockFetch([
       { match: '/v1/review/queue?limit=50', body: queuePayload() },
       { match: `/v1/admin/events/${EVENT_ID}/live`, body: livePayload() },
       {
-        match: '/v1/admin/events',
+        match: '/v1/admin/events?limit=200',
         body: {
           events: [
             { id: EVENT_ID, slug: 'fall-back', name: 'Fall Back 2026', status: 'live', starts_at: null, ends_at: null, timezone: 'Asia/Kolkata', max_participants: 120, max_teams: 30, rules_version: 1, config_version: 1 },
@@ -230,8 +231,8 @@ test('the evaluations page mounts fail-closed until the session role and event a
     ])
     const { html } = await renderWithQueries({
       load,
-      element: createElement(AuthProvider, null, createElement(AdminEvaluations)),
-      queries: [{ key: ['admin-events'], path: '/v1/admin/events' }],
+      element: createElement(SelectedEventProvider, null, createElement(AuthProvider, null, createElement(AdminEvaluations))),
+      queries: [{ key: ['admin-events'], path: '/v1/admin/events?limit=200' }],
       routerPath: '/admin/evaluations',
     })
     assert.ok(html.includes('Evaluations'), 'the page heading renders')
@@ -239,7 +240,7 @@ test('the evaluations page mounts fail-closed until the session role and event a
     assert.ok(!html.includes('Off-by-one in marina mooring fee'), 'no queue rows render before the role is known')
     assert.ok(!html.includes('aria-label="Filter queue by status"'), 'the queue panel controls stay hidden without a known role')
     assert.equal(calls.length, 1, 'only the events list is requested')
-    assert.equal(calls[0].path, '/v1/admin/events')
+    assert.equal(calls[0].path, '/v1/admin/events?limit=200')
   } finally {
     unmockFetch()
     await stop()
