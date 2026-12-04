@@ -279,16 +279,10 @@ test('resolveSelection directly covers the create-race decision and <= boundary'
 test('a failed refresh preserves a cross-tab selection absent from cached events and shows Retry', async () => {
   const { load, stop } = await startHarness()
   clearSelection()
-  let request = 0
   const route = {
     url: '/v1/admin/events?limit=200',
     status: 200,
-    body: () => {
-      request += 1
-      if (request === 1) return { events: [EVENT_A], next_cursor: null }
-      route.status = 503
-      return { error: { code: 'SERVICE_UNAVAILABLE', message: 'Events are temporarily unavailable.', request_id: 'events-fail', details: {} } }
-    },
+    body: { events: [EVENT_A], next_cursor: null },
   }
   installFetchStub([route])
   try {
@@ -314,7 +308,9 @@ test('a failed refresh preserves a cross-tab selection absent from cached events
       await click(page.$$('button').find((button) => button.textContent === 'Select from other tab'))
       await flush()
       assert.equal(page.$('#guard-selection').textContent, EVENT_B.id)
-      await click(page.$$('button').find((button) => button.textContent === 'Refresh events'))
+      route.status = 503
+      route.body = { error: { code: 'SERVICE_UNAVAILABLE', message: 'Events are temporarily unavailable.', request_id: 'events-fail', details: {} } }
+      await click(page.$('button').find((button) => button.textContent === 'Refresh events'))
       await waitFor(() => page.text().includes('Could not load events'), 'failed refresh should render the retry banner')
       assert.equal(page.$('#guard-selection').textContent, EVENT_B.id, 'a failed refresh is not evidence that B disappeared')
       assert.ok(page.$$('button').some((button) => button.textContent === 'Retry'))
