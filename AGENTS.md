@@ -165,6 +165,10 @@ Rules that apply across every task:
 
 ## Conventions
 
+- Temporary artifacts (build output, caches, scratch files, local virtualenvs, test and
+  coverage output, logs, editor swap files) must be either gitignored or written under a
+  `/tmp` mount. Prefer a `/tmp` mount whenever the host is Linux; Windows has no `/tmp`, so
+  on Windows use a gitignored path inside the repo. Never commit temporary artifacts.
 - Python: SQLAlchemy 2.0 style, raw SQL through `text()` with explicit
   `CAST(... AS uuid)` for parameters; server defaults for anything raw SQL
   inserts may skip.
