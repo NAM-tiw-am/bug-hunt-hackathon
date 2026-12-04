@@ -12,7 +12,9 @@
 //      covers real fetching) zero console requests;
 //   3. an authenticated organizer is ALLOWED: the routed admin page mounts
 //      inside the real shell;
-//   4. an anonymous visitor is redirected to /login.
+//   4. an anonymous visitor is redirected to the staff sign-in page
+//      (/admin/login under the REM-002 split: the staff artifact has no
+//      participant /login route).
 //
 // The authed/anon branches need a non-loading context VALUE. renderToString
 // never runs effects, so the provider cannot reach those states in a server
@@ -75,9 +77,10 @@ const ORGANIZER = {
 }
 
 
-/** Render the whole real App at the given URL inside the given auth context value. */
+/** Render the whole real STAFF App at the given URL inside the given auth context value. */
 async function renderApp(harness, { value, url, queries = [] }) {
-  const App = (await harness.load('/src/App.tsx')).default
+  // REM-002 split: /admin lives in the staff artifact (StaffApp.tsx).
+  const App = (await harness.load('/src/StaffApp.tsx')).default
   const { api } = await harness.load('/src/lib/api.ts')
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: Infinity, staleTime: Infinity } },
@@ -111,7 +114,8 @@ test('the real AuthProvider boots the guard into the fail-closed restoring shell
   const harness = await startHarness()
   try {
     const { AuthProvider } = await harness.load('/src/lib/auth.tsx')
-    const App = (await harness.load('/src/App.tsx')).default
+    // REM-002 split: /admin lives in the staff artifact (StaffApp.tsx).
+    const App = (await harness.load('/src/StaffApp.tsx')).default
     const calls = mockFetch([])
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
     const html = renderToString(
@@ -205,26 +209,37 @@ test('RequireRole allows an authenticated organizer into /admin and mounts the r
   }
 })
 
-test('an anonymous visitor is navigated to /login and no console content renders', async () => {
+test('an anonymous visitor is navigated to the staff sign-in page and no console content renders', async () => {
   const harness = await startHarness({ exposeAuthContext: true })
   try {
     const calls = mockFetch([])
     const { html } = await renderApp(harness, { value: authValue(null, 'anon'), url: '/admin/participants' })
     // Navigate renders no markup under renderToString (the navigation is
     // queued for the effect phase), so the observable contract is: nothing
-    // from the guarded area renders at all. The redirect target is pinned on
-    // the guard source the same way admin_reset_removal pins removed routes.
+    // from the guarded area renders at all. The redirect targets are pinned
+    // on the guard source the same way admin_reset_removal pins removed
+    // routes: the shared guard defaults to the participant /login, and the
+    // STAFF app passes loginPath="/admin/login" (REM-002 Wave 4: unauthen-
+    // ticated staff land on the staff sign-in page, never the public one).
     assert.equal(html.trim(), '', 'the anonymous branch must emit no markup at all')
     // Round 3 (m10): intent regex instead of an exact source string - an
     // innocent reformat (attribute order, quotes) must not break the check.
     const chromeSrc = await readFile(CHROME_SRC, 'utf8')
     assert.ok(
-      /<Navigate\b[^>]*to=["']\/login["']/.test(chromeSrc),
-      'the guard source must send anonymous visitors to /login',
+      /loginPath\s*=\s*["']\/login["']/.test(chromeSrc),
+      'the shared guard defaults anonymous visitors to the participant /login',
     )
     assert.ok(
-      /<Navigate\b[^>]*state=\{\{\s*from:\s*location\.pathname\s*\}\}/.test(chromeSrc),
-      'the redirect must preserve the location for a post-login return',
+      /<Navigate\b[^>]*to=\{loginPath\}[^>]*state=\{\{\s*from:\s*location\.pathname\s*\}\}/.test(chromeSrc),
+      'the guard source must send anonymous visitors to the sign-in page preserving the location',
+    )
+    const staffAppSrc = await readFile(
+      fileURLToPath(new URL('../../src/StaffApp.tsx', import.meta.url)),
+      'utf8',
+    )
+    assert.ok(
+      /loginPath=["']\/admin\/login["']/.test(staffAppSrc),
+      'the staff app routes anonymous visitors to its own /admin/login',
     )
     assert.equal(
       calls.length,
