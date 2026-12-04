@@ -44,6 +44,9 @@ const CHROME_SRC = fileURLToPath(new URL('../../src/components/chrome.tsx', impo
 const SSR_ZERO_REQUESTS_NOTE =
   'SSR tier: zero requests is an artifact of string rendering (no effects run), not a behavioral guarantee - the client tier in client/ covers real fetching'
 const PARTICIPANTS_SRC = fileURLToPath(new URL('../../src/pages/admin/Participants.tsx', import.meta.url))
+// Issue #106: the shared events-list query lives in the SelectedEvent
+// provider now, so its contract is pinned against the provider source.
+const SELECTED_EVENT_SRC = fileURLToPath(new URL('../../src/admin/SelectedEvent.tsx', import.meta.url))
 
 /**
  * react-dom/server inserts `<!-- -->` separators between adjacent text
@@ -239,11 +242,13 @@ test('an anonymous visitor is navigated to /login and no console content renders
 test("query contract: the prefetched keys and URLs appear in the routed pages' real queryFns (PDF-MAJ-4)", async () => {
   // The SSR prefetch is test-owned; the fixtures above are aligned to the
   // component, and this pin reads the real source so future key/URL drift
-  // fails here instead of rendering green from the prefetched cache.
-  const src = await readFile(PARTICIPANTS_SRC, 'utf8')
+  // fails here instead of rendering green from the prefetched cache. The
+  // events list moved to the SelectedEvent provider (issue #106); the pin
+  // moves with the key instead of being deleted.
+  const selectedEventSrc = await readFile(SELECTED_EVENT_SRC, 'utf8')
   assertQueryContract(
-    src,
-    [{ key: "['admin-events']", url: "'/v1/admin/events'" }],
-    'src/pages/admin/Participants.tsx',
+    selectedEventSrc,
+    [{ key: "['admin-events']", url: '/v1/admin/events?' }],
+    'src/admin/SelectedEvent.tsx',
   )
 })

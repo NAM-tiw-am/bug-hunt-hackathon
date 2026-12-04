@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from 'react'
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, ApiRequestError } from '../../lib/api'
 import { useAuth } from '../../lib/auth'
-import type { AdminEvent } from '../../lib/types'
 import {
   Button,
   Chip,
@@ -14,7 +13,7 @@ import {
   ConfirmButton,
 } from '../../ui/components'
 import { adminErrorText, needsStepUp, StepUpGateHint, StepUpPanel, useStepUpWindow } from '../../components/StepUp'
-import { pickDefaultEvent } from '../../admin/helpers'
+import { useSelectedEvent } from '../../admin/SelectedEvent'
 
 interface Team {
   id: string
@@ -50,11 +49,12 @@ export default function AdminParticipants() {
   const { user } = useAuth()
   const queryClient = useQueryClient()
   const isAdmin = user?.role === 'admin'
-  const eventsQ = useQuery({
-    queryKey: ['admin-events'],
-    queryFn: () => api<{ events: AdminEvent[] }>('/v1/admin/events'),
-  })
-  const [eventId, setEventId] = useState('')
+  // R4-M2: the shell-preferred default (persisted id, then the live event,
+  // then the newest) now lives in the shared SelectedEvent context, so this
+  // page, the shell header chip and the other admin pages all follow one
+  // event instead of this page re-deriving the same resolution from its own
+  // events query. Picking an event here also drives the shell picker.
+  const { events, eventId, setEventId, isLoading: eventsLoading } = useSelectedEvent()
   const [teamFilter, setTeamFilter] = useState('')
   const [emailFilter, setEmailFilter] = useState('')
   const [stepUpUntil, setStepUpUntil] = useState<number | null>(null)
@@ -104,13 +104,6 @@ export default function AdminParticipants() {
   const resetInputRef = useRef<HTMLInputElement | null>(null)
   const resetTriggerRefs = useRef<Record<string, HTMLButtonElement | null>>({})
   const previousResetTarget = useRef<string | null>(null)
-
-  useEffect(() => {
-    // R4-M2: shell-preferred default (live event, else newest) instead of
-    // blind events[0]; a deliberate selection stays pinned while present.
-    const next = pickDefaultEvent(eventsQ.data?.events ?? [], eventId || null)
-    if (next && next.id !== eventId) setEventId(next.id)
-  }, [eventsQ.data, eventId])
 
   useEffect(() => {
     if (!teams.length) {
@@ -299,7 +292,7 @@ Participants without a password choose one at first sign-in. Staff receive an ad
           <div className="select-wrap">
             <select id="participants-event" className="select" value={eventId} onChange={(e) => setEventId(e.target.value)}>
               <option value="">Select event</option>
-              {(eventsQ.data?.events ?? []).map((event) => (
+              {events.map((event) => (
                 <option key={event.id} value={event.id}>{event.name} ({event.status})</option>
               ))}
             </select>
@@ -307,8 +300,7 @@ Participants without a password choose one at first sign-in. Staff receive an ad
         </div>
       </header>
 
-      {eventsQ.isLoading && <LoadingShell label="Loading events" />}
-      {eventsQ.isError && <ErrorBanner error={eventsQ.error} onRetry={() => void eventsQ.refetch()} />}
+      {eventsLoading && <LoadingShell label="Loading events" />}
       {error && <div className="banner banner-tone-danger" role="alert">{error}</div>}
       {notice && <div className="banner banner-tone-ok" role="status">{notice}</div>}
 

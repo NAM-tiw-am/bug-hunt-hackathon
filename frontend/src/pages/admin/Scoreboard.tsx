@@ -11,7 +11,9 @@
 //
 // Standings come from the real leaderboard snapshots (GET /v1/leaderboard/{stage_id},
 // staff-readable) written by the publication path. The append-only ledger itself is
-// exportable under live operations; nothing in this page writes local storage.
+// exportable under live operations; the page keeps no score state of its own, and the
+// only local-storage write it can trigger is the event id the shared SelectedEvent
+// provider persists for the selection made below.
 
 import { useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
@@ -20,7 +22,6 @@ import { api, ApiRequestError } from '../../lib/api'
 import { useAuth } from '../../lib/auth'
 import type {
   AdjustmentResponse,
-  AdminEvent,
   AdminTeam,
   LeaderboardResponse,
   LiveStage,
@@ -40,7 +41,8 @@ import {
   StatusChip,
 } from '../../ui/components'
 import { adminErrorText, needsStepUp, StepUpGateHint, StepUpPanel, useStepUpWindow } from '../../components/StepUp'
-import { pickDefaultEvent, pointsInputValid } from '../../admin/helpers'
+import { pointsInputValid } from '../../admin/helpers'
+import { useSelectedEvent } from '../../admin/SelectedEvent'
 import { LIVE_POLL_MS, useAdminLive } from '../../admin/useAdminLive'
 
 const LIVE_STAGES: LiveStageRow[] = []
@@ -67,18 +69,11 @@ export function postRescore(submissionId: string, reason: string): Promise<Resco
 
 export default function AdminScoreboard() {
   const { user } = useAuth()
-  const eventsQ = useQuery({
-    queryKey: ['admin-events'],
-    queryFn: () => api<{ events: AdminEvent[] }>('/v1/admin/events'),
-  })
-  const [eventId, setEventId] = useState('')
-
-  useEffect(() => {
-    // R4-M2: shell-preferred default (live event, else newest) instead of
-    // blind events[0]; a deliberate selection stays pinned while present.
-    const next = pickDefaultEvent(eventsQ.data?.events ?? [], eventId || null)
-    if (next && next.id !== eventId) setEventId(next.id)
-  }, [eventsQ.data, eventId])
+  // F2 (issue #106): the selection is shared, so this page scores exactly the
+  // event the shell chip and the sidebar picker show. The provider owns the
+  // events list query and R4-M2's default (persisted id, then the live event,
+  // then the newest); a deliberate pick here is pinned and persisted there.
+  const { events, eventId, setEventId, isLoading: eventsLoading, isError: eventsError } = useSelectedEvent()
 
   return (
     <div className="stack-lg">
@@ -98,15 +93,14 @@ export default function AdminScoreboard() {
         <div className="select-wrap">
           <select id="scoreboard-event" className="select" value={eventId} onChange={(e) => setEventId(e.target.value)}>
             <option value="">Select event</option>
-            {(eventsQ.data?.events ?? []).map((e) => (
+            {events.map((e) => (
               <option key={e.id} value={e.id}>{e.name} ({e.status})</option>
             ))}
           </select>
         </div>
       </div>
-      {eventsQ.isLoading && <LoadingShell label="Loading events" />}
-      {eventsQ.isError && <ErrorBanner error={eventsQ.error} onRetry={() => void eventsQ.refetch()} />}
-      {eventsQ.data && eventsQ.data.events.length === 0 && (
+      {eventsLoading && <LoadingShell label="Loading events" />}
+      {!eventsLoading && !eventsError && events.length === 0 && (
         <EmptyState title="No events yet" note="Create an event under live operations before scoring." />
       )}
 

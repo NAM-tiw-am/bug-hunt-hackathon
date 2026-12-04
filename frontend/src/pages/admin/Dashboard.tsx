@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, ApiRequestError } from '../../lib/api'
@@ -39,8 +39,9 @@ import {
   StepUpPanel,
   useStepUpWindow,
 } from '../../components/StepUp'
-import { PAGE_SIZES, pickDefaultEvent, pointsInputValid } from '../../admin/helpers'
+import { PAGE_SIZES, pointsInputValid, nextAuditLimit, refreshEventsAfterCreate } from '../../admin/helpers'
 import { useAdminLive } from '../../admin/useAdminLive'
+import { useSelectedEvent } from '../../admin/SelectedEvent'
 
 /* event lifecycle transitions as implemented by the backend */
 const EVENT_TRANSITIONS: Record<string, string[]> = {
@@ -85,10 +86,10 @@ function EventsSection({
   onCreated: (eventId: string) => void
 }) {
   const queryClient = useQueryClient()
-  const q = useQuery({
-    queryKey: ['admin-events'],
-    queryFn: () => api<{ events: AdminEvent[] }>('/v1/admin/events'),
-  })
+  // Event context (F2): the provider owns the events list query, so this
+  // section's lifecycle table and the shell header chip always describe the
+  // same event set. The invalidations below still refresh the shared cache.
+  const { events, isLoading: eventsLoading, isError: eventsError } = useSelectedEvent()
   const [error, setError] = useState<string | null>(null)
   const [busyId, setBusyId] = useState<string | null>(null)
   const [creating, setCreating] = useState(false)
@@ -147,8 +148,14 @@ function EventsSection({
       setShowCreate(false)
       // Select the event that was just created so the operator does not have
       // to hunt for it in the picker (R4-M2).
-      onCreated(created.event_id)
-      await queryClient.invalidateQueries({ queryKey: ['admin-events'] })
+      // A pending pre-create list request can otherwise be reused by
+      // invalidateQueries. Cancel it first so the next result is post-create.
+      await refreshEventsAfterCreate(
+        () => queryClient.cancelQueries({ queryKey: ['admin-events'] }),
+        onCreated,
+        () => queryClient.invalidateQueries({ queryKey: ['admin-events'] }),
+        created.event_id,
+      )
     } catch (err) {
       setError(adminErrorText(err))
     } finally {
@@ -161,13 +168,13 @@ function EventsSection({
       exhibit="EX-01"
       title="Events and lifecycle"
       actions={
-        <Button size="sm" onClick={() => setShowCreate((s) => !s)}>
+        <Button size="sm" disabled={eventsError} onClick={() => setShowCreate((s) => !s)}>
           {showCreate ? 'Close form' : 'New event'}
         </Button>
       }
     >
       {error && <ErrorBanner error={new ApiRequestError({ code: 'OPERATION', serverMessage: error })} />}
-      {q.data && q.data.events.length > 0 && (
+      {events.length > 0 && (
         <div className="stack" style={{ gap: 10, marginBottom: 10 }}>
           <StepUpPanel
             stepUpUntil={stepUpUntil}
@@ -188,12 +195,11 @@ function EventsSection({
           </div>
         </div>
       )}
-      {q.isLoading && <LoadingShell label="Loading events" />}
-      {q.isError && <ErrorBanner error={q.error} onRetry={() => void q.refetch()} />}
-      {q.data && q.data.events.length === 0 && (
+      {eventsLoading && <LoadingShell label="Loading events" />}
+      {!eventsLoading && !eventsError && events.length === 0 && (
         <EmptyState title="No events yet" note="Create the event record first; stages and teams attach to it." />
       )}
-      {q.data && q.data.events.length > 0 && (
+      {events.length > 0 && (
         <div className="table-scroll">
           <table className="table">
             <caption className="sr-only">Events with lifecycle controls</caption>
@@ -208,7 +214,7 @@ function EventsSection({
               </tr>
             </thead>
             <tbody>
-              {q.data.events.map((ev) => (
+              {events.map((ev) => (
                 <tr key={ev.id} style={ev.id === selectedId ? { background: 'var(--panel-2)' } : undefined}>
                   <td>
                     <div style={{ fontWeight: 600 }}>{ev.name}</div>
@@ -839,7 +845,7 @@ function AuditSection() {
             <Button
               size="sm"
               disabled={limit >= PAGE_SIZES.auditCap}
-              onClick={() => setLimit((l) => Math.min(PAGE_SIZES.auditCap, l + PAGE_SIZES.audit))}
+              onClick={() => setLimit((l) => nextAuditLimit(l))}
               title={limit >= PAGE_SIZES.auditCap ? `The audit view is capped at ${PAGE_SIZES.auditCap} entries; use the action filter to narrow it` : undefined}
             >
               Load more
@@ -1717,38 +1723,24 @@ export function LevelOperationsSection({ eventId, role }: { eventId: string; rol
 
 export default function AdminDashboard() {
   const { user } = useAuth()
-  const eventsQ = useQuery({
-    queryKey: ['admin-events'],
-    queryFn: () => api<{ events: AdminEvent[] }>('/v1/admin/events'),
-  })
-  const [eventId, setEventId] = useState<string | null>(null)
-
-  useEffect(() => {
-    // R4-M2: resolve the shell-preferred default (live event, else newest)
-    // instead of blind events[0]; onCreated below selects the just-created
-    // event, and pickDefaultEvent keeps that selection pinned while the list
-    // still contains it.
-    const next = pickDefaultEvent(eventsQ.data?.events ?? [], eventId)
-    if (next && next.id !== eventId) setEventId(next.id)
-  }, [eventsQ.data, eventId])
-
-  const selected = useMemo(
-    () => eventsQ.data?.events.find((e) => e.id === eventId) ?? null,
-    [eventsQ.data, eventId],
-  )
+  // Event context (F2): one shared selection drives the shell chip, this
+  // picker and every event-scoped section. The provider owns the persisted
+  // -> live -> first default, so there is no page-local pickDefaultEvent
+  // effect; onCreated below still selects the just-created event (R4-M2).
+  const { events, event: selected, eventId, selectCreatedEvent, setEventId, isLoading: eventsLoading, isError: eventsError } = useSelectedEvent()
 
   return (
     <div className="stack-lg">
       <header style={{ display: 'grid', gap: 8 }}>
         <span className="exhibit-num">OPERATIONS</span>
         <h1 className="display" style={{ margin: 0, fontSize: 'clamp(1.6rem, 4vw, 2.4rem)' }}>Organizer console</h1>
-        {eventsQ.data && eventsQ.data.events.length > 0 && (
+        {events.length > 0 && (
           <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
             <div className="field" style={{ width: 320, maxWidth: '100%' }}>
               <label className="field-label" htmlFor="event-picker">Active event</label>
               <div className="select-wrap">
-                <select id="event-picker" className="select" value={eventId ?? ''} onChange={(e) => setEventId(e.target.value)}>
-                  {eventsQ.data.events.map((e) => (
+                <select id="event-picker" className="select" value={eventId} onChange={(e) => setEventId(e.target.value)}>
+                  {events.map((e) => (
                     <option key={e.id} value={e.id}>{e.name} ({e.status})</option>
                   ))}
                 </select>
@@ -1761,12 +1753,12 @@ export default function AdminDashboard() {
             )}
           </div>
         )}
-        {eventsQ.data && eventsQ.data.events.length === 0 && (
+        {!eventsLoading && !eventsError && events.length === 0 && (
           <p className="muted small">No events exist yet. Create one below to unlock the rest of the console.</p>
         )}
       </header>
 
-      <EventsSection selectedId={eventId} onCreated={(createdId) => setEventId(createdId)} />
+      <EventsSection selectedId={eventId} onCreated={selectCreatedEvent} />
 
       {eventId ? (
         <>
@@ -1775,7 +1767,7 @@ export default function AdminDashboard() {
           <ReadinessSection eventId={eventId} />
           <ExportsSection eventId={eventId} />
         </>
-      ) : eventsQ.data ? (
+      ) : !eventsLoading && !eventsError ? (
         <EmptyState title="Select or create an event" note="Live ops, readiness and exports operate on one event at a time." />
       ) : null}
 
