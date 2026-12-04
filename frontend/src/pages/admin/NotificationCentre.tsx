@@ -108,9 +108,13 @@ function AnnouncementsTab() {
 
 function AuditTab() {
   const [actionFilter, setActionFilter] = useState('')
-  const [limit, setLimit] = useState(50)
+  // The fetch window is fixed at 200 rows (inside the server's 500 cap) and
+  // the display limit below is pure client-side state, so it must stay out
+  // of the query key: keying on it gave every "Show more" click a fresh
+  // cache entry that refetched the identical URL.
+  const [visible, setVisible] = useState(50)
   const q = useQuery({
-    queryKey: ['admin-audit', 'centre', actionFilter, limit],
+    queryKey: ['admin-audit', 'centre', actionFilter],
     queryFn: () =>
       api<{ entries: AuditEntry[]; next_cursor: string | null; total: number }>(
         `/v1/admin/audit?limit=200${actionFilter.trim() ? `&action=${encodeURIComponent(actionFilter.trim())}` : ''}`,
@@ -142,7 +146,7 @@ function AuditTab() {
             <caption className="sr-only">Audit entries, newest first</caption>
             <thead><tr><th scope="col">Seq</th><th scope="col">Time</th><th scope="col">Actor</th><th scope="col">Action</th><th scope="col">Entity</th><th scope="col">Details</th></tr></thead>
             <tbody>
-              {rows.slice(0, limit).map((e) => (
+              {rows.slice(0, visible).map((e) => (
                 <tr key={e.seq}>
                   <td className="mono small">{e.seq}</td>
                   <td className="mono small">{fmtDateTime(e.ts)}</td>
@@ -156,9 +160,9 @@ function AuditTab() {
           </table>
         </div>
       )}
-      {rows.length > limit && (
+      {rows.length > visible && (
         <div style={{ marginTop: 10 }}>
-          <Button size="sm" onClick={() => setLimit((l) => Math.min(rows.length, l + 50))}>Show more</Button>
+          <Button size="sm" onClick={() => setVisible((l) => Math.min(rows.length, l + 50))}>Show more</Button>
         </div>
       )}
     </Panel>

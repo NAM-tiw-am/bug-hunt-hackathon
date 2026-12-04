@@ -24,10 +24,10 @@ export const LIVE_POLL_MS = 15_000
  * 15s default). Round 4 (PDF-MIN-15): the Evaluations pipeline section and
  * the Challenge tools page were the last inline useQuery declarations of
  * this key and now mount through this hook too, so it really is the single
- * observer. `eventId` may be null while an event picker has no selection;
- * the query then stays disabled and fires nothing.
+ * observer. The shared context uses an empty string until a selection
+ * exists; the query stays disabled until a real event id is available.
  */
-export function useAdminLive(eventId: string | null, refetchInterval: number = LIVE_POLL_MS) {
+export function useAdminLive(eventId: string, refetchInterval: number = LIVE_POLL_MS) {
   return useQuery({
     queryKey: ['admin-live', eventId],
     queryFn: () => api<LiveOps>(`/v1/admin/events/${eventId}/live`),
