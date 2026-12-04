@@ -11,7 +11,7 @@ import { BellIcon, ClipboardCheckIcon, GridIcon, IncidentIcon, KeyIcon, LogoutIc
 import { SettingsIcon as GearIcon, ShieldIcon } from '../ui/icons'
 import { fmtDateTime } from '../lib/format'
 import { loadReadAnnouncementIds, markAllAnnouncementsRead, markAnnouncementRead, useStaffAnnouncements, type StaffAnnouncement } from './useStaffAnnouncements'
-import { SelectedEventProvider, useSelectedEvent } from './SelectedEvent'
+import { SelectedEventErrorBanner, SelectedEventProvider, useSelectedEvent } from './SelectedEvent'
 import './admin.css'
 
 interface NavItem {
@@ -137,9 +137,9 @@ function ShellInner({ children }: { children: ReactNode }) {
   // Malpractice/Scoreboard (or in the sidebar picker below), defaulting to
   // the live event instead of "the first seeded event". The badge (F3) never
   // counts a newest-100 window: the server counts each open status across the
-  // whole event and the shell sums the two totals. Everything degrades
-  // silently so the shell stays usable while a query is loading or failing.
-  const { events, event, eventId, setEventId, isLoading: eventsLoading } = useSelectedEvent()
+  // whole event and the shell sums the two totals. Event-list failures remain
+  // visible and retryable instead of being presented as an empty event set.
+  const { events, event, eventId, setEventId, isLoading: eventsLoading, isError: eventsError } = useSelectedEvent()
   const newIncidentsQ = useQuery({
     queryKey: ['admin-shell-open-incidents', eventId, 'new'],
     queryFn: () => api<{ total: number }>(`/v1/admin/events/${eventId}/incidents?status=new&limit=1&offset=0`),
@@ -184,7 +184,7 @@ function ShellInner({ children }: { children: ReactNode }) {
               )}
             </>
           ) : (
-            <span className="muted small">{eventsLoading ? 'Loading' : 'No event yet'}</span>
+            <span className="muted small">{eventsError ? 'Unavailable' : eventsLoading ? 'Loading' : 'No event yet'}</span>
           )}
         </div>
         <nav className="admin-nav" aria-label="Sections">
@@ -232,7 +232,7 @@ function ShellInner({ children }: { children: ReactNode }) {
             <Link to="/admin/event-config" className="btn btn-sm"><GearIcon size={14} /> Setup</Link>
           </span>
         </header>
-        <main className="admin-content" id="main">{children}</main>
+        <main className="admin-content" id="main"><SelectedEventErrorBanner />{children}</main>
       </div>
     </div>
   )

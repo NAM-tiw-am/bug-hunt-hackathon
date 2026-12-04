@@ -51,7 +51,7 @@ These apply to every surface and come from the API pipeline
   panel (exhibit EX-403) for authenticated users whose role does not match.
   Server-side denials surface as `AUTH_FORBIDDEN` banners.
 - Rules gate. Submissions and challenge file access require an accepted rules
-  version (`require_rules_accepted`); the lobby offers the Accept button and
+  version (`require_rules_accepted`); the dashboard offers the Accept button and
   the server rejects protected calls with `RULES_NOT_ACCEPTED` (AUTH gate).
 
 ## 2. Shared component inventory
@@ -183,7 +183,7 @@ All in `frontend/src/ui/components.tsx`, `frontend/src/components/`, and
 - First sign-in: `POST /v1/auth/login` is the only public account entry. A
   passwordless participant who already belongs to a team chooses the initial
   password in the login form itself (12 character minimum enforced server
-  side); rules acceptance happens afterwards in the lobby via `POST
+  side); rules acceptance happens afterwards in the dashboard via `POST
   /v1/me/acceptances`. Passwordless staff, participants without a team
   membership and unknown emails all receive the same generic
   invalid-credentials error.
@@ -198,7 +198,7 @@ Console shell navigation: Dashboard, Submissions, Results, Leaderboard,
 Account. The role chip shows the signed-in email via title and the Sign
 out button revokes the session server side and locally.
 
-### 5.1 Lobby (/app)
+### 5.1 Dashboard (/app)
 
 - Data: `GET /v1/state` (5 s), `GET /v1/config` (60 s stale), `GET
   /v1/announcements` (30 s), plus the identity from `/v1/me`.
@@ -221,10 +221,10 @@ out button revokes the session server side and locally.
   ("Timer stopped"), grace period, rules acceptance gate, announcement
   severities.
 
-### 5.2 Workspace (/app/workspace)
+### 5.2 Level workspace (/level/:n/run)
 
 The core surface. Three columns: evidence files (EX-F), code viewer (EX-C),
-report desk (EX-R).
+report form (EX-R).
 
 - Data: `GET /v1/assignments` (15 s), `GET /v1/state` (5 s), file content via
   `GET /v1/challenges/{id}/files/content?path=...` (30 s stale, rate limited
@@ -258,9 +258,8 @@ report desk (EX-R).
   `IDEMPOTENCY_CONFLICT`), round state (`ROUND_PAUSED`, `ROUND_ENDED`,
   `ROUND_NOT_ACTIVE`) including the grace window, field validation
   (`SUBMISSION_INVALID` with per-field details), challenge assignment and file
-  membership (`FILE_NOT_FOUND`), caps (`SUBMISSION_CAP_REACHED`, 12 reports
-  per file excluding auto-rejected, 80 per round), and the 20 second per-file
-  cooldown (`SUBMISSION_COOLDOWN` with the remaining seconds). Success returns
+  membership (`FILE_NOT_FOUND`), level caps as stated in the level brief
+  (`SUBMISSION_CAP_REACHED`). Success returns
   202 with the receipt; the UI shows the receipt panel with the code,
   timestamp, status, and a replay marker when the response is a replay.
 - Flag tab: `POST /v1/submissions` with kind ctf_flag and the exact flag code
@@ -490,7 +489,7 @@ the generic `AUTH_INVALID_CREDENTIALS`.
   profile facts and device sessions (with per-session revoke), but password
   change and reset remain admin-only; there is no self-service route.
 - Self-service team join by code. Teams and membership are organizer managed;
-  join codes are displayed in the lobby for identification at the desk.
+  join codes are displayed in the dashboard for identification at the desk.
 - Live presence indicators and sockets. Presence is an estimate from team
   accounts; updates are polling based per the D1 realtime profile.
 - An operator endpoint for the final transition (released to final); the state

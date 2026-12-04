@@ -1,10 +1,4 @@
-Status: v1 draft for organizer review, 2026-11-22
-
-Open fields:
-- [TO BE FILLED: club contact email]
-- [TO BE FILLED: venue and room]
-- [TO BE FILLED: doors-open and start time on 6 December 2026]
-- [TO BE FILLED: dispute window length, announced with results]
+Status: approved (DEC-3); rewritten to the four-level flow.
 
 # Fall Back: Competition Rules
 
@@ -13,17 +7,17 @@ Development Club, VIT Bhopal University. It runs offline on campus on
 6 December 2026 (proposed date) for 180 minutes. These rules are the
 participant-facing contract for the event; the version published through the
 platform at /rules is the authoritative text, and acceptance is recorded per
-version when you accept the rules inside the lobby.
+version when you accept the rules inside the dashboard.
 
 ## 1. Eligibility and teams
 
 1. Teams of 4 to 5 participants, registered through the Software Development
    Club. Registration closes before the event; the club confirms team
    membership by email.
-2. Every participant must be physically present at the venue
-   ([TO BE FILLED: venue and room]) for the full event window. Doors open at
-   [TO BE FILLED: doors-open and start time on 6 December 2026]; the round
-   runs on the platform clock in Asia/Kolkata.
+2. Every participant must be physically present at the venue for the full
+   event window. The room and start time are announced by the club before the
+   event and repeated at the registration desk; the round runs on the platform
+   clock in Asia/Kolkata.
 3. Accounts are personal. One account per person; sharing, lending, or
    transferring an account between people is prohibited.
 4. The organizers may cap participation (provisional capacity: 50
@@ -41,9 +35,8 @@ version when you accept the rules inside the lobby.
    refused.
 3. Passwords must be at least 12 characters; the platform enforces this
    server side. There is no self-service password change or reset: if you
-   forget your password or cannot sign in, contact the organizers at
-   [TO BE FILLED: club contact email] or at the registration desk and an
-   administrator will reset your password for you.
+   forget your password or cannot sign in, contact the organizers at the
+   registration desk and an administrator will reset your password for you.
 4. Acceptance of the rules version is a condition of submitting. The platform
    will not accept reports or file access from accounts without a recorded
    acceptance for the current version.
@@ -69,10 +62,11 @@ levels and are described in section 7.
    The gap between promised behavior and observed behavior is your working
    list.
 4. The server owns the clock. The event starts and ends by platform time
-   (Asia/Kolkata); the countdowns in your lobby and workspace are the
+   (Asia/Kolkata); the countdowns in your dashboard and workspace are the
    authoritative ones. There is a short grace period after the deadline for
    in-flight submissions only.
-5. You do not need to submit fixed code through the platform in this event.
+5. At Levels 3 and 4 you submit a fix artifact (`.zip`, `.diff`, or `.patch`);
+   the platform stores and inspects it but never executes participant code.
    Verification of repairs is done by the organizers offline using the hidden
    functional tests; your reports plus your recorded test results drive the
    functional component of your score.
@@ -85,9 +79,12 @@ severity.
 
 1. Line span: at most 25 lines per report. Point at the defect, not the whole
    file.
-2. Caps: at most 12 active reports per file and 80 reports per round per
-   participant, enforced server side.
-3. Cooldown: 20 seconds between reports on the same file.
+2. One report per finding. Each level states how many findings it expects
+   (Level 1: twelve failing checks; Level 2: ten cross-file defects); file one
+   report for each. Reports are accepted only while that level is open.
+3. Level 3 and Level 4 submissions are fix artifacts (`.zip`, `.diff`, or
+   `.patch`), not bug reports; the platform stores and inspects them and never
+   executes them.
 4. Title: 5 to 120 characters. Description: at least 20 characters explaining
    the root cause (2000 maximum). Impact and evidence: up to 500 and 2000
    characters. Evidence is required for borderline matches in practice;
@@ -177,7 +174,7 @@ functional tests are run by the organizers offline, not by a platform runner.
    search of documentation and reference sites is allowed; asking an AI to
    generate or transform content is not. The venue network is configured so
    AI services are unreachable during the round, and the rules you accept
-   inside the lobby cover this clause. (Policy rationale and
+   inside the dashboard cover this clause. (Policy rationale and
    enforcement layers: docs/AI_TOOLING_RESEARCH_AND_DECISION.md.)
 6. Proctors may inspect the screen and process list of a participant machine
    on reasonable suspicion, in the presence of a second proctor.
@@ -209,8 +206,7 @@ trail stays intact.
 ## 11. Disputes
 
 1. After results are released, a team may dispute any of its own results
-   through the platform within the announced window
-   ([TO BE FILLED: dispute window length, announced with results]).
+   through the platform within the window announced with the results.
 2. File the dispute on the submission's page with a factual statement of what
    you believe was scored incorrectly. Release-default review scores and the
    invalid-report penalty are both disputable.
@@ -220,8 +216,8 @@ trail stays intact.
 ## 12. Platform security safe harbor
 
 Found a vulnerability in the competition platform itself? Report it privately
-to the organizers immediately (desk or [TO BE FILLED: club contact email]),
-without exploiting it beyond the minimum needed to demonstrate it. Good-faith
+to the organizers immediately (at the registration desk), without exploiting it
+beyond the minimum needed to demonstrate it. Good-faith
 reports are welcomed and will not be penalized or pursued. This safe harbor
 does not extend to attacking the platform for competitive advantage, which
 remains grounds for disqualification.
@@ -230,8 +226,7 @@ remains grounds for disqualification.
 
 1. Participants who need accommodations (seating, screen readers, extra time,
    permitted assistive software) should request them from the organizers
-   before the event ([TO BE FILLED: club contact email]) or at the
-   registration desk on the day. v1 has no self-service profile form, so the
+   before the event or at the registration desk on the day. v1 has no self-service profile form, so the
    request travels through the organizers and is recorded on the event.
 2. Approved time adjustments are applied per participant through the
    platform's adjustment system with the ACCOMMODATION reason code, extend
@@ -239,7 +234,7 @@ remains grounds for disqualification.
    trail. The affected countdowns reflect the adjustment automatically.
 3. The platform targets WCAG 2.2 AA: keyboard operability, visible focus,
    text-plus-color status indicators, and reduced-motion support.
-4. Before you enter a timed level, the lobby runs a system check on your
+4. Before you enter a timed level, the dashboard runs a system check on your
    device: connectivity, storage writability, viewport, clock
    synchronization with the server, and WebCrypto availability. If it
    reports a failure (not a mere warning), tell the desk immediately - you
@@ -254,7 +249,7 @@ auditable: your account email and name, team, submissions, review decisions,
 scores, hashed session logs, and your rules acceptances. No trackers, no
 third-party analytics, no AI provider data (AI scoring is disabled). Details
 and your rights: the privacy notice at /privacy and
-docs/PRIVACY_NOTICE.md. Questions: [TO BE FILLED: club contact email].
+docs/PRIVACY_NOTICE.md. Questions: the organizers at the registration desk.
 
 ## 15. Governing context
 
