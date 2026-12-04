@@ -454,7 +454,7 @@ LEVEL_EXPLAIN_MD = {
 }
 LEVEL_WINDOWS = {1: ("active", -30, 60), 2: ("armed", 15, 45), 3: ("draft", None, None), 4: ("draft", None, None)}
 
-RULES_MD = """# Fall Back - Competition Rules (v1, draft for organizer review)
+RULES_MD = """# Fall Back - Competition Rules
 
 ## 1. Participation
 - Teams of 4-5 participants, registered by the Software Development Club, VIT Bhopal University.
@@ -463,10 +463,17 @@ RULES_MD = """# Fall Back - Competition Rules (v1, draft for organizer review)
 
 ## 2. Main task
 - Every team receives the same preconfigured full-stack application with
-  intentionally planted defects. Inspect it, reproduce failures, fix them, and
-  submit structured bug reports through the platform before the deadline.
-- Reports need a target file, a line range (max 25 lines), a category, a title,
-  and an explanation. Evidence is required for borderline matches.
+  intentionally planted defects. The competition runs as four levels, in order:
+  Level 1: Find the Bugs, Level 2: Trace the Cross-File Defect, Level 3: Repair
+  and Side Quest, Level 4: Tests and Documentation. There is no backtracking.
+- The team lead locks one of the two repository options (A or B) before Level 1.
+- A level opens for a participant only when every teammate has submitted (or been
+  auto-submitted) the previous level.
+- Level 1 and Level 2 reports need a target file, a line range (max 25 lines), a
+  category, a title, and an explanation; Level 2 locations are ordered. Evidence
+  is required for borderline matches.
+- Level 3 and Level 4 accept a fix artifact (.zip, .diff, .patch); the platform
+  stores and inspects it and never executes participant code.
 
 ## 3. Scoring (provisional, frozen before the event)
 - Main score: functional tests 50%, code review 30%, evidence/report quality 20%.
@@ -494,8 +501,6 @@ RULES_MD = """# Fall Back - Competition Rules (v1, draft for organizer review)
 - Found a vulnerability in the platform itself? Report it privately to the
   organizers immediately. Good-faith reports are welcomed and will not be
   penalized.
-
-Version 1 - draft prepared for organizer/legal review before publication.
 """
 
 

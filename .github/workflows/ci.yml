@@ -484,3 +484,5 @@ jobs:
           ! grep -rnE "TODO|Lorem|XXX" frontend/src/ backend/app/ backend/tests/ backend/seed.py backend/worker.py backend/migrations/ scripts/
       - name: No committed flag plaintext (AUD-041)
         run: python scripts/flag_hygiene_lint.py
+      - name: Participant docs consistency (AUD-007 / DEC-3)
+        run: python scripts/docs_consistency_lint.py
