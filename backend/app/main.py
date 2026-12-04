@@ -87,10 +87,6 @@ def _body_size_error_code(method: str, path: str) -> str:
     return "PAYLOAD_TOO_LARGE"
 
 
-class _BodyTooLarge(Exception):
-    """Raised by the counting receive when the streamed body exceeds the cap."""
-
-
 class BodySizeLimitMiddleware:
     def __init__(self, app):
         self.app = app

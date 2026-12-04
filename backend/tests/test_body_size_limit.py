@@ -131,6 +131,34 @@ def test_early_shed_413_and_400_carry_the_security_header_baseline(client):
         assert malformed.headers[name] == value, name
 
 
+def test_admin_upload_over_cap_envelope_is_uniform_across_transports(client):
+    """Review F1 closure evidence: a genuinely over-cap admin upload answers
+    the SAME 413 envelope code and message whichever transport carries it --
+    a declared Content-Length (shed by the HTTP guard) or a chunked stream
+    (shed by the ASGI guards). Both used to disagree on the code."""
+    signed_in = login(client, "admin@example.com", STAFF_PW)
+    admin = TestClient(client.app)
+    admin.headers.update({"Authorization": f"Bearer {signed_in['access_token']}"})
+    admin.post("/v1/auth/step-up", json={"password": STAFF_PW}).raise_for_status()
+    url = f"/v1/admin/challenges/{uuid.uuid4()}/files"
+    over = b"x" * (640 * 1024 + 2)  # above max_admin_file_body_bytes (512 KiB + 128 KiB headroom)
+
+    declared = admin.post(url, files={"file": ("over.js", over, "text/javascript")})
+    assert declared.status_code == 413, declared.text
+
+    chunked = admin.post(
+        url,
+        content=_chunked_multipart(over),
+        headers={"Content-Type": "multipart/form-data; boundary=bhctf-boundary-test"},
+    )
+    assert chunked.status_code == 413, chunked.text
+
+    declared_body = declared.json()["error"]
+    chunked_body = chunked.json()["error"]
+    assert declared_body["code"] == chunked_body["code"] == "PAYLOAD_TOO_LARGE"
+    assert declared_body["message"] == chunked_body["message"]
+
+
 def test_chunked_body_under_cap_is_processed_normally(client):
     """Streaming requests within the cap must not be falsely rejected."""
     payload = json.dumps({"email": "organizer@example.com", "password": STAFF_PW}).encode()
