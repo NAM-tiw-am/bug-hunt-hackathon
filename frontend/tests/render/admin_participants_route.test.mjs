@@ -28,13 +28,13 @@ import { startHarness, mockFetch, unmockFetch, grepSrc, assertQueryContract, ass
 
 const SRC_ROOT = fileURLToPath(new URL('../../src', import.meta.url))
 const APP_SRC = join(SRC_ROOT, 'App.tsx')
-const PAGE_SRC = join(SRC_ROOT, 'pages/admin/Participants.tsx')
 
 
 test('the routed participants page is the API-backed roster, not the sample store twin', async () => {
   const { load, stop } = await startHarness()
   try {
     const { AuthProvider } = await load('/src/lib/auth.tsx')
+    const { SelectedEventProvider } = await load('/src/admin/SelectedEvent.tsx')
     const { api } = await load('/src/lib/api.ts')
     const AdminParticipants = (await load('/src/pages/admin/Participants.tsx')).default
     const calls = mockFetch([
@@ -76,7 +76,11 @@ test('the routed participants page is the API-backed roster, not the sample stor
         createElement(
           MemoryRouter,
           { initialEntries: ['/admin/participants'] },
-          createElement(AuthProvider, null, createElement(AdminParticipants)),
+          createElement(
+            AuthProvider,
+            null,
+            createElement(SelectedEventProvider, null, createElement(AdminParticipants)),
+          ),
         ),
       ),
     )
@@ -151,10 +155,12 @@ test("query contract: the prefetched keys and URLs appear in the pages' real que
   // The SSR prefetch is test-owned; the fixtures above are aligned to the
   // component, and this pin reads the real source so future key/URL drift
   // fails here instead of rendering green from the prefetched cache.
-  const src = await readFile(PAGE_SRC, 'utf8')
+  // F2: the events query moved to the shared SelectedEvent provider, so the
+  // pin reads that module (the page consumes it through useSelectedEvent()).
+  const src = await readFile(join(SRC_ROOT, 'admin/SelectedEvent.tsx'), 'utf8')
   assertQueryContract(
     src,
     [{ key: "['admin-events']", url: "'/v1/admin/events'" }],
-    'src/pages/admin/Participants.tsx',
+    'src/admin/SelectedEvent.tsx',
   )
 })

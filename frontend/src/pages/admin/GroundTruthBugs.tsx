@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { api, ApiRequestError } from '../../lib/api'
-import type { AdminEvent, Severity } from '../../lib/types'
+import type { Severity } from '../../lib/types'
 import { CATEGORIES, SEVERITIES } from '../../lib/types'
 import { Button, EmptyState, ErrorBanner, Field, LoadingShell, Panel } from '../../ui/components'
 import { adminErrorText, needsStepUp, StepUpGateHint, StepUpPanel, useStepUpWindow } from '../../components/StepUp'
+import { useSelectedEvent } from '../../admin/SelectedEvent'
 
 interface ChallengeVersion {
   id: string
@@ -92,11 +93,9 @@ function validateBugForm(form: typeof initial): BugFormErrors {
 }
 
 export default function GroundTruthBugs() {
-  const eventsQ = useQuery({
-    queryKey: ['admin-events'],
-    queryFn: () => api<{ events: AdminEvent[] }>('/v1/admin/events'),
-  })
-  const [eventId, setEventId] = useState('')
+  // Event context (F2): the picker and every event-scoped query follow the
+  // same selected event as the shell and the other admin surfaces.
+  const { eventId, setEventId, events, isLoading: eventsLoading } = useSelectedEvent()
   const [challengeId, setChallengeId] = useState('')
   const [stepUpUntil, setStepUpUntil] = useState<number | null>(null)
   const { nowMs, elevated } = useStepUpWindow(stepUpUntil)
@@ -116,10 +115,6 @@ export default function GroundTruthBugs() {
   // gate stay in sync.
   const v = validateBugForm(form)
   const formValid = Object.values(v).every((e) => e === null)
-
-  useEffect(() => {
-    if (!eventId && eventsQ.data?.events.length) setEventId(eventsQ.data.events[0].id)
-  }, [eventsQ.data, eventId])
 
   useEffect(() => {
     if (!eventId || challengesQ.isLoading) return
@@ -183,14 +178,13 @@ export default function GroundTruthBugs() {
         </p>
       </header>
 
-      {eventsQ.isLoading && <LoadingShell label="Loading events" />}
-      {eventsQ.isError && <ErrorBanner error={eventsQ.error} onRetry={() => void eventsQ.refetch()} />}
+      {eventsLoading && <LoadingShell label="Loading events" />}
 
       <div className="grid-2">
         <Field label="Event" htmlFor="bug-event" required>
           <select id="bug-event" className="select" value={eventId} onChange={(e) => { setEventId(e.target.value); setChallengeId('') }}>
             <option value="">Select event</option>
-            {(eventsQ.data?.events ?? []).map((event) => <option key={event.id} value={event.id}>{event.name}</option>)}
+            {events.map((event) => <option key={event.id} value={event.id}>{event.name}</option>)}
           </select>
         </Field>
         <Field label="Challenge version" htmlFor="bug-challenge" required>
