@@ -152,8 +152,8 @@ test('admin pages do not own a duplicate events-list query or GET', async () => 
     if (listGetRe.test(src)) directListGets.push(file)
   }
 
-  assert.deepEqual(duplicateQueries, [], \`admin pages must not declare duplicate ['admin-events'] query keys: \${duplicateQueries.join(', ')}\`)
-  assert.deepEqual(directListGets, [], \`admin pages must not fetch the events list directly: \${directListGets.join(', ')}\`)
+  assert.deepEqual(duplicateQueries, [], `admin pages must not declare duplicate ['admin-events'] query keys: ${duplicateQueries.join(', ')}`)
+  assert.deepEqual(directListGets, [], `admin pages must not fetch the events list directly: ${directListGets.join(', ')}`)
 })
 
  
