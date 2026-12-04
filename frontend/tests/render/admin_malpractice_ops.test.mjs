@@ -377,12 +377,10 @@ test('the audit tab renders the real server audit trail scoped to incident and s
     const Malpractice = await load('/src/pages/admin/Malpractice.tsx')
     const calls = mockFetch([
       {
-        match: '/v1/admin/audit?limit=100',
+        match: '/v1/admin/audit?limit=100&action_prefix=incident.',
         body: {
           entries: [
-            { seq: 42, ts: '2026-12-06T11:30:00Z', actor_role: 'admin', action: 'malpractice.penalty_applied', entity_type: 'incident', entity_id: INCIDENT_ID, request_id: 'req-9' },
             { seq: 41, ts: '2026-12-06T11:00:00Z', actor_role: 'organizer', action: 'incident.warning_issued', entity_type: 'incident', entity_id: INCIDENT_ID, request_id: 'req-8' },
-            { seq: 40, ts: '2026-12-06T10:00:00Z', actor_role: 'admin', action: 'auth.login', entity_type: 'user', entity_id: TEAM_A, request_id: 'req-7' },
           ],
           next_cursor: null,
           total: 3,
@@ -392,15 +390,13 @@ test('the audit tab renders the real server audit trail scoped to incident and s
     const { html } = await renderWithQueries({
       load,
       element: createElement(Malpractice.IncidentAuditSection),
-      queries: [{ key: ['admin-audit', 100], path: '/v1/admin/audit?limit=100' }],
+      queries: [{ key: ['admin-audit', 100, 'related'], path: '/v1/admin/audit?limit=100&action_prefix=incident.' }],
       routerPath: '/admin/malpractice',
     })
     assert.ok(html.includes('Related audit trail'), 'the audit panel heading renders')
-    assert.ok(html.includes('malpractice.penalty_applied'), 'the penalty audit action renders')
-    assert.ok(html.includes('incident.warning_issued'), 'the warning audit action renders')
-    assert.ok(!html.includes('>auth.login</td>'), 'unrelated actions are filtered out of the incident scope by default')
+    assert.ok(html.includes('incident.warning_issued'), 'incident action renders from the server-filtered response')
     assert.equal(calls.length, 1)
-    assert.equal(calls[0].path, '/v1/admin/audit?limit=100')
+    assert.equal(calls[0].path, '/v1/admin/audit?limit=100&action_prefix=incident.')
   } finally {
     unmockFetch()
     await stop()
@@ -412,10 +408,11 @@ test('the page mounts its sections fail-closed until the session role and event 
   try {
     const AdminMalpractice = (await load('/src/pages/admin/Malpractice.tsx')).default
     const { AuthProvider } = await load('/src/lib/auth.tsx')
+    const { SelectedEventProvider } = await load('/src/admin/SelectedEvent.tsx')
     const calls = mockFetch([
       ...incidentRoutes(),
       {
-        match: '/v1/admin/events',
+        match: '/v1/admin/events?limit=200',
         body: {
           events: [
             { id: EVENT_ID, slug: 'fall-back', name: 'Fall Back 2026', status: 'live', starts_at: null, ends_at: null, timezone: 'Asia/Kolkata', max_participants: 120, max_teams: 30, rules_version: 1, config_version: 1 },
@@ -425,16 +422,16 @@ test('the page mounts its sections fail-closed until the session role and event 
     ])
     const { html } = await renderWithQueries({
       load,
-      element: createElement(AuthProvider, null, createElement(AdminMalpractice)),
-      queries: [{ key: ['admin-events'], path: '/v1/admin/events' }],
+      element: createElement(SelectedEventProvider, null, createElement(AuthProvider, null, createElement(AdminMalpractice))),
+      queries: [{ key: ['admin-events'], path: '/v1/admin/events?limit=200' }],
       routerPath: '/admin/malpractice',
     })
     assert.ok(html.includes('Malpractice and incidents'), 'the page heading renders')
     assert.ok(html.includes('Select event'), 'the event picker renders')
     assert.ok(!html.includes('Team Marina'), 'no incident row renders before an event and role are known')
-    assert.ok(!html.includes('Server audit entries for incident'), 'the audit tab content does not render before selection')
+    assert.ok(!html.includes('Related mode loads up to 100 newest entries'), 'the audit tab content does not render before selection')
     assert.equal(calls.length, 1, 'only the events list is requested')
-    assert.equal(calls[0].path, '/v1/admin/events')
+    assert.equal(calls[0].path, '/v1/admin/events?limit=200')
   } finally {
     unmockFetch()
     await stop()
@@ -453,7 +450,7 @@ test("query contract: the prefetched keys and URLs appear in the pages' real que
       { key: "['admin-teams', eventId]", url: '/v1/admin/events/${eventId}/teams' },
       { key: "['admin-incidents', eventId, typeFilter, statusFilter, sevFilter, teamFilter]", url: '/v1/admin/events/${eventId}/incidents' },
       { key: "['admin-incident', incidentId]", url: '/v1/admin/incidents/${incidentId}' },
-      { key: "['admin-audit', 100]", url: "'/v1/admin/audit?limit=100'" },
+      { key: "['admin-audit', PAGE_SIZES.audit, scope]", url: '/v1/admin/audit?limit=${PAGE_SIZES.audit}' },
     ],
     'src/pages/admin/Malpractice.tsx',
   )
