@@ -98,10 +98,44 @@ sys.exit(0 if isinstance(payload, dict) and payload.get("status") == "ok" else 1
   return 1
 }
 
+# port_in_use PORT: succeeds (exit 0) when something is already LISTENing on the
+# TCP port. run_dev.sh uses it to refuse to start a second API against a stale
+# one: without this guard a uvicorn launched on an already-bound port fails to
+# bind and exits, but the OLD server keeps answering /health, so wait_for_api
+# sees "ok" and the script falsely reports success while the stale build is the
+# one actually serving (the "site looks like an old version" failure).
+port_in_use() {
+  local port="$1"
+  if command -v ss >/dev/null 2>&1; then
+    ss -ltn 2>/dev/null | grep -Eq "[:.]${port}([^0-9]|\$)"
+  elif command -v lsof >/dev/null 2>&1; then
+    lsof -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1
+  else
+    (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null && { exec 3>&-; return 0; }
+    return 1
+  fi
+}
+
 # Lib mode (tests source this file to reuse wait_for_api without starting a
 # stack): stop after the definitions, before dev_db.sh/migrate/seed/nohup.
 if [ "${RUN_DEV_LIB:-0}" = "1" ]; then
   return 0 2>/dev/null || exit 0
+fi
+
+# Fail fast if a stale server already holds the API port (see port_in_use).
+if port_in_use "$RUN_DEV_PORT"; then
+  {
+    echo "ERROR: TCP port $RUN_DEV_PORT is already in use, so a stale API server is almost certainly still running."
+    echo "       Starting a second uvicorn would fail to bind and leave the OLD server answering /health,"
+    echo "       which is exactly the 'site looks like an old version' failure this guard prevents."
+    if command -v ss >/dev/null 2>&1; then
+      echo "       Current listener(s) on :$RUN_DEV_PORT:"
+      ss -ltnp 2>/dev/null | grep -E "[:.]${RUN_DEV_PORT}([^0-9]|\$)" || true
+    fi
+    echo "       Stop the stale process first (e.g. 'kill <pid>' above), then re-run, or pick another port:"
+    echo "         RUN_DEV_PORT=8101 scripts/run_dev.sh"
+  } >&2
+  exit 1
 fi
 
 bash "$REPO_ROOT/scripts/dev_db.sh"
