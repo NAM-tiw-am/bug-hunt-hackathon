@@ -3349,10 +3349,13 @@ def list_admin_users(
         rows = (
             s.execute(
                 text(
-                    "SELECT u.id, u.email, u.name, u.role, u.created_at, "
+                    # B608 is flagged on this statement: the interpolated
+                    # where_sql is a fixed role filter and every value is a
+                    # bound parameter (:t/:n/:o + role binds below).
+                    "SELECT u.id, u.email, u.name, u.role, u.created_at, "  # nosec B608
                     "(SELECT max(se.created_at) FROM app.sessions se WHERE se.user_id = u.id) AS last_login_at, "
                     "(SELECT count(*) FROM app.sessions se WHERE se.user_id = u.id AND se.revoked_at IS NULL) AS active_sessions "
-                    f"FROM app.users u WHERE {where_sql} ORDER BY u.created_at, u.email LIMIT :n OFFSET :o"  # nosec B608
+                    f"FROM app.users u WHERE {where_sql} ORDER BY u.created_at, u.email LIMIT :n OFFSET :o"
                 ),
                 {"t": tid, "n": limit, "o": offset, **role_binds},
             )
@@ -3373,8 +3376,11 @@ def list_admin_users(
             sess_rows = (
                 s.execute(
                     text(
-                        "SELECT se.id, se.user_id, se.created_at, se.last_seen_at, se.user_agent "
-                        f"FROM app.users u2 JOIN LATERAL ( "  # nosec B608  # placeholders built from enumerate; values bound below
+                        # B608 is flagged on this statement: the IN-list
+                        # placeholders are built from enumerate() and every
+                        # value is bound in sess_binds below.
+                        "SELECT se.id, se.user_id, se.created_at, se.last_seen_at, se.user_agent "  # nosec B608
+                        f"FROM app.users u2 JOIN LATERAL ( "
                         "SELECT s.id, s.user_id, s.created_at, s.last_seen_at, s.user_agent FROM app.sessions s "
                         "WHERE s.revoked_at IS NULL AND s.user_id = u2.id "
                         "ORDER BY s.last_seen_at DESC LIMIT 10 "
@@ -3451,10 +3457,13 @@ def event_score_ledger(
         rows = (
             s.execute(
                 text(
-                    "SELECT l.id, l.stage_id, l.team_id, t.name AS team_name, l.submission_id, "
+                    # B608 is flagged on this statement: the interpolated
+                    # where_sql is a fixed filter set and every value is a
+                    # bound parameter (binds below).
+                    "SELECT l.id, l.stage_id, l.team_id, t.name AS team_name, l.submission_id, "  # nosec B608
                     "l.component, l.kind, l.points, l.reason_code, l.category, l.note, "
                     "l.incident_id, l.actor_id, l.created_at "
-                    f"FROM app.score_ledger_entries l JOIN app.teams t ON t.id = l.team_id WHERE {where_sql} "  # nosec B608
+                    f"FROM app.score_ledger_entries l JOIN app.teams t ON t.id = l.team_id WHERE {where_sql} "
                     "ORDER BY l.created_at DESC, l.id DESC LIMIT :n OFFSET :o"
                 ),
                 binds,
