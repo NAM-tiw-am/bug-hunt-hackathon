@@ -4,7 +4,7 @@ Status: CURRENT plan, execution UNRUN. Path from this repo to the Oracle Cloud A
 
 ## 1. Pre-requisites checklist (all must be checked before deploy)
 
-1. Secrets rotation: set production `JWT_SECRET` (32+ random bytes), non-dev DB passwords for `app_api`, `gt_admin`, and the admin user; no default from `backend/app/config.py` may remain. (L-19)
+1. Secrets rotation: set the three production roots — `JWT_SECRET` (participant-portal tokens), `JWT_SECRET_STAFF` (staff-portal tokens) and `VERIFICATION_SECRET` (receipt/flag/IP-hash/audit-chain/execution-receipt key root) — each 32+ random bytes and mutually independent (PR #71 review F2 + D-005; production boots fail closed without the latter two), plus non-dev DB passwords for every runtime role (`app_api`, `admin_api` + `gt_author`, `evaluator_app` + `gt_reader`) and `POSTGRES_PASSWORD`; no default from `backend/app/config.py` may remain. (L-19)
 2. Demo account removal or hardening: verify no seed accounts exist in the production database; create real accounts through the admin flow instead. (L-20)
 3. Rules/privacy/terms legal review and publication: advisor sign-off on COMPETITION_RULES.md, PRIVACY_NOTICE.md, TERMS_OF_USE.md, then confirm the frontend pages render them. (L-17)
 4. Load test rehearsal passing at the approved cap: execute LOAD_TEST_REPORT.md; only then confirm `max_participants`. (L-14, ADR-011)
@@ -23,7 +23,9 @@ Values map to `backend/app/config.py`. All via environment (systemd `Environment
 | `DATABASE_URL_APP` | participant API: `postgresql+psycopg://app_api:<prod password>@…`; staff API: `postgresql+psycopg://admin_api:<prod password>@…`; evaluator: `postgresql+psycopg://evaluator_app:<prod password>@…` | per-process app role (REM-002 Wave 4): app_api / admin_api / evaluator_app |
 | `DATABASE_URL_GT` | staff API: `postgresql+psycopg://gt_author:<prod password>@…`; evaluator: `postgresql+psycopg://gt_reader:<prod password>@…` | per-process GT role (gt_author authoring / gt_reader SELECT-only); NEVER set on the participant API (fail-closed) |
 | `DATABASE_URL_ADMIN` | `postgresql+psycopg://<owner role>:<prod password>@127.0.0.1:5432/bughunt` | seed `--reset` maintenance path only (F-D-06/07); never used by the API/worker runtime |
-| `JWT_SECRET` | 32+ byte random string | rotate per event; never reuse dev value |
+| `JWT_SECRET` | 32+ byte random string | PARTICIPANT-portal token root (PR #71 review F2); rotate per event; never reuse dev value |
+| `JWT_SECRET_STAFF` | 32+ byte random string | STAFF-portal token root (PR #71 review F2); required in production, independent of `JWT_SECRET` |
+| `VERIFICATION_SECRET` | 32+ byte random string | receipt/flag/IP-hash/audit-chain/execution-receipt key root (D-005); required in production on all three services; rotate in all three env files in one window |
 | `cookie_domain` | the event domain, e.g. `.example.org` | empty only for host-only local dev |
 | `frontend_origin` | `https://<event domain>` | exact CORS allow-list entry; comma-separated extras |
 | `runner_enabled` | `false` | ADR-010 kill switch |

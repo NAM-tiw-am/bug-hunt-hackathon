@@ -1,8 +1,8 @@
-Status: describes the implementation as of 2026-11-30 (v3.6 sections added 2026-11-30, migrations 0017-0019)
+Status: describes the implementation as of 2026-12-05 (REM-002 Waves 1-5 process split; v3.6 sections added 2026-11-30, migrations 0017-0019)
 
 # API Reference
 
-Base URL: same origin as the SPA, paths under `/v1` (plus the unversioned `GET /health`). Development OpenAPI/Swagger is served at `/v1/docs` and `/v1/openapi.json` only when `ENVIRONMENT=development` (`main.py`). Every response carries `X-Request-Id`; every error uses one envelope:
+Base URL: same origin as the SPA, paths under `/v1` (plus the unversioned `GET /health`). Development OpenAPI/Swagger is served at `/v1/docs` and `/v1/openapi.json` only when `ENVIRONMENT=development` (wired in each app factory — `participant_app.py` / `staff_app.py` post-split; `main.py` pre-split). Every response carries `X-Request-Id`; every error uses one envelope:
 
 ```json
 {"error": {"code": "ROUND_ENDED", "message": "Time is up. ...", "request_id": "a1b2c3...", "details": {}}}
@@ -20,9 +20,9 @@ Idempotency: `POST /v1/submissions` requires an `Idempotency-Key` header (8..80 
 | --- | --- | --- |
 | GET `/v1/public/event` | Public event card (PUB-01) | `{event: {slug, name, status, starts_at, ends_at, timezone, duration_minutes, max_participants, max_teams, rules_version, format}}`; `{event: null}` if nothing published |
 | GET `/v1/public/rules` | Latest rules document | `{rules: {version, body_markdown, frozen_at, event_name}}` or `{rules: null}` |
-| GET `/health` | Real probes, never fabricated green | 200 `{status:"ok", database_app:"up", database_gt:"up", clock}` or 503 `{status:"degraded", ...}`; a failed probe adds `database_*_error` with the exception class name |
+| GET `/health` | Real probes, never fabricated green | 200 `{status:"ok", database_app:"up", database_gt:"owned-by-evaluator", clock, pool_app}` or 503 `{status:"degraded", ...}`; `database_gt` is an OWNERSHIP MARKER (the API process holds no GT credential; the evaluator owns GT), never an "up" probe — a checklist demanding `database_gt: up` fails a healthy stack. A failed app-DB probe adds `database_app_error` with the exception class name. The `?detail=full` worker/queue branch (REM-056) is staff-app-only post-split; the participant `/health` ignores `detail` |
 | GET `/v1/time` | Server clock (unauthenticated) | `{server_time_ms, server_time}` from `clock_timestamp()` |
-| GET `/readyz` | Readiness probe (liveness stays on `/health`): database + schema/migration state | 200 `{status:"ready", checks:{database_app, schema}}` or 503 with the failed check |
+| GET `/readyz` | Readiness probe (liveness stays on `/health`): database + schema/migration state | 200 `{status:"ready", checks:{database_app, schema}}` or 503 with the failed check; post-split the STAFF `/readyz` additionally carries a `database_gt` check (a `SELECT 1` through the gt_author DSN), so a GT outage fails staff readiness 503 by design — the participant `/readyz` never gains that key |
 
 ## 2. Auth and account
 

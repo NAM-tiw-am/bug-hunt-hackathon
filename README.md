@@ -19,12 +19,12 @@ honestly.
 | `backend/` | FastAPI API (participant/staff), durable PostgreSQL job queue, worker, seed |
 | `backend/tests/` | PostgreSQL-backed integration and regression tests (idempotency, IDOR, account lifecycle, ground-truth isolation, scoring, publication and review workflows) |
 | `backend/migrations/` | Ordered SQL migrations applied by `scripts/migrate.sh` |
-| `frontend/` | React 19 + Vite + TypeScript + Tailwind 4 SPA ("Case File" design system) |
+| `frontend/` | React 19 + Vite + TypeScript + Tailwind 4 ("Case File" design system); TWO SPA artifacts on the split stack — the participant console and the staff/admin console (`npm run dev` on :5173 / `npm run dev:staff` on :5174; `npm run build` emits `dist/participant` and `dist/staff`) |
 | `challenge-app/` | "Marina", the Node/Express challenge app (clean source; `scripts/build_marina_challenge.py` generates an injected variant in `challenge-app-injected/` with 22 planted award units + FLAG-1 + 8 side quests) |
 | `challenge-app-option-b/` | "Marina", the clean nginx + FastAPI + SQLite source with the same frontend; its `PARTICIPANT_FILES.json` drives seeding and no defects or flags are planted yet |
 | `docs/` | The full documentation set (27+ documents, see below) |
 | `scripts/` | Dev bootstrap, migrations, seed reset, E2E journey, load test |
-| `.github/workflows/` | CI: required checks (secret scan, backend quality, eight PostgreSQL-backed test shards + coverage gate, process isolation, backend E2E on the split stack, frontend quality incl. both artifact scans, option-b tests, challenge parity, source hygiene) plus an advisory CodeQL scan that is feedback only and never blocks a merge |
+| `.github/workflows/` | CI: required checks (secret scan, backend quality, the backend test matrix guard, eight PostgreSQL-backed test shards + coverage gate, process isolation, backend E2E on the split stack, frontend quality incl. both artifact scans, option-b tests, challenge parity, source hygiene, container smoke) plus an advisory CodeQL scan that is feedback only and never blocks a merge |
 | `.opencode/skills/` | Project-local OpenCode skills: eight-lens code review suite and `be-ambitious` |
 
 ## Quick start (D0 local profile)
@@ -67,7 +67,11 @@ cd backend && .venv/bin/python seed.py --reset
 #    build. Run from the repo root.
 scripts/run_dev.sh --no-seed   # --no-seed: step 4 already seeded
 
-# 6. frontend (separate terminal; proxies /v1 to :8100)
+# 6. frontend (separate terminal). npm run dev serves the PARTICIPANT
+#    console on :5173 (participant /v1 and /health proxied to :8100, staff
+#    route families to :8101 — the single-origin rehearsal shape);
+#    npm run dev:staff serves the admin/reviewer console on :5174 (ALL /v1
+#    proxied to the staff API on :8101) in a second terminal.
 cd frontend && npm ci && npm run dev
 ```
 
