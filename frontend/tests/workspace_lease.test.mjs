@@ -10,10 +10,17 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createServer } from 'vite'
 
+// The lease TTL every fixture in this file issues with (10 minutes). Single
+// source for the fixture expiry, the pinned controller clock and the ~60%
+// renewal assertion: the controller renews at LEASE_RENEW_FRACTION of the TTL
+// it OBSERVES at issue time, so a second independent literal here would
+// silently desync that math if only one copy moved. Change it in one place.
+const LEASE_TTL_MS = 10 * 60 * 1000
+
 // Expiry rides the test clock so the 60% renewal math stays deterministic.
 const LEASE_PAYLOAD = () => ({
   lease_token: 'lease-token-abc-1234567890',
-  lease_expires_at: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
+  lease_expires_at: new Date(Date.now() + LEASE_TTL_MS).toISOString(),
   write_epoch: 1,
   auth_version: 2,
   write_until: null,
@@ -191,14 +198,14 @@ test('lease lifecycle: issue on start, renew at ~60% TTL, re-issue on an expired
     // the controller's own clock read must not shrink that TTL past the
     // assertion's rounding band (parallel test runners stall freely between
     // the two reads).
-    const issueAtMs = Date.parse(payload.lease_expires_at) - 10 * 60 * 1000
+    const issueAtMs = Date.parse(payload.lease_expires_at) - LEASE_TTL_MS
     const controller = leaseLifecycle.createWorkspaceLeaseController({ levelNo: 3, timers, now: () => issueAtMs, issueLease, renewLease })
     await flushTasks()
     assert.equal(controller.getView().state, 'active')
     assert.equal(issued, 1, 'the lease is issued on controller start')
     assert.equal(workspaceApi.getActiveWorkspaceLease(), 'lease-token-issue-1', 'the token store is installed')
     assert.equal(pendingTimers.length, 1, 'one renewal timer is armed')
-    assert.ok(Math.abs(pendingTimers[0].ms - Math.round(10 * 60 * 1000 * leaseLifecycle.LEASE_RENEW_FRACTION)) < 10,
+    assert.ok(Math.abs(pendingTimers[0].ms - Math.round(LEASE_TTL_MS * leaseLifecycle.LEASE_RENEW_FRACTION)) < 10,
       'renewal rides ~60% of the observed TTL')
 
     // Renewal tick 1: the server refuses the stale lease -> fresh issue.
