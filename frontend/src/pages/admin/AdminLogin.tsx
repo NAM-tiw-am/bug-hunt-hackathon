@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Wordmark } from '../../components/chrome'
-import { Panel, Button, Field, ErrorBanner } from '../../ui/components'
+import { Panel, Button, Field, ErrorBanner, PortalHandoffNotice } from '../../ui/components'
 import { useAuth } from '../../lib/auth'
 import { ApiRequestError } from '../../lib/api'
 import { ShieldIcon } from '../../ui/icons'
@@ -42,7 +42,14 @@ export default function AdminLogin() {
           <p className="muted small">Single shared admin login for all administrators; individual credentials. Administrative routes are protected. Wrong credentials return one generic message; account existence is never revealed.</p>
         </header>
 
-        {error && <ErrorBanner error={error} title="Sign in failed" />}
+        {/* PR #71 review finding 4 (mirror case): a valid PARTICIPANT
+            credential at the staff console is a handoff: the server answers
+            AUTH_WRONG_PORTAL with the participant portal URL and this notice
+            points the user there. */}
+        {error?.code === 'AUTH_WRONG_PORTAL' && error instanceof ApiRequestError && (
+          <PortalHandoffNotice error={error} />
+        )}
+        {error && error.code !== 'AUTH_WRONG_PORTAL' && <ErrorBanner error={error} title="Sign in failed" />}
 
         <Panel as="section" ariaLabel="Admin sign in form">
           <form onSubmit={onSubmit} className="stack" style={{ gap: 14 }}>
