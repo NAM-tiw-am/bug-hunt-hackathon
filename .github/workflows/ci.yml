@@ -530,10 +530,12 @@ jobs:
           # Database-backed read through the app_api role (app.users): a
           # wrong-credential login on the unseeded smoke database must return
           # the structured 401 envelope. A 500 here means bootstrap or grant
-          # failure - exactly the failure /health cannot see.
+          # failure - exactly the failure /health cannot see. The password
+          # must clear Pydantic's 12-character minimum so the request reaches
+          # the credential check (a short one would 422 at validation).
           login_code=$(curl -sS -o /tmp/login.json -w "%{http_code}" \
             -H "Content-Type: application/json" \
-            -d '{"email": "nobody@example.com", "password": "wrong"}' \
+            -d '{"email": "nobody@example.com", "password": "wrong-password-for-smoke"}' \
             http://127.0.0.1:8100/v1/auth/login)
           echo "login status: $login_code"; cat /tmp/login.json
           test "$login_code" = "401"
