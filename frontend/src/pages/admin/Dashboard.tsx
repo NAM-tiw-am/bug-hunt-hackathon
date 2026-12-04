@@ -39,9 +39,9 @@ import {
   StepUpPanel,
   useStepUpWindow,
 } from '../../components/StepUp'
-import { PAGE_SIZES, pointsInputValid } from '../../admin/helpers'
-import { useSelectedEvent } from '../../admin/SelectedEvent'
+import { PAGE_SIZES, pointsInputValid, nextAuditLimit, refreshEventsAfterCreate } from '../../admin/helpers'
 import { useAdminLive } from '../../admin/useAdminLive'
+import { useSelectedEvent } from '../../admin/SelectedEvent'
 
 /* event lifecycle transitions as implemented by the backend */
 const EVENT_TRANSITIONS: Record<string, string[]> = {
@@ -86,10 +86,10 @@ function EventsSection({
   onCreated: (eventId: string) => void
 }) {
   const queryClient = useQueryClient()
-  const q = useQuery({
-    queryKey: ['admin-events'],
-    queryFn: () => api<{ events: AdminEvent[] }>('/v1/admin/events'),
-  })
+  // Event context (F2): the provider owns the events list query, so this
+  // section's lifecycle table and the shell header chip always describe the
+  // same event set. The invalidations below still refresh the shared cache.
+  const { events, isLoading: eventsLoading, isError: eventsError } = useSelectedEvent()
   const [error, setError] = useState<string | null>(null)
   const [busyId, setBusyId] = useState<string | null>(null)
   const [creating, setCreating] = useState(false)
@@ -148,8 +148,14 @@ function EventsSection({
       setShowCreate(false)
       // Select the event that was just created so the operator does not have
       // to hunt for it in the picker (R4-M2).
-      onCreated(created.event_id)
-      await queryClient.invalidateQueries({ queryKey: ['admin-events'] })
+      // A pending pre-create list request can otherwise be reused by
+      // invalidateQueries. Cancel it first so the next result is post-create.
+      await refreshEventsAfterCreate(
+        () => queryClient.cancelQueries({ queryKey: ['admin-events'] }),
+        onCreated,
+        () => queryClient.invalidateQueries({ queryKey: ['admin-events'] }),
+        created.event_id,
+      )
     } catch (err) {
       setError(adminErrorText(err))
     } finally {
@@ -162,13 +168,13 @@ function EventsSection({
       exhibit="EX-01"
       title="Events and lifecycle"
       actions={
-        <Button size="sm" onClick={() => setShowCreate((s) => !s)}>
+        <Button size="sm" disabled={eventsError} onClick={() => setShowCreate((s) => !s)}>
           {showCreate ? 'Close form' : 'New event'}
         </Button>
       }
     >
       {error && <ErrorBanner error={new ApiRequestError({ code: 'OPERATION', serverMessage: error })} />}
-      {q.data && q.data.events.length > 0 && (
+      {events.length > 0 && (
         <div className="stack" style={{ gap: 10, marginBottom: 10 }}>
           <StepUpPanel
             stepUpUntil={stepUpUntil}
@@ -189,12 +195,11 @@ function EventsSection({
           </div>
         </div>
       )}
-      {q.isLoading && <LoadingShell label="Loading events" />}
-      {q.isError && <ErrorBanner error={q.error} onRetry={() => void q.refetch()} />}
-      {q.data && q.data.events.length === 0 && (
+      {eventsLoading && <LoadingShell label="Loading events" />}
+      {!eventsLoading && !eventsError && events.length === 0 && (
         <EmptyState title="No events yet" note="Create the event record first; stages and teams attach to it." />
       )}
-      {q.data && q.data.events.length > 0 && (
+      {events.length > 0 && (
         <div className="table-scroll">
           <table className="table">
             <caption className="sr-only">Events with lifecycle controls</caption>
@@ -209,7 +214,7 @@ function EventsSection({
               </tr>
             </thead>
             <tbody>
-              {q.data.events.map((ev) => (
+              {events.map((ev) => (
                 <tr key={ev.id} style={ev.id === selectedId ? { background: 'var(--panel-2)' } : undefined}>
                   <td>
                     <div style={{ fontWeight: 600 }}>{ev.name}</div>
@@ -840,7 +845,7 @@ function AuditSection() {
             <Button
               size="sm"
               disabled={limit >= PAGE_SIZES.auditCap}
-              onClick={() => setLimit((l) => Math.min(PAGE_SIZES.auditCap, l + PAGE_SIZES.audit))}
+              onClick={() => setLimit((l) => nextAuditLimit(l))}
               title={limit >= PAGE_SIZES.auditCap ? `The audit view is capped at ${PAGE_SIZES.auditCap} entries; use the action filter to narrow it` : undefined}
             >
               Load more
@@ -1718,11 +1723,11 @@ export function LevelOperationsSection({ eventId, role }: { eventId: string; rol
 
 export default function AdminDashboard() {
   const { user } = useAuth()
-  // Event context (F2): the picker, the header and every event-scoped section
-  // follow the same selected event as the shell and the other admin surfaces
-  // instead of defaulting to the first seeded event. onCreated below selects
-  // the just-created event through the shared context.
-  const { event: selected, eventId, setEventId, events, isLoading: eventsLoading, error: eventsError, refetch: refetchEvents } = useSelectedEvent()
+  // Event context (F2): one shared selection drives the shell chip, this
+  // picker and every event-scoped section. The provider owns the persisted
+  // -> live -> first default, so there is no page-local pickDefaultEvent
+  // effect; onCreated below still selects the just-created event (R4-M2).
+  const { events, event: selected, eventId, selectCreatedEvent, setEventId, isLoading: eventsLoading, isError: eventsError } = useSelectedEvent()
 
   return (
     <div className="stack-lg">
@@ -1753,9 +1758,7 @@ export default function AdminDashboard() {
         )}
       </header>
 
-      {eventsError && <ErrorBanner error={eventsError} onRetry={() => void refetchEvents()} />}
-
-      <EventsSection selectedId={eventId} onCreated={(createdId) => setEventId(createdId)} />
+      <EventsSection selectedId={eventId} onCreated={selectCreatedEvent} />
 
       {eventId ? (
         <>
@@ -1764,7 +1767,7 @@ export default function AdminDashboard() {
           <ReadinessSection eventId={eventId} />
           <ExportsSection eventId={eventId} />
         </>
-      ) : !eventsLoading ? (
+      ) : !eventsLoading && !eventsError ? (
         <EmptyState title="Select or create an event" note="Live ops, readiness and exports operate on one event at a time." />
       ) : null}
 

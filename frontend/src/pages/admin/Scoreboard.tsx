@@ -11,7 +11,9 @@
 //
 // Standings come from the real leaderboard snapshots (GET /v1/leaderboard/{stage_id},
 // staff-readable) written by the publication path. The append-only ledger itself is
-// exportable under live operations; nothing in this page writes local storage.
+// exportable under live operations; the page keeps no score state of its own, and the
+// only local-storage write it can trigger is the event id the shared SelectedEvent
+// provider persists for the selection made below.
 
 import { useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
@@ -67,9 +69,11 @@ export function postRescore(submissionId: string, reason: string): Promise<Resco
 
 export default function AdminScoreboard() {
   const { user } = useAuth()
-  // Event context (F2): the picker and every event-scoped query follow the
-  // same selected event as the shell and the other admin surfaces.
-  const { events, eventId, setEventId, isLoading: eventsLoading, error: eventsError, refetch: refetchEvents } = useSelectedEvent()
+  // F2 (issue #106): the selection is shared, so this page scores exactly the
+  // event the shell chip and the sidebar picker show. The provider owns the
+  // events list query and R4-M2's default (persisted id, then the live event,
+  // then the newest); a deliberate pick here is pinned and persisted there.
+  const { events, eventId, setEventId, isLoading: eventsLoading, isError: eventsError } = useSelectedEvent()
 
   return (
     <div className="stack-lg">
@@ -96,7 +100,6 @@ export default function AdminScoreboard() {
         </div>
       </div>
       {eventsLoading && <LoadingShell label="Loading events" />}
-      {eventsError && <ErrorBanner error={eventsError} onRetry={() => void refetchEvents()} />}
       {!eventsLoading && !eventsError && events.length === 0 && (
         <EmptyState title="No events yet" note="Create an event under live operations before scoring." />
       )}

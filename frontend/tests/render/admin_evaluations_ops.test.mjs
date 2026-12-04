@@ -30,6 +30,9 @@ const SRC_ROOT = fileURLToPath(new URL('../../src', import.meta.url))
 const APP_SRC = join(SRC_ROOT, 'App.tsx')
 const PAGE_SRC = join(SRC_ROOT, 'pages/admin/Evaluations.tsx')
 const LIVE_HOOK_SRC = join(SRC_ROOT, 'admin/useAdminLive.ts')
+// Issue #106: the shared events-list query lives in the SelectedEvent
+// provider now, so its contract is pinned against the provider source.
+const SELECTED_EVENT_SRC = join(SRC_ROOT, 'admin/SelectedEvent.tsx')
 
 // MIN-26: zero-request claims in a string render describe an artifact, not
 // a behavioral contract (no effects run server-side); the client tier in
@@ -213,11 +216,12 @@ test('the evaluations page mounts fail-closed until the session role and event a
   try {
     const AdminEvaluations = (await load('/src/pages/admin/Evaluations.tsx')).default
     const { AuthProvider } = await load('/src/lib/auth.tsx')
+    const { SelectedEventProvider } = await load('/src/admin/SelectedEvent.tsx')
     const calls = mockFetch([
       { match: '/v1/review/queue?limit=50', body: queuePayload() },
       { match: `/v1/admin/events/${EVENT_ID}/live`, body: livePayload() },
       {
-        match: '/v1/admin/events',
+        match: '/v1/admin/events?limit=200',
         body: {
           events: [
             { id: EVENT_ID, slug: 'fall-back', name: 'Fall Back 2026', status: 'live', starts_at: null, ends_at: null, timezone: 'Asia/Kolkata', max_participants: 120, max_teams: 30, rules_version: 1, config_version: 1 },
@@ -227,8 +231,8 @@ test('the evaluations page mounts fail-closed until the session role and event a
     ])
     const { html } = await renderWithQueries({
       load,
-      element: createElement(AuthProvider, null, createElement(AdminEvaluations)),
-      queries: [{ key: ['admin-events'], path: '/v1/admin/events' }],
+      element: createElement(SelectedEventProvider, null, createElement(AuthProvider, null, createElement(AdminEvaluations))),
+      queries: [{ key: ['admin-events'], path: '/v1/admin/events?limit=200' }],
       routerPath: '/admin/evaluations',
     })
     assert.ok(html.includes('Evaluations'), 'the page heading renders')
@@ -236,7 +240,7 @@ test('the evaluations page mounts fail-closed until the session role and event a
     assert.ok(!html.includes('Off-by-one in marina mooring fee'), 'no queue rows render before the role is known')
     assert.ok(!html.includes('aria-label="Filter queue by status"'), 'the queue panel controls stay hidden without a known role')
     assert.equal(calls.length, 1, 'only the events list is requested')
-    assert.equal(calls[0].path, '/v1/admin/events')
+    assert.equal(calls[0].path, '/v1/admin/events?limit=200')
   } finally {
     unmockFetch()
     await stop()
@@ -279,12 +283,12 @@ test("query contract: the prefetched keys and URLs appear in the pages' real que
     ],
     'src/pages/admin/Evaluations.tsx',
   )
-  // F2: the events query moved to the shared SelectedEvent provider, so the
-  // events pin reads that module (the page consumes it through useSelectedEvent()).
-  const selectedEventSrc = await readFile(join(SRC_ROOT, 'admin/SelectedEvent.tsx'), 'utf8')
+  // The events list moved to the SelectedEvent provider (issue #106); the
+  // pin moves with the key instead of being deleted.
+  const selectedEventSrc = await readFile(SELECTED_EVENT_SRC, 'utf8')
   assertQueryContract(
     selectedEventSrc,
-    [{ key: "['admin-events']", url: "'/v1/admin/events'" }],
+    [{ key: "['admin-events']", url: '/v1/admin/events?' }],
     'src/admin/SelectedEvent.tsx',
   )
   const liveHookSrc = await readFile(LIVE_HOOK_SRC, 'utf8')

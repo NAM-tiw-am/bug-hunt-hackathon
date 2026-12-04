@@ -460,11 +460,7 @@ test('the console page mounts the operations section only once the session role 
           createElement(
             AuthProvider,
             null,
-            createElement(
-              SelectedEventProvider,
-              null,
-              createElement(Routes, null, createElement(Route, { path: '/admin/operations', element: createElement(Dashboard) })),
-            ),
+            createElement(Routes, null, createElement(Route, { path: '/admin/operations', element: createElement(SelectedEventProvider, null, createElement(Dashboard)) })),
           ),
         ),
       ),

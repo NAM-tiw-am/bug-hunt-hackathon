@@ -39,9 +39,12 @@ const QUEUE_PAGE_SIZE = 50
 
 export default function AdminEvaluations() {
   const { user } = useAuth()
-  // Event context (F2): the picker and every event-scoped query follow the
-  // same selected event as the shell and the other admin surfaces.
-  const { events, eventId, setEventId, isLoading: eventsLoading, error: eventsError, refetch: refetchEvents } = useSelectedEvent()
+  // Event context (F2): the picker and the pipeline below follow the same
+  // selected event as the shell chip and the sidebar picker, not a
+  // page-local default. The provider owns the ['admin-events'] query and
+  // the persisted -> live -> first resolution (the old pickDefaultEvent
+  // effect), so a deliberate selection stays pinned across pages.
+  const { events, eventId, setEventId, isLoading: eventsLoading, isError: eventsError } = useSelectedEvent()
 
   return (
     <div className="stack-lg">
@@ -70,7 +73,6 @@ export default function AdminEvaluations() {
         </div>
       </div>
       {eventsLoading && <LoadingShell label="Loading events" />}
-      {eventsError && <ErrorBanner error={eventsError} onRetry={() => void refetchEvents()} />}
       {!eventsLoading && !eventsError && events.length === 0 && (
         <EmptyState title="No events yet" note="Create an event under live operations to see its pipeline state." />
       )}

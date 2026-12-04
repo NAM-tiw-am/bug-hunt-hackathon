@@ -28,6 +28,10 @@ import { startHarness, mockFetch, unmockFetch, grepSrc, assertQueryContract, ass
 
 const SRC_ROOT = fileURLToPath(new URL('../../src', import.meta.url))
 const APP_SRC = join(SRC_ROOT, 'App.tsx')
+const PAGE_SRC = join(SRC_ROOT, 'pages/admin/Participants.tsx')
+// Issue #106: the shared events-list query lives in the SelectedEvent
+// provider now, so its contract is pinned against the provider source.
+const SELECTED_EVENT_SRC = join(SRC_ROOT, 'admin/SelectedEvent.tsx')
 
 
 test('the routed participants page is the API-backed roster, not the sample store twin', async () => {
@@ -63,8 +67,9 @@ test('the routed participants page is the API-backed roster, not the sample stor
         },
       },
     ])
-    // Prefetch the page's own query key through the app's api() module so the
-    // tested path is the real wiring: page -> useQuery -> api -> fetch.
+    // Prefetch the SelectedEvent provider's events query through the app's
+    // api() module so the tested path is the real wiring: provider ->
+    // useQuery -> api -> fetch (the page consumes the provider's context).
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: false, gcTime: Infinity, staleTime: Infinity } },
     })
@@ -76,11 +81,7 @@ test('the routed participants page is the API-backed roster, not the sample stor
         createElement(
           MemoryRouter,
           { initialEntries: ['/admin/participants'] },
-          createElement(
-            AuthProvider,
-            null,
-            createElement(SelectedEventProvider, null, createElement(AdminParticipants)),
-          ),
+          createElement(AuthProvider, null, createElement(SelectedEventProvider, null, createElement(AdminParticipants))),
         ),
       ),
     )
@@ -154,13 +155,13 @@ test('the admin sidebar labels the participants section to match the mounted pag
 test("query contract: the prefetched keys and URLs appear in the pages' real queryFns (PDF-MAJ-4)", async () => {
   // The SSR prefetch is test-owned; the fixtures above are aligned to the
   // component, and this pin reads the real source so future key/URL drift
-  // fails here instead of rendering green from the prefetched cache.
-  // F2: the events query moved to the shared SelectedEvent provider, so the
-  // pin reads that module (the page consumes it through useSelectedEvent()).
-  const src = await readFile(join(SRC_ROOT, 'admin/SelectedEvent.tsx'), 'utf8')
+  // fails here instead of rendering green from the prefetched cache. The
+  // events list moved to the SelectedEvent provider (issue #106); the pin
+  // moves with the key instead of being deleted.
+  const selectedEventSrc = await readFile(SELECTED_EVENT_SRC, 'utf8')
   assertQueryContract(
-    src,
-    [{ key: "['admin-events']", url: "'/v1/admin/events'" }],
+    selectedEventSrc,
+    [{ key: "['admin-events']", url: '/v1/admin/events?' }],
     'src/admin/SelectedEvent.tsx',
   )
 })

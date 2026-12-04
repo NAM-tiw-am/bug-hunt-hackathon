@@ -15,8 +15,8 @@ import {
 } from '../../ui/components'
 import { FileIcon } from '../../ui/icons'
 import { needsStepUp, StepUpGateHint, StepUpPanel, useStepUpWindow } from '../../components/StepUp'
-import { useSelectedEvent } from '../../admin/SelectedEvent'
 import { useAdminLive } from '../../admin/useAdminLive'
+import { useSelectedEvent } from '../../admin/SelectedEvent'
 
 const KNOWN_KEY = 'bhctf.admin.challenge_ids'
 
@@ -39,11 +39,14 @@ function saveKnown(ids: string[]): void {
 
 export default function AdminChallenges() {
   const queryClient = useQueryClient()
-  // Event context (F2): the picker and every event-scoped query follow the
-  // same selected event as the shell and the other admin surfaces.
-  const { events, eventId, setEventId, isLoading: eventsLoading, error: eventsError, refetch: refetchEvents } = useSelectedEvent()
+  // Event context (issue #106): the shell chip and this page follow one
+  // shared selection, so the event picker below writes through the context
+  // setter instead of defaulting a page-local id; the persisted/live/newest
+  // resolution that the R4-M2 pickDefaultEvent effect did here now lives in
+  // the provider.
+  const { events, eventId, setEventId, isLoading: eventsLoading } = useSelectedEvent()
 
-  // PDF-MIN-15: shared observer hook (a null event id keeps it disabled)
+  // PDF-MIN-15: shared observer hook (an empty event id keeps it disabled)
   // instead of an inline useQuery on the same ['admin-live', ...] cache entry.
   const liveQ = useAdminLive(eventId)
   const assignedQ = useQuery({
@@ -198,7 +201,6 @@ export default function AdminChallenges() {
       <StepUpPanel stepUpUntil={stepUpUntil} onStepUp={setStepUpUntil} nowMs={nowMs} />
 
       {error && <ErrorBanner error={error} title="Challenge operation failed" />}
-      {eventsError && <ErrorBanner error={eventsError} onRetry={() => void refetchEvents()} />}
       {eventsLoading && <LoadingShell label="Loading events" />}
 
       {eventId && (

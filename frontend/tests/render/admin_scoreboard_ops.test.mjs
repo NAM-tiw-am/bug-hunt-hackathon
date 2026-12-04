@@ -34,6 +34,9 @@ const SUBMISSION_ID = '99999999-9999-4999-8999-999999999999'
 
 const PAGE_SRC = fileURLToPath(new URL('../../src/pages/admin/Scoreboard.tsx', import.meta.url))
 const LIVE_HOOK_SRC = fileURLToPath(new URL('../../src/admin/useAdminLive.ts', import.meta.url))
+// Issue #106: the shared events-list query lives in the SelectedEvent
+// provider now, so its contract is pinned against the provider source.
+const SELECTED_EVENT_SRC = fileURLToPath(new URL('../../src/admin/SelectedEvent.tsx', import.meta.url))
 
 // MIN-26: zero-request claims in a string render describe an artifact, not
 // a behavioral contract (no effects run server-side); the client tier in
@@ -389,6 +392,7 @@ test('the scoreboard page mounts fail-closed until the event is known', async ()
   try {
     const AdminScoreboard = (await load('/src/pages/admin/Scoreboard.tsx')).default
     const { AuthProvider } = await load('/src/lib/auth.tsx')
+    const { SelectedEventProvider } = await load('/src/admin/SelectedEvent.tsx')
     const calls = mockFetch([
       ...scoreboardRoutes(),
       {
@@ -402,7 +406,7 @@ test('the scoreboard page mounts fail-closed until the event is known', async ()
     ])
     const { html } = await renderWithQueries({
       load,
-      element: createElement(AuthProvider, null, createElement(AdminScoreboard)),
+      element: createElement(AuthProvider, null, createElement(SelectedEventProvider, null, createElement(AdminScoreboard))),
       queries: [{ key: ['admin-events'], path: '/v1/admin/events' }],
       routerPath: '/admin/scoreboard',
     })
@@ -431,12 +435,12 @@ test("query contract: the prefetched keys and URLs appear in the pages' real que
     ],
     'src/pages/admin/Scoreboard.tsx',
   )
-  // F2: the events query moved to the shared SelectedEvent provider, so the
-  // events pin reads that module (the page consumes it through useSelectedEvent()).
-  const selectedEventSrc = await readFile(fileURLToPath(new URL('../../src/admin/SelectedEvent.tsx', import.meta.url)), 'utf8')
+  // The events list moved to the SelectedEvent provider (issue #106); the
+  // pin moves with the key instead of being deleted.
+  const selectedEventSrc = await readFile(SELECTED_EVENT_SRC, 'utf8')
   assertQueryContract(
     selectedEventSrc,
-    [{ key: "['admin-events']", url: "'/v1/admin/events'" }],
+    [{ key: "['admin-events']", url: '/v1/admin/events?' }],
     'src/admin/SelectedEvent.tsx',
   )
   const liveHookSrc = await readFile(LIVE_HOOK_SRC, 'utf8')

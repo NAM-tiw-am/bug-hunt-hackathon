@@ -49,9 +49,12 @@ export default function AdminParticipants() {
   const { user } = useAuth()
   const queryClient = useQueryClient()
   const isAdmin = user?.role === 'admin'
-  // Event context (F2): the picker and every event-scoped query follow the
-  // same selected event as the shell and the other admin surfaces.
-  const { eventId, setEventId, events, isLoading: eventsLoading, error: eventsError, refetch: refetchEvents } = useSelectedEvent()
+  // R4-M2: the shell-preferred default (persisted id, then the live event,
+  // then the newest) now lives in the shared SelectedEvent context, so this
+  // page, the shell header chip and the other admin pages all follow one
+  // event instead of this page re-deriving the same resolution from its own
+  // events query. Picking an event here also drives the shell picker.
+  const { events, eventId, setEventId, isLoading: eventsLoading } = useSelectedEvent()
   const [teamFilter, setTeamFilter] = useState('')
   const [emailFilter, setEmailFilter] = useState('')
   const [stepUpUntil, setStepUpUntil] = useState<number | null>(null)
@@ -298,7 +301,6 @@ Participants without a password choose one at first sign-in. Staff receive an ad
       </header>
 
       {eventsLoading && <LoadingShell label="Loading events" />}
-      {eventsError && <ErrorBanner error={eventsError} onRetry={() => void refetchEvents()} />}
       {error && <div className="banner banner-tone-danger" role="alert">{error}</div>}
       {notice && <div className="banner banner-tone-ok" role="status">{notice}</div>}
 

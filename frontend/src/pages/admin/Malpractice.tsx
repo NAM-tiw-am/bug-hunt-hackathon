@@ -46,8 +46,8 @@ import {
   StatusChip,
 } from '../../ui/components'
 import { Modal } from '../../admin/ui'
-import { PAGE_SIZES, pointsInputValid } from '../../admin/helpers'
 import { useSelectedEvent } from '../../admin/SelectedEvent'
+import { PAGE_SIZES, pointsInputValid } from '../../admin/helpers'
 import { LIVE_POLL_MS } from '../../admin/useAdminLive'
 import { adminErrorText, needsStepUp, StepUpGateHint, StepUpPanel, useStepUpWindow } from '../../components/StepUp'
 
@@ -121,9 +121,12 @@ export function postIncidentPenalty(
 
 export default function AdminMalpractice() {
   const { user } = useAuth()
-  // Event context (F2): the picker and every event-scoped query follow the
-  // same selected event as the shell and the other admin surfaces.
-  const { events, eventId, setEventId, isLoading: eventsLoading, error: eventsError, refetch: refetchEvents } = useSelectedEvent()
+  // Event context (F2): the selection is owned by the shell's
+  // SelectedEventProvider (persisted per browser, resolved to the persisted
+  // id, then the live event, then the newest), so this page, the AdminShell
+  // header chip and the other admin pages all follow one event instead of
+  // each resolving a private default from its own events query.
+  const { events, eventId, setEventId, isLoading: eventsLoading, isError: eventsError } = useSelectedEvent()
   const [tab, setTab] = useState<'incidents' | 'audit'>('incidents')
 
   return (
@@ -151,7 +154,6 @@ export default function AdminMalpractice() {
         </div>
       </div>
       {eventsLoading && <LoadingShell label="Loading events" />}
-      {eventsError && <ErrorBanner error={eventsError} onRetry={() => void refetchEvents()} />}
       {!eventsLoading && !eventsError && events.length === 0 && (
         <EmptyState title="No events yet" note="Create an event under live operations before reviewing incidents." />
       )}
@@ -685,15 +687,30 @@ const RELATED_ACTION_PREFIXES = ['incident.', 'malpractice.', 'scoring.']
 
 export function IncidentAuditSection() {
   const [scope, setScope] = useState<'related' | 'all'>('related')
+  // Ask the server for each related action family independently. Filtering a
+  // single mixed 100-row window can hide older incident/scoring activity when
+  // high-volume telemetry occupies the newest rows.
   const q = useQuery({
-    queryKey: ['admin-audit', 100],
-    queryFn: () => api<{ entries: { seq: number; ts: string; actor_role: string; action: string; entity_type: string; entity_id: string }[]; total: number }>('/v1/admin/audit?limit=100'),
+    queryKey: ['admin-audit', PAGE_SIZES.audit, scope],
+    queryFn: async () => {
+      type AuditEntry = { seq: number; ts: string; actor_role: string; action: string; entity_type: string; entity_id: string }
+      type AuditPage = { entries: AuditEntry[]; total: number; next_cursor?: string | null }
+      const fetchPage = (prefix?: string) => api<AuditPage>(
+        `/v1/admin/audit?limit=${PAGE_SIZES.audit}${prefix ? `&action_prefix=${encodeURIComponent(prefix)}` : ''}`,
+      )
+
+      if (scope === 'all') return fetchPage()
+      const pages = await Promise.all(RELATED_ACTION_PREFIXES.map((prefix) => fetchPage(prefix)))
+      return {
+        entries: pages.flatMap((page) => page.entries).sort((a, b) => b.seq - a.seq),
+        total: pages.reduce((sum, page) => sum + page.total, 0),
+        next_cursor: null,
+      }
+    },
     refetchInterval: 15_000,
   })
 
-  const entries = (q.data?.entries ?? []).filter((e) =>
-    scope === 'all' ? true : RELATED_ACTION_PREFIXES.some((p) => e.action.startsWith(p)),
-  )
+  const entries = q.data?.entries ?? []
 
   return (
     <Panel
@@ -708,8 +725,8 @@ export function IncidentAuditSection() {
       }
     >
       <p className="muted small" style={{ marginTop: 0 }}>
-        Server audit entries for incident, malpractice and scoring actions, newest first. The full log with chain
-        verification lives under live operations.
+        Related mode loads up to 100 newest entries for each server-side action prefix (incident., malpractice.,
+        scoring.) and merges them by sequence. The full log with chain verification lives under live operations.
       </p>
       {q.isLoading && <LoadingShell label="Loading audit trail" />}
       {q.isError && <ErrorBanner error={q.error} onRetry={() => void q.refetch()} />}
@@ -744,8 +761,8 @@ export function IncidentAuditSection() {
         </div>
       )}
       <p className="muted small" style={{ marginTop: 10 }}>
-        Showing the {q.data ? Math.min(100, q.data.total) : 100} most recent tenant entries; adjust the scope above to
-        include every action.
+        Showing {entries.length} of {q.data?.total ?? 0} matching tenant entries
+        {scope === 'related' ? '(up to 100 per action prefix)' : '(latest 100 tenant entries)'}.
       </p>
     </Panel>
   )

@@ -14,8 +14,8 @@ import {
   StatusChip,
 } from '../../ui/components'
 import { adminErrorText, needsStepUp, StepUpGateHint, StepUpPanel, useStepUpWindow } from '../../components/StepUp'
-import { fmtDateTime } from '../../lib/format'
 import { useSelectedEvent } from '../../admin/SelectedEvent'
+import { fmtDateTime } from '../../lib/format'
 
 interface Team {
   id: string
@@ -53,10 +53,11 @@ export default function AdminSetup() {
   const { user } = useAuth()
   const queryClient = useQueryClient()
   const isAdmin = user?.role === 'admin'
-  // Event context (F2): the picker, the header and every event-scoped panel
-  // follow the same selected event as the shell and the other admin surfaces
-  // instead of defaulting to the first seeded event.
-  const { event: selectedEvent, eventId, setEventId, events, isLoading: eventsLoading, error: eventsError, refetch: refetchEvents } = useSelectedEvent()
+  // The selected event comes from the shared context (F2) so this page's
+  // selector, the shell header chip and the sidebar picker write one persisted
+  // choice; every query below then works on the event the organizer actually
+  // picked instead of a page-local first-event default.
+  const { events, event, eventId, setEventId, isLoading: eventsLoading, isError: eventsError } = useSelectedEvent()
   const [stageId, setStageId] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -297,14 +298,13 @@ export default function AdminSetup() {
             </select>
           </div>
         </div>
-        {selectedEvent && <div className="small muted mono">{selectedEvent.slug} · config v{selectedEvent.config_version} · {selectedEvent.timezone}</div>}
+        {event && <div className="small muted mono">{event.slug} · config v{event.config_version} · {event.timezone}</div>}
       </header>
 
       {eventsLoading && <LoadingShell label="Loading events" />}
-      {eventsError && <ErrorBanner error={eventsError} onRetry={() => void refetchEvents()} />}
       {error && <div className="banner banner-tone-danger" role="alert">{error}</div>}
       {notice && <div className="banner banner-tone-ok" role="status">{notice}</div>}
-      {!eventsLoading && !eventsError && events.length === 0 && <EmptyState title="No events yet" note="Create an event in Operations before setting up its stages and teams." />}
+      {!eventId && !eventsLoading && !eventsError && <EmptyState title="Select an event" note="Create an event in Operations before setting up its stages and teams." />}
 
       {eventId && (
         <>
