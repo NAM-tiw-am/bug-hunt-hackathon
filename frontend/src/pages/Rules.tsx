@@ -13,7 +13,7 @@ export default function Rules() {
 
   return (
     <div className="wrap page stack">
-      <header style={{ display: 'grid', gap: 10, paddingTop: 10 }}>
+      <header className="scroll-reveal" style={{ display: 'grid', gap: 10, paddingTop: 10 }}>
         <span className="exhibit-num">EX-RULES</span>
         <h1 className="display" style={{ margin: 0 }}>Competition rules</h1>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -33,7 +33,7 @@ export default function Rules() {
       {q.isLoading && <LoadingShell label="Loading rules" />}
       {q.isError && <ErrorBanner error={q.error} onRetry={() => void q.refetch()} />}
       {q.data && q.data.rules === null && (
-        <Panel title="Rules not published yet" exhibit="EX-00">
+        <Panel className="scroll-reveal" title="Rules not published yet" exhibit="EX-00">
           <p className="muted">
             The organizers have not published a rules document for this event yet. This page will show the frozen
             rules text as soon as publication happens.
@@ -41,7 +41,7 @@ export default function Rules() {
         </Panel>
       )}
       {q.data?.rules && (
-        <Panel exhibit="EX-01" title={`Fall Back rules, v${q.data.rules.version}`}>
+        <Panel className="scroll-reveal" exhibit="EX-01" title={`Fall Back rules, v${q.data.rules.version}`}>
           <PlainMarkdown text={q.data.rules.body_markdown} />
         </Panel>
       )}

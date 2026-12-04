@@ -1,6 +1,7 @@
 import { NavLink, Link, Outlet, Navigate, useLocation, useNavigationType } from 'react-router-dom'
 import { useEffect, type ReactNode } from 'react'
 import { useAuth, homePathFor } from '../lib/auth'
+import { useScrollReveal } from '../lib/useScrollReveal'
 import { Button, LoadingShell, Panel, Chip } from '../ui/components'
 import { ShieldIcon } from '../ui/icons'
 
@@ -25,6 +26,8 @@ export function PublicLayout() {
   const { user } = useAuth()
   const location = useLocation()
   const navigationType = useNavigationType()
+
+  useScrollReveal(location.pathname)
 
   // Scroll to top on push/replace navigations, unless heading to an anchor
   // hash. Back/forward (POP) keeps the browser's scroll restoration.
@@ -63,7 +66,7 @@ export function PublicLayout() {
 
 export function SiteFooter() {
   return (
-    <footer className="footer">
+    <footer className="footer scroll-reveal">
       <div className="wrap footer-grid">
         <div>
           <div className="wordmark" style={{ marginBottom: 8 }}>
