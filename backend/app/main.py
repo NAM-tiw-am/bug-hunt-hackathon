@@ -27,6 +27,7 @@ from .routers import (
     admin,
     admin_levels,
     admin_malpractice,
+    admin_sidequest,
     announcements,
     auth,
     challenges,
@@ -513,6 +514,7 @@ def create_app() -> FastAPI:
         review.router,
         admin.router,
         admin_levels.router,
+        admin_sidequest.router,
         # --- v3.6: workspace service routes ---
         workspace.router,
         admin_malpractice.router,

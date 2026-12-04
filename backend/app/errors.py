@@ -56,6 +56,9 @@ CATALOG: dict[str, tuple[int, str]] = {
     "FLAG_ALREADY_SUBMITTED": (409, "Your team already submitted this flag."),
     "NOT_FOUND": (404, "Not found."),
     "VALIDATION_ERROR": (422, "Some fields are invalid."),
+    # ADM-GAP-06D: a published side-quest revision is frozen; corrections are
+    # new revisions (migration 0030 immutability contract).
+    "SIDEQUEST_REVISION_FROZEN": (409, "This revision is published and frozen. Create a new revision."),
     "INTERNAL_ERROR": (500, "Something went wrong. Reference: {request_id}."),
     # --- REM-006 finalization readiness gates ---
     "FINALIZE_BLOCKED": (409, "Event cannot be finalized: {reason}."),
