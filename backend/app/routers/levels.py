@@ -39,7 +39,7 @@ from ..audit import audit_write
 from ..db import app_session, db_now, uuid7
 from ..deps import Principal, get_principal, rate_limit, require_rules_accepted
 from ..errors import ApiError
-from ..jobs import enqueue
+from ..jobs import SUBMISSION_JOB_KINDS, enqueue
 from ..level_submission import (  # AUD-017/REM-050: flag contract + draft/diff helpers live in the domain module
     MAX_LOCATIONS,
     FlagIn,
@@ -769,16 +769,27 @@ def team_score(p: Principal = Depends(get_principal)):
                 text(
                     "SELECT st.id AS stage_id, COUNT(s.id) AS submission_count, "
                     "COALESCE(BOOL_OR("
+                    # Kind coverage must stay identical to the release
+                    # barrier's job arm (jobs.stage_release_blockers): the
+                    # shared SUBMISSION_JOB_KINDS list plus non-auto-accept
+                    # create_review_item work (an auto_accept_confirm item is
+                    # auto-decided in the publication transaction, so it is
+                    # not work the card may report as in flight either --
+                    # review F3a/F3b/F3c). Dead jobs are deliberately absent:
+                    # not active work (AUD-020).
                     "EXISTS (SELECT 1 FROM app.jobs j WHERE j.payload ->> 'submission_id' = s.id::text "
-                    "AND j.status IN ('queued', 'running')) OR "
-                    "EXISTS (SELECT 1 FROM app.review_items r WHERE r.submission_id = s.id AND r.status <> 'decided') OR "
+                    "AND j.status IN ('queued', 'running') "
+                    "AND (j.kind = ANY(:submission_kinds) OR (j.kind = 'create_review_item' "
+                    "AND COALESCE(j.payload ->> 'reason', '') <> 'auto_accept_confirm'))) OR "
+                    "EXISTS (SELECT 1 FROM app.review_items r WHERE r.submission_id = s.id AND r.status <> 'decided' "
+                    "AND COALESCE(r.reason, '') <> 'auto_accept_confirm') OR "
                     "s.status IN ('needs_review', 'in_review')"
                     "), false) AS evaluating "
                     "FROM app.stages st LEFT JOIN app.submissions s "
                     "ON s.stage_id = st.id AND s.team_id = CAST(:t AS uuid) "
                     "WHERE st.event_id = CAST(:e AS uuid) AND st.kind = 'level' GROUP BY st.id"
                 ),
-                {"t": team_id, "e": event_id},
+                {"t": team_id, "e": event_id, "submission_kinds": list(SUBMISSION_JOB_KINDS)},
             )
             .mappings()
             .all()

@@ -54,19 +54,22 @@ def _header_value(headers, name: bytes) -> str | None:
 def _body_size_limit(method: str, path: str) -> int:
     """Route-aware request-body cap (architecture 7.3, §6.6).
 
-    Single source of truth shared by the ASGI ``BodySizeLimitMiddleware`` and
-    the HTTP ``request_context_middleware`` so the two guards can never drift.
+    Delegates to ``_route_body_limit`` so the HTTP guard's early Content-Length
+    check and the ASGI guards' streaming counters count against the SAME
+    number: two independent route tables had drifted, and a declared-length
+    admin challenge-file upload at the endpoint's documented 512 KiB cap was
+    rejected by the outer guard (global cap, no multipart headroom) before the
+    route-aware cap could apply.
     Artifact uploads get the upload cap; the workspace full-document PATCH
     (which carries the cache-miss/recovery window) gets the 8 MiB workspace
     cap so that window is actually reachable over the wire -- the service's
     32 KiB normal-admission check stays authoritative for non-recovery
-    bodies; everything else uses the global request cap.
+    bodies; POST admin challenge-file uploads get ``max_admin_file_body_bytes``
+    (512 KiB file cap + 128 KiB multipart headroom) so the route's 512 KiB
+    per-file cap stays authoritative; everything else uses the global request
+    cap.
     """
-    if path == "/v1/uploads":
-        return settings.max_upload_bytes
-    if method == "PATCH" and path.startswith("/v1/workspaces/") and path.endswith("/changes"):
-        return settings.workspace_max_bytes
-    return settings.max_body_bytes
+    return _route_body_limit(path, method)
 
 
 def _body_size_error_code(method: str, path: str) -> str:
@@ -82,10 +85,6 @@ def _body_size_error_code(method: str, path: str) -> str:
     if method == "PATCH" and path.startswith("/v1/workspaces/") and path.endswith("/changes"):
         return "SUBMISSION_INVALID"
     return "PAYLOAD_TOO_LARGE"
-
-
-class _BodyTooLarge(Exception):
-    """Raised by the counting receive when the streamed body exceeds the cap."""
 
 
 class BodySizeLimitMiddleware:
@@ -183,6 +182,30 @@ def _error_response(request_id: str, status: int, code: str, message: str) -> JS
     )
 
 
+def _apply_security_headers(response: JSONResponse) -> JSONResponse:
+    """REM-026 security-header baseline, shared by every response this
+    middleware emits -- including the early-shed 426/400/413 returns, which
+    previously returned before the post-call_next setdefault block and shipped
+    without the baseline the same logical failure gets on any other transport
+    (review F6). setdefault so a handler may still override (e.g. public cache
+    policy)."""
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Cache-Control", "private, no-store")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+    response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    # A restrictive default CSP; the SPA ships no inline scripts and loads
+    # only self-hosted assets, so 'self' is sufficient.  Handlers that need
+    # to relax this (none today) must do so explicitly.
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+        "font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'",
+    )
+    return response
+
+
 def _client_version_lt(candidate: str, minimum: str) -> bool:
     """Loose semver-ish comparison: True when ``candidate`` < ``minimum``.
 
@@ -217,7 +240,7 @@ class _BodyTooLarge(BaseException):
 
 
 def _route_body_limit(path: str, method: str) -> int:
-    """Route-aware request-body caps, mirroring the early Content-Length check.
+    """Route-aware request-body caps, shared by every size guard.
 
     The admin challenge-file route gets its own cap: the endpoint enforces
     512 KiB per file exactly, so the transport cap only adds headroom for
@@ -241,8 +264,11 @@ class BodyLimitMiddleware:
     Content-Length header used to bypass the early check and be buffered in
     full by the endpoint before its own size check ran.
 
-    Registered first so it sits directly inside the HTTP middleware: the 413
-    response still flows through the outer layers, keeping the uniform
+    Added before CORS and BodySizeLimitMiddleware, so it sits innermost, two
+    layers deep inside the HTTP middleware: its own counter below can only
+    fire as defense-in-depth (the outer BodySizeLimitMiddleware counts the
+    same chunks against the same route-aware cap and sheds first), and its
+    413 response still flows through the outer layers, keeping the uniform
     security headers and the standard error envelope (request id included).
     """
 
@@ -254,6 +280,15 @@ class BodyLimitMiddleware:
             await self.app(scope, receive, send)
             return
         limit = _route_body_limit(scope.get("path", ""), scope.get("method", ""))
+        # Same route-aware error code the HTTP guard and
+        # BodySizeLimitMiddleware emit: one code per route regardless of
+        # which guard sheds the body or which transport carried it. The
+        # hardcoded SUBMISSION_INVALID this replaced answered SUBMISSION_INVALID
+        # for every streamed over-cap body while the same body with a declared
+        # Content-Length got PAYLOAD_TOO_LARGE (or SUBMISSION_INVALID only on
+        # the workspace route) -- the exact declared/chunked code split the
+        # pre-fix DB-7 symptom text describes.
+        error_code = _body_size_error_code(scope.get("method", ""), scope.get("path", ""))
         received = 0
 
         async def counting_receive():
@@ -262,6 +297,10 @@ class BodyLimitMiddleware:
             if message["type"] == "http.request":
                 received += len(message.get("body") or b"")
                 if received > limit:
+                    # Defense-in-depth: unreachable in the wired stack (see
+                    # the class docstring) -- kept so this class stays a
+                    # complete standalone guard for any future stack where
+                    # nothing outer counts bodies.
                     raise _BodyTooLarge()
             return message
 
@@ -273,7 +312,7 @@ class BodyLimitMiddleware:
                 status_code=413,
                 content={
                     "error": {
-                        "code": "SUBMISSION_INVALID",
+                        "code": error_code,
                         "message": "Request body too large.",
                         "request_id": request_id,
                         "details": {},
@@ -366,11 +405,13 @@ def create_app() -> FastAPI:
         if mv and request.url.path.startswith("/v1"):
             cv = request.headers.get(settings.client_version_header, "")
             if not cv or _client_version_lt(cv, mv):
-                return _error_response(
-                    request_id,
-                    426,
-                    "CLIENT_VERSION_UNSUPPORTED",
-                    "Your app version is no longer supported. Please refresh.",
+                return _apply_security_headers(
+                    _error_response(
+                        request_id,
+                        426,
+                        "CLIENT_VERSION_UNSUPPORTED",
+                        "Your app version is no longer supported. Please refresh.",
+                    )
                 )
 
         # body size limit (architecture 7.3). Route-aware caps resolved by the
@@ -394,29 +435,18 @@ def create_app() -> FastAPI:
             try:
                 cl_int = int(cl)
             except ValueError:
-                return _error_response(request_id, 400, "VALIDATION_ERROR", "Invalid Content-Length.")
+                return _apply_security_headers(
+                    _error_response(request_id, 400, "VALIDATION_ERROR", "Invalid Content-Length.")
+                )
             if cl_int > limit:
-                return _error_response(request_id, 413, error_code, "Request body too large.")
+                return _apply_security_headers(_error_response(request_id, 413, error_code, "Request body too large."))
 
         response = await call_next(request)
         response.headers["X-Request-Id"] = request_id
-        # Security response headers (REM-026): a complete baseline set rather
-        # than the previous partial two.  These are setdefault so a handler may
-        # still override (e.g. public cache policy).
-        response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        response.headers.setdefault("Referrer-Policy", "no-referrer")
-        response.headers.setdefault("Cache-Control", "private, no-store")
-        response.headers.setdefault("X-Frame-Options", "DENY")
-        response.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
-        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
-        # A restrictive default CSP; the SPA ships no inline scripts and loads
-        # only self-hosted assets, so 'self' is sufficient.  Handlers that need
-        # to relax this (none today) must do so explicitly.
-        response.headers.setdefault(
-            "Content-Security-Policy",
-            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
-            "font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'",
-        )
+        # Security response headers (REM-026): a complete baseline set; the
+        # same helper also covers the early-shed returns above so the header
+        # set cannot drift between response paths.
+        response = _apply_security_headers(response)
         # Public, cacheable surfaces: the static public event/rules reads and the
         # lightweight liveness probe. The staff-only ?detail=full health response
         # carries job counts and lease owners, so it must stay private and
