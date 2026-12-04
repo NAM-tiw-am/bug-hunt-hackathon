@@ -185,7 +185,14 @@ test('lease lifecycle: issue on start, renew at ~60% TTL, re-issue on an expired
       },
       clearTimeout() {},
     }
-    const controller = leaseLifecycle.createWorkspaceLeaseController({ levelNo: 3, timers, issueLease, renewLease })
+    // Pin the controller's clock to the fixture's issue moment: the renewal
+    // delay is 60% of the TTL the controller OBSERVES at issue time, and a
+    // scheduling stall between the Date.now() stamp in LEASE_PAYLOAD() and
+    // the controller's own clock read must not shrink that TTL past the
+    // assertion's rounding band (parallel test runners stall freely between
+    // the two reads).
+    const issueAtMs = Date.parse(payload.lease_expires_at) - 10 * 60 * 1000
+    const controller = leaseLifecycle.createWorkspaceLeaseController({ levelNo: 3, timers, now: () => issueAtMs, issueLease, renewLease })
     await flushTasks()
     assert.equal(controller.getView().state, 'active')
     assert.equal(issued, 1, 'the lease is issued on controller start')
