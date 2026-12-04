@@ -57,7 +57,8 @@ log = logging.getLogger("bughunt")
 
 # Frozen mount list (WAVE_PLAN §3.4): adding anything here requires lead
 # review plus a matching update to the route-registry isolation tests in
-# backend/tests/test_process_isolation.py in the same PR.
+# backend/tests/test_process_isolation.py, which lands with the
+# isolation-test-suites slice (slice 5 of this split, PR #129).
 PARTICIPANT_ROUTERS = (
     public,
     auth,

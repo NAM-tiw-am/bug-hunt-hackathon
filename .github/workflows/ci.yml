@@ -398,6 +398,7 @@ jobs:
           # off it, and a worker-only setting would mint chain links the APIs
           # cannot verify (mixed roots break release-time chain verification).
           nohup env -u DATABASE_URL_GT -u DATABASE_URL_ADMIN \
+            -u JWT_SECRET_STAFF -u JWT_SECRET_STAFF_ROTATED \
             DATABASE_URL_APP="postgresql+psycopg://app_api:app_api_dev@127.0.0.1:5433/bughunt" \
             VERIFICATION_SECRET="dev-verification-secret-not-for-production-0123456789abcdef" \
             python -m uvicorn app.participant_app:app --host 127.0.0.1 --port 8100 > /tmp/participant-api.log 2>&1 &

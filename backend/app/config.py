@@ -676,6 +676,14 @@ FORBIDDEN_PARTICIPANT_ENV_EXACT = (
     "GT_ADMIN_PASSWORD",
     "GT_READER_PASSWORD",
     "GT_AUTHOR_PASSWORD",
+    # Review-audit round 1: the shared Settings ALSO carries the staff
+    # portal's signing root, and the token-boundary GT/GROUND_TRUTH scan
+    # below cannot see it. A stale combined env file on the participant
+    # systemd unit (the exact mistake the GT scan catches for GT roots)
+    # would otherwise silently hand the public-origin process the staff
+    # signing root.
+    "JWT_SECRET_STAFF",
+    "JWT_SECRET_STAFF_ROTATED",
 )
 
 # (b) Modules that must never be loaded in a participant process (checked in

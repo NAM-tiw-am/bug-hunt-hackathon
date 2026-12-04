@@ -20,7 +20,8 @@ registered routes (path template + method — self-maintaining, no hardcoded
 prefix list), else to the participant app. This keeps the staff-path test
 files passing unchanged while the real apps are split. The fail-closed
 participant lifespan checks are exercised in fresh subprocesses by
-tests/test_process_isolation.py, NOT here: the pytest process deliberately
+tests/test_process_isolation.py (landed by the isolation-test-suites slice,
+slice 5 / PR #129), NOT here: the pytest process deliberately
 imports every module (all apps, worker handlers) and so cannot represent a
 clean participant process.
 """
@@ -270,8 +271,9 @@ class _GatewayDispatch:
     validation (production config, identity pinning, fail-closed isolation
     checks) executes here; the lifespan scope is answered with an immediate
     startup.complete for safety should any future caller enter the context.
-    Boot coverage lives in the subprocess tests (test_process_isolation.py)
-    and the CI process-isolation job.
+    Boot coverage lives in the subprocess tests (test_process_isolation.py,
+    landed by the isolation-test-suites slice - slice 5 / PR #129) and its
+    CI process-isolation job.
     """
 
     def __init__(self, participant_app, staff_app) -> None:
@@ -364,7 +366,8 @@ class _GatewayDispatch:
         # evaluator modules are legitimately loaded for other fixtures, and
         # the DSN identity pins would refuse the shared test DSNs by design).
         # Boot validation is owned by the subprocess tests in
-        # test_process_isolation.py and the CI process-isolation job.
+        # test_process_isolation.py (slice 5 / PR #129) and its CI
+        # process-isolation job.
         while True:
             message = await receive()
             if message["type"] == "lifespan.startup":
@@ -407,7 +410,7 @@ def participant_app_client(seeded_db, _clear_rate_limits):
     alone — staff paths 404 here by construction. The participant lifespan
     is intentionally NOT entered in-process (see module docstring); the
     fail-closed startup is proven in subprocesses by
-    tests/test_process_isolation.py.
+    tests/test_process_isolation.py (slice 5 / PR #129).
     """
     import app.participant_app as participant_app_module
 
@@ -427,7 +430,8 @@ def staff_client(seeded_db, _clear_rate_limits, _gt_engine, _app_engine_lock, mo
     test app_api DSN for the whole session (_app_engine_lock: the lifespan's
     staff-label rebind is a no-op in-process — first init wins); only the
     pin's view of the setting changes. admin_api privilege coverage runs on
-    a dedicated engine in tests/test_db_role_grants.py (M-13).
+    a dedicated engine in tests/test_db_role_grants.py (M-13; that suite
+    lands with the isolation-test-suites slice - slice 5 / PR #129).
     """
     from app import config
     from app.config_staff import get_staff_settings

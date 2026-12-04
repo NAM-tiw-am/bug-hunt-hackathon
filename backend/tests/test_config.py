@@ -285,7 +285,14 @@ def test_participant_startup_env_check_covers_the_dotenv_channel(tmp_path, monke
     assert any("GT_AUTHOR_PASSWORD" in v and ".env" in v for v in violations), violations
     # Innocent names are not flagged, and the value never leaks.
     assert not any("DATABASE_URL_APP" in v for v in violations), violations
-    assert not any("JWT_SECRET" in v for v in violations), violations
+    # The PARTICIPANT signing root (JWT_SECRET) is innocent; the staff root
+    # is not. Review-audit round 1: JWT_SECRET_STAFF joined
+    # FORBIDDEN_PARTICIPANT_ENV_EXACT (a stale combined env file must not
+    # hand the public-origin process the staff signing root), and conftest
+    # sets it in the ambient test env, so its presence here is exactly the
+    # regression the scan must now catch.
+    assert not any(v.endswith(": JWT_SECRET") for v in violations), violations
+    assert any("JWT_SECRET_STAFF" in v for v in violations), violations
     assert not any("dotenv-secret" in v for v in violations), violations
 
 
@@ -341,7 +348,8 @@ def test_production_dsn_gates_fire_on_capitalized_environment(monkeypatch):
 
 def test_gt_authoring_is_a_forbidden_participant_module():
     """M-5: the runtime sys.modules tripwire must include app.gt_authoring —
-    the static AST test (test_process_isolation) already forbids the import;
+    the static AST test (test_process_isolation - landed by slice 5 / PR #129)
+    already forbids the import;
     the runtime scan is the last line of defense and was blind to it."""
     assert "app.gt_authoring" in config.FORBIDDEN_PARTICIPANT_MODULES
 

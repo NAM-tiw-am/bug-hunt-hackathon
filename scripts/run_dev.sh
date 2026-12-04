@@ -101,7 +101,11 @@ require_free_port() {
   if port_in_use "$port"; then
     echo "run_dev.sh: ${name} port ${port} is already in use; an earlier stack is probably still running." >&2
     echo "run_dev.sh: stop it first (the PIDs were printed when it was launched), then re-run," >&2
-    echo "run_dev.sh: or pick other ports (RUN_DEV_PORT=...)." >&2
+    # Review-audit round 1: RUN_DEV_PORT retunes ONLY the participant API
+    # port; the staff/admin port (8101) is fixed by this launcher's split
+    # wiring, so the message must not imply the knob covers it.
+    echo "run_dev.sh: to retry on another PARTICIPANT port: RUN_DEV_PORT=<port> $0" >&2
+    echo "run_dev.sh: (the staff/admin port 8101 is fixed; free it to proceed.)" >&2
     if command -v ss >/dev/null 2>&1; then
       echo "run_dev.sh: current listener(s) on :${port}:" >&2
       ss -ltnp 2>/dev/null | grep -E "[:.]${port}([^0-9]|\$)" >&2 || true
@@ -288,6 +292,7 @@ launch_bg() {
 PARTICIPANT_PID=$(launch_bg "$REPO_ROOT/logs/api.log" \
   env -u PYTHONPATH -u DATABASE_URL_GT -u DATABASE_URL_ADMIN \
   -u GT_ADMIN_PASSWORD -u GT_READER_PASSWORD -u GT_AUTHOR_PASSWORD \
+  -u JWT_SECRET_STAFF -u JWT_SECRET_STAFF_ROTATED \
   DATABASE_URL_APP="postgresql+psycopg://app_api:app_api_dev@127.0.0.1:${PGPORT}/bughunt" \
   VERIFICATION_SECRET="${VERIFICATION_SECRET:-dev-verification-secret-not-for-production-0123456789abcdef}" \
   "$PYTHON" -m uvicorn app.participant_app:app --host 127.0.0.1 --port "${RUN_DEV_PORT}")

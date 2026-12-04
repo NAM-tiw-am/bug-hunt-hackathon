@@ -28,7 +28,8 @@ Two scopes are offered:
   under the runtime role.
 
 The per-role privilege boundary itself stays asserted against real per-role
-connections in tests/test_db_role_grants.py; this module changes NO grants,
+connections in tests/test_db_role_grants.py (that suite lands with the
+isolation-test-suites slice - slice 5 / PR #129); this module changes NO grants,
 only which credential the in-process routes use while a staff-surface test
 or setup write runs.
 """

@@ -187,7 +187,8 @@ REVOKE INSERT, UPDATE, DELETE ON TABLE app.users FROM app_api;
 -- and refresh serialize on the users row, routers/auth.py:91/154) still work
 -- because PostgreSQL permits FOR UPDATE with UPDATE privilege on at least one
 -- column; pinned by the PR #71 escalation regressions in
--- backend/tests/test_db_role_grants.py.
+-- backend/tests/test_db_role_grants.py (landed by the isolation-test-suites
+-- slice, slice 5 / PR #129).
 GRANT UPDATE (password_hash) ON TABLE app.users TO app_api;
 REVOKE DELETE ON TABLE app.refresh_tokens FROM app_api;
 REVOKE DELETE ON TABLE app.sessions FROM app_api;
