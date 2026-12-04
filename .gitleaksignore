@@ -23,6 +23,20 @@ ad202e0f180cf6af28cdeb0f504b7852c16af144:organizer/sidequest-flags.json:generic-
 # test fixture (the harness mocks fetch; no server or secret involved).
 6444612b88a8910fa9f23e51c69ea5af4e127e08:frontend/tests/render/auth_provider.test.mjs:generic-api-key:24
 #
+# backend/tests/test_process_isolation.py - the matched value is a synthetic
+# production-boot fixture literal (dummy filler, not a real credential). It is
+# injected into the environment of an ephemeral subprocess spawned by
+# test_participant_app_boots_in_production_config to prove the participant app
+# boots in production with NO ground-truth variables; it never leaves the test
+# process and is covered by the same literal in .gitleaks.toml.
+0f36b9ae34551bf2440fe57f3bc85c81bd570f72:backend/tests/test_process_isolation.py:generic-api-key:416
+#
+# docs/implementation/REM-002/WAVE0_RECON.md - the matched value
+# "EVALUATOR_SPLIT=1" is a compose topology flag quoted while documenting the
+# pre-fix env wiring (the recon doc that scoped REM-002). It is a feature
+# toggle, not a credential; no secret material exists on that line.
+a59f59ec34ca4a0fa230b8d3b7373c061e1eb34f:docs/implementation/REM-002/WAVE0_RECON.md:generic-api-key:227
+#
 # .github/workflows/ci.yml - the matched value is the container-smoke job's
 #   JWT_SECRET env for `docker compose up --wait`, an obvious dev-placeholder
 #   ("smoke-..." prefix) set on a throwaway runner. docker-compose.yml's own
