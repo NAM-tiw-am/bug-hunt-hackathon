@@ -36,6 +36,12 @@ JWT_SECRET_MIN_BYTES = 32
 # The participant app sets "participant" for documentation symmetry; it keeps
 # the full rule. The marker only widens/narrows CONFIG requirements; the
 # crypto boundary itself is the per-portal key chains in app/security.py.
+# Stack review P1 (PR #128): "never operator input" is ENFORCED, not
+# aspirational — each entrypoint pins its own identity and refuses a pre-set
+# marker naming a DIFFERENT process before importing this module
+# (app/participant_app.py, app/staff_app.py, evaluator_worker.py), so an
+# operator cannot borrow another process's secret exemptions by setting
+# BUGHUNT_PROCESS in the service environment.
 PROCESS_MARKER_ENV = "BUGHUNT_PROCESS"
 PARTICIPANT_PROCESS = "participant"
 STAFF_PROCESS = "staff"

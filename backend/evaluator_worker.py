@@ -41,15 +41,46 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 
 # D-005 (resolved): declare the process identity BEFORE any app import so the
 # shared config's production gates know which secrets THIS process consumes.
 # The evaluator's keyed outputs (receipt codes, flag hashes, audit-chain
 # links, execution receipts) derive from VERIFICATION_SECRET, not the JWT
 # root, so the worker neither carries nor is gated on JWT_SECRET in
-# production (config.PROCESS_MARKER_ENV / EVALUATOR_PROCESS). setdefault: an
-# explicit operator/test override always wins.
-os.environ.setdefault("BUGHUNT_PROCESS", "evaluator")
+# production (config.PROCESS_MARKER_ENV / EVALUATOR_PROCESS).
+# Stack review P1 (PR #128): the process marker is a SECURITY input, not an
+# operator knob. The former "setdefault: an explicit operator/test override
+# always wins" behavior was exactly the vulnerability — an operator-set
+# marker must never decide this process's secret contract (a foreign value
+# either borrows another process's exemptions or imposes a foreign floor on
+# this worker), so the identity is pinned here and a marker naming a
+# different process refuses the boot.
+if "app.config" not in sys.modules:
+    # Identity-defining import: in every real deployment this module is the
+    # FIRST project import of its own process (python evaluator_worker.py), so
+    # the shared config's production secret floors are decided HERE. A marker
+    # naming a different process is operator misconfiguration (or an attempt
+    # to borrow that process's secret exemptions); refuse to boot before any
+    # heavy import so the refusal is fast and dependency-free. The literals
+    # mirror config.PROCESS_MARKER_ENV / EVALUATOR_PROCESS; they are spelled
+    # out here because this check must run BEFORE `from app import db` (the
+    # config gates read the marker at import time, so config cannot be the
+    # source of its own identity).
+    _marker = os.environ.get("BUGHUNT_PROCESS")
+    if _marker is not None and _marker != "evaluator":
+        raise RuntimeError(
+            f"BUGHUNT_PROCESS is set to {_marker!r} but this process is the "
+            f"EVALUATOR worker; the process identity selects which production "
+            f"secret floors apply and must not be overridden. Unset BUGHUNT_PROCESS "
+            f"(or set it to 'evaluator') to boot this process."
+        )
+    os.environ["BUGHUNT_PROCESS"] = "evaluator"
+# else: an in-process test imported another app module first; the shared
+# config validation already ran under that identity and cannot be re-run,
+# so this import must not re-declare one. Subprocess-based tests spawn each
+# app in its own process (marker scrubbed), exactly like production services
+# (tests/test_process_identity.py, tests/test_gt_isolation.py::_run_isolated).
 
 from app import db
 from app.config import settings as shared_settings

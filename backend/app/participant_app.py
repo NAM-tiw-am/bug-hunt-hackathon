@@ -22,12 +22,44 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 from contextlib import asynccontextmanager
 
 # PR-71 review F2: declare the process identity for the shared config gates
 # (documentation symmetry with staff/evaluator; the participant plane keeps
 # the FULL rule — it signs with JWT_SECRET and requires it in production).
-os.environ.setdefault("BUGHUNT_PROCESS", "participant")
+# Stack review P1 (PR #128): the process marker is a SECURITY input, not an
+# operator knob. The former setdefault silently honored an operator-set
+# BUGHUNT_PROCESS=staff/evaluator on this PUBLIC process, which exempted it
+# from the participant JWT_SECRET floor in
+# config._validate_production_jwt_secret while it kept signing participant
+# tokens with JWT_SECRET — so the identity is pinned here and a marker naming
+# a different process refuses the boot.
+if "app.config" not in sys.modules:
+    # Identity-defining import: in every real deployment this module is the
+    # FIRST project import of its own process (uvicorn app.participant_app:app),
+    # so the shared config's production secret floors are decided HERE. A
+    # marker naming a different process is operator misconfiguration (or an
+    # attempt to borrow that process's secret exemptions); refuse to boot
+    # before any heavy import so the refusal is fast and dependency-free.
+    # The literals mirror config.PROCESS_MARKER_ENV / PARTICIPANT_PROCESS;
+    # they are spelled out here because this check must run BEFORE
+    # `from .config import ...` (the config gates read the marker at import
+    # time, so config cannot be the source of its own identity).
+    _marker = os.environ.get("BUGHUNT_PROCESS")
+    if _marker is not None and _marker != "participant":
+        raise RuntimeError(
+            f"BUGHUNT_PROCESS is set to {_marker!r} but this process is the "
+            f"PARTICIPANT api; the process identity selects which production "
+            f"secret floors apply and must not be overridden. Unset BUGHUNT_PROCESS "
+            f"(or set it to 'participant') to boot this process."
+        )
+    os.environ["BUGHUNT_PROCESS"] = "participant"
+# else: an in-process test imported another app module first; the shared
+# config validation already ran under that identity and cannot be re-run,
+# so this import must not re-declare one. Subprocess-based tests spawn each
+# app in its own process (marker scrubbed), exactly like production services
+# (tests/test_process_identity.py, tests/test_gt_isolation.py::_run_isolated).
 
 from fastapi import Depends, FastAPI
 
