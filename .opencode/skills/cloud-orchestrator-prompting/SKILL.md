@@ -36,6 +36,15 @@ It exists because of two observed failure modes:
 Do not use it for a quick local edit you are doing yourself. It is for prompts handed to
 another agent.
 
+## Output destination: chat only, never a file
+
+Do not write the prompt to a file anywhere in the repo (no `docs/PROMPT_*.md`, no scratch
+file, no branch). The user copies the prompt into the agent themselves. Return the full
+prompt text in the chat response as one self-contained, copy-pasteable block, and write
+nothing to disk. If you (or a previous run) already created a prompt file, delete it and
+deliver the prompt in chat instead. This keeps the repo free of one-shot prompt artifacts
+and stops stale prompt docs from drifting away from the code they describe.
+
 ## The non-negotiable shape
 
 Every cloud-orchestrator prompt has these sections, in this order. Keep the section
@@ -262,6 +271,7 @@ claim completion.
 - [ ] Gates are the repo's real commands + "never fake results".
 - [ ] Flow ends at mergeable; PR body + final report include "Intentionally left out".
 - [ ] Hard blockers list is short and closed.
+- [ ] Prompt delivered in chat only; no prompt file written to the repo.
 - [ ] You checked the new scope does not collide with any other live prompt or in-flight PR.
 
 ## Why this works
