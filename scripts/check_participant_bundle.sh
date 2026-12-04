@@ -31,11 +31,14 @@
 #   Fails UNLESS the emitting file is listed in V1_ADMIN_ALLOWLIST below.
 #   ALLOWLIST POLICY: a shared library (src/lib, src/components) that
 #   legitimately calls a staff endpoint must either (preferred) move that
-#   call into staff-only code, or be listed here with (a) the built file
-#   path, (b) the source module that produces it, and (c) a justification
-#   naming the review/decision that accepted it. NEVER weaken this by
-#   deleting the marker. An allowlisted entry must be re-justified whenever
-#   the hashed filename changes.
+#   call into staff-only code, or be listed here with (a) the built file's
+#   COMPLETE dist-root-relative path (e.g. assets/shared-abc.js — matched by
+#   exact string equality against the path from the dist root; NEVER a bare
+#   basename, which would also cover an unrelated file with the same name in
+#   another directory), (b) the source module that produces it, and (c) a
+#   justification naming the review/decision that accepted it. NEVER weaken
+#   this by deleting the marker. An allowlisted entry must be re-justified
+#   whenever the hashed path changes.
 #
 # CURRENT ALLOWLIST: EMPTY — at Wave 4 the participant bundle greps clean
 # for /v1/admin (verified 2026-12-04: zero matches in dist/participant).
@@ -192,23 +195,28 @@ scan_dist() {
   if [ -z "$hits" ]; then
     echo "  CLEAN  /v1/admin (no allowlist entries needed)"
   else
-    local file allowed
+    local file rel entry allowed
     while IFS= read -r file; do
       [ -n "$file" ] || continue
       allowed=0
+      # PR #134 stack review (P3): entries are COMPLETE dist-root-relative
+      # paths, matched by exact string equality (no globs, no suffixes — the
+      # review R-10 no-suffix-glob discipline is kept, now on the whole
+      # path). The previous BASENAME match (${file##*/}) let a bare
+      # "shared-abc.js" entry also cover an unrelated file with the same
+      # basename in ANY directory (assets/evil/shared-abc.js), so an
+      # allowlisted name could hide a real leak behind a directory the entry
+      # never mentioned.
+      rel="${file#"$dist"/}"
       for entry in "${V1_ADMIN_ALLOWLIST[@]}"; do
-        # Exact BASENAME match (review R-10): the old *"$entry" suffix glob
-        # silently accepted any file whose name merely ENDED with an
-        # allowlisted entry (evil-<entry>.js passed), so the allowlist could
-        # hide a real leak behind a name collision.
-        case "${file##*/}" in
-          "$entry") allowed=1 ;;
-        esac
+        if [ "$rel" = "$entry" ]; then
+          allowed=1
+        fi
       done
       if [ "$allowed" = 1 ]; then
-        echo "  ALLOWLISTED  /v1/admin in ${file#$dist/} (see V1_ADMIN_ALLOWLIST in this script)"
+        echo "  ALLOWLISTED  /v1/admin in ${file#"$dist"/} (see V1_ADMIN_ALLOWLIST in this script)"
       else
-        echo "FAIL: participant artifact contains '/v1/admin' in ${file#$dist/} — move the call into staff-only code or justify+allowlist it in this script's header" >&2
+        echo "FAIL: participant artifact contains '/v1/admin' in ${file#"$dist"/} — move the call into staff-only code or justify+allowlist it in this script's header" >&2
         status=1
       fi
     done <<<"$hits"
@@ -257,14 +265,23 @@ run_self_test() {
   check_case "clean artifact" pass
 
   local marker
-  # PR final R3 round-2 (verifier A F-2) + REM-002 review H-2: the loop covers
-  # every MARKERS entry. Each route literal is exercised in EVERY JS quoting
-  # style — the R3 self-test only wrote double-quoted fixtures, which is why
-  # the vacuous double-quoted-only markers went unnoticed (H-2): a backtick
-  # fixture now proves the backtick marker actually detects what rollup
-  # emits (pages/review and admin.html are byte-substring cases of the same
-  # class and covered by the MARKERS scan itself).
-  for marker in "pages/admin" "AdminShell" "GroundTruth" "ground-truth" "/v1/review" "staff-main" "StaffApp" "/v1/admin" '"/review"' "'/review'" '`/review`' '"/admin"' "'/admin'" '`/admin`'; do
+  # PR #134 stack review (P2): iterate the MARKERS ARRAY ITSELF — the
+  # hand-copied subset this loop used before had already drifted (it skipped
+  # pages/review, admin.html and every round-1 staff-family addition), so a
+  # marker could be silently undetectable-by-self-test the moment it was
+  # added to MARKERS. sourceMappingURL is the one exclusion: it has its own
+  # dedicated cases below (the emitted .map file and the inline reference).
+  # Each remaining marker gets a fail-expected fixture written the same way
+  # the old loop wrote it (var x="<marker>"): the quote-delimited route
+  # markers ('"/review"' etc.) are byte-substring matches of that fixture
+  # exactly as they are of a real bundle, and none of the round-1 additions
+  # needs special quoting (all plain literals, no embedded quotes, backticks
+  # or $). The bundler-style backtick and lookalike cases below stay as the
+  # explicit quoting-style checks for /review and /admin.
+  for marker in "${MARKERS[@]}"; do
+    if [ "$marker" = "sourceMappingURL" ]; then
+      continue
+    fi
     new_case
     echo "var x=\"$marker\"" >>"$tmp/case/assets/index-x.js"
     check_case "marker: $marker" fail
@@ -294,10 +311,22 @@ run_self_test() {
 
   new_case
   echo 'var admin = "/v1/admin/events"' >>"$tmp/case/assets/shared-abc.js"
+  # PR #134 stack review (P3): the allowlist contract is COMPLETE
+  # dist-root-relative paths, matched exactly — so exercise exactly that.
+  V1_ADMIN_ALLOWLIST=("assets/shared-abc.js")
+  check_case "allowlisted /v1/admin in assets/shared-abc.js (relative path)" pass
+  V1_ADMIN_ALLOWLIST=("assets/other.js")
+  check_case "non-allowlisted relative path still fails" fail
+  # Bare basenames are no longer part of the contract: an entry that is only
+  # the filename must NOT cover assets/shared-abc.js.
   V1_ADMIN_ALLOWLIST=("shared-abc.js")
-  check_case "allowlisted /v1/admin in shared-abc.js" pass
-  V1_ADMIN_ALLOWLIST=("other.js")
-  check_case "non-allowlisted /v1/admin still fails" fail
+  check_case "bare-basename entry no longer matches (relative-path contract)" fail
+  # Collision case: an entry covers exactly ONE file — the same basename
+  # under another directory stays a violation.
+  V1_ADMIN_ALLOWLIST=("assets/shared-abc.js")
+  mkdir -p "$tmp/case/assets/evil"
+  echo 'var admin = "/v1/admin/events"' >>"$tmp/case/assets/evil/shared-abc.js"
+  check_case "same-basename file in another dir NOT covered by the entry" fail
   V1_ADMIN_ALLOWLIST=()
 
   rm -rf "$tmp/case"
