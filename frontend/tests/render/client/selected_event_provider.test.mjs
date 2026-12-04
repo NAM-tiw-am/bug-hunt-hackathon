@@ -276,6 +276,81 @@ test('resolveSelection directly covers the create-race decision and <= boundary'
   }
 })
 
+test('resolveSelection clears a stale selection on a definitive empty result but holds during a create race', async () => {
+  const { load, stop } = await startHarness()
+  try {
+    const { resolveSelection } = await load('/src/admin/SelectedEvent.tsx')
+    // A successful fetch that returns no events means the selection is gone.
+    assert.deepEqual(
+      resolveSelection({ events: [], eventId: EVENT_A.id, persistedId: EVENT_A.id, pending: null, dataRequestId: 6 }),
+      { action: 'set', id: '' },
+    )
+    // An already-empty selection stays untouched (no redundant write).
+    assert.deepEqual(
+      resolveSelection({ events: [], eventId: '', persistedId: '', pending: null, dataRequestId: 6 }),
+      { action: 'keep', clearPending: false },
+    )
+    // A create whose refetch has not landed yet must not be cleared by a stale
+    // pre-create empty response (request started at or before the create).
+    const pending = { id: EVENT_CREATED.id, afterRequestId: 4 }
+    assert.deepEqual(
+      resolveSelection({ events: [], eventId: EVENT_CREATED.id, persistedId: EVENT_CREATED.id, pending, dataRequestId: 4 }),
+      { action: 'hold' },
+    )
+    // Once a post-create request has completed and still shows no events, the
+    // created event is genuinely absent, so the stale selection is cleared.
+    assert.deepEqual(
+      resolveSelection({ events: [], eventId: EVENT_CREATED.id, persistedId: EVENT_CREATED.id, pending, dataRequestId: 5 }),
+      { action: 'set', id: '' },
+    )
+  } finally {
+    await stop()
+  }
+})
+
+test('a successful empty events response clears a persisted selection without showing an error', async () => {
+  const { load, stop } = await startHarness()
+  clearSelection()
+  const route = {
+    url: '/v1/admin/events?limit=200',
+    status: 200,
+    body: { events: [EVENT_A], next_cursor: null },
+  }
+  installFetchStub([route])
+  try {
+    const { SelectedEventProvider, SelectedEventErrorBanner, useSelectedEvent } = await load('/src/admin/SelectedEvent.tsx')
+    const Probe = () => {
+      const selected = useSelectedEvent()
+      return React.createElement('div', null,
+        React.createElement('output', { id: 'selected-empty' }, selected.eventId || 'none'),
+        React.createElement('button', { type: 'button', onClick: () => void selected.refetch() }, 'Refresh events'),
+      )
+    }
+    const page = await mountPage(React.createElement(SelectedEventProvider, null, React.createElement(React.Fragment, null,
+      React.createElement(SelectedEventErrorBanner),
+      React.createElement(Probe),
+    )), { queryClient: makeQueryClient() })
+    try {
+      // First load selects the only event and persists it.
+      await waitFor(() => page.$('#selected-empty')?.textContent === EVENT_A.id, 'the only event should be selected')
+      assert.equal(win.localStorage.getItem(STORAGE_KEY), EVENT_A.id, 'the selection persists')
+      // The event is then deleted server-side; a refresh returns an empty list.
+      route.body = { events: [], next_cursor: null }
+      const refresh = page.$$('button').find((button) => button.textContent === 'Refresh events')
+      await click(refresh)
+      await waitFor(() => page.$('#selected-empty')?.textContent === 'none', 'the stale selection should reset to none')
+      assert.equal(win.localStorage.getItem(STORAGE_KEY), '', 'the cleared selection is persisted as empty')
+      assert.ok(!page.text().includes('Could not load events'), 'an empty list is not an error and shows no retry banner')
+    } finally {
+      await page.unmount()
+    }
+  } finally {
+    uninstallFetchStub()
+    clearSelection()
+    await stop()
+  }
+})
+
 test('a failed refresh preserves a cross-tab selection absent from cached events and shows Retry', async () => {
   const { load, stop } = await startHarness()
   clearSelection()
