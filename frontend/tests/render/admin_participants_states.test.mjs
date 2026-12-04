@@ -258,7 +258,7 @@ test("query contract: the prefetched keys and URLs appear in the pages' real que
   const selectedEventSrc = await readFile(SELECTED_EVENT_SRC, 'utf8')
   assertQueryContract(
     selectedEventSrc,
-    [{ key: "['admin-events']", url: "'/v1/admin/events'" }],
+    [{ key: "['admin-events']", url: '/v1/admin/events?' }],
     'src/admin/SelectedEvent.tsx',
   )
 })
