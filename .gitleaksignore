@@ -1,40 +1,68 @@
 # False positives verified by manual review. Each line is a gitleaks
 # finding fingerprint (<commit>:<file>:<rule>:<line>) that gitleaks-action
-# flags in the PR commit range but that is not a real secret:
+# flags in the PR commit range but that is not a real secret. Fingerprints
+# are commit-bound: gitleaks-action v3 scans
+# oldest-PR-commit^..newest-PR-commit, so an entry can only ever match
+# while its commit is still reachable inside a scanned range. Entries whose
+# commits have merged into every plausible base (the stack base 5580da9 and
+# current main) can never match again and are pruned when identified: they
+# are dead weight for audits, and they hide nothing (a future finding mints
+# a NEW fingerprint that no pruned entry covers).
 #
-# organizer/sidequest-flags.json - the matched key is "secret_fingerprint",
-#   whose value is the sha256 fingerprint (first 16 hex chars) of the build
-#   time JWT secret used to bake the committed HMAC hashes. It is a public
-#   identifier for ops verification, not the secret itself; flag plaintexts
-#   are generated at packaging time into untracked manifests (AUD-041) and
-#   never committed.
+# organizer/sidequest-flags.json - three fingerprints PRUNED 2026-12-04
+#   (stack review: "obsolete ignore fingerprints"): commits 0a359ee,
+#   ecdebb9 and ad202e0, all generic-api-key line 4, the
+#   "secret_fingerprint" sha256 prefix (first 16 hex chars) of the
+#   build-time JWT secret - a public ops identifier, not the secret; flag
+#   plaintexts are generated at packaging time into untracked manifests
+#   (AUD-041) and never committed. Evidence: all three commits are
+#   ancestors of this branch's cut point (d83d243), of the stack base
+#   (5580da9) and of current main, so no PR commit range can ever include
+#   them again; the file left tracked history in 41d91c1 + 76d75be (tree
+#   clean since the df6f749 merge) and is regenerated untracked by
+#   scripts/build_marina_challenge.py, so any future finding would carry a
+#   brand-new commit sha this entry could not match. The commit-
+#   independent cover for the regenerated path is the .gitleaks.toml path
+#   allowlist (^organizer/sidequest-flags\.json$), which stays.
 #
-# Documented exposure (upstream): the same manifest entered pushed history at
-#   commit ad202e0 before main untracked it (41d91c1). Tree is clean since the
-#   df6f749 merge; AGENTS.md forbids history rewrite. Exposure is recorded in
-#   docs/V3_6_REMAINING_WORK.md orchestration status; pre-event JWT_SECRET/flag
-#   rotation (already required) covers it.
-0a359eecca7f5420d4e3179cdaf4c8665b165511:organizer/sidequest-flags.json:generic-api-key:4
-ecdebb9321c031bc206299868e71e0128d803d82:organizer/sidequest-flags.json:generic-api-key:4
-ad202e0f180cf6af28cdeb0f504b7852c16af144:organizer/sidequest-flags.json:generic-api-key:4
+# Historical context - documented upstream exposure (real history, kept as
+#   a record; NOT a live justification for any live ignore): the same
+#   manifest entered pushed history at commit ad202e0 before main untracked
+#   it (41d91c1). Tree is clean since the df6f749 merge; AGENTS.md forbids
+#   history rewrite. Exposure is recorded in docs/V3_6_REMAINING_WORK.md
+#   orchestration status; pre-event JWT_SECRET/flag rotation (already
+#   required) covers it.
 #
 # frontend/tests/render/auth_provider.test.mjs - the matched value
-# "tok-journey-1234567890" is an obviously fake bearer token in a render
-# test fixture (the harness mocks fetch; no server or secret involved).
+#   "tok-journey-1234567890" is an obviously fake bearer token in a render
+#   test fixture (the harness mocks fetch; no server or secret involved).
+#   The fixture line is still live in the tree; the exact-literal allowlist
+#   in .gitleaks.toml is the commit-independent cover (a future edit of
+#   the line mints a new fingerprint), and this entry keeps the verified
+#   false-positive record for the introducing commit, cross-referenced by
+#   the .gitleaks.toml comment.
 6444612b88a8910fa9f23e51c69ea5af4e127e08:frontend/tests/render/auth_provider.test.mjs:generic-api-key:24
 #
 # backend/tests/test_process_isolation.py - the matched value is a synthetic
-# production-boot fixture literal (dummy filler, not a real credential). It is
-# injected into the environment of an ephemeral subprocess spawned by
-# test_participant_app_boots_in_production_config to prove the participant app
-# boots in production with NO ground-truth variables; it never leaves the test
-# process and is covered by the same literal in .gitleaks.toml.
+#   production-boot fixture literal (dummy filler, not a real credential). It is
+#   injected into the environment of an ephemeral subprocess spawned by
+#   test_participant_app_boots_in_production_config to prove the participant app
+#   boots in production with NO ground-truth variables; it never leaves the test
+#   process and is covered by the same literal in .gitleaks.toml.
+#   Forward-looking by design (see the slice-order note in .gitleaks.toml):
+#   the file does not exist on this branch yet; it lands with the
+#   isolation-test-suites slice (slice 5 of the PR #117 split, PR #129).
 0f36b9ae34551bf2440fe57f3bc85c81bd570f72:backend/tests/test_process_isolation.py:generic-api-key:416
 #
 # docs/implementation/REM-002/WAVE0_RECON.md - the matched value
-# "EVALUATOR_SPLIT=1" is a compose topology flag quoted while documenting the
-# pre-fix env wiring (the recon doc that scoped REM-002). It is a feature
-# toggle, not a credential; no secret material exists on that line.
+#   "EVALUATOR_SPLIT=1" is a compose topology flag quoted while documenting the
+#   pre-fix env wiring (the recon doc that scoped REM-002). It is a feature
+#   toggle, not a credential; no secret material exists on that line.
+#   Forward-looking by design: the doc does not exist on this branch yet; it
+#   lands with the REM-002 documentation slice (slice 2 of the PR #117
+#   split, split/02-rem-002-documentation), whose .gitleaks.toml carries
+#   the path-scoped EVALUATOR_SPLIT=1 allowlist - the commit-independent
+#   cover, same discipline as the slice-5 fixture literals here.
 a59f59ec34ca4a0fa230b8d3b7373c061e1eb34f:docs/implementation/REM-002/WAVE0_RECON.md:generic-api-key:227
 #
 # .github/workflows/ci.yml - the matched value is the container-smoke job's
@@ -43,5 +71,8 @@ a59f59ec34ca4a0fa230b8d3b7373c061e1eb34f:docs/implementation/REM-002/WAVE0_RECON
 #   header documents these as dev-only placeholders, and production boots with
 #   dev secrets are refused by validate_production_config (REM-025), so the
 #   value cannot authenticate anything real. Same class as the auth_provider
-#   fixture token below: no server or secret involved.
+#   fixture token above: no server or secret involved. The placeholder is
+#   still live in the tree (the line has since moved with the container-smoke
+#   env block); a future commit touching it mints a NEW fingerprint this
+#   entry does not cover and that must be re-justified on its own merits.
 087d3890650a820f2324d1864c587c2e5b82d5e2:.github/workflows/ci.yml:generic-api-key:511
