@@ -37,8 +37,10 @@ scripts/run_dev.sh          # participant API :8100 (app_api, GT-free); staff/ad
 #     DATABASE_URL_GT=postgresql+psycopg://gt_reader:gt_reader_dev@127.0.0.1:5434/bughunt \
 #     .venv/bin/python evaluator_worker.py &
 
-# 7. run the frontend
-cd frontend && npm ci && npm run dev   # Vite on http://localhost:5173
+# 7. run the frontend (TWO consoles on the split stack)
+cd frontend && npm ci
+npm run dev        # participant console: Vite on http://localhost:5173 (staff /v1 families proxied to :8101, rest to :8100)
+npm run dev:staff  # staff/admin console: Vite on http://localhost:5174 (ALL /v1 proxied to the staff API on :8101) - run in a second terminal; the admin/review console lives ONLY in this artifact
 
 # 8. prove the stack: backend tests + E2E journey (split stack)
 cd backend && .venv/bin/python -m pytest tests/ -q

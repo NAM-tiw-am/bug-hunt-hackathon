@@ -15,6 +15,12 @@ This was reproduced in a clean cloud environment (Linux, Node 22, Python 3.13, P
 Browser -> localhost:5173 (Vite) --proxy /v1, /health--> 127.0.0.1:8100 (FastAPI) -> PostgreSQL 127.0.0.1:5434
 ```
 
+> Split-stack update: on the REM-002 process split the admin console is its
+> own artifact — `npm run dev:staff` on `localhost:5174`, proxying ALL `/v1`
+> to the staff API on `127.0.0.1:8101` (`logs/staff-api.log`). A 502 on the
+> ADMIN console follows the same tree below with :8101/:5174 substituted;
+> the original participant-origin diagnosis is unchanged.
+
 `frontend/vite.config.ts`:
 
 ```ts
@@ -114,8 +120,16 @@ serverMessage:
 
 This only improves the message. It does not fix the 502, and it has not been tested.
 
-## Verification checklist
+## Verification checklist (split-stack update)
 
-- [ ] `http://127.0.0.1:8100/health` shows `status: ok`, `database_app: up`, `database_gt: up`
-- [ ] `http://localhost:5173/health` shows the same (proves the proxy works)
-- [ ] Organizer sign-in opens `/admin` with no 502 errors
+Participant origin (the original scenario):
+
+- [ ] `http://127.0.0.1:8100/health` shows `status: ok`, `database_app: up`, and `database_gt: "owned-by-evaluator"` — an OWNERSHIP MARKER, not a probe: the participant process holds no GT credential, so this value is correct on a healthy split stack (the pre-split checklist demanding `database_gt: up` would fail a HEALTHY stack)
+- [ ] `http://localhost:5173/health` shows the same (proves the participant proxy works)
+- [ ] Participant sign-in works with no 502 errors
+
+Staff/admin origin (the post-split admin console — check this when the 502 is on `localhost:5174` or `/admin`):
+
+- [ ] `http://127.0.0.1:8101/health` shows `status: ok` and `database_app: up`
+- [ ] `http://localhost:5174/health` shows the same (proves the staff dev proxy works — the staff console runs `npm run dev:staff`, which proxies ALL `/v1` to :8101)
+- [ ] Organizer/admin sign-in opens `/admin` with no 502 errors; if it does not, read `logs/staff-api.log` (not `logs/api.log`)
