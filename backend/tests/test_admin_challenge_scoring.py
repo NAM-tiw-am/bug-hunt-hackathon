@@ -753,3 +753,64 @@ def test_admin_upload_aborts_reading_past_the_size_cap():
     # It stopped shortly after crossing the cap instead of reading all 5 MiB.
     assert upload._pos < len(payload)
     assert upload._pos <= limit + 64 * 1024
+
+
+def test_admin_upload_boundary_exactly_at_cap_succeeds_one_byte_over_rejected(client):
+    """DB-7 boundary: a file at the exact 512 KiB cap succeeds on both the
+    declared Content-Length transport and the chunked (streaming) transport
+    the bounded route read exists for; one byte over is rejected by the
+    route cap itself (VALIDATION_ERROR), not by a transport 413, proving the
+    endpoint saw the body instead of a guard short-circuit."""
+    organizer = _staff(client, step_up=True)
+    event_id = _create_event(organizer)
+    challenge_id = _create_challenge(organizer, event_id)
+    upload_url = f"/v1/admin/challenges/{challenge_id}/files"
+    at_cap = b"a" * (512 * 1024)
+
+    def _chunked_multipart(file_bytes: bytes):
+        boundary = "bhctf-boundary-test"
+        head = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="chunked.js"\r\n'
+            f"Content-Type: text/javascript\r\n\r\n"
+        ).encode()
+        tail = f"\r\n--{boundary}--\r\n".encode()
+        body = head + file_bytes + tail
+        return (body[i : i + 64 * 1024] for i in range(0, len(body), 64 * 1024))
+
+    # Declared Content-Length: the early guard must honor the route's
+    # 128 KiB multipart headroom so the endpoint's own cap stays reachable.
+    ok = _upload(organizer, challenge_id, "at-cap.js", at_cap)
+    assert ok.status_code == 200, ok.text
+
+    # Chunked (no Content-Length): the streaming path the bounded read is for.
+    ok_chunked = organizer.post(
+        upload_url,
+        content=_chunked_multipart(at_cap),
+        headers={"Content-Type": "multipart/form-data; boundary=bhctf-boundary-test"},
+    )
+    assert ok_chunked.status_code == 200, ok_chunked.text
+
+    one_over = organizer.post(
+        upload_url,
+        content=_chunked_multipart(at_cap + b"x"),
+        headers={"Content-Type": "multipart/form-data; boundary=bhctf-boundary-test"},
+    )
+    assert one_over.status_code == 422, one_over.text
+    assert one_over.json()["error"]["code"] == "VALIDATION_ERROR"
+
+    # The rejected attempt must not have stored anything: the declared and
+    # chunked at-cap uploads upserted their own paths, nothing else.
+    from app.db import app_session
+
+    with app_session() as session:
+        paths = [
+            row.path
+            for row in session.execute(
+                text(
+                    "SELECT path FROM app.challenge_files WHERE challenge_version_id = CAST(:c AS uuid) ORDER BY path"
+                ),
+                {"c": challenge_id},
+            )
+        ]
+    assert paths == ["at-cap.js", "chunked.js"]

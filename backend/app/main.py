@@ -54,19 +54,19 @@ def _header_value(headers, name: bytes) -> str | None:
 def _body_size_limit(method: str, path: str) -> int:
     """Route-aware request-body cap (architecture 7.3, §6.6).
 
-    Single source of truth shared by the ASGI ``BodySizeLimitMiddleware`` and
-    the HTTP ``request_context_middleware`` so the two guards can never drift.
+    Delegates to ``_route_body_limit`` so the HTTP guard (early Content-Length
+    check plus streaming counter) and the ASGI guard count against the SAME
+    number: two independent route tables had drifted, and a declared-length
+    admin challenge-file upload at the endpoint's documented 512 KiB cap was
+    rejected by the outer guard (global cap, no multipart headroom) before the
+    route-aware cap could apply.
     Artifact uploads get the upload cap; the workspace full-document PATCH
     (which carries the cache-miss/recovery window) gets the 8 MiB workspace
     cap so that window is actually reachable over the wire -- the service's
     32 KiB normal-admission check stays authoritative for non-recovery
     bodies; everything else uses the global request cap.
     """
-    if path == "/v1/uploads":
-        return settings.max_upload_bytes
-    if method == "PATCH" and path.startswith("/v1/workspaces/") and path.endswith("/changes"):
-        return settings.workspace_max_bytes
-    return settings.max_body_bytes
+    return _route_body_limit(path, method)
 
 
 def _body_size_error_code(method: str, path: str) -> str:
@@ -217,7 +217,7 @@ class _BodyTooLarge(BaseException):
 
 
 def _route_body_limit(path: str, method: str) -> int:
-    """Route-aware request-body caps, mirroring the early Content-Length check.
+    """Route-aware request-body caps, shared by every size guard.
 
     The admin challenge-file route gets its own cap: the endpoint enforces
     512 KiB per file exactly, so the transport cap only adds headroom for

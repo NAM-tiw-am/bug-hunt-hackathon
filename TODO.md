@@ -162,9 +162,25 @@ current tree before starting.
   the new privileged `DATABASE_URL_ADMIN` connection. Tests:
   `tests/test_seed_reset_safety.py`.
 - [x] **DB-6. Migration robustness (F-D-08).** **STALE-CORRECTION 2026-12-04:** already implemented; `[ ]` contradicted §4 F-D-08. `scripts/migrate.sh` runs each migration file in a single `BEGIN`/`COMMIT` under `pg_advisory_lock`, `ON_ERROR_STOP=1`, and applies files in order; migration `0001_init.sql` is re-runnable (`CREATE ... IF NOT EXISTS`, `CREATE SCHEMA IF NOT EXISTS`, `CREATE SEQUENCE IF NOT EXISTS`, `CREATE INDEX IF NOT EXISTS`).
-- [ ] **DB-7. Upload read-before-size-check.** Replace the unbounded
-  `await file.read()` before the cap in the admin upload route with a bounded
-  stream read (also a memory-spike fix).
+- [x] **DB-7. Upload read-before-size-check.** **STALE-CORRECTION 2026-12-04:**
+  the bounded read was already implemented at `main` (`[ ]` contradicted the
+  landed AUD-024 closure): `backend/app/routers/admin.py::upload_files` reads the
+  upload in 64 KiB chunks and raises as soon as the 512 KiB cap is crossed, and
+  `backend/app/main.py` streams every request body through route-aware byte
+  counters (`BodyLimitMiddleware`/`BodySizeLimitMiddleware`,
+  `tests/test_body_size_limit.py`). Regression evidence:
+  `test_admin_upload_aborts_reading_past_the_size_cap` (route stops reading
+  shortly after the cap instead of buffering 5 MiB),
+  `test_chunked_admin_upload_over_cap_is_rejected_before_buffering` (413 while
+  the body is still streaming), and the new
+  `test_admin_upload_boundary_exactly_at_cap_succeeds_one_byte_over_rejected`
+  (max-size file succeeds on the declared and chunked transports; cap+1 is
+  rejected by the route cap with VALIDATION_ERROR and stores nothing). The
+  boundary test exposed one real residual, fixed in the same slice: the HTTP
+  guard's `_body_size_limit` lacked the admin-file multipart headroom that
+  `_route_body_limit` carried, so a declared-length upload at the documented cap
+  was 413'd before the route cap could apply; `_body_size_limit` now delegates
+  to `_route_body_limit` (one route table, `backend/app/main.py`).
 - [x] **DB-8. Per-family key re-key path (F-A-02).** Landed: each keyed family
   (jwt signing, session-lease JWTs, successor encryption, receipts, flag hashes,
   IP hashes, audit chain, execution receipts) derives HKDF-SHA256 key material
