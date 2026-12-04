@@ -8,7 +8,7 @@ import { test } from 'node:test'
 import { createServer } from 'vite'
 
 async function withModule(path, run) {
-  const server = await createServer({ configFile: './vite.config.ts', server: { middlewareMode: true }, appType: 'custom', logLevel: 'error' })
+  const server = await createServer({ configFile: './vite.config.ts', server: { middlewareMode: true, ws: false }, appType: 'custom', logLevel: 'error' })
   try {
     const mod = await server.ssrLoadModule(path)
     await run(mod)
