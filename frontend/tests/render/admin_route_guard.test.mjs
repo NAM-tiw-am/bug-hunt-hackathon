@@ -44,7 +44,6 @@ const CHROME_SRC = fileURLToPath(new URL('../../src/components/chrome.tsx', impo
 const SSR_ZERO_REQUESTS_NOTE =
   'SSR tier: zero requests is an artifact of string rendering (no effects run), not a behavioral guarantee - the client tier in client/ covers real fetching'
 
-
 /**
  * react-dom/server inserts `<!-- -->` separators between adjacent text
  * expressions, so composed copy is asserted against a normalized copy of the
