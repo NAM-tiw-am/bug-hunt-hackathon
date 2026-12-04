@@ -19,7 +19,8 @@
 # pointers); degraded-JSON / HTTP-503 / non-JSON rejection (the JSON status
 # field is verified, not just curl's exit code); caller semantics (returns 0
 # on success, `wait_for_api || exit 1` callers exit 1 on failure);
-# RUN_DEV_PORT override (the probe URL follows the knob).
+# RUN_DEV_PORT override (the probe URL follows the knob); failure-print
+# truncation (the last body is capped to its first line, 200 chars).
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -183,7 +184,21 @@ export CURL_STUB_BODY='<html>502 Bad Gateway</html>'
 reset_stub
 wait_for_api >/dev/null 2>&1; rc=$?
 assert_rc "case4c_non_json_body_rejected" 1 "$rc"
-echo "case4 ok: degraded JSON, HTTP 503 and non-JSON bodies all fail honestly (exit 1)"
+# 4d: the failure print caps the last body to its first line / 200 chars -
+# a 500-char body must not leak past the cap into the error line.
+export RUN_DEV_HEALTH_ATTEMPTS=2
+export CURL_STUB_EXIT=0
+export CURL_STUB_BODY="$(printf 'X%.0s' {1..500})"
+reset_stub
+out="$(wait_for_api 2>"$WORK/case4d.err")"; rc=$?
+assert_rc "case4d_body_print_truncated" 1 "$rc"
+assert_calls "case4d_body_print_truncated" 2
+err="$(cat "$WORK/case4d.err")"
+if printf '%s' "$err" | grep -q 'X\{201\}'; then
+  fail "case4d_body_print_truncated" "failure print leaked more than 200 chars of the body"
+fi
+printf '%s' "$err" | grep -q 'X\{200\}' || fail "case4d_body_print_truncated" "error line does not contain the capped 200-char body"
+echo "case4 ok: degraded JSON, HTTP 503, non-JSON and over-long bodies all fail honestly (exit 1, last-body print capped)"
 
 # Case 5: caller semantics, proven in subshells so the test survives either
 # outcome: on success wait_for_api returns 0 (does not exit the sourcing

@@ -82,8 +82,16 @@ sys.exit(0 if isinstance(payload, dict) and payload.get("status") == "ok" else 1
       sleep "$interval"
     fi
   done
+  # Cap the last-body echo to its first line / 200 chars (PR #115 review
+  # F-5): a proxy error page can be a full HTML document and the raw dump
+  # was noise in the terminal. Parameter expansions, not pipes, so the
+  # failure path itself cannot trip pipefail/SIGPIPE. The real evidence
+  # lives in the log files pointed to below.
+  local last_body="${body%%$'\n'*}"
+  last_body="${last_body%%$'\r'*}"
+  last_body="${last_body:0:200}"
   {
-    echo "ERROR: API did not become healthy after $attempts attempts (last body: ${body:-<empty>})."
+    echo "ERROR: API did not become healthy after $attempts attempts (last body: ${last_body:-<empty>})."
     echo "       Inspect $REPO_ROOT/logs/api.log and $REPO_ROOT/logs/worker.log, or retry with a bigger budget:"
     echo "       RUN_DEV_HEALTH_ATTEMPTS=120 RUN_DEV_HEALTH_INTERVAL=2 scripts/run_dev.sh"
   } >&2
