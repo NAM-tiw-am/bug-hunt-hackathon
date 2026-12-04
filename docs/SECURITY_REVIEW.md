@@ -8,7 +8,7 @@ Reviewed: auth flows (login, refresh rotation, step-up, admin registration, firs
 
 ## Method
 
-1. `pytest --collect-only`: the earlier snapshot collected tests without collection errors. The current branch has additional regression tests; the full pytest suite runs against PostgreSQL 17 in CI. Do not interpret collection as test success. The exact PR commit must pass the six-job CI workflow.
+1. `pytest --collect-only`: the earlier snapshot collected tests without collection errors. The current branch has additional regression tests; the full pytest suite runs against PostgreSQL 17 in CI. Do not interpret collection as test success. The exact PR commit must pass the CI workflow.
 2. E2E journey: `scripts/e2e_journey.py`, covering organizer lifecycle, participant and reviewer loops, release, flags, audit verify.
 3. Code reading of `backend/app/security.py`, `deps.py`, `routers/submissions.py`, `db.py`, `audit.py`, and frontend rendering paths.
 4. Hostile-payload test in the backend suite: oversized bodies, malformed ids, path traversal strings on file reads.

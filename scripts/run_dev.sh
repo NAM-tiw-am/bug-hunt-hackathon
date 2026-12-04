@@ -21,6 +21,70 @@ if [ -z "${PYTHON:-}" ]; then
   fi
 fi
 
+# ---------------------------------------------------------------------------
+# wait_for_api: bounded /health retry for the tail of this script (AUD-034).
+# The old `sleep 2; curl ... | head -c 400` had no retry, printed a 503 or
+# degraded body verbatim and still exited 0 (head succeeded on whatever curl
+# emitted), so a dead or degraded API looked like a working stack. Kept as a
+# standalone function and reachable through the RUN_DEV_LIB=1 lib-mode guard
+# below so scripts/tests/test_run_dev_health.sh can source this file and
+# exercise the retry/JSON-verification logic with a stubbed curl, without
+# booting the dev stack.
+wait_for_api() {
+  # Knobs resolve at call time so tests (and callers) can retune them
+  # between invocations without re-sourcing this file.
+  local attempts="${RUN_DEV_HEALTH_ATTEMPTS:-30}"
+  local interval="${RUN_DEV_HEALTH_INTERVAL:-1}"
+  # Startup grace before the first probe: uvicorn needs a moment to bind the
+  # port even in the happy path (the old script's unconditional sleep 2). It
+  # is deliberately NOT counted against the attempt budget.
+  local grace="${RUN_DEV_HEALTH_GRACE:-2}"
+  local attempt=1
+  local body=""
+  sleep "$grace"
+  while [ "$attempt" -le "$attempts" ]; do
+    # Reset the capture at the start of every attempt: the failure print
+    # below must report the LAST attempt's body (empty when curl itself
+    # failed), never a body left over from an earlier attempt.
+    body=""
+    # curl -f makes HTTP >=400 fail the attempt (a 503 degraded reply is NOT
+    # a success); 2>/dev/null keeps connection errors quiet because the
+    # captured body below is what gets verified. The verifier exits non-zero
+    # on any parse problem or non-"ok" status, so an empty or non-JSON body
+    # (proxy error page) is a failed attempt, never a crash or false success.
+    if body="$(curl -fsS --max-time 2 http://127.0.0.1:8100/health 2>/dev/null)" \
+       && printf '%s' "$body" | "$PYTHON" -c '
+import json, sys
+try:
+    payload = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)  # non-JSON body: failed attempt, not a crash
+sys.exit(0 if isinstance(payload, dict) and payload.get("status") == "ok" else 1)
+'; then
+      printf '%s\n' "$body"
+      return 0
+    fi
+    attempt=$((attempt + 1))
+    # No trailing sleep after the final attempt: the failure path stays at
+    # exactly `attempts` probes, which the logic test asserts.
+    if [ "$attempt" -le "$attempts" ]; then
+      sleep "$interval"
+    fi
+  done
+  {
+    echo "ERROR: API did not become healthy after $attempts attempts (last body: ${body:-<empty>})."
+    echo "       Inspect $REPO_ROOT/logs/api.log and $REPO_ROOT/logs/worker.log, or retry with a bigger budget:"
+    echo "       RUN_DEV_HEALTH_ATTEMPTS=120 RUN_DEV_HEALTH_INTERVAL=2 scripts/run_dev.sh"
+  } >&2
+  return 1
+}
+
+# Lib mode (tests source this file to reuse wait_for_api without starting a
+# stack): stop after the definitions, before dev_db.sh/migrate/seed/nohup.
+if [ "${RUN_DEV_LIB:-0}" = "1" ]; then
+  return 0 2>/dev/null || exit 0
+fi
+
 bash "$REPO_ROOT/scripts/dev_db.sh"
 DB=bughunt PGUSER="${PGUSER:-pgadmin}" PGPASSWORD="${PGPASSWORD:-}" "$REPO_ROOT/scripts/migrate.sh"
 
@@ -39,7 +103,8 @@ mkdir -p "$REPO_ROOT/logs"
 (cd "$REPO_ROOT/backend" && nohup env -u PYTHONPATH "$PYTHON" -m uvicorn app.main:app --host 127.0.0.1 --port 8100 > "$REPO_ROOT/logs/api.log" 2>&1 &)
 (cd "$REPO_ROOT/backend" && nohup env -u PYTHONPATH "$PYTHON" worker.py > "$REPO_ROOT/logs/worker.log" 2>&1 &)
 
-sleep 2
-curl -s http://127.0.0.1:8100/health | head -c 400; echo
+# AUD-034: fail honestly — do not claim success unless /health reports
+# status "ok"; a timeout or degraded API exits non-zero with log pointers.
+wait_for_api || exit 1
 echo "API: http://127.0.0.1:8100  (logs: logs/api.log, logs/worker.log)"
 echo "Evaluator/GT process: worker.py (evaluator_worker.py alias) - holds the gt credential"
