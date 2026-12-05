@@ -299,7 +299,7 @@ export function SidequestSection({ eventId, role }: { eventId: string; role: str
   // Load the open draft into the form exactly once per draft version.
   const draftQ = useQuery<{ content: SidequestContent; content_fingerprint: string; status: string }>({
     queryKey: ['admin-sidequest-revision', eventId, openDraft?.version_no ?? 0],
-    queryFn: () => api(`/v1/admin/events/${eventId}/sidequest/revisions/${openDraft?.version_no}`),
+    queryFn: () => api(`/v1/admin/events/${eventId}/sidequest/revisions/${openDraft!.version_no}`),
     enabled: eventId.length > 0 && openDraft !== null,
   })
   const [draftLoaded, setDraftLoaded] = useState<number | null>(null)
