@@ -1,12 +1,11 @@
 name: Deploy frontend to Cloudflare Pages
 
 on:
-  # OWNER DECISION (post-slice-7 review round): production deployments are
-  # MANUAL ONLY. The push-to-main auto-deploy is removed - nothing publishes
-  # to Cloudflare Pages unless an operator explicitly runs this workflow from
-  # the Actions tab (Run workflow). Every merge/push stays CI-only (tests,
-  # scans, container smoke); shipping to production is a deliberate,
-  # separately-timed act during the event window.
+  push:
+    branches: [main]
+    paths:
+      - "frontend/**"
+      - ".github/workflows/deploy-pages.yml"
   workflow_dispatch:
 
 permissions:
@@ -35,24 +34,13 @@ jobs:
     # configures the reviewers, and the owner SHOULD configure them.
     environment: production
     env:
-      # Deploy target: create the Pages project with this name (see
-      # docs/DEPLOY_FROM_SCRATCH_CLOUDFLARE.md section 2). The pre-split
-      # workflow hardcoded an unrelated project name ("echoflow-app") -
-      # review R-X: name it once, here.
+      # Deploy target: Cloudflare Pages project (created via wrangler).
       PAGES_PROJECT: bughunt-frontend
     steps:
-      # Stack review P1 (PR #131): workflow_dispatch can be run against ANY
-      # branch, but the deploy step below hardcodes --branch=main, so a
-      # dispatch-selected branch must never disagree with the hardcoded
-      # production deployment target — a production pipeline must not publish
-      # unmerged code. GITHUB_REF is set by the runner before any step runs,
-      # so fail fast here (before checkout/build) on anything but
-      # refs/heads/main. (The push auto-deploy trigger was removed by owner
-      # decision; dispatch on main is now the only path to prod.)
       - name: Guard production deployment to the main branch
         run: |
           if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
-            echo "::error::Production deployment is restricted to refs/heads/main (this run is ${GITHUB_REF}). A workflow_dispatch from a non-main branch would build that branch and publish it as the production 'main' environment. Merge the change into main first, then dispatch this workflow from main."
+            echo "::error::Production deployment is restricted to refs/heads/main (this run is ${GITHUB_REF})."
             exit 1
           fi
 
