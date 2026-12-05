@@ -79,3 +79,17 @@ condition = "AND"
 regexTarget = "match"
 regexes = ['verification-plane-root-0123456789abcdef', 'verification-plane-root-2-0123456789abcdef']
 paths = ['^backend/tests/']
+
+# Path-scoped (REM-002 split slice): the WAVE0_RECON.md recon dossier quotes
+# the pre-fix compose env wiring in its findings table, including the
+# "EVALUATOR_SPLIT=1" feature-toggle literal (docker-compose.yml:86 of the
+# pre-split stack). It is a boolean feature toggle documented while scoping
+# REM-002, not a credential; no secret material exists on that line.
+# Tolerated ONLY inside the recon dossier (condition AND, same discipline as
+# the test-fixture allowlists above): the literal appearing in any other
+# file still fails the scan.
+[[rules.allowlists]]
+condition = "AND"
+regexTarget = "match"
+regexes = ['EVALUATOR_SPLIT=1']
+paths = ['^docs/implementation/REM-002/WAVE0_RECON\.md$']
