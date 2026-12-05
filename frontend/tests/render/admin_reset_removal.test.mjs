@@ -22,6 +22,7 @@ import { startHarness, mockFetch, unmockFetch, assert } from './harness.mjs'
 // public App entry is ParticipantApp.tsx and carries no admin surface.
 const APP_SRC = fileURLToPath(new URL('../../src/StaffApp.tsx', import.meta.url))
 const LOGIN_SRC = fileURLToPath(new URL('../../src/pages/admin/AdminLogin.tsx', import.meta.url))
+const ACCOUNTS_SRC = fileURLToPath(new URL('../../src/pages/admin/AdminAccounts.tsx', import.meta.url))
 
 test('AdminLogin directs forgotten passwords to another admin and ships no reset link', async () => {
   const { load, stop } = await startHarness()
@@ -94,4 +95,31 @@ test('the shipped route table and login source contain no reset references', asy
   assert.ok(!/AdminPasswordReset/.test(appSrc), 'StaffApp.tsx must not import the removed reset page')
   assert.ok(!/AdminResetWrapper/.test(appSrc), 'StaffApp.tsx must not keep the removed route wrapper')
   assert.ok(!/admins\/reset/.test(loginSrc), 'AdminLogin.tsx must not link a reset route')
+})
+
+test('pins the admin console reset wiring: step-up-protected POST /v1/admin/users/{id}/password-reset (A-2)', async () => {
+  const accountsSrc = await readFile(ACCOUNTS_SRC, 'utf8')
+  // The login-page removal is pinned above; this pins the accounts console's
+  // reset CTA wiring at the SOURCE level — the real admin operation
+  // (POST /v1/admin/users/{user_id}/password-reset) must be called, not the
+  // absent self-service route POST /v1/auth/password/reset-request, and the
+  // flow must follow the shared step-up gate. A behavioral render pin
+  // (mocked step-up + captured fetch) remains future work; the harness
+  // now records request bodies, so it can be built on this foundation.
+  assert.ok(
+    !accountsSrc.includes('/v1/auth/password/reset-request'),
+    'the absent self-service reset route must not be called',
+  )
+  assert.ok(
+    accountsSrc.includes('/v1/admin/users/${') && accountsSrc.includes('password-reset'),
+    'the reset must target POST /v1/admin/users/{user_id}/password-reset',
+  )
+  assert.ok(
+    accountsSrc.includes('StepUpPanel') && accountsSrc.includes('needsStepUp'),
+    'the reset flow must be gated on the shared step-up pattern',
+  )
+  assert.ok(
+    !accountsSrc.includes('issuedToken'),
+    'the backend returns { ok, email } and no token, so no token may be rendered',
+  )
 })
