@@ -167,7 +167,7 @@ const RECOVER_BLOCKED_STAGE_STATUSES = new Set(['ended', 'evaluating', 'released
  * not have moved past its window, and the participant's own effective end
  * (ends_at_effective, computed server-side with the same flow._effective_end
  * the endpoint compares) plus grace must still cover the server-corrected
- * now. Advisory only — the server stays authoritative; an unknown clock or a
+ * now. Advisory only: the server stays authoritative; an unknown clock or a
  * window-less stage keeps the action offered so server truth can decide.
  */
 function recoverWindowPlausiblyOpen(row: LevelSummary, nowMs: number | null): boolean {

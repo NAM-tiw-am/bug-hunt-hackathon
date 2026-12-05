@@ -67,8 +67,8 @@ export function ArtifactsPanel(props: {
 
   // Row-level status patches from GET /v1/uploads/{artifact_id}. A new list
   // payload is server truth, so local patches (and a stale row error) reset
-  // with it. The reset adjusts state during render — the React-documented
-  // "reset when a prop changes" pattern — rather than in an effect, which
+  // with it. The reset adjusts state during render: the React-documented
+  // "reset when a prop changes" pattern, rather than in an effect, which
   // would trip react(set-state-in-effect) and skip compiler optimization.
   const [overrides, setOverrides] = useState<Record<string, ArtifactSummary>>({})
   const [rowError, setRowError] = useState<{ artifactId: string; err: ApiRequestError } | null>(null)
