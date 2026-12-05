@@ -18,6 +18,7 @@ import { useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { isDoneStatus, recoverLevel } from '../../lib/api-levels'
+import type { LevelSummary } from '../../lib/api-levels'
 import {
   deriveResume,
   levelStatusLabel,
@@ -156,6 +157,27 @@ export default function Dashboard() {
 
 /* ---------- level status list ---------- */
 
+// Stage statuses the recover endpoint rejects outright with ROUND_ENDED
+// (backend/app/routers/levels.py, recover_missed_level); every other stage
+// status passes the server's status check.
+const RECOVER_BLOCKED_STAGE_STATUSES = new Set(['ended', 'evaluating', 'released', 'final'])
+
+/**
+ * Frontend mirror of the recover endpoint's ROUND_ENDED gate: the stage must
+ * not have moved past its window, and the participant's own effective end
+ * (ends_at_effective, computed server-side with the same flow._effective_end
+ * the endpoint compares) plus grace must still cover the server-corrected
+ * now. Advisory only — the server stays authoritative; an unknown clock or a
+ * window-less stage keeps the action offered so server truth can decide.
+ */
+function recoverWindowPlausiblyOpen(row: LevelSummary, nowMs: number | null): boolean {
+  if (RECOVER_BLOCKED_STAGE_STATUSES.has(row.status)) return false
+  if (row.ends_at_effective === null || nowMs === null) return true
+  const effEndMs = new Date(row.ends_at_effective).getTime()
+  if (Number.isNaN(effEndMs)) return true
+  return nowMs <= effEndMs + row.grace_seconds * 1000
+}
+
 function LevelListCard({
   levelsQ,
   progressQ,
@@ -166,6 +188,7 @@ function LevelListCard({
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const pointer = progressQ.data?.pointer ?? null
+  const nowMs = useServerNow()
   const [recovering, setRecovering] = useState<number | null>(null)
   const [recoverFailure, setRecoverFailure] = useState<{ levelNo: number; err: ApiRequestError } | null>(null)
 
@@ -174,7 +197,9 @@ function LevelListCard({
   // and team queries invalidate, so the pointer-derived resume card follows
   // the reopened level; server errors (ROUND_ENDED when the window or grace
   // closed, VALIDATION_ERROR for a non-missed level) surface verbatim with a
-  // Retry control.
+  // Retry control. One recover at a time by intent: each successful recover
+  // moves the shared pointer back, so parallel recovers would race the
+  // pointer to an arbitrary last writer.
   async function runRecover(levelNo: number) {
     setRecoverFailure(null)
     setRecovering(levelNo)
@@ -214,10 +239,22 @@ function LevelListCard({
       {levelsQ.isError && <ErrorBanner error={levelsQ.error} />}
       {levelsQ.data && (
         <div className="stack">
+          {/* The banner sits above the rows so it stays visible on a long list. */}
+          {recoverFailureBanner}
           {levelsQ.data.levels.map((l) => {
             const isCurrent = pointer !== null && pointer.level_no === l.level_no && pointer.node !== 'done'
             const done = isDoneStatus(l.participant_status)
             const missed = l.participant_status === 'missed'
+            // The recover gate is enforced server-side; this mirror only
+            // decides whether offering the action makes sense. It reuses the
+            // row's ends_at_effective, which the backend computes with the
+            // same flow._effective_end the recover endpoint compares against,
+            // so a window the server would reject with ROUND_ENDED renders a
+            // muted chip instead of an always-failing button. An unknown
+            // clock (nowMs null) keeps the button: server truth stays the
+            // fallback for every case the mirror cannot see (personal time
+            // adjustments added after the auto-submit sweep ran, for one).
+            const recoverOffered = missed && recoverWindowPlausiblyOpen(l, nowMs)
             return (
               <div key={l.level_no} className="kv-row" style={{ alignItems: 'center' }}>
                 <span style={{ display: 'flex', gap: 10, alignItems: 'center', minWidth: 0 }}>
@@ -229,10 +266,15 @@ function LevelListCard({
                 </span>
                 <span style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                   <StatusChip value={l.participant_status} />
-                  {missed && (
+                  {recoverOffered && (
                     <Button size="sm" onClick={() => void runRecover(l.level_no)} disabled={recovering !== null}>
                       {recovering === l.level_no ? 'Recovering...' : 'Recover'}
                     </Button>
+                  )}
+                  {missed && !recoverOffered && (
+                    <Chip tone="muted" title="The level window plus grace has closed, so the level can no longer be reopened">
+                      window closed
+                    </Chip>
                   )}
                   {isCurrent && pointer?.node === 'exec' && (
                     <Button size="sm" onClick={() => navigate(`/level/${l.level_no}/run`)}>
@@ -249,7 +291,6 @@ function LevelListCard({
               </div>
             )
           })}
-          {recoverFailureBanner}
         </div>
       )}
     </Panel>
