@@ -570,8 +570,21 @@ def test_staff_route_family_lists_share_one_source():
     )
 
     # (2) The vite dev proxy: one regex key per exact forbidden tuple
-    # (FastAPI {param} placeholders -> [^/]+ segments).
-    regex_keys = set(re.findall(r"'\^(/v1/[^']+)\$':", proxy_block))
+    # (FastAPI {param} placeholders -> [^/]+ segments), anchored with the
+    # slice-7 stack-review P2 HARDENED anchor. Vite matches a ^-regex key
+    # against the FULL request URL including the query string, so a bare
+    # '$' anchor silently drops query-carrying requests (e.g.
+    # /v1/auth/register?source=admin) through this table onto the
+    # participant upstream; the keys therefore end in (\?|$) — written
+    # (\\?|$) in the TS source. The pinning requires that hardened form:
+    # a bare '$' key fails the first assert, a missing key fails the loop.
+    raw_regex_keys = re.findall(r"'\^(/v1/[^']+)':", proxy_block)
+    bare_anchors = [k for k in raw_regex_keys if k.endswith("$") and not k.endswith(r"(\\?|$)")]
+    assert not bare_anchors, (
+        "vite staffProxy regex keys lost the (\\?|$) query-string hardening "
+        f"(a bare '$' anchor drops ?query requests onto the participant upstream): {bare_anchors}"
+    )
+    regex_keys = {m.group(1) for k in raw_regex_keys if (m := re.fullmatch(r"(.+)\(\\\\\?\|\$\)$", k))}
     for _method, path in FORBIDDEN_PARTICIPANT_ROUTES:
         vite_shape = re.sub(r"\{[^}]+\}", "[^/]+", path)
         assert vite_shape in regex_keys, f"vite staffProxy is missing the relocated staff route {path}"

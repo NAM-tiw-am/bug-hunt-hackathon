@@ -108,8 +108,9 @@ This file governs any AI agent or human contributor working in
 ## Testing gates
 
 - `cd backend && pytest` must pass in full before any backend change merges. Do not use a hardcoded test count as evidence.
-- `scripts/e2e_journey.py` (needs running API + worker + seeded DB)
-  before any release-worthy change.
+- `scripts/e2e_journey.py --base http://127.0.0.1:8100 --staff-base http://127.0.0.1:8101`
+  (needs the running three-process split stack from `scripts/run_dev.sh` and a
+  seeded DB) before any release-worthy change.
 - `cd frontend && npm run build` must be clean; no TODO/Lorem/XXX anywhere.
 
 ## Finishing a task

@@ -41,7 +41,7 @@ cd backend && python seed.py --reset
 scripts/run_dev.sh
 
 # terminal 3: worker
-cd backend && python worker.py
+cd backend && python evaluator_worker.py  # REM-002: the identity-pinned evaluator entrypoint (worker.py is legacy-only)
 
 # terminal 4: synthetic over-cap dev probe, not a qualifying cap rehearsal
 python scripts/load_test.py --base http://127.0.0.1:8100 --users 60 --seconds 300
