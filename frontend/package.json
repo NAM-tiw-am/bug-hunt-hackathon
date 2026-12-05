@@ -9,7 +9,8 @@
     "typecheck:functions": "tsc --noEmit -p tsconfig.functions.json",
     "lint": "oxlint",
     "test": "node --test",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "preview:staff": "vite preview --config vite.config.staff.ts"
   },
   "dependencies": {
     "@codemirror/autocomplete": "6.20.4",
