@@ -57,15 +57,20 @@ class WorkspaceSubmitIn(BaseModel):
 
 
 def _member(s, p: Principal) -> dict:
-    # DECISIONS.md D-2: deterministic interim pending owner Q3; upgrade path = explicit active-event selection contract.
+    # DECISIONS.md D-2/Q3 RESOLVED (review round 3, M3): the caller's explicit
+    # active-event selection (app.participant_event_selections, set only through the
+    # validated POST /v1/me/events/{id}/activate route) takes precedence; the
+    # recorded deterministic fallback (live first, then newest) applies when no
+    # selection exists. A NULL selection keeps the fallback ordering
+    # byte-for-byte.
     row = (
         s.execute(
             text(
                 "SELECT tm.team_id, t.event_id, e.tenant_id, e.status AS event_status "
-                "FROM app.team_members tm JOIN app.teams t ON t.id = tm.team_id "
+                "FROM app.team_members tm JOIN app.teams t ON t.id = tm.team_id LEFT JOIN app.participant_event_selections sel ON sel.user_id = tm.user_id "
                 "JOIN app.events e ON e.id = t.event_id "
                 "WHERE tm.user_id = CAST(:u AS uuid) AND e.tenant_id = CAST(:tid AS uuid) "
-                "ORDER BY (e.status = 'live') DESC, e.created_at DESC, t.event_id, tm.team_id LIMIT 1"
+                "ORDER BY (t.event_id = sel.event_id) DESC NULLS LAST, (e.status = 'live') DESC, e.created_at DESC, t.event_id, tm.team_id LIMIT 1"
             ),
             {"u": p.id, "tid": p.tenant_id},
         )

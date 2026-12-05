@@ -427,7 +427,12 @@ def scan_and_submit() -> int:
         for stage in expired:
             stage_info = dict(stage)
             for user_id in _pending_participants(session, str(stage["id"]), int(stage["ordinal"])):
-                # DECISIONS.md D-2: deterministic interim pending owner Q3; upgrade path = explicit active-event selection contract.
+                # DECISIONS.md D-2/Q3 RESOLVED (review round 3, M3): the caller's explicit
+                # active-event selection (app.participant_event_selections, set only through the
+                # validated POST /v1/me/events/{id}/activate route) takes precedence; the
+                # recorded deterministic fallback (live first, then newest) applies when no
+                # selection exists. A NULL selection keeps the fallback ordering
+                # byte-for-byte.
                 member = (
                     session.execute(
                         text(
