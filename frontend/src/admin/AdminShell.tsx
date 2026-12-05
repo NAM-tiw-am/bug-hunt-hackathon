@@ -8,7 +8,7 @@ import { Wordmark } from '../components/chrome'
 import { Button, Chip } from '../ui/components'
 import { ToastProvider } from './ui'
 import { BellIcon, ClipboardCheckIcon, GridIcon, IncidentIcon, KeyIcon, LogoutIcon, MenuIcon, ServerIcon, SlidersIcon, TrophyIcon, UsersIcon } from './icons'
-import { SettingsIcon as GearIcon, ShieldIcon } from '../ui/icons'
+import { SettingsIcon as GearIcon, ShieldIcon, SidequestIcon } from '../ui/icons'
 import { fmtDateTime } from '../lib/format'
 import { loadReadAnnouncementIds, markAllAnnouncementsRead, markAnnouncementRead, useStaffAnnouncements, type StaffAnnouncement } from './useStaffAnnouncements'
 import { SelectedEventErrorBanner, SelectedEventProvider, useSelectedEvent } from './SelectedEvent'
@@ -35,6 +35,7 @@ const NAV: NavItem[] = [
 const OPERATIONS_NAV: NavItem[] = [
   { to: '/admin/operations', label: 'Live Operations', icon: ShieldIcon },
   { to: '/admin/challenges', label: 'Challenge Tools', icon: ClipboardCheckIcon },
+  { to: '/admin/sidequest', label: 'Side Quest', icon: SidequestIcon },
   { to: '/admin/notifications', label: 'Notification Centre', icon: BellIcon },
 ]
 

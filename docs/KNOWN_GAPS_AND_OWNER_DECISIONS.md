@@ -73,7 +73,10 @@ enforce the blocking ones).
    blessings) is recorded in commit `5f6111d`.
    Owner decision: two-reviewer sign-off of the injected packages; blocks READY.
 4. Level 3 side-quest definition. The level is wired end to end but the side
-   quest content is organizer input. 
+   quest content is organizer input. **Authoring capability delivered (2026-12-04, branch
+   `feat/l3-sidequest-versioned-authoring`):** organizers can now add the side quest themselves
+   through the console (versioned revisions, previews, audited publish, package import; see
+   `docs/ADMIN_CONSOLE_GAPS_SPEC.md` ADM-GAP-06D). 
    Owner decision: allow the admin or organizers to add the side quest , side quests are implanted in both Marina, Marina they will be part of repo ; blocks
    READY.
 5. Level 4 test/documentation rubric and reviewer allocation. The review

@@ -225,6 +225,15 @@ owner decision packet Q1/Q2/Q4, pending ratification):
   `sidequest.material_fingerprint`) so an event records which revision of
   the material it ran with; the pack itself never leaves organizer-restricted
   storage.
+  Console-authored side-quest revisions add a second, separate provenance record: each
+  published revision in `app.sidequest_revisions` carries a content fingerprint over the
+  authored document (and the frozen Level 3 stage-config copy fingerprints the participant
+  slice it ships). Recomputing either fingerprint after a content change records WHICH
+  revision ran with the event and implies NO scoring change: award units, the cap and the
+  component weights stay exactly as frozen here, and the ledger path for side quests is
+  unchanged. The published `max_points` on a revision must equal the frozen
+  `sidequest.cap_points_per_team_per_stage`; publishing fails closed otherwise so the
+  participant promise can never exceed what the ledger enforces.
 - Bonus entries are component ctf_bonus, kind bonus. They never interact with
   the main-score components or the penalty cap.
 - Concurrent verification is serialized twice before the max_awards count and

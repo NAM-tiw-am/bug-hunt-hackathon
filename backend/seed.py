@@ -777,6 +777,12 @@ def main(
                 # The explicit ledger truncation keeps the intent visible even
                 # though the CASCADE above usually already includes it.
                 "TRUNCATE app.score_ledger_entries RESTART IDENTITY CASCADE",
+                # 0036: authored side-quest revisions are append-only for every
+                # runtime role (the row trigger rejects DELETE), so the reset
+                # clears them here under the same replica-role bypass the
+                # append-only ledger uses. Referenced rows (events, stages,
+                # users) are deleted later in the app-role pass.
+                "DELETE FROM app.sidequest_revisions",
                 # REM-002 Wave 3: the gt ground-truth DELETEs run on THIS
                 # privileged owner connection, not on the gt_author session
                 # below — the authoring role deliberately holds no DELETE and

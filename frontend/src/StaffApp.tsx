@@ -17,6 +17,7 @@ import AdminInfrastructure from './pages/admin/Infrastructure'
 import AdminSetup from './pages/admin/Setup'
 import AdminAccounts from './pages/admin/AdminAccounts'
 import AdminNotificationCentre from './pages/admin/NotificationCentre'
+import AdminSidequestEditor from './pages/admin/SidequestEditor'
 import AdminGroundTruthBugs from './pages/admin/GroundTruthBugs'
 import AdminGroundTruthFlags from './pages/admin/GroundTruthFlags'
 import AdminLogin from './pages/admin/AdminLogin'
@@ -76,6 +77,8 @@ export default function StaffApp() {
         <Route path="notifications" element={<AdminNotificationCentre />} />
         <Route path="operations" element={<AdminDashboard />} />
         <Route path="challenges" element={<AdminChallengeTools />} />
+        {/* ADM-GAP-06D: structured side-quest authoring with versioned revisions */}
+        <Route path="sidequest" element={<AdminSidequestEditor />} />
         {/* Ground-truth authoring (REM-002): staff-only surfaces; challenge
             answer-key bugs/flags behind step-up + sealed-version rules. They
             live ONLY in this artifact; the participant build cannot reach

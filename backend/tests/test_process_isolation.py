@@ -652,6 +652,9 @@ _STAFF_ROUTE_INVENTORY = frozenset(
         ("GET", "/v1/admin/events/{event_id}/participants"),
         ("GET", "/v1/admin/events/{event_id}/progress"),
         ("GET", "/v1/admin/events/{event_id}/readiness"),
+        ("GET", "/v1/admin/events/{event_id}/sidequest/revisions"),
+        ("GET", "/v1/admin/events/{event_id}/sidequest/revisions/{version_no}"),
+        ("GET", "/v1/admin/events/{event_id}/sidequest/revisions/{version_no}/preview"),
         ("GET", "/v1/admin/events/{event_id}/teams"),
         ("GET", "/v1/admin/execution/challenges/{challenge_version_id}/commands"),
         ("GET", "/v1/admin/execution/health"),
@@ -701,6 +704,9 @@ _STAFF_ROUTE_INVENTORY = frozenset(
         ("POST", "/v1/admin/events/{event_id}/participants"),
         ("POST", "/v1/admin/events/{event_id}/readiness/{key}"),
         ("POST", "/v1/admin/events/{event_id}/repo-options"),
+        ("POST", "/v1/admin/events/{event_id}/sidequest/import"),
+        ("POST", "/v1/admin/events/{event_id}/sidequest/revisions"),
+        ("POST", "/v1/admin/events/{event_id}/sidequest/revisions/{version_no}/publish"),
         ("POST", "/v1/admin/events/{event_id}/stages"),
         ("POST", "/v1/admin/events/{event_id}/status"),
         ("POST", "/v1/admin/events/{event_id}/teams"),
@@ -745,6 +751,7 @@ _STAFF_ROUTE_INVENTORY = frozenset(
         ("POST", "/v1/testing/faults"),
         ("POST", "/v1/testing/lease"),
         ("POST", "/v1/testing/revoke-membership"),
+        ("PUT", "/v1/admin/events/{event_id}/sidequest/revisions/{version_no}"),
     }
 )
 

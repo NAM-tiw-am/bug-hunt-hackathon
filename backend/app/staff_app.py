@@ -108,6 +108,7 @@ from .routers import (
     admin_gt,
     admin_levels,
     admin_malpractice,
+    admin_sidequest,
     announcements,
     auth,
     execution_admin,
@@ -129,6 +130,7 @@ STAFF_ROUTERS = (
     admin_gt,
     admin_levels,
     admin_malpractice,
+    admin_sidequest,
     workspace_admin,
     execution_admin,
 )

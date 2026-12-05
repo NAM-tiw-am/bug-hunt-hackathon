@@ -132,7 +132,15 @@ def _level_content_readiness_blockers(session, event_id: str) -> list[str]:
       unit source app.award_units resolves (missing mapping = artifacts
       cannot score);
     - the side-quest award material in the event config (sidequest.award_units
-      + cap), which SCORING_MODEL.md §4 documents and verify_flag enforces.
+      + cap), which SCORING_MODEL.md §4 documents and verify_flag enforces;
+    - the structured side-quest revision (register line 47 P1 (P1 side-quest content) / ADM-GAP-06D):
+      when a published revision exists in app.sidequest_revisions, the Level 3
+      stage config must carry exactly that revision's participant content with
+      a correct content fingerprint, and vice versa a frozen stage-config
+      block must be complete and tamper-free. Authoring happens in the
+      versioned side-quest editor; a draft revision is never a blocker, but a
+      published revision that never reached the frozen stage config (or a
+      stale/tampered one) is.
 
     Events WITHOUT level stages (a classic single-stage event) are not
     gated: the check applies only when the four-level flow was provisioned.
@@ -141,11 +149,12 @@ def _level_content_readiness_blockers(session, event_id: str) -> list[str]:
     pass).
     """
     from ..award_units import REPAIR_TICKETS_CONFIG_KEY
+    from ..sidequest import drift_between_revision_and_stage_config, validate_stage_config_sidequest
 
     rows = (
         session.execute(
             text(
-                "SELECT ordinal, name, config, "
+                "SELECT id, ordinal, name, config, "
                 "(SELECT config FROM app.events WHERE id = CAST(:e AS uuid)) AS event_config "
                 "FROM app.stages WHERE event_id = CAST(:e AS uuid) AND kind = 'level' AND ordinal IN (3, 4)"
             ),
@@ -155,13 +164,68 @@ def _level_content_readiness_blockers(session, event_id: str) -> list[str]:
         .all()
     )
     blockers: list[str] = []
+    l3_row = None
     for row in rows:
         cfg = row["config"] or {}
         label = f"Level {int(row['ordinal'])} stage ({row['name']})"
+        if int(row["ordinal"]) == 3:
+            l3_row = row
         if int(row["ordinal"]) == 3 and not (cfg.get("workspace_brief_md") or "").strip():
             blockers.append(f"{label}: missing the Level 3 workspace brief (workspace_brief_md)")
         if not (isinstance(cfg.get(REPAIR_TICKETS_CONFIG_KEY), dict) and cfg[REPAIR_TICKETS_CONFIG_KEY]):
             blockers.append(f"{label}: missing the frozen repair-ticket mapping (repair_tickets)")
+        # Structured side-quest completeness (when the authoring workflow has
+        # been used): a frozen block must be complete, tamper-free and carry a
+        # correct content fingerprint. Absence of both block and revisions is
+        # the pre-authoring state and stays governed by the checks above.
+        if int(row["ordinal"]) == 3 and cfg.get("sidequest") is not None:
+            for problem in validate_stage_config_sidequest(cfg["sidequest"]):
+                blockers.append(f"{label}: {problem}")
+    if l3_row is not None:
+        # A published revision must have reached the frozen stage config and
+        # must be the one the frozen package carries (no stale copy, no silent
+        # in-place mutation of a reviewed rubric: corrections are new
+        # revisions published through the editor).
+        latest = (
+            session.execute(
+                text(
+                    "SELECT version_no, content FROM app.sidequest_revisions "
+                    "WHERE stage_id = CAST(:s AS uuid) AND status = 'published' "
+                    "ORDER BY version_no DESC LIMIT 1"
+                ),
+                {"s": str(l3_row["id"])},
+            )
+            .mappings()
+            .first()
+        )
+        stage_block = (l3_row["config"] or {}).get("sidequest")
+        label = f"Level 3 stage ({l3_row['name']})"
+        if stage_block is not None and not isinstance(stage_block, dict):
+            # A hand-edited non-object block is already named by the
+            # completeness pass above; without this guard the version
+            # comparison below would turn it into an AttributeError 500.
+            blockers.append(f"{label}: the stage config sidequest block must be an object")
+        elif latest is None:
+            if stage_block is not None:
+                blockers.append(
+                    f"{label}: the stage config carries a side-quest block but no published "
+                    "revision exists in app.sidequest_revisions (publish a revision through the editor)"
+                )
+        elif stage_block is None:
+            blockers.append(
+                f"{label}: side-quest revision {int(latest['version_no'])} is published but the "
+                "frozen stage config does not carry it (publish the revision into the stage config)"
+            )
+        else:
+            if stage_block.get("version") != int(latest["version_no"]):
+                blockers.append(
+                    f"{label}: the frozen stage config carries side-quest revision "
+                    f"{stage_block.get('version')} but the latest published revision is "
+                    f"{int(latest['version_no'])}; publish the newer revision"
+                )
+            else:
+                for problem in drift_between_revision_and_stage_config(latest["content"], stage_block):
+                    blockers.append(f"{label}: {problem}")
     if rows:
         ev_cfg = rows[0]["event_config"] or {}
         sidequest = ev_cfg.get("sidequest")
