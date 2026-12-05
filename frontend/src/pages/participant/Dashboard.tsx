@@ -37,10 +37,18 @@ import { api, ApiRequestError } from '../../lib/api'
 import type { LeaderboardResponse } from '../../lib/types'
 import { useAuth } from '../../lib/auth'
 import { fmtDateTime, fmtPoints } from '../../lib/format'
-import { Button, Chip, EmptyState, ErrorBanner, LoadingShell, Panel, SectionHeading, StatusChip } from '../../ui/components'
+import { PageHeader, Panel, Progress, Stat, StatGrid, Button, Chip, EmptyState, ErrorBanner, LoadingShell, StatusChip } from '../../ui/components'
+import {
+  ChevronRightIcon,
+  ReceiptIcon,
+  ShieldIcon,
+  SubmitArrowIcon,
+  TrophyIcon,
+  UserIcon,
+} from '../../ui/icons'
 
 export default function Dashboard() {
-  const { user, acceptRules } = useAuth()
+  const { acceptRules } = useAuth()
   const navigate = useNavigate()
   const nowMs = useServerNow()
   const levelsQ = useLevelsQuery()
@@ -72,17 +80,17 @@ export default function Dashboard() {
   }, [levelsError])
 
   return (
-    <div>
+    <div className="console-page">
       <EventProgressBar levels={levelsQ.data} progress={progressQ.data} nowMs={nowMs} />
-      <div className="wrap-wide page">
+      <div>
         <EventWarnings levels={levelsQ.data} progress={progressQ.data} nowMs={nowMs} deadlineModal={false} />
 
-        <header style={{ display: 'flex', flexWrap: 'wrap', gap: 14, alignItems: 'baseline', marginBottom: 18 }}>
-          <span className="exhibit-num">EX-01</span>
-          <h1 className="display" style={{ margin: 0 }}>Dashboard</h1>
-          {teamQ.data && <Chip tone="info" size="lg">{teamQ.data.team_name}</Chip>}
-          {user && <span className="muted small">Signed in as {user.name}</span>}
-        </header>
+        <PageHeader
+          eyebrow="Participant console / Fall Back"
+          title="Dashboard"
+          lede="Your team, your position, and the work still ahead. Progression, points, and standings all come from the server."
+          chips={teamQ.data ? <Chip tone="info" size="lg">{teamQ.data.team_name}</Chip> : undefined}
+        />
 
         {teamQ.data?.repo_option && (
           <p className="small muted" style={{ marginTop: -8 }}>
@@ -139,13 +147,48 @@ export default function Dashboard() {
           </div>
         </div>
 
-        <SectionHeading num="EX-07" title="Records" note="v1 compatibility surfaces" />
-        <p className="small muted">
-          Submission history, per-stage results and account sessions live on their case file pages:{' '}
-          <Link to="/app/submissions">Submissions</Link>, <Link to="/app/results">Results</Link>,{' '}
-          <Link to="/app/leaderboard">Leaderboard</Link>, <Link to="/app/account">Account</Link>. Event rules and details:{' '}
-          <Link to="/event">Event details</Link>, <Link to="/rules">Rules</Link>.
-        </p>
+        <Panel exhibit="EX-07" title="Records" className="records-panel">
+          <div className="quick-actions">
+            <Link to="/app/submissions">
+              <span className="quick-actions__icon"><SubmitArrowIcon size={16} /></span>
+              <span>
+                <strong>Flag submissions</strong>
+                <small>Receipts for every flag and bug report you file</small>
+              </span>
+              <ChevronRightIcon size={14} />
+            </Link>
+            <Link to="/app/results">
+              <span className="quick-actions__icon"><ReceiptIcon size={16} /></span>
+              <span>
+                <strong>Results</strong>
+                <small>Per-stage verdicts once the server releases them</small>
+              </span>
+              <ChevronRightIcon size={14} />
+            </Link>
+            <Link to="/app/leaderboard">
+              <span className="quick-actions__icon"><TrophyIcon size={16} /></span>
+              <span>
+                <strong>Leaderboard</strong>
+                <small>Published standings for each level</small>
+              </span>
+              <ChevronRightIcon size={14} />
+            </Link>
+            <Link to="/app/account">
+              <span className="quick-actions__icon"><UserIcon size={16} /></span>
+              <span>
+                <strong>Account</strong>
+                <small>Sessions, device list, and sign-out</small>
+              </span>
+              <ChevronRightIcon size={14} />
+            </Link>
+          </div>
+          <p className="small muted" style={{ marginTop: 12, display: 'flex', gap: 6, alignItems: 'center' }}>
+            <ShieldIcon size={13} />
+            <span>
+              Event rules and details: <Link to="/event">Event details</Link>, <Link to="/rules">Rules</Link>.
+            </span>
+          </p>
+        </Panel>
       </div>
     </div>
   )
@@ -234,7 +277,7 @@ function LevelListCard({
       {!levelsQ.data && !levelsQ.isError && <LoadingShell label="Loading levels" />}
       {levelsQ.isError && <ErrorBanner error={levelsQ.error} />}
       {levelsQ.data && (
-        <div className="stack">
+        <div>
           {/* The banner sits above the rows so it stays visible on a long list. */}
           {recoverFailureBanner}
           {levelsQ.data.levels.map((l) => {
@@ -252,16 +295,22 @@ function LevelListCard({
             // adjustments added after the auto-submit sweep ran, for one).
             const recoverOffered = missed && recoverWindowPlausiblyOpen(l, nowMs)
             return (
-              <div key={l.level_no} className="kv-row" style={{ alignItems: 'center' }}>
-                <span style={{ display: 'flex', gap: 10, alignItems: 'center', minWidth: 0 }}>
-                  <span className="exhibit-num">L{l.level_no}</span>
-                  <span style={{ display: 'grid' }}>
-                    <span>{l.name}</span>
-                    <span className="small muted">{l.gate_reason}</span>
+              <div
+                key={l.level_no}
+                className={`level-row ${isCurrent ? 'is-current' : ''} ${done ? 'is-completed' : ''} ${missed ? 'is-locked' : ''}`}
+              >
+                <span className="level-row__node">{String(l.level_no).padStart(2, '0')}</span>
+                <span className="level-row__main">
+                  <span className="level-row__title">
+                    <strong>{l.name}</strong>
+                    <StatusChip value={l.participant_status} />
+                    {isCurrent && <span className="level-row__now">NOW</span>}
+                  </span>
+                  <span className="level-row__meta">
+                    {l.gate_reason || (l.max_points !== null ? `Max ${fmtPoints(l.max_points)} points` : '')}
                   </span>
                 </span>
-                <span style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                  <StatusChip value={l.participant_status} />
+                <span style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                   {recoverOffered && (
                     <Button size="sm" onClick={() => void runRecover(l.level_no)} disabled={recovering !== null}>
                       {recovering === l.level_no ? 'Recovering...' : 'Recover'}
@@ -302,7 +351,7 @@ function TeamCard() {
       {!teamQ.data && !teamQ.isError && <LoadingShell label="Loading team" />}
       {teamQ.isError && <ErrorBanner error={teamQ.error} />}
       {teamQ.data && (
-        <div className="table-scroll">
+        <div className="table-scroll table-dense">
           <table className="table">
             <caption className="sr-only">Team members and per-level status</caption>
             <thead>
@@ -357,11 +406,16 @@ function PointsCard({
       {!data && !pointsQ.isError && <LoadingShell label="Loading points" />}
       {pointsQ.isError && <ErrorBanner error={pointsQ.error} />}
       {data && (
-        <div style={{ display: 'grid', gap: 10 }}>
-          <div style={{ display: 'flex', alignItems: 'baseline', gap: 12 }}>
-            <span className="countdown" style={{ fontSize: '2.2rem' }}>{data.points === null ? 'Calculating...' : fmtPoints(data.points)}</span>
-            <span className="overline">Total points</span>
-          </div>
+        <div className="stack">
+          <StatGrid ariaLabel="Points summary">
+            <Stat
+              label="Total points"
+              value={data.points === null ? 'Calculating' : fmtPoints(data.points)}
+              sub={data.released ? 'Released evaluations' : 'Waiting on evaluation release'}
+              tone="signal"
+            />
+            <Stat label="Completed levels" value={String(completedLevels.length)} sub="of 4 levels" />
+          </StatGrid>
           {completedLevels.map((level) => {
             const result = pointsByLevel.get(level.level_no)
             const maxPoints = result?.max_points ?? level.max_points
@@ -374,9 +428,14 @@ function PointsCard({
                     ? fmtPoints(result.score)
                     : `${fmtPoints(result.score)} / ${fmtPoints(maxPoints)}`
             return (
-              <div key={level.level_no} className="kv-row">
-                <span className="kv-key">L{level.level_no}</span>
-                <span className="kv-val">{value}</span>
+              <div key={level.level_no} className="stack" style={{ gap: 6 }}>
+                <div className="kv-row">
+                  <span className="kv-key">L{level.level_no}</span>
+                  <span className="kv-val">{value}</span>
+                </div>
+                {result?.evaluation_status === 'complete' && maxPoints !== null && (
+                  <Progress value={result.score ?? 0} total={maxPoints} tone="info" label={`Level ${level.level_no} score against its maximum`} />
+                )}
               </div>
             )
           })}
@@ -451,35 +510,71 @@ function LeaderboardCard({
         <EmptyState title="No results published yet" note="The server publishes snapshots as evaluations finish." />
       )}
       {boardQ.data?.visible && boardQ.data.snapshot && (
-        <div className="table-scroll">
-          <table className="table">
-            <caption className="sr-only">Leaderboard for the selected level</caption>
-            <thead>
-              <tr>
-                <th scope="col">Rank</th>
-                <th scope="col">Team</th>
-                <th scope="col">Points</th>
-              </tr>
-            </thead>
-            <tbody>
-              {boardQ.data.snapshot.rows.map((r) => (
-                <tr key={r.team_id} className={r.team_id === myTeamId ? 'highlight-row' : ''}>
-                  <td className="num">{r.rank}</td>
-                  <td>
-                    {r.team_name}
-                    {r.team_id === myTeamId && <span className="chip chip-tone-signal" style={{ marginLeft: 8 }}>your team</span>}
-                  </td>
-                  <td className="num">{fmtPoints(r.score)}</td>
+        <>
+          <LeaderboardPodium rows={boardQ.data.snapshot.rows.slice(0, 3)} myTeamId={myTeamId} />
+          <div className="table-scroll table-dense">
+            <table className="table">
+              <caption className="sr-only">Leaderboard for the selected level</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Rank</th>
+                  <th scope="col">Team</th>
+                  <th scope="col">Points</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+              </thead>
+              <tbody>
+                {boardQ.data.snapshot.rows.map((r) => (
+                  <tr key={r.team_id} className={r.team_id === myTeamId ? 'highlight-row' : ''}>
+                    <td className="num">{r.rank}</td>
+                    <td>
+                      {r.team_name}
+                      {r.team_id === myTeamId && <span className="chip chip-tone-signal" style={{ marginLeft: 8 }}>your team</span>}
+                    </td>
+                    <td className="num">{fmtPoints(r.score)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
       )}
       {boardQ.data?.visible && boardQ.data.snapshot && (
         <p className="small muted">Snapshot generated {fmtDateTime(boardQ.data.snapshot.generated_at)}</p>
       )}
     </Panel>
+  )
+}
+
+/**
+ * Top-of-board place cards for the three leading teams (arena podium
+ * composition). Pure presentation over the published snapshot rows: rank,
+ * team name, and score come verbatim from the server payload.
+ */
+function LeaderboardPodium({
+  rows,
+  myTeamId,
+}: {
+  rows: Array<{ team_id: string; team_name: string; rank: number; score: number }>
+  myTeamId: string | undefined
+}) {
+  if (rows.length === 0) return null
+  return (
+    <div className="podium">
+      {rows.map((r) => (
+        <div
+          key={r.team_id}
+          className={`podium__card ${r.rank === 1 ? 'is-place-1' : ''} ${r.team_id === myTeamId ? 'is-own' : ''}`}
+        >
+          <span className="podium__rank">RANK {r.rank}</span>
+          <strong>{r.team_name}</strong>
+          <span className="podium__score">
+            {fmtPoints(r.score)}
+            <small>pts</small>
+          </span>
+          {r.team_id === myTeamId && <span className="podium__you">Your team</span>}
+        </div>
+      ))}
+    </div>
   )
 }
 

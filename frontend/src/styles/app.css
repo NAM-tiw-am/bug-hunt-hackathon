@@ -1519,6 +1519,12 @@ table.table {
    quick-action rows: layout rules ported from the pre-101 prototype and
    rewritten against tokens (no one-off hex, radius cap, no shadows). */
 
+/* Content width container for console pages inside the shell main region. */
+.console-page {
+  max-width: 1180px;
+  margin: 0 auto;
+}
+
 /* Console density modifier for tables inside panels. */
 .table-dense {
   border: 0;
