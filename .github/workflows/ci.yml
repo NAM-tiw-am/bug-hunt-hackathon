@@ -44,6 +44,14 @@ jobs:
       # One cached virtualenv shared by every backend job (quality, each test
       # shard, e2e). The key tracks the requirements files, so the install runs
       # once per requirements change instead of eight times per pipeline.
+      # NOTE (PR #125 lock split): this venv deliberately cold-resolves the
+      # requirement FLOORS (requirements.txt + requirements-dev.txt) rather
+      # than installing backend/requirements.lock - a cold cache miss
+      # re-resolves the ranges against the index, which is the canary that
+      # catches new upstream releases breaking the floors (the
+      # opentelemetry-api 1.46.0 get_logger break surfaced exactly here). The
+      # reproducible hashed install is the runtime image's: container-smoke
+      # builds the Dockerfile, which installs the lock with --require-hashes.
       - name: Cache backend virtualenv
         id: backend-venv
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0 (actions/cache)
@@ -453,6 +461,15 @@ jobs:
       - name: Build frontend (tsc -b && vite build)
         run: npm run build
         working-directory: frontend
+      # Stack review P2 (PR #127): `npm run build` only typechecks the SPA
+      # tsconfig project (tsconfig.app.json includes src/) - the Pages
+      # Functions under frontend/functions/ run in production but were never
+      # compiled by this gate, so a green build proved nothing about them.
+      # Typecheck them as their own gate (tsconfig.functions.json +
+      # @cloudflare/workers-types for the PagesFunction runtime globals).
+      - name: Typecheck Pages Functions (tsc --noEmit -p tsconfig.functions.json)
+        run: npm run typecheck:functions
+        working-directory: frontend
 
   # ------------------------------------------------ challenge option B tests ---
   # The clean FastAPI tree has its own pytest suite, next to the Option A
@@ -542,6 +559,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (actions/checkout)
       - name: Build the backend image
+        # The image cold-installs backend/requirements.lock with
+        # --require-hashes (reproducible; see the lock header) - this job is
+        # the CI consumer of the lock, per the split note in backend-quality.
         run: docker compose build
       - name: Boot the stack and wait for db-init + healthy api/worker
         run: docker compose up --wait --wait-timeout 300

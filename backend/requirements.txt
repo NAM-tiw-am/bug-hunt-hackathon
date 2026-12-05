@@ -1,6 +1,12 @@
+# Compiled, hashed lock for this file: backend/requirements.lock (the
+# runtime image installs the lock; the CI venv jobs resolve these floors).
 # fastapi 0.165.0: security bump (fastapi 0.128.0 pinned starlette 0.50.0, which carries
 # PYSEC-2026-161/-2280/-2281/-248/-249; all fixed in starlette >= 1.3.1).
 fastapi==0.165.0
+# opentelemetry-api 1.46.0 breaks fastapi telemetry get_logger (_mount_prefix);
+# 1.46.1 carries the fix - require it. Same constraint as
+# challenge-app-option-b/requirements.txt on main.
+opentelemetry-api>=1.46.1
 starlette>=1.3.1
 uvicorn[standard]==0.44.0
 sqlalchemy>=2.0.44
