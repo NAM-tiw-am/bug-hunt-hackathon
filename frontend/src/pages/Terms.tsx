@@ -3,13 +3,13 @@ import { Chip, Panel } from '../ui/components'
 export default function Terms() {
   return (
     <div className="wrap page stack" style={{ maxWidth: 'min(100%, 800px)' }}>
-      <header style={{ display: 'grid', gap: 10, paddingTop: 10 }}>
+      <header className="scroll-reveal" style={{ display: 'grid', gap: 10, paddingTop: 10 }}>
         <span className="exhibit-num">EX-TERMS</span>
         <h1 className="display" style={{ margin: 0 }}>Terms of use</h1>
         <Chip tone="muted">v1 draft language</Chip>
       </header>
 
-      <Panel exhibit="EX-01" title="1. Accounts">
+      <Panel className="scroll-reveal" exhibit="EX-01" title="1. Accounts">
         <p>
           Access to the console requires an account, and accounts are created for you by the organizers (one login
           per person; staff or participant role is set at registration by the organizers). If you are registered
@@ -20,7 +20,7 @@ export default function Terms() {
         </p>
       </Panel>
 
-      <Panel exhibit="EX-02" title="2. Acceptable use">
+      <Panel className="scroll-reveal" exhibit="EX-02" title="2. Acceptable use">
         <p>
           You use the platform to receive your challenge assignment, inspect challenge files, file bug reports and
           flag submissions, and read released results. You attack only the provided challenge application, inside
@@ -30,7 +30,7 @@ export default function Terms() {
         </p>
       </Panel>
 
-      <Panel exhibit="EX-03" title="3. Content and scoring">
+      <Panel className="scroll-reveal" exhibit="EX-03" title="3. Content and scoring">
         <p>
           Reports and flags you submit become part of the competition record. Scoring is applied by the platform
           from hidden ground truth and reviewer decisions; verdicts stay hidden until the organizers release
@@ -40,7 +40,7 @@ export default function Terms() {
         </p>
       </Panel>
 
-      <Panel exhibit="EX-04" title="4. Availability and liability">
+      <Panel className="scroll-reveal" exhibit="EX-04" title="4. Availability and liability">
         <p>
           The platform is provided for the Fall Back event as-is. Organizers keep the competition fair and
           time-accurate (server-owned clocks, transactional receipts, audited controls), but they do not
@@ -50,7 +50,7 @@ export default function Terms() {
         </p>
       </Panel>
 
-      <Panel exhibit="EX-05" title="5. Data processing, integrity monitoring and consent">
+      <Panel className="scroll-reveal" exhibit="EX-05" title="5. Data processing, integrity monitoring and consent">
         <p>
           By signing in for the first time you accept the rules version current at that moment, which includes the
           data processing described in the privacy notice; acceptance is recorded per rules version and is
@@ -71,7 +71,7 @@ export default function Terms() {
         </p>
       </Panel>
 
-      <Panel exhibit="EX-06" title="6. Safe harbor">
+      <Panel className="scroll-reveal" exhibit="EX-06" title="6. Safe harbor">
         <p>
           A good-faith security report about the platform itself, delivered privately to the organizers without
           exploitation beyond the minimum needed to demonstrate the issue, will not lead to disqualification or

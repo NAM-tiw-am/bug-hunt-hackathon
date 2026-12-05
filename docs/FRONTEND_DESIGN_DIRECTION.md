@@ -1,8 +1,6 @@
 # FRONTEND_DESIGN_DIRECTION.md
 
-Status: implemented in `frontend/` (v1). Review date: 2026-11-22. Palette
-refined 2026-12-02 to the obsidian/bone/volt system below (single electric
-volt accent replacing the amber signal; the case-file identity is unchanged).
+Status: superseded in palette and motion tokens by `docs/FRONTEND_DOCTRINE.md` (2026-12-04). Original v1 direction written 2026-11-22; the structural "Case File" layout, typography, bespoke SVG icons, and anti-slop rules remain active.
 
 ## Concept: "The Case File"
 
