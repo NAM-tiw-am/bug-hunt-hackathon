@@ -181,7 +181,7 @@ Event/announcements:
 
 Staff/admin endpoints are under `/v1/admin/...` and `/v1/staff/...` on the staff API (internal). See `backend/app/routers/admin.py` and `docs/API_CONTRACTS.md`.
 
-## 8. Dev data seeder script
+## 8. Dev data / workspace checkout scripts
 
 `scripts/seed_dev_work_data.py` (idempotent) auto-adds dev data so participant pages work:
 - locks repo option A for teams missing a choice (fixes workspace `REPO_NOT_LOCKED`)
@@ -199,6 +199,24 @@ docker exec -i bug-hunt-hackathon-staff-api-1 python - < scripts/seed_dev_work_d
 # local (with backend env configured)
 backend/.venv/bin/python scripts/seed_dev_work_data.py [--event-id <uuid>] [--release] [--dry-run]
 ```
+
+Level workspace checkout (one script per workspace, dev-only; moves pointers/activates stages, do not use on a real live event unless intended):
+
+```bash
+# Level 2
+docker exec -i bug-hunt-hackathon-staff-api-1 python - --level 2 < scripts/checkout_level_workspace.py
+# or: backend/.venv/bin/python scripts/checkout_level2_workspace.py [--email user@example.com] [--dry-run]
+
+# Level 3
+docker exec -i bug-hunt-hackathon-staff-api-1 python - --level 3 < scripts/checkout_level_workspace.py
+# or: backend/.venv/bin/python scripts/checkout_level3_workspace.py [--email user@example.com] [--dry-run]
+
+# Level 4
+docker exec -i bug-hunt-hackathon-staff-api-1 python - --level 4 < scripts/checkout_level_workspace.py
+# or: backend/.venv/bin/python scripts/checkout_level4_workspace.py [--email user@example.com] [--dry-run]
+```
+
+What these do (dev shortcut): lock repo, mark previous levels submitted for selected participants, move pointer to target level `explain`, activate target stage and open a 2-hour window. After that open `/level/{n}/explain` then `/level/{n}/run`.
 
 ## 9. Quick smoke (example)
 
