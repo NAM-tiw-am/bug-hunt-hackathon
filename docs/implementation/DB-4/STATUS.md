@@ -119,8 +119,10 @@ replaces the key with `ux_submissions_event_author_idempotency UNIQUE
 (event_id, author_id, idempotency_key)` (strictly weaker than 0001's per-author key, so no
 existing row violates it). Review round 2 (M1) then split the Q6 challenge_commands
 created_by FK out of 0031 into `0034_challenge_commands_created_by_fk.sql`
-(one-concern-per-migration), so the delivered tree's migration chain is 34 files,
-`0001`-`0034` (MIGRATION_RUNBOOK §2 items 9-10 carry the provenance).
+(one-concern-per-migration), and review round 3 (M3) resolved Q3 by adding
+`0035_user_active_event.sql` (the explicit active-event selection table + the
+/me/events API; DECISIONS D-2b), so the delivered tree's migration chain is 35 files,
+`0001`-`0035` (MIGRATION_RUNBOOK §2 items 9-11 carry the provenance).
 
 ## Wave 3 activation addendum (2026-12-04, session wave3-activation)
 
