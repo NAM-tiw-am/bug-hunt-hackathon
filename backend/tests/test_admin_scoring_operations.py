@@ -525,7 +525,10 @@ def test_csv_exports_return_and_persist_exact_event_scoped_content(client):
     assert response.json()["error"]["details"] == {"kind": "results|submissions|ledger"}
     participant_denied = _staff(client, "p1.team1@example.com")
     response = participant_denied.get(f"/v1/admin/events/{event_id}/export/results")
-    assert response.status_code == 403, response.text
+    # PR #71 review F2: participant tokens are refused at the staff portal's
+    # AUTH layer (401) before the role check — stronger than the old 403.
+    assert response.status_code == 401, response.text
+    assert response.json()["error"]["code"] == "AUTH_SESSION_REVOKED"
     with app_session() as session:
         exports_after = int(
             session.execute(

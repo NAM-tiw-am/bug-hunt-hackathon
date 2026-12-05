@@ -778,7 +778,7 @@ def test_release_blocked_by_pending_auto_submit_until_scanner_drains(client):
             s.execute(
                 text(
                     "SELECT count(*) FROM app.participant_progress pp "
-                    "JOIN app.participant_pointers ptr ON ptr.user_id = pp.user_id "
+                    "JOIN app.participant_pointers ptr ON ptr.user_id = pp.user_id AND ptr.event_id = pp.event_id "
                     "WHERE pp.event_id = CAST(:e AS uuid) AND pp.level_no = 1 "
                     "AND pp.status IN ('locked', 'available', 'in_progress') "
                     "AND ptr.level_no = 1 AND ptr.node IN ('explain', 'exec') "

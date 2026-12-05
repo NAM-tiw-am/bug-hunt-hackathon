@@ -96,6 +96,60 @@ export function StatusChip({ value, size = 'sm' }: { value: string | null | unde
 
 /* ---------------- panel ---------------- */
 
+/**
+ * Wrong-portal gate (review-audit round 1): one predicate decides which
+ * treatment an error gets on BOTH sign-in pages, so the two gates can never
+ * drift apart (the previous copy-pasted conditions could silently render
+ * neither the notice nor the banner for a non-ApiRequestError carrying the
+ * code).
+ */
+export function isWrongPortal(error: unknown): error is ApiRequestError {
+  return error instanceof ApiRequestError && error.code === 'AUTH_WRONG_PORTAL'
+}
+
+export function PortalHandoffNotice({ error }: { error: ApiRequestError }) {
+  // PR #71 review finding 4: the server answers a VALID credential whose role
+  // the portal does not serve with 403 AUTH_WRONG_PORTAL and points at the
+  // portal that owns the account (details.portal / details.portal_url). This
+  // notice renders that handoff as navigation guidance, not a failure: the
+  // credentials were correct, they just belong to the other origin. Kept
+  // portal-generic on purpose so the participant artifact carries no
+  // staff-route literals; the wording and the URL come from the server.
+  // Scheme allowlist (review R-X): React 19 already neutralizes javascript:
+  // URLs in href, but the notice renders a SERVER-provided value, so it must
+  // not rely on the framework alone - only absolute http(s) URLs become
+  // links; anything else (or an absent value) degrades to the guidance text.
+  const rawPortalUrl = typeof error.details?.portal_url === 'string' ? (error.details.portal_url as string) : ''
+  let portalUrl = ''
+  try {
+    const parsed = new URL(rawPortalUrl)
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') portalUrl = rawPortalUrl
+  } catch {
+    portalUrl = ''
+  }
+  return (
+    <div className="banner banner-tone-info" role="status">
+      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+        <MagnifierIcon size={15} />
+        <span className="banner-title">Wrong portal</span>
+      </div>
+      <div className="small">{error.serverMessage}</div>
+      {portalUrl ? (
+        <div className="small">
+          Continue at{' '}
+          <a className="mono" href={portalUrl} rel="noopener noreferrer">
+            {portalUrl}
+          </a>
+          .
+        </div>
+      ) : (
+        <div className="small muted">Ask an organizer for the address of the correct sign-in portal.</div>
+      )}
+      <div className="banner-code">code: {error.code}</div>
+    </div>
+  )
+}
+
 export function Panel({
   exhibit,
   title,

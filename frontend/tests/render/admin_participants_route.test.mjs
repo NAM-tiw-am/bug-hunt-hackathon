@@ -27,7 +27,9 @@ import { MemoryRouter } from 'react-router-dom'
 import { startHarness, mockFetch, unmockFetch, grepSrc, assertQueryContract, assert } from './harness.mjs'
 
 const SRC_ROOT = fileURLToPath(new URL('../../src', import.meta.url))
-const APP_SRC = join(SRC_ROOT, 'App.tsx')
+// REM-002 split: admin routes live in the STAFF artifact (StaffApp.tsx); the
+// public App entry is ParticipantApp.tsx and carries no admin surface.
+const APP_SRC = join(SRC_ROOT, 'StaffApp.tsx')
 const PAGE_SRC = join(SRC_ROOT, 'pages/admin/Participants.tsx')
 // Issue #106: the shared events-list query lives in the SelectedEvent
 // provider now, so its contract is pinned against the provider source.
@@ -107,7 +109,7 @@ test('no route mounts the sample data twin; /admin/participants routes to the re
   // innocent reformat (quote style, attribute order) must not break them.
   assert.ok(
     /import\s+AdminParticipants\s+from\s+["']\.\/pages\/admin\/Participants["']/.test(appSrc),
-    'App.tsx must import the API-backed participants page',
+    'StaffApp.tsx must import the API-backed participants page',
   )
   assert.ok(
     /<Route\b[^>]*path=["']participants["'][^>]*element=\{[^}]*<AdminParticipants\s*\/>[^}]*\}/.test(appSrc),

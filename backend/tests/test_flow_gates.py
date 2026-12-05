@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 
-from conftest import STAFF_PW
+from conftest import STAFF_PW, login
 from fastapi.testclient import TestClient
 from flow_helpers import TEAM1, TEAM2, enter_workspace, flow_client, go_live, lock_repo, submit_empty, submit_flags
 
@@ -83,7 +83,7 @@ def test_paused_level_blocks_entry(client):
     pcs = [flow_client(client, e) for e in TEAM1]
     lock_repo(pcs[0]).raise_for_status()
     # pause Level 1 through the audited admin control endpoint
-    org = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": STAFF_PW}).json()
+    org = login(client, "organizer@example.com")
     oc = TestClient(client.app)
     oc.headers.update({"Authorization": f"Bearer {org['access_token']}"})
     oc.post("/v1/auth/step-up", json={"password": STAFF_PW}).raise_for_status()
@@ -317,14 +317,15 @@ def test_missed_level_can_be_recovered(client):
     """F-B-02: a missed level has a recovery endpoint that reopens the gate."""
     from flow_helpers import db_exec
 
-    go_live(client)
+    event_id = go_live(client)
     pc = flow_client(client, TEAM1[0])
     lock_repo(pc).raise_for_status()
     enter_workspace(pc, 1).raise_for_status()
     db_exec(
         "UPDATE app.participant_progress SET status = 'missed' "
-        "WHERE user_id = (SELECT id FROM app.users WHERE email = 'p1.team1@example.com') AND level_no = 1",
-        {},
+        "WHERE user_id = (SELECT id FROM app.users WHERE email = 'p1.team1@example.com') "
+        "AND level_no = 1 AND event_id = CAST(:event AS uuid)",
+        {"event": event_id},
     )
 
     response = pc.post("/v1/levels/1/recover")

@@ -1,0 +1,73 @@
+name: Deploy frontend to Cloudflare Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "frontend/**"
+      - ".github/workflows/deploy-pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build and deploy participant SPA
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Review round 2 (H3): the manual-only + main-ref guards keep the deploy
+    # deliberate, but any collaborator with write access could still dispatch
+    # it. Running the deploy inside the `production` environment routes the
+    # run through GitHub's environment protection: once the repo owner
+    # creates the `production` environment (Settings -> Environments) with
+    # required reviewers (and optionally deployment-branch restriction to
+    # `main` as a second belt), a dispatch waits for an explicit approval
+    # before a single build step runs. Without that setup the environment
+    # reference is inert (it only scopes environment-level secrets, which
+    # override repo-level CLOUDFLARE_* secrets here if the owner configures
+    # them there) - so the workflow is safe to merge before the owner
+    # configures the reviewers, and the owner SHOULD configure them.
+    environment: production
+    env:
+      # Deploy target: Cloudflare Pages project (created via wrangler).
+      PAGES_PROJECT: bughunt-frontend
+    steps:
+      - name: Guard production deployment to the main branch
+        run: |
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::Production deployment is restricted to refs/heads/main (this run is ${GITHUB_REF})."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (actions/checkout)
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0 (actions/setup-node)
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Build participant artifact
+        working-directory: frontend
+        run: npm run build:participant
+
+      - name: Deploy to Cloudflare Pages
+        working-directory: frontend
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npx wrangler pages deploy dist/participant \
+            --project-name="$PAGES_PROJECT" \
+            --branch=main

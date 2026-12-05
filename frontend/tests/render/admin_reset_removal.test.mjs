@@ -5,8 +5,8 @@
 // These tests pin the removal so no broken reset link can ship again:
 //   1. the login page renders no reset link/URL and directs staff to another
 //      authorized admin,
-//   2. the router no longer resolves /admin/admins/reset (the old path falls
-//      through to the catch-all 404 page instead of a reset form),
+//   2. the staff router no longer resolves /admin/admins/reset (the old path
+//      falls through to the catch-all 404 page instead of a reset form),
 //   3. the shipped route table and login source contain no reset references.
 
 import { test } from 'node:test'
@@ -18,7 +18,9 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 import { startHarness, mockFetch, unmockFetch, assert } from './harness.mjs'
 
-const APP_SRC = fileURLToPath(new URL('../../src/App.tsx', import.meta.url))
+// REM-002 split: admin routes live in the STAFF artifact (StaffApp.tsx); the
+// public App entry is ParticipantApp.tsx and carries no admin surface.
+const APP_SRC = fileURLToPath(new URL('../../src/StaffApp.tsx', import.meta.url))
 const LOGIN_SRC = fileURLToPath(new URL('../../src/pages/admin/AdminLogin.tsx', import.meta.url))
 
 test('AdminLogin directs forgotten passwords to another admin and ships no reset link', async () => {
@@ -41,7 +43,7 @@ test('AdminLogin directs forgotten passwords to another admin and ships no reset
         ),
       ),
     )
-    assert.ok(html.includes('Administrator sign in'), 'the login heading renders')
+    assert.ok(html.includes('Staff sign in'), 'the staff login heading renders')
     assert.ok(
       html.includes('Another authorized administrator must reset it for you'),
       'staff are directed to another admin for resets',
@@ -58,7 +60,7 @@ test('AdminLogin directs forgotten passwords to another admin and ships no reset
 test('the removed /admin/admins/reset path renders the 404 fallback, not a reset form', async () => {
   const { load, stop } = await startHarness()
   try {
-    const App = (await load('/src/App.tsx')).default
+    const App = (await load('/src/StaffApp.tsx')).default
     mockFetch([])
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
     const html = renderToString(
@@ -86,9 +88,10 @@ test('the shipped route table and login source contain no reset references', asy
   const appSrc = await readFile(APP_SRC, 'utf8')
   const loginSrc = await readFile(LOGIN_SRC, 'utf8')
   // Round 3 (m10): regexes survive reformats (quote style, line breaks)
-  // while keeping the removal contract exact.
-  assert.ok(!/admins\/reset/.test(appSrc), 'App.tsx must not register a reset route')
-  assert.ok(!/AdminPasswordReset/.test(appSrc), 'App.tsx must not import the removed reset page')
-  assert.ok(!/AdminResetWrapper/.test(appSrc), 'App.tsx must not keep the removed route wrapper')
+  // while keeping the removal contract exact. (REM-002 split: the staff
+  // artifact's StaffApp.tsx is the file under test.)
+  assert.ok(!/admins\/reset/.test(appSrc), 'StaffApp.tsx must not register a reset route')
+  assert.ok(!/AdminPasswordReset/.test(appSrc), 'StaffApp.tsx must not import the removed reset page')
+  assert.ok(!/AdminResetWrapper/.test(appSrc), 'StaffApp.tsx must not keep the removed route wrapper')
   assert.ok(!/admins\/reset/.test(loginSrc), 'AdminLogin.tsx must not link a reset route')
 })

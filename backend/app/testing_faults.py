@@ -28,7 +28,7 @@ from __future__ import annotations
 import os
 import threading
 
-from .config import settings
+from .config import is_production, settings
 from .errors import ApiError
 
 FAULT_POINTS = (
@@ -47,7 +47,9 @@ _armed_lock = threading.Lock()
 
 def fault_injection_allowed() -> bool:
     """Fail-closed gate: dev environments only, and only when explicitly on."""
-    return bool(settings.allow_fault_injection) and settings.environment != "production"
+    # REM-002 review M-12: normalized production check — a capitalized
+    # ENVIRONMENT must not silently allow fault injection in production.
+    return bool(settings.allow_fault_injection) and not is_production()
 
 
 def arm_fault(point: str, workspace_id: str) -> None:

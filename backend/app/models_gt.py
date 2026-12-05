@@ -1,7 +1,12 @@
 """SQLAlchemy models for the ``gt`` schema: ground truth (answer key, flags, hidden tests).
 
 Trust boundary (architecture 9.2, blind spot DAT-03):
-- Reachable only via the gt_admin role (db.gt_engine / gt_session()).
+- REM-002 Wave 1: reachable only via ``app.db_gt.gt_session()`` — the
+  gt_reader role for the evaluator process (SELECT-only on the four
+  evaluator tables), gt_author for the staff process (I/U on the five
+  authoring tables, no DELETE/TRUNCATE/CREATE — the evaluator's role can
+  never author and the authoring role can never delete; the legacy
+  over-privileged gt_admin is frozen pending owner decision D-003).
 - The app_api runtime role has no permission on this schema and is tested for it.
 - No value in this schema is ever returned by a participant-facing endpoint.
 """
