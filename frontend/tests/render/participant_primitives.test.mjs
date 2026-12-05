@@ -7,7 +7,6 @@
 // accessibility. No fixture data: values are plain strings and numbers.
 
 import { test } from 'node:test'
-import { useState } from 'react'
 import { createElement } from 'react'
 import { renderToString } from 'react-dom/server'
 import { startHarness, hasText, assert } from './harness.mjs'
@@ -94,33 +93,3 @@ test('Progress exposes a real progressbar with value metadata and tone', async (
   }
 })
 
-test('Tabs render tablist semantics, active state, and disabled tabs stay labeled', async () => {
-  const { load, stop } = await startHarness()
-  try {
-    const { Tabs } = await load('/src/ui/components.tsx')
-    let selected = 'overview'
-    function Demo() {
-      const [active, setActive] = useState(selected)
-      selected = active
-      return createElement(Tabs, {
-        tabs: [
-          { id: 'overview', label: 'Overview' },
-          { id: 'detail', label: 'Detail' },
-          { id: 'locked', label: 'Locked view', disabled: true },
-        ],
-        active,
-        onChange: setActive,
-        ariaLabel: 'Results views',
-      })
-    }
-    const html = await renderPrimitives(load, createElement(Demo))
-    assert.ok(html.includes('role="tablist"'), 'tablist role renders')
-    assert.ok(html.includes('aria-label="Results views"'), 'tablist keeps its accessible name')
-    assert.ok(html.includes('aria-selected="true"'), 'the active tab is selected')
-    assert.ok(html.includes('is-active'), 'the active tab carries the visual class')
-    assert.ok(html.includes('>Locked view</button>'), 'a disabled tab keeps its label for assistive tech')
-    assert.ok(html.includes('disabled'), 'the disabled tab is inert')
-  } finally {
-    await stop()
-  }
-})

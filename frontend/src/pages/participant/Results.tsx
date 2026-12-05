@@ -1,7 +1,8 @@
 import { Fragment, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { api, ApiRequestError } from '../../lib/api'
-import type { ResultsResponse, StateResponse, SubmissionRow } from '../../lib/types'
+import { useStateQuery } from '../../lib/event-session'
+import type { ResultsResponse, SubmissionRow } from '../../lib/types'
 import { fmtDateTime, fmtPoints } from '../../lib/format'
 import { Chip, EmptyState, ErrorBanner, LoadingShell, PageHeader, Panel, Stat, StatGrid, StatusChip } from '../../ui/components'
 import { DisputeForm } from '../../components/DisputeForm'
@@ -18,15 +19,10 @@ const COMPONENT_LABELS: Record<string, string> = {
 const PENDING_RELEASE = 'Results pending release'
 
 export default function Results() {
-  const stateQ = useQuery({
-    queryKey: ['state'],
-    queryFn: () => api<StateResponse>('/v1/state'),
-    // REM-055: 10 s while the round is active, 60 s otherwise; hidden tabs
-    // pause (react-query skips background refetches) and a 304/empty body
-    // keeps the previous cached state payload.
-    refetchInterval: (query) => ((query.state.data as StateResponse | undefined)?.round?.status === 'active' ? 10_000 : 60_000),
-    staleTime: 5_000,
-  })
+  // REM-055: the shared ['state'] subscription (10 s while the round is
+  // active, 60 s otherwise) lives in event-session.useStateQuery; the shell
+  // and this page share one cache entry.
+  const stateQ = useStateQuery()
   const stageId = stateQ.data?.round?.id ?? null
 
   const resultsQ = useQuery({

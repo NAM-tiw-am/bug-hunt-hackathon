@@ -664,7 +664,7 @@ export function Stat({
 /** Responsive auto-fit row of Stat datums (arena stat grid). */
 export function StatGrid({ children, ariaLabel }: { children: ReactNode; ariaLabel?: string }) {
   return (
-    <div className="stat-grid" aria-label={ariaLabel}>
+    <div className="stat-grid" role="group" aria-label={ariaLabel}>
       {children}
     </div>
   )
@@ -691,47 +691,12 @@ export function Progress({
     <div
       className={`progress progress-tone-${tone}`}
       role="progressbar"
-      aria-valuenow={value}
+      aria-valuenow={total > 0 ? value : undefined}
       aria-valuemin={0}
       aria-valuemax={total > 0 ? total : undefined}
       aria-label={label}
     >
       <div className="progress__fill" style={{ width: `${pct}%` }} />
-    </div>
-  )
-}
-
-/**
- * Underline tab row (arena Tabs). Fully keyboard-operable buttons with
- * tablist/tab semantics; `disabled` entries render inert with their label
- * intact so a locked tab still communicates why.
- */
-export function Tabs<T extends string>({
-  tabs,
-  active,
-  onChange,
-  ariaLabel,
-}: {
-  tabs: Array<{ id: T; label: string; disabled?: boolean }>
-  active: T
-  onChange: (id: T) => void
-  ariaLabel: string
-}) {
-  return (
-    <div className="tabs" role="tablist" aria-label={ariaLabel}>
-      {tabs.map((tab) => (
-        <button
-          key={tab.id}
-          type="button"
-          role="tab"
-          aria-selected={active === tab.id}
-          className={`tab ${active === tab.id ? 'is-active' : ''}`}
-          disabled={tab.disabled}
-          onClick={() => onChange(tab.id)}
-        >
-          {tab.label}
-        </button>
-      ))}
     </div>
   )
 }

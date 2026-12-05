@@ -1,22 +1,17 @@
 import { useQuery } from '@tanstack/react-query'
 import { api, ApiRequestError } from '../../lib/api'
-import type { LeaderboardResponse, StateResponse } from '../../lib/types'
+import type { LeaderboardResponse } from '../../lib/types'
 import { fmtDateTime, fmtPoints } from '../../lib/format'
-import { useTeamQuery } from '../../lib/event-session'
+import { useStateQuery, useTeamQuery } from '../../lib/event-session'
 import { Chip, EmptyState, ErrorBanner, LoadingShell, PageHeader, Panel, Podium, StatusChip } from '../../ui/components'
 
 const PENDING_RELEASE = 'Results pending release'
 
 export default function Leaderboard() {
-  const stateQ = useQuery({
-    queryKey: ['state'],
-    queryFn: () => api<StateResponse>('/v1/state'),
-    // REM-055: visibility-aware backoff - 10 s while the round is active,
-    // 60 s otherwise; hidden tabs pause (react-query skips background
-    // refetches) and a 304/empty body keeps the previous cached payload.
-    refetchInterval: (query) => ((query.state.data as StateResponse | undefined)?.round?.status === 'active' ? 10_000 : 60_000),
-    staleTime: 5_000,
-  })
+  // REM-055: the shared ['state'] subscription (10 s active, 60 s otherwise)
+  // lives in event-session.useStateQuery; the shell and this page share one
+  // cache entry.
+  const stateQ = useStateQuery()
   // Own-team marking for the podium; shared ['team'] cache with the shell.
   const teamQ = useTeamQuery()
   const myTeamId = teamQ.data?.team_id
