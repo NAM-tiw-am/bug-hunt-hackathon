@@ -56,14 +56,22 @@ def next_position(level_no: int, node: str) -> tuple[int, str] | None:
 # --- DB helpers (call inside an app_session transaction) ----------------------
 
 
-def get_pointer(session: Session, user_id: str) -> dict | None:
+def get_pointer(session: Session, event_id: str, user_id: str) -> dict | None:
+    """Read the caller's pointer inside ONE event.
+
+    Migration 0025 keys ``app.participant_pointers`` on
+    ``(event_id, user_id)``; resolving by ``user_id`` alone would pick an
+    arbitrary row under dual membership. Returns ``None`` when no pointer
+    exists for this ``(event_id, user_id)`` pair; the caller decides whether
+    that is a non-enumerating NOT_FOUND. Never falls back to another event.
+    """
     row = (
         session.execute(
             text(
                 "SELECT user_id, event_id, level_no, node, updated_at FROM app.participant_pointers "
-                "WHERE user_id = CAST(:u AS uuid)"
+                "WHERE user_id = CAST(:u AS uuid) AND event_id = CAST(:e AS uuid)"
             ),
-            {"u": user_id},
+            {"u": str(user_id), "e": str(event_id)},
         )
         .mappings()
         .first()
@@ -71,16 +79,17 @@ def get_pointer(session: Session, user_id: str) -> dict | None:
     return dict(row) if row else None
 
 
-def get_pointer_for_update(session: Session, user_id: str) -> dict | None:
+def get_pointer_for_update(session: Session, event_id: str, user_id: str) -> dict | None:
     # Confirmed (REM-057): SELECT ... FOR UPDATE locks the pointer row so the
     # monotonicity check + update serialize against concurrent advances.
+    # Event-scoped (migration 0025): locks the (event_id, user_id) row only.
     row = (
         session.execute(
             text(
                 "SELECT user_id, event_id, level_no, node, updated_at FROM app.participant_pointers "
-                "WHERE user_id = CAST(:u AS uuid) FOR UPDATE"
+                "WHERE user_id = CAST(:u AS uuid) AND event_id = CAST(:e AS uuid) FOR UPDATE"
             ),
-            {"u": user_id},
+            {"u": str(user_id), "e": str(event_id)},
         )
         .mappings()
         .first()
@@ -96,8 +105,15 @@ def init_participant_flow(session: Session, event_id: str, user_id: str) -> dict
     is safe under concurrency because every INSERT carries ON CONFLICT DO
     NOTHING (the dashboard fires several init-touching requests on mount, and
     two of them racing must not 500 on the unique constraints).
+
+    Event-scoped (migration 0025): rows are created for exactly
+    ``(event_id, user_id)``. A missing event or a missing pointer afterwards
+    raises a non-enumerating ``FlowError("NOT_FOUND")``.
     """
-    ptr = get_pointer(session, user_id)
+    event_id = str(event_id)
+    user_id = str(user_id)
+    _require_event(session, event_id)
+    ptr = get_pointer(session, event_id, user_id)
     if ptr is not None:
         return ptr
     session.execute(
@@ -125,29 +141,50 @@ def init_participant_flow(session: Session, event_id: str, user_id: str) -> dict
             ),
             {"id": __import__("uuid").uuid4().__str__(), "u": user_id, "e": event_id, "n": n},
         )
-    ptr = get_pointer(session, user_id)
-    assert ptr is not None
+    ptr = get_pointer(session, event_id, user_id)
+    if ptr is None:
+        # Non-enumerating: do not reveal whether the event, the user or the
+        # pointer row is the missing piece.
+        raise FlowError("NOT_FOUND", message="No progress record for this participant.")
     return ptr
 
 
-def advance_pointer(session: Session, user_id: str, new_level: int, new_node: str) -> dict:
-    """Move the pointer forward only. Locks the row, validates monotonicity."""
-    ptr = get_pointer_for_update(session, user_id)
+def _require_event(session: Session, event_id: str) -> None:
+    """Fail closed with non-enumerating NOT_FOUND when the event is missing."""
+    row = session.execute(
+        text("SELECT 1 FROM app.events WHERE id = CAST(:e AS uuid)"),
+        {"e": str(event_id)},
+    ).first()
+    if row is None:
+        raise FlowError("NOT_FOUND", message="Event not found.")
+
+
+def advance_pointer(session: Session, event_id: str, user_id: str, new_level: int, new_node: str) -> dict:
+    """Move the pointer forward only. Locks the row, validates monotonicity.
+
+    Event-scoped (migration 0025): locks and updates only the
+    ``(event_id, user_id)`` row. A missing pointer is a non-enumerating
+    ``FlowError("NOT_FOUND")``, never a silent no-op.
+    """
+    event_id = str(event_id)
+    user_id = str(user_id)
+    ptr = get_pointer_for_update(session, event_id, user_id)
     if ptr is None:
         raise FlowError("NOT_FOUND", message="No progress record for this participant.")
     assert_forward((int(ptr["level_no"]), str(ptr["node"])), (int(new_level), str(new_node)))
     session.execute(
         text(
             "UPDATE app.participant_pointers SET level_no = :l, node = :n, updated_at = now() "
-            "WHERE user_id = CAST(:u AS uuid)"
+            "WHERE user_id = CAST(:u AS uuid) AND event_id = CAST(:e AS uuid)"
         ),
-        {"l": int(new_level), "n": new_node, "u": user_id},
+        {"l": int(new_level), "n": new_node, "u": user_id, "e": event_id},
     )
     return {"level_no": int(new_level), "node": new_node}
 
 
 def set_level_status(
     session: Session,
+    event_id: str,
     user_id: str,
     level_no: int,
     status: str,
@@ -155,29 +192,38 @@ def set_level_status(
     submission_id: str | None = None,
     submitted_at=None,
 ) -> None:
+    """Update one level's status for exactly ``(event_id, user_id, level_no)``.
+
+    Migration 0025 keys progress on ``(event_id, user_id, level_no)``; never
+    mutate another event's row. A missing row is recreated defensively inside
+    the same event; a missing event is a non-enumerating ``FlowError("NOT_FOUND")``.
+    """
     if status not in LEVEL_STATUSES:
         raise FlowError("VALIDATION_ERROR", details={"status": "Unknown level status."})
+    event_id = str(event_id)
+    user_id = str(user_id)
     updated = session.execute(
         text(
             "UPDATE app.participant_progress SET status = :s, "
             "submission_id = COALESCE(CAST(:sid AS uuid), submission_id), "
             "submitted_at = COALESCE(:at, submitted_at), updated_at = now() "
-            "WHERE user_id = CAST(:u AS uuid) AND level_no = :l"
+            "WHERE user_id = CAST(:u AS uuid) AND event_id = CAST(:e AS uuid) AND level_no = :l"
         ),
-        {"s": status, "sid": submission_id, "at": submitted_at, "u": user_id, "l": int(level_no)},
+        {"s": status, "sid": submission_id, "at": submitted_at, "u": user_id, "e": event_id, "l": int(level_no)},
     )
     if updated.rowcount == 0:
         # the row should exist from init; create defensively so an organizer
-        # change never dead-ends a participant
+        # change never dead-ends a participant. Stay inside THIS event.
+        _require_event(session, event_id)
         session.execute(
             text(
                 "INSERT INTO app.participant_progress (id, user_id, event_id, level_no, status, submission_id, submitted_at) "
-                "SELECT CAST(:id AS uuid), CAST(:u AS uuid), e.id, :l, :s, CAST(:sid AS uuid), :at "
-                "FROM app.events e WHERE e.id = (SELECT event_id FROM app.participant_pointers WHERE user_id = CAST(:u AS uuid))"
+                "VALUES (CAST(:id AS uuid), CAST(:u AS uuid), CAST(:e AS uuid), :l, :s, CAST(:sid AS uuid), :at)"
             ),
             {
                 "id": __import__("uuid").uuid4().__str__(),
                 "u": user_id,
+                "e": event_id,
                 "l": int(level_no),
                 "s": status,
                 "sid": submission_id,
@@ -186,22 +232,25 @@ def set_level_status(
         )
 
 
-def get_level_status(session: Session, user_id: str, level_no: int) -> str | None:
+def get_level_status(session: Session, event_id: str, user_id: str, level_no: int) -> str | None:
     row = session.execute(
-        text("SELECT status FROM app.participant_progress WHERE user_id = CAST(:u AS uuid) AND level_no = :l"),
-        {"u": user_id, "l": int(level_no)},
+        text(
+            "SELECT status FROM app.participant_progress "
+            "WHERE user_id = CAST(:u AS uuid) AND event_id = CAST(:e AS uuid) AND level_no = :l"
+        ),
+        {"u": str(user_id), "e": str(event_id), "l": int(level_no)},
     ).first()
     return str(row[0]) if row else None
 
 
-def get_all_progress(session: Session, user_id: str) -> list[dict]:
+def get_all_progress(session: Session, event_id: str, user_id: str) -> list[dict]:
     rows = (
         session.execute(
             text(
                 "SELECT level_no, status, submission_id, submitted_at FROM app.participant_progress "
-                "WHERE user_id = CAST(:u AS uuid) ORDER BY level_no"
+                "WHERE user_id = CAST(:u AS uuid) AND event_id = CAST(:e AS uuid) ORDER BY level_no"
             ),
-            {"u": user_id},
+            {"u": str(user_id), "e": str(event_id)},
         )
         .mappings()
         .all()
@@ -324,10 +373,11 @@ def compute_gate(session: Session, event_id: str, user_id: str, team_id: str | N
                 "SELECT u.name, u.email, COALESCE(pp.status, 'locked') AS status "
                 "FROM app.team_members tm JOIN app.users u ON u.id = tm.user_id "
                 "LEFT JOIN app.participant_progress pp ON pp.user_id = tm.user_id AND pp.level_no = :prev "
+                "AND pp.event_id = CAST(:e AS uuid) "
                 "WHERE tm.team_id = CAST(:t AS uuid) "
                 "AND (pp.status IS NULL OR pp.status NOT IN ('submitted', 'auto_submitted'))"
             ),
-            {"t": str(team_id), "prev": int(level_no) - 1},
+            {"t": str(team_id), "prev": int(level_no) - 1, "e": str(event_id)},
         )
         .mappings()
         .all()
@@ -355,7 +405,12 @@ def require_gate(session: Session, event_id: str, user_id: str, team_id: str | N
 
 
 def teammate_view(session: Session, team_id: str) -> list[dict]:
-    """Team roster with per-level statuses for dashboard/gate displays."""
+    """Team roster with per-level statuses for dashboard/gate displays.
+
+    Event-scoped (migration 0025): progress and pointers are joined on the
+    team's ``event_id`` so a member's flow state in another event never bleeds
+    into this team's view.
+    """
     rows = (
         session.execute(
             text(
@@ -364,12 +419,13 @@ def teammate_view(session: Session, team_id: str) -> list[dict]:
                 "COALESCE(pp_level3.status, 'locked') AS l3, COALESCE(pp_level4.status, 'locked') AS l4, "
                 "ptr.level_no AS pointer_level, ptr.node AS pointer_node "
                 "FROM app.team_members tm "
+                "JOIN app.teams t ON t.id = tm.team_id "
                 "JOIN app.users u ON u.id = tm.user_id "
-                "LEFT JOIN app.participant_progress pp_level1 ON pp_level1.user_id = tm.user_id AND pp_level1.level_no = 1 "
-                "LEFT JOIN app.participant_progress pp_level2 ON pp_level2.user_id = tm.user_id AND pp_level2.level_no = 2 "
-                "LEFT JOIN app.participant_progress pp_level3 ON pp_level3.user_id = tm.user_id AND pp_level3.level_no = 3 "
-                "LEFT JOIN app.participant_progress pp_level4 ON pp_level4.user_id = tm.user_id AND pp_level4.level_no = 4 "
-                "LEFT JOIN app.participant_pointers ptr ON ptr.user_id = tm.user_id "
+                "LEFT JOIN app.participant_progress pp_level1 ON pp_level1.user_id = tm.user_id AND pp_level1.level_no = 1 AND pp_level1.event_id = t.event_id "
+                "LEFT JOIN app.participant_progress pp_level2 ON pp_level2.user_id = tm.user_id AND pp_level2.level_no = 2 AND pp_level2.event_id = t.event_id "
+                "LEFT JOIN app.participant_progress pp_level3 ON pp_level3.user_id = tm.user_id AND pp_level3.level_no = 3 AND pp_level3.event_id = t.event_id "
+                "LEFT JOIN app.participant_progress pp_level4 ON pp_level4.user_id = tm.user_id AND pp_level4.level_no = 4 AND pp_level4.event_id = t.event_id "
+                "LEFT JOIN app.participant_pointers ptr ON ptr.user_id = tm.user_id AND ptr.event_id = t.event_id "
                 "WHERE tm.team_id = CAST(:t AS uuid) ORDER BY u.name"
             ),
             {"t": str(team_id)},

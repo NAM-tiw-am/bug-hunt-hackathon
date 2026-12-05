@@ -125,7 +125,7 @@ def stage_release_blockers(session: Session, stage_id: str) -> dict[str, int]:
         session.execute(
             text(
                 "SELECT count(*) FROM app.participant_progress pp "
-                "JOIN app.participant_pointers ptr ON ptr.user_id = pp.user_id "
+                "JOIN app.participant_pointers ptr ON ptr.user_id = pp.user_id AND ptr.event_id = pp.event_id "
                 "WHERE EXISTS ("
                 "  SELECT 1 FROM app.stages st "
                 "  JOIN app.events e ON e.id = st.event_id "

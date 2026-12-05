@@ -72,7 +72,7 @@ def test_init_participant_flow_is_idempotent_and_creates_locked_levels(flow_case
         first = flow.init_participant_flow(session, flow_case["event_id"], flow_case["user_id"])
     with app_session() as session:
         second = flow.init_participant_flow(session, flow_case["event_id"], flow_case["user_id"])
-        progress = flow.get_all_progress(session, flow_case["user_id"])
+        progress = flow.get_all_progress(session, flow_case["event_id"], flow_case["user_id"])
 
     assert first == second
     assert first["level_no"] == 1
@@ -84,34 +84,34 @@ def test_init_participant_flow_is_idempotent_and_creates_locked_levels(flow_case
 def test_backwards_pointer_move_rolls_back_the_entire_transaction(flow_case):
     with pytest.raises(ApiError) as raised:
         with app_session() as session:
-            original = flow.get_pointer(session, flow_case["user_id"])
+            original = flow.get_pointer(session, flow_case["event_id"], flow_case["user_id"])
             assert original is not None
-            flow.advance_pointer(session, flow_case["user_id"], 1, "exec")
-            flow.advance_pointer(session, flow_case["user_id"], 1, "explain")
+            flow.advance_pointer(session, flow_case["event_id"], flow_case["user_id"], 1, "exec")
+            flow.advance_pointer(session, flow_case["event_id"], flow_case["user_id"], 1, "explain")
     assert raised.value.code == "LEVEL_ALREADY_SUBMITTED"
 
     with app_session() as session:
-        persisted = flow.get_pointer(session, flow_case["user_id"])
+        persisted = flow.get_pointer(session, flow_case["event_id"], flow_case["user_id"])
     assert persisted is not None
     assert persisted["level_no"] == original["level_no"] == 1
     assert persisted["node"] == original["node"] == "explain"
     assert persisted["updated_at"] == original["updated_at"]
 
     with app_session() as session:
-        moved = flow.advance_pointer(session, flow_case["user_id"], 1, "exec")
-        same_position = flow.advance_pointer(session, flow_case["user_id"], 1, "exec")
+        moved = flow.advance_pointer(session, flow_case["event_id"], flow_case["user_id"], 1, "exec")
+        same_position = flow.advance_pointer(session, flow_case["event_id"], flow_case["user_id"], 1, "exec")
     assert moved == same_position == {"level_no": 1, "node": "exec"}
 
 
 def test_level_status_rejects_unknown_values_and_recreates_missing_progress(flow_case):
     with app_session() as session:
-        before = flow.get_all_progress(session, flow_case["user_id"])
+        before = flow.get_all_progress(session, flow_case["event_id"], flow_case["user_id"])
         with pytest.raises(ApiError) as raised:
-            flow.set_level_status(session, flow_case["user_id"], 1, "invented")
+            flow.set_level_status(session, flow_case["event_id"], flow_case["user_id"], 1, "invented")
     assert raised.value.code == "VALIDATION_ERROR"
     assert raised.value.details == {"status": "Unknown level status."}
     with app_session() as session:
-        assert flow.get_all_progress(session, flow_case["user_id"]) == before
+        assert flow.get_all_progress(session, flow_case["event_id"], flow_case["user_id"]) == before
         session.execute(
             text("DELETE FROM app.participant_progress WHERE user_id = CAST(:user AS uuid) AND level_no = 3"),
             {"user": flow_case["user_id"]},
@@ -121,6 +121,7 @@ def test_level_status_rejects_unknown_values_and_recreates_missing_progress(flow
     with app_session() as session:
         flow.set_level_status(
             session,
+            flow_case["event_id"],
             flow_case["user_id"],
             3,
             "in_progress",
@@ -128,7 +129,7 @@ def test_level_status_rejects_unknown_values_and_recreates_missing_progress(flow
         )
 
     with app_session() as session:
-        rows = flow.get_all_progress(session, flow_case["user_id"])
+        rows = flow.get_all_progress(session, flow_case["event_id"], flow_case["user_id"])
     recreated = next(row for row in rows if row["level_no"] == 3)
     assert recreated["status"] == "in_progress"
     assert recreated["submission_id"] is None
@@ -256,8 +257,8 @@ def test_team_gate_waits_for_every_teammate_and_does_not_treat_missed_as_done(fl
 
 def test_teammate_view_and_lead_check_use_persisted_flow_state(flow_case):
     with app_session() as session:
-        flow.set_level_status(session, flow_case["user_id"], 1, "auto_submitted")
-        flow.advance_pointer(session, flow_case["user_id"], 2, "explain")
+        flow.set_level_status(session, flow_case["event_id"], flow_case["user_id"], 1, "auto_submitted")
+        flow.advance_pointer(session, flow_case["event_id"], flow_case["user_id"], 2, "explain")
         roster = flow.teammate_view(session, flow_case["team_id"])
         lead = flow.is_team_lead(session, flow_case["team_id"], flow_case["user_id"])
 
