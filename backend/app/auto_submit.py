@@ -104,9 +104,7 @@ def _expired_levels(session) -> list[dict]:
         eff_close = r["ends_at"]
         if r["ended_at"] is not None and r["ended_at"] < eff_close:
             eff_close = r["ended_at"]
-        eff_end = eff_close + timedelta(
-            seconds=int(adj or 0) + adj_user + int(r["grace_seconds"] or 0)
-        )
+        eff_end = eff_close + timedelta(seconds=int(adj or 0) + adj_user + int(r["grace_seconds"] or 0))
         if now > eff_end:
             out.append(dict(r))
     return out
@@ -538,6 +536,26 @@ def auto_submit_levels(payload: dict) -> None:
     if not acquired:
         conn.close()
         log.info("admin-triggered auto-submit scan skipped: the scheduler leader holds the scan lock")
+        # Review round 2 (M7): the organizer who triggered this job gets
+        # "ok" back at enqueue time and the job completes green, so a log
+        # line alone is invisible to them. Record the skip as an audit row
+        # (system actor, same convention as the missed-level audit below) so
+        # the admin audit feed shows WHY nothing was scanned: the live
+        # leader's next cycle is the executor of record.
+        with contextlib.suppress(Exception), app_session() as audit_s:
+            audit_write(
+                audit_s,
+                actor_id=None,
+                actor_role="system",
+                action="auto_submit.scan_skipped",
+                entity_type="job",
+                entity_id=None,
+                request_id="auto-submit",
+                details={
+                    "reason": "scheduler-leader-holds-scan-lock",
+                    "trigger": payload.get("trigger") if isinstance(payload, dict) else None,
+                },
+            )
         return
     try:
         scan_and_submit()
