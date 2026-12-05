@@ -146,14 +146,17 @@ def create_submission(
             {"lock_key": f"{p.id}:{idempotency_key}"},
         )
         # --- identity context (server-side only) -------------------------------
+        # DECISIONS.md D-2: deterministic interim pending owner Q3; upgrade path = explicit active-event selection contract.
         member = (
             s.execute(
                 text(
                     "SELECT tm.team_id, t.event_id, e.tenant_id, e.status AS event_status "
                     "FROM app.team_members tm JOIN app.teams t ON t.id = tm.team_id "
-                    "JOIN app.events e ON e.id = t.event_id WHERE tm.user_id = CAST(:u AS uuid) LIMIT 1"
+                    "JOIN app.events e ON e.id = t.event_id WHERE tm.user_id = CAST(:u AS uuid) "
+                    "AND e.tenant_id = CAST(:tid AS uuid) "
+                    "ORDER BY (e.status = 'live') DESC, e.created_at DESC, t.event_id, tm.team_id LIMIT 1"
                 ),
-                {"u": p.id},
+                {"u": p.id, "tid": p.tenant_id},
             )
             .mappings()
             .first()

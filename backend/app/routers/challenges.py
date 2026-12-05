@@ -23,9 +23,15 @@ MAX_QUERY_CHARS = 100  # REM-024: bounded search input
 
 
 def _participant_team_id(s, p: Principal) -> str | None:
+    # DECISIONS.md D-2: deterministic interim pending owner Q3; upgrade path = explicit active-event selection contract.
     row = s.execute(
-        text("SELECT team_id FROM app.team_members WHERE user_id = CAST(:u AS uuid) LIMIT 1"),
-        {"u": p.id},
+        text(
+            "SELECT tm.team_id FROM app.team_members tm JOIN app.teams t ON t.id = tm.team_id "
+            "JOIN app.events e ON e.id = t.event_id WHERE tm.user_id = CAST(:u AS uuid) "
+            "AND e.tenant_id = CAST(:tid AS uuid) "
+            "ORDER BY (e.status = 'live') DESC, e.created_at DESC, t.event_id, tm.team_id LIMIT 1"
+        ),
+        {"u": p.id, "tid": p.tenant_id},
     ).first()
     return str(row[0]) if row else None
 

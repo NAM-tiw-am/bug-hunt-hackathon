@@ -18,7 +18,7 @@ Auth roles: **P** = any authenticated principal (`get_principal`); **PART** = pa
 | Method | Path | Auth | Purpose | Implemented | Notes |
 | --- | --- | --- | --- | --- | --- |
 | POST | `/v1/auth/login` | NONE | Password login, session create, token family seed | yes | `auth.py:65-239`; rate limits `auth.py:81-82`; first-claim for team-attached passwordless participants `auth.py:99-137` |
-| POST | `/v1/auth/register` | ADMIN+SU | Staff account creation with assigned password | yes | `auth.py:249-297`; joins caller tenant (REM-001) |
+| POST | `/v1/auth/register` | ADMIN+SU | Staff account creation with assigned password | yes | `auth.py:249-297`; joins caller tenant (REM-001); auth.py staff_router (PR final R3: staff app only) |
 | POST | `/v1/auth/refresh` | cookie+CSRF | Refresh rotation + reuse detection | yes | `auth.py:300-435`; F-A-12: no rate limit / no row lock; reuse-revocation writes no audit row |
 | POST | `/v1/auth/logout` | P | Revoke own session family | yes | `auth.py:438-465` |
 | POST | `/v1/auth/step-up` | P | Password re-check recorded on session | yes | `auth.py:476-517`; only meaningful for organizer/admin |
@@ -209,7 +209,7 @@ Auth roles: **P** = any authenticated principal (`get_principal`); **PART** = pa
 | POST | `/v1/execution/practice` | P | Queue one bounded practice command | yes | `execution.py:155-173` |
 | GET | `/v1/execution/practice/{job_id}` | P | Practice status | yes | `execution.py:176-180` |
 | POST | `/v1/execution/practice/{job_id}/cancel` | P | Cancel practice job | yes | `execution.py:183-189` |
-| POST | `/v1/execution/submissions/{submission_id}/official-run-signature` | SU | Sign official run (release feedback) | yes | `execution.py:199-238` |
+| POST | `/v1/execution/submissions/{submission_id}/official-run-signature` | SU | Sign official run (release feedback) | yes | `execution_admin.py` (PR final R3: moved from execution.py; staff app only) |
 | POST | `/v1/execution/jobs/{job_id}/cancel` | ORG | Organizer job cancel | yes | `execution.py:241-251` |
 | POST | `/v1/admin/execution/jobs/{job_id}/requeue` | ORG | Requeue stalled job | yes | `execution.py:254-259` |
 | GET | `/v1/admin/execution/health` | ORG | Execution health view | yes | `execution.py:262-265` |

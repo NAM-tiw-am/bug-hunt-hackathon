@@ -317,14 +317,15 @@ def test_missed_level_can_be_recovered(client):
     """F-B-02: a missed level has a recovery endpoint that reopens the gate."""
     from flow_helpers import db_exec
 
-    go_live(client)
+    event_id = go_live(client)
     pc = flow_client(client, TEAM1[0])
     lock_repo(pc).raise_for_status()
     enter_workspace(pc, 1).raise_for_status()
     db_exec(
         "UPDATE app.participant_progress SET status = 'missed' "
-        "WHERE user_id = (SELECT id FROM app.users WHERE email = 'p1.team1@example.com') AND level_no = 1",
-        {},
+        "WHERE user_id = (SELECT id FROM app.users WHERE email = 'p1.team1@example.com') "
+        "AND level_no = 1 AND event_id = CAST(:event AS uuid)",
+        {"event": event_id},
     )
 
     response = pc.post("/v1/levels/1/recover")

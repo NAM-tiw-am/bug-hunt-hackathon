@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import platform
 import traceback
@@ -25,6 +26,8 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from .db import app_session, db_now, uuid7
+
+logger = logging.getLogger(__name__)
 
 RETRY_BACKOFF_S = [10, 60, 300, 900]
 
@@ -126,6 +129,7 @@ def stage_release_blockers(session: Session, stage_id: str) -> dict[str, int]:
             text(
                 "SELECT count(*) FROM app.participant_progress pp "
                 "JOIN app.participant_pointers ptr ON ptr.user_id = pp.user_id "
+                "AND ptr.event_id = (SELECT event_id FROM app.stages WHERE id = CAST(:s AS uuid)) "
                 "WHERE EXISTS ("
                 "  SELECT 1 FROM app.stages st "
                 "  JOIN app.events e ON e.id = st.event_id "
@@ -223,11 +227,25 @@ def complete(session: Session, job_id: str, *, now: datetime | None = None) -> N
     # requeue_expired_leases cannot reclaim a finished job; lease_owner is
     # cleared too (NULL when pending/done, per migration 0012). The timestamp
     # reads the database clock to stay comparable with lease_until.
+    # BUG-026 / audit F-008: the flip now carries an ownership guard one
+    # step stricter than fail()'s row-lock serialization (fail() takes the
+    # job row FOR UPDATE before deciding; it has no lease_owner predicate):
+    # only the worker that holds the lease (status='running' AND
+    # lease_owner=this worker) may mark the job done. A
+    # stale lease-holder whose job was requeued and re-claimed by another
+    # worker must not mark the re-claimed (re-running or re-queued) job done
+    # while that worker executes it; a rowcount of 0 is a lost lease,
+    # logged and skipped, not an error.
     now = now or db_now(session)
-    session.execute(
-        text("UPDATE app.jobs SET status='done', lease_until=NULL, lease_owner=NULL, updated_at=:now WHERE id=:id"),
-        {"now": now, "id": job_id},
+    res = session.execute(
+        text(
+            "UPDATE app.jobs SET status='done', lease_until=NULL, lease_owner=NULL, updated_at=:now "
+            "WHERE id=:id AND status='running' AND lease_owner=:worker"
+        ),
+        {"now": now, "id": job_id, "worker": WORKER_ID},
     )
+    if not (res.rowcount or 0):
+        logger.warning("jobs.complete: lease lost or already turned over for job %s; not marking done", job_id)
 
 
 def fail(session: Session, job_id: str, error: str, *, now: datetime | None = None) -> None:
@@ -235,6 +253,19 @@ def fail(session: Session, job_id: str, error: str, *, now: datetime | None = No
     # backoff run_after), releasing the lease for the next attempt/worker.
     # Backoff run_after is computed from the database clock so a re-queued job
     # stays comparable with the claim path's db_now-based due-check.
+    # PR #72 fix (R5-5, sibling of the BUG-026/F-008 guard in complete()):
+    # both UPDATE branches now carry the lease-ownership predicate
+    # (status='running' AND lease_owner=this worker). A worker whose handler
+    # outlived the lease — the job was re-claimed by worker B while this
+    # worker was still executing — must not flip B's live lease to
+    # 'queued'/'dead' and schedule a re-delivery under B's feet; a rowcount
+    # of 0 is a lost lease, logged and skipped, not an error.
+    # R8-5: the predicate also heals the DB-anomaly shape (status='running'
+    # with a NULL lease_owner — no legitimate path produces it; claim_next
+    # always sets the owner). A running row with no owner is nobody's live
+    # lease, so failing it back to 'queued' stays safe and the anomaly does
+    # not become permanently stuck (requeue_expired_leases only matches a
+    # non-NULL lease_until).
     now = now or db_now(session)
     row = session.execute(
         text("SELECT attempts, max_attempts, payload, kind FROM app.jobs WHERE id=:id FOR UPDATE"),
@@ -244,25 +275,32 @@ def fail(session: Session, job_id: str, error: str, *, now: datetime | None = No
         return
     attempts, max_attempts = int(row.attempts), int(row.max_attempts)
     if attempts >= max_attempts:
-        session.execute(
+        res = session.execute(
             text(
-                "UPDATE app.jobs SET status='dead', last_error=:e, lease_until=NULL, lease_owner=NULL, updated_at=:now WHERE id=:id"
+                "UPDATE app.jobs SET status='dead', last_error=:e, lease_until=NULL, lease_owner=NULL, updated_at=:now "
+                "WHERE id=:id AND status='running' AND (lease_owner=:worker OR lease_owner IS NULL)"
             ),
-            {"e": error[:2000], "now": now, "id": job_id},
+            {"e": error[:2000], "now": now, "id": job_id, "worker": WORKER_ID},
         )
+        if not (res.rowcount or 0):
+            logger.warning("jobs.fail: lease lost or already turned over for job %s; not marking dead", job_id)
     else:
         backoff = RETRY_BACKOFF_S[min(attempts - 1, len(RETRY_BACKOFF_S) - 1)]
-        session.execute(
+        res = session.execute(
             text(
-                "UPDATE app.jobs SET status='queued', last_error=:e, run_after=:ra, lease_until=NULL, lease_owner=NULL, updated_at=:now WHERE id=:id"
+                "UPDATE app.jobs SET status='queued', last_error=:e, run_after=:ra, lease_until=NULL, lease_owner=NULL, updated_at=:now "
+                "WHERE id=:id AND status='running' AND (lease_owner=:worker OR lease_owner IS NULL)"
             ),
             {
                 "e": error[:2000],
                 "ra": now + timedelta(seconds=backoff),
                 "now": now,
                 "id": job_id,
+                "worker": WORKER_ID,
             },
         )
+        if not (res.rowcount or 0):
+            logger.warning("jobs.fail: lease lost or already turned over for job %s; not requeueing", job_id)
 
 
 def requeue_expired_leases(session: Session, *, now: datetime | None = None) -> int:

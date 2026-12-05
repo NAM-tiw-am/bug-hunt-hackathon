@@ -212,6 +212,6 @@ Dead exports sweep (`cleanup/removal-candidates.md` lists all 8 with importers),
 
 1. `pytest backend/tests -q` (must stay 695+ green, plus each new test).
 2. `npm run build && npx oxlint && npm test` in `frontend/`.
-3. `python3 scripts/e2e_journey.py` → 46/46.
+3. `python3 scripts/e2e_journey.py` → 96/96 at the audited commit (46 v1-loop plus 50 four-level; on the split stack the CI job runs under its capability-based name "Backend e2e journey (live stack)" (renamed 2026-12-04 because hardcoded counts drift as checks are added; the branch-protection required-check string was flipped to the new name the same day, per the ci.yml note), running 105 participant-journey checks plus 177 four-level checks per the EXECUTIVE-SUMMARY recorded run).
 4. `python3 scripts/four_level_journey.py` → green after AUD-010 completion.
 5. Update `docs/audit/issue-registry.md` status per item (open → fixed → verified) with the evidence line, per master prompt §11.

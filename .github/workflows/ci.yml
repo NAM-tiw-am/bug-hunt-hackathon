@@ -2,7 +2,6 @@ name: CI
 
 on:
   pull_request:
-    branches: [main]
   push:
     branches: [main, sidequests-wip]
 
@@ -158,6 +157,7 @@ jobs:
               tests/test_flag_hygiene.py tests/test_per_family_rekey.py
               tests/test_packaging_flag_bootstrap.py
               tests/test_portal_isolation.py tests/test_auth_portal_gate.py
+              tests/test_db4_tenant_email.py
           - group: evaluator
             tests: >-
               tests/test_security_dependencies.py tests/test_evaluator_handlers.py tests/test_evaluator_level_selection.py
@@ -198,6 +198,8 @@ jobs:
               tests/test_worker_jobs.py tests/test_worker_flow.py
               tests/test_worker_auto_submit.py
               tests/test_artifact_quota_cleanup.py
+              tests/test_db4_catalog_integrity.py
+              tests/test_db4_multi_event_isolation.py
           - group: v3.6-execution
             tests: >-
               tests/test_execution_judging.py tests/test_execution_practice.py
@@ -539,7 +541,26 @@ jobs:
         run: bash scripts/tests/test_run_dev_health.sh
 
   # ---------------------------------------------------------- frontend ----
+  # REM-002 Wave 4: TWO artifacts are built (dist/participant from
+  # index.html + dist/staff from admin.html). The participant artifact scan
+  # (scripts/check_participant_bundle.sh) greps the EMITTED BYTES for staff
+  # markers — admin/reviewer pages, AdminShell, GT strings, /v1/review,
+  # /v1/admin (unless allowlisted in the script), staff entry references and
+  # source maps — so the public bundle provably contains no staff surface.
+  # The staff-graph route coverage check (scripts/check_staff_graph_routes.py,
+  # REM-002 review H-3) scans the BUILT staff bytes for /v1/ path literals and
+  # asserts each one is served by the staff app — a staff page calling a
+  # participant-only (or non-existent) endpoint fails CI instead of 404ing at
+  # runtime.
   frontend-quality:
+    # Required-check contract (root cause of PR #134 sitting BLOCKED while
+    # every check was green): main's branch protection requires the
+    # status-check context "Frontend quality (audit, build, placeholder
+    # gate)". This slice renamed the job, so the required context never
+    # reported and the PR waited on "Expected - Waiting for status to be
+    # reported" indefinitely. Keep the display name pinned to the required
+    # context; if it must ever change, update branch protection in the same
+    # coordinated change.
     name: Frontend quality (audit, build, placeholder gate)
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -548,6 +569,18 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0 (actions/setup-node)
         with:
           node-version: '22'
+      # REM-002 review H-3: the staff-graph route scan imports the REAL staff
+      # app (app.staff_app) to compare the built artifact's /v1/ path literals
+      # against the served route table, so this job needs the backend Python
+      # dependencies too (same pinned setup-python + pip cache pattern as the
+      # backend jobs; engine creation is lazy, no database needed).
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0 (actions/setup-python)
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: backend/requirements*.txt
+      - name: Install backend dependencies (staff-graph route scan)
+        run: pip install -r backend/requirements.txt
       - name: Install frontend dependencies
         run: npm ci
         working-directory: frontend
@@ -572,6 +605,19 @@ jobs:
       - name: Typecheck Pages Functions (tsc --noEmit -p tsconfig.functions.json)
         run: npm run typecheck:functions
         working-directory: frontend
+      # Review-audit round 1: the scanners' --self-test modes are cheap and
+      # exercise the matcher logic (bundler-style fixtures, allowlist
+      # suffix-collision evasion, stale-artifact cases) on every run, so the
+      # gates keep CI coverage even while the staff-graph scan DEFERS
+      # (the split backend lands with slice 4).
+      - name: Scanner self-tests (bundle + staff-graph matchers)
+        run: |
+          bash scripts/check_participant_bundle.sh --self-test
+          python3 scripts/check_staff_graph_routes.py --self-test
+      - name: Participant artifact scan (REM-002 section 4.8)
+        run: bash scripts/check_participant_bundle.sh
+      - name: Staff-graph route coverage check (REM-002 review H-3)
+        run: python3 scripts/check_staff_graph_routes.py
 
   # ------------------------------------------------ challenge option B tests ---
   # The clean FastAPI tree has its own pytest suite, next to the Option A
@@ -676,6 +722,19 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0 (actions/setup-node)
         with:
           node-version: '22'
+      # Cross-PR stack review (P1): the slice-ordering deferral gate below
+      # protects the BUILD/BOOT steps, but it must NEVER hide a dropped
+      # compose variable — interpolation requirements fail HERE, on every
+      # branch state, so a branch that drops a ${VAR:?} requirement from its
+      # env block goes red immediately instead of only after slice 4 lands
+      # and the deferral stops activating (exactly the regression this step
+      # backstops: this branch dropped VERIFICATION_SECRET/JWT_SECRET_STAFF/
+      # STAFF_FRONTEND_ORIGIN and stayed green behind the gate).
+      # `docker compose config --quiet` interpolates and validates the file
+      # client-side — no image build and no daemon-side boot needed, the same
+      # subcommand the compose header documents for daemonless validation.
+      - name: Validate compose interpolation (split-stack requirements, runs regardless of the slice-4 deferral)
+        run: docker compose config --quiet
       - name: Build the frontend artifacts (nginx bind-mount roots)
         run: |
           # The frontend/staff-frontend services bind-mount
@@ -692,15 +751,18 @@ jobs:
       # and app.staff_app (staff-api), which the backend split (slice 4)
       # introduces; it bind-mounts deploy/nginx-participant.conf and
       # deploy/nginx-staff.conf (also slice 4) and requires VERIFICATION_SECRET,
-      # JWT_SECRET_STAFF and STAFF_FRONTEND_ORIGIN via ${VAR:?} (slice 4's env
-      # additions provide them). Until slice 4 lands, every compose subcommand
-      # fails at interpolation time and api/staff-api cannot boot at all, so
-      # each compose-dependent step below checks for the split backend's marker
-      # module (backend/app/participant_app.py) and DEFERS (exit 0, green) when
-      # it is absent. The gate is self-removing: once slice 4 merges and this
-      # branch is updated, the file exists and every step runs exactly as
-      # designed. The frontend artifact build above stays UNGATED on purpose:
-      # it proves the frontend split builds on this branch.
+      # JWT_SECRET_STAFF and STAFF_FRONTEND_ORIGIN via ${VAR:?} (provided in
+      # this job's env block above, identical to PR #128's, so the slices
+      # never drift — interpolation itself is proven by the UNGATED validation
+      # step above). What still cannot run before slice 4 lands is the BUILD/
+      # BOOT path: the image's entrypoint modules and the bind-mounted nginx
+      # confs do not exist on this tree, so api/staff-api cannot boot at all,
+      # and each compose-dependent step below checks for the split backend's
+      # marker module (backend/app/participant_app.py) and DEFERS (exit 0,
+      # green) when it is absent. The gate is self-removing: once slice 4
+      # merges and this branch is updated, the file exists and every step runs
+      # exactly as designed. The frontend artifact build above stays UNGATED on
+      # purpose: it proves the frontend split builds on this branch.
       - name: Build the backend image
         run: |
           if [ ! -f backend/app/participant_app.py ]; then

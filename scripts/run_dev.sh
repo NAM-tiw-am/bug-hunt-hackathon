@@ -324,6 +324,7 @@ WORKER_PID=$(launch_bg "$REPO_ROOT/logs/worker.log" \
   VERIFICATION_SECRET="${VERIFICATION_SECRET:-dev-verification-secret-not-for-production-0123456789abcdef}" \
   "$PYTHON" evaluator_worker.py)
 
+
 # --- readiness verification (finding 6) ------------------------------------------
 # Readiness, not liveness: /readyz proves migrations are applied and the
 # app.jobs / feature_flags tables exist (REM-056), so a booting API that has
@@ -343,7 +344,7 @@ wait_for_readyz() {
   local deadline=$((SECONDS + READY_TIMEOUT_S))
   local confirmed=0
   while [ "$SECONDS" -lt "$deadline" ]; do
-    if curl --fail --silent --show-error --max-time 2 "$url" > /dev/null 2>&1 \
+    if curl --fail --silent --max-time 2 "$url" > /dev/null 2>&1 \
        && kill -0 "$pid" 2>/dev/null; then
       confirmed=$((confirmed + 1))
       if [ "$confirmed" -ge 2 ]; then

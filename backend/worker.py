@@ -136,6 +136,11 @@ def _try_acquire_leader_lock() -> bool:
         conn.close()
         return False
     _leader_lock_conn = conn
+    # PR #72 fix (R5-4): keep auto_submit's leader-state flag truthful so the
+    # admin-triggered auto_submit_levels job handler can honor the singleton
+    # scan contract (this module cannot be imported from app.auto_submit —
+    # it would be circular).
+    auto_submit.set_leader_lock_state(True)
     log.info(
         "acquired scheduler leader lock (key %d): this worker runs the auto-submit scan", AUTO_SUBMIT_LEADER_LOCK_KEY
     )
@@ -155,6 +160,9 @@ def _release_leader_lock() -> None:
         with contextlib.suppress(Exception):
             _leader_lock_conn.close()
         _leader_lock_conn = None
+        # PR #72 fix (R5-4): the flag must track reality on every release
+        # path (graceful shutdown, dead-connection probe, re-acquire).
+        auto_submit.set_leader_lock_state(False)
         log.info("released scheduler leader lock (key %d)", AUTO_SUBMIT_LEADER_LOCK_KEY)
 
 
@@ -171,6 +179,22 @@ def _run_auto_submit_scan_if_leader() -> None:
     # every other leader-cycle task — a scan-PHASE DB failure (not the
     # per-participant failures auto_submit isolates internally) must not skip
     # the fenced scan, materialization and dispatch that follow in this cycle.
+    #
+    # PR #72 fix (R5-2): the FENCED workspace scan now runs BEFORE the legacy
+    # per-participant scan. Both scanners cover the same pending L3/L4
+    # participants; the fence closes the level for the WHOLE team (advancing
+    # every member's status), so the legacy scan that follows finds nobody for
+    # a fenced team and no longer mints an extra per-member draft-based
+    # submission next to the team's workspace submission (N+1 submissions,
+    # N+1 evaluation jobs and review items per team per deadline otherwise).
+    # The reverse order could not converge: the fence's final-submission check
+    # cannot see the legacy rows (they carry no workspace_id).
+    try:
+        fenced = workspace_submissions.scan_and_submit_fenced()
+        if fenced:
+            log.warning("fenced auto-submitted %d workspace(s) at level deadline", fenced)
+    except Exception:
+        log.exception("workspace fence auto-submit scan failed")
     try:
         submitted = auto_submit.scan_and_submit()
     except Exception:
@@ -178,15 +202,6 @@ def _run_auto_submit_scan_if_leader() -> None:
         submitted = 0
     if submitted:
         log.warning("auto-submitted %d participant(s) at level deadline", submitted)
-    # v3.6 §7.2: the fenced workspace levels (3-4) auto-submit through the same
-    # leader cycle via the canonical submission fence; a workspace that already
-    # carries its final submission is skipped (idempotent scan).
-    try:
-        fenced = workspace_submissions.scan_and_submit_fenced()
-        if fenced:
-            log.warning("fenced auto-submitted %d workspace(s) at level deadline", fenced)
-    except Exception:
-        log.exception("workspace fence auto-submit scan failed")
     # v3.6 §7.3/§8: artifact materialization (P0_CORE, performed on the VPS
     # without execution slots) runs in the same singleton leader cycle; the
     # scan is idempotent per submission and drives the §9 two-pass judging

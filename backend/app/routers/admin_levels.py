@@ -111,10 +111,10 @@ def admin_repo_lock(
         s.execute(
             text(
                 "UPDATE app.participant_progress SET status = 'available', updated_at = now() "
-                "WHERE level_no = 1 AND status = 'locked' AND user_id IN "
+                "WHERE level_no = 1 AND status = 'locked' AND event_id = CAST(:e AS uuid) AND user_id IN "
                 "(SELECT user_id FROM app.team_members WHERE team_id = CAST(:t AS uuid))"
             ),
-            {"t": team_id},
+            {"t": team_id, "e": str(team["event_id"])},
         )
         audit_write(
             s,
@@ -193,7 +193,7 @@ def admin_progress(event_id: str, p: Principal = Depends(require_organizer)):
         )
         out = []
         for t in teams:
-            members = teammate_view(s, str(t["id"]))
+            members = teammate_view(s, event_id, str(t["id"]))
             out.append(
                 {
                     "team_id": str(t["id"]),

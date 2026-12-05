@@ -111,6 +111,17 @@ def _clear_refresh_cookie(response: Response, portal: str) -> None:
 class LoginIn(BaseModel):
     email: EmailStr
     password: str = Field(min_length=12, max_length=200)
+    # DB-4 Wave 3 (Q2 recorded answer, AUTH_EMAIL_BRIEF.md §3/§5): optional stable
+    # tenant SLUG, resolved server-side against app.tenants.slug (unique,
+    # 0001_init.sql:56-59). Additive and backward-compatible: omitting it keeps
+    # today's global-lookup behavior (with the 0031 fail-closed count-probe for
+    # ambiguous emails below). A raw tenant UUID is deliberately NOT handled as
+    # such (SPEC §5.2: never trust an unauthenticated client UUID) — a UUID string
+    # simply matches no slug and folds into the generic invalid-credentials path.
+    # F-025: no min_length — an empty or whitespace-only value is normalized to
+    # the tenant-less login path below, exactly like an omitted field, instead of
+    # splitting "" (422) from " " (tenant-less) across validation layers.
+    tenant: str | None = Field(default=None, max_length=80)
 
 
 @router.post("/auth/login")
@@ -140,19 +151,99 @@ def login(body: LoginIn, request: Request, response: Response):
     # documented waiver pending ADR-008.
     ip = request.client.host if request.client else ""
     rate_limit(f"login:{ip}", limit=20, window_s=60)
+    # Kept deliberately GLOBAL (per-email, tenant-independent) as the hardening
+    # choice AEB §5.2 sanctions: the per-email brute-force budget must not
+    # multiply out per named tenant, and the key never leaks whether a tenant
+    # exists. Recorded in DECISIONS.md D-6.
     rate_limit(f"login-u:{body.email.lower()}", limit=10, window_s=60)
     with app_session() as s:
-        user = (
-            s.execute(
-                text(
-                    "SELECT id, email, name, role, password_hash, token_version "
-                    "FROM app.users WHERE lower(email) = :e FOR UPDATE"
-                ),
-                {"e": body.email.lower()},
+        # DB-4 Wave 3 tenant resolution (AEB §5.1): with an explicit slug, the
+        # tenant is resolved SERVER-side and the user lookup is scoped to that
+        # tenant_id; an unknown slug folds into the exact same dummy-Argon2
+        # generic path as an unknown email (non-enumerating — no tenant-name
+        # leak, same response shape as a bad password). Sessions carry no tenant
+        # of their own: Principal.tenant_id is always re-derived from the
+        # resolved users row (deps.get_principal), so an explicit-tenant login
+        # binds the SAME tenant context non-tenant logins derive from — no
+        # session machinery change is possible or needed here.
+        tenant_id: str | None = None
+        # Slugs are stored lowercase (0001 app.tenants.slug; seed "sdc-vitb"),
+        # so normalize the raw input once: strip whitespace and lowercase for
+        # the LOOKUP only (the max-length validation stays on the RAW input
+        # per the LoginIn model). A value that is empty or all whitespace after
+        # the strip is treated as omitted (tenant-less login path), the same
+        # normalization "" now receives from the model (F-025).
+        tenant_slug = (body.tenant or "").strip().lower() or None
+        if tenant_slug is not None:
+            tenant_row = s.execute(
+                text("SELECT id FROM app.tenants WHERE slug = :slug"),
+                {"slug": tenant_slug},
+            ).first()
+            if tenant_row is None:
+                # Keep unknown-slug failures on the same Argon2 path as a wrong password.
+                security.verify_password(body.password, None)
+                raise ApiError("AUTH_INVALID_CREDENTIALS")
+            tenant_id = str(tenant_row[0])
+        if tenant_id is not None:
+            # Review round 2 (M3): the hot-path lookup is LOCK-FREE. The old
+            # FOR UPDATE serialized every concurrent login of the same account
+            # and held the row lock through Argon2 verification (a slow hash)
+            # for no correctness the normal path needs: password verification
+            # is read-only, and a concurrent password reset only makes a token
+            # minted here fail-open invalid one request later. The first-claim
+            # write below is the one section that needs row serialization, and
+            # it takes its own lock there.
+            user = (
+                s.execute(
+                    text(
+                        "SELECT id, tenant_id, email, name, role, password_hash, token_version "
+                        "FROM app.users WHERE lower(email) = :e AND tenant_id = CAST(:t AS uuid)"
+                    ),
+                    {"e": body.email.lower(), "t": tenant_id},
+                )
+                .mappings()
+                .first()
             )
-            .mappings()
-            .first()
-        )
+        else:
+            # AEB §5.1 count-probe: since 0031 the same lower(email) may legally
+            # exist in several tenants (ix_app_users_email is dropped for
+            # ix_app_users_tenant_email). A tenant-less login must COUNT the
+            # matches and fail closed on more than one — never pick an arbitrary
+            # row (AEB §7: that would be a cross-tenant account takeover). The
+            # generic error itself never reveals which tenants hold the email;
+            # the login page ships an optional organization field (AEB §5.5)
+            # a user can fill to disambiguate on the next attempt.
+            # Lock narrowing (review P3 + round 2 M3): the count runs WITHOUT row
+            # locks (served by 0032's ix_app_users_lower_email), so an
+            # ambiguous-email login holds no locks on OTHER tenants' accounts,
+            # and the single-candidate fetch is lock-free too - the old FOR
+            # UPDATE held the row through Argon2 (slow) for no normal-path
+            # benefit; the first-claim write below takes its own lock when it
+            # must actually write. Race note: a same-email row committed
+            # between the count and the fetch can only make the world MORE
+            # ambiguous than the count saw, never less, and the fetch
+            # authenticates only a row whose password_hash verifies - so no
+            # cross-tenant path is opened by the lock-free window.
+            match_count = s.execute(
+                text("SELECT count(*) FROM app.users WHERE lower(email) = :e"),
+                {"e": body.email.lower()},
+            ).scalar_one()
+            if match_count > 1:
+                # Ambiguous email: same dummy-Argon2 path and same generic error
+                # as a wrong password (non-enumerating), with no row locks held.
+                security.verify_password(body.password, None)
+                raise ApiError("AUTH_INVALID_CREDENTIALS")
+            user = (
+                s.execute(
+                    text(
+                        "SELECT id, tenant_id, email, name, role, password_hash, token_version "
+                        "FROM app.users WHERE lower(email) = :e"
+                    ),
+                    {"e": body.email.lower()},
+                )
+                .mappings()
+                .first()
+            )
         # Participant first-claim is allowed only for an account that is already
         # attached to a team. Staff credentials are always assigned by an admin.
         # (REM-004's stricter no-self-service-claim proposal was superseded by
@@ -162,9 +253,19 @@ def login(body: LoginIn, request: Request, response: Response):
             security.verify_password(body.password, None)
             raise ApiError("AUTH_INVALID_CREDENTIALS")
         if user["role"] == "participant":
+            # F-026: the first-claim gate asks for a team membership in the
+            # user's OWN tenant, not merely any membership row. Fail-safe either
+            # way (no API path creates cross-tenant memberships, and every
+            # downstream query is tenant-scoped), but the check now stays
+            # vocabulary-consistent with the tenant-scoped identity model.
             membership = s.execute(
-                text("SELECT 1 FROM app.team_members WHERE user_id = CAST(:uid AS uuid) LIMIT 1"),
-                {"uid": str(user["id"])},
+                text(
+                    "SELECT 1 FROM app.team_members tm "
+                    "JOIN app.teams t ON t.id = tm.team_id "
+                    "JOIN app.events e ON e.id = t.event_id "
+                    "WHERE tm.user_id = CAST(:uid AS uuid) AND e.tenant_id = CAST(:tenant AS uuid) LIMIT 1"
+                ),
+                {"uid": str(user["id"]), "tenant": str(user["tenant_id"])},
             ).first()
             if membership is None:
                 security.verify_password(body.password, user["password_hash"])
@@ -184,22 +285,41 @@ def login(body: LoginIn, request: Request, response: Response):
             if user["role"] != "participant" or user["role"] not in roles_served:
                 security.verify_password(body.password, None)
                 raise ApiError("AUTH_INVALID_CREDENTIALS")
-            pw_hash = security.hash_password(body.password)
-            s.execute(
-                text("UPDATE app.users SET password_hash = :pw WHERE id = CAST(:uid AS uuid)"),
-                {"pw": pw_hash, "uid": str(user["id"])},
-            )
-            audit_write(
-                s,
-                actor_id=str(user["id"]),
-                actor_role=user["role"],
-                action="auth.first_password_claimed",
-                entity_type="user",
-                entity_id=str(user["id"]),
-                request_id=request.state.request_id,
-                details={"email": user["email"]},
-            )
-            user = {**user, "password_hash": pw_hash}
+            # Review round 2 (M3): the claim write is the one login section
+            # that genuinely needs row serialization - two concurrent
+            # first-claims on the same passwordless account must not each set
+            # their own password. The hot path above is lock-free, so the
+            # lock is taken HERE, immediately before the write, and the
+            # claim is re-decided under it: the claim winner is whoever takes
+            # the row lock first; a loser re-reads the winner's hash and
+            # verifies against it below instead of overwriting it (exactly
+            # the serial semantics the old hot-path FOR UPDATE provided,
+            # without holding any lock through Argon2 on the normal path).
+            locked_hash = s.execute(
+                text("SELECT password_hash FROM app.users WHERE id = CAST(:uid AS uuid) FOR UPDATE"),
+                {"uid": str(user["id"])},
+            ).scalar_one()
+            if locked_hash:
+                if not security.verify_password(body.password, locked_hash):
+                    raise ApiError("AUTH_INVALID_CREDENTIALS")
+                user = {**user, "password_hash": locked_hash}
+            else:
+                pw_hash = security.hash_password(body.password)
+                s.execute(
+                    text("UPDATE app.users SET password_hash = :pw WHERE id = CAST(:uid AS uuid)"),
+                    {"pw": pw_hash, "uid": str(user["id"])},
+                )
+                audit_write(
+                    s,
+                    actor_id=str(user["id"]),
+                    actor_role=user["role"],
+                    action="auth.first_password_claimed",
+                    entity_type="user",
+                    entity_id=str(user["id"]),
+                    request_id=request.state.request_id,
+                    details={"email": user["email"]},
+                )
+                user = {**user, "password_hash": pw_hash}
         elif not security.verify_password(body.password, user["password_hash"]):
             raise ApiError("AUTH_INVALID_CREDENTIALS")
 
@@ -405,6 +525,12 @@ def register(
                 details={"email": body.email.lower(), "role": body.role, "password_setup_required": False},
             )
     except IntegrityError:
+        # 0031: the violating unique on app.users is now ix_app_users_tenant_email
+        # (duplicate email WITHIN the caller's tenant) — the same pre-existing
+        # generic mapping serves the new violation unchanged (422, "This email is
+        # already registered."). Cross-tenant duplicates are intentionally
+        # permitted by the tenant-scoped index (Q1 default) and therefore no
+        # longer surface here at all.
         raise ApiError("VALIDATION_ERROR", details={"email": "This email is already registered."}) from None
     return {
         "ok": True,
@@ -716,7 +842,11 @@ def me(p: Principal = Depends(get_principal)):
                     "SELECT t.id, t.name, t.join_code, e.id AS event_id, e.slug, e.status AS event_status "
                     "FROM app.team_members tm JOIN app.teams t ON t.id = tm.team_id "
                     "JOIN app.events e ON e.id = t.event_id "
-                    "WHERE tm.user_id = CAST(:u AS uuid) AND e.tenant_id = CAST(:tid AS uuid) LIMIT 1"
+                    "WHERE tm.user_id = CAST(:u AS uuid) AND e.tenant_id = CAST(:tid AS uuid) "
+                    # DECISIONS.md D-2: deterministic interim pending owner Q3;
+                    # upgrade path = explicit active-event selection contract.
+                    "ORDER BY (e.status = 'live') DESC, e.created_at DESC, t.event_id, tm.team_id "
+                    "LIMIT 1"
                 ),
                 {"u": p.id, "tid": p.tenant_id},
             )
