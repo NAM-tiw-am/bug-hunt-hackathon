@@ -1514,6 +1514,237 @@ table.table {
   opacity: 0.5;
 }
 
+/* ---------- console page patterns (looksWant) ----------
+   Dense console tables, the leaderboard podium, dashboard level rows, and
+   quick-action rows: layout rules ported from the pre-101 prototype and
+   rewritten against tokens (no one-off hex, radius cap, no shadows). */
+
+/* Console density modifier for tables inside panels. */
+.table-dense {
+  border: 0;
+  background: transparent;
+}
+
+.table-dense table.table {
+  min-width: 0;
+  font-size: 12.5px;
+}
+
+.table-dense .table th {
+  font-size: 9.5px;
+  letter-spacing: 0.06em;
+  padding: 8px 10px;
+}
+
+.table-dense .table td {
+  padding: 8px 10px;
+}
+
+/* Leaderboard podium: three place cards over the full table. */
+.podium {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 14px;
+  margin-bottom: 16px;
+}
+
+.podium__card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 16px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.podium__card.is-place-1 {
+  border-top: 2px solid var(--signal);
+}
+
+.podium__card.is-own {
+  background: var(--panel-2);
+  border-color: var(--line-strong);
+}
+
+.podium__rank {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.podium__card strong {
+  font-size: 13px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.podium__score {
+  font-family: var(--font-display);
+  font-size: 24px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.podium__score small {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--muted);
+  margin-left: 4px;
+}
+
+.podium__you {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--signal);
+}
+
+@media (max-width: 900px) {
+  .podium {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Dashboard level rows: numbered node, name, status affordances. */
+.level-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 4px;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: none;
+  text-align: left;
+  color: var(--paper);
+}
+
+.level-row:last-child {
+  border-bottom: 0;
+}
+
+.level-row__node {
+  width: 36px;
+  height: 36px;
+  flex: 0 0 36px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.level-row.is-current .level-row__node {
+  border-color: var(--signal);
+  color: var(--signal);
+}
+
+.level-row.is-completed .level-row__node {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.level-row.is-locked {
+  opacity: 0.6;
+}
+
+.level-row__main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.level-row__title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.level-row__title strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.level-row__meta {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.level-row__now {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.08em;
+  color: var(--ink);
+  background: var(--signal);
+  padding: 2px 5px;
+  border-radius: var(--radius-sm);
+}
+
+/* Quick action rows (records shortcuts): icon tile, label stack, chevron. */
+.quick-actions {
+  display: flex;
+  flex-direction: column;
+}
+
+.quick-actions a {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 10px 4px;
+  border-bottom: 1px solid var(--line);
+  text-decoration: none;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.quick-actions a:last-child {
+  border-bottom: 0;
+}
+
+.quick-actions a:hover {
+  color: var(--paper);
+  background: var(--panel-2);
+}
+
+.quick-actions__icon {
+  width: 28px;
+  height: 28px;
+  flex: 0 0 28px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  color: var(--signal);
+}
+
+.quick-actions strong {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--paper);
+  display: block;
+}
+
+.quick-actions small {
+  font-size: 10.5px;
+  display: block;
+}
+
 /* ---------- footer ---------- */
 
 .footer {
