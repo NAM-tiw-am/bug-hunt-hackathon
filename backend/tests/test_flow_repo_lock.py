@@ -155,7 +155,10 @@ def test_option_b_lock_scores_a_correct_report(client):
     assert r.status_code == 202, r.text
     worker_drain()
 
-    from app.db import app_session, gt_session
+    # REM-002 Wave 1: gt_session moved to app.db_gt (the app session is
+    # GT-free); the conftest initializes the GT engine as gt_author.
+    from app.db import app_session
+    from app.db_gt import gt_session
     from sqlalchemy import text
 
     with app_session() as s:

@@ -9,7 +9,7 @@ import uuid
 
 from app.config import settings
 from app.workspace import encode_document, reset_admission_state
-from conftest import STAFF_PW
+from conftest import login
 from fastapi.testclient import TestClient
 from flow_helpers import TEAM1, advance_team, db_exec, enter_workspace, flow_client, go_live, open_level_window
 
@@ -366,7 +366,7 @@ def test_fault_hook_gating_403_when_disabled(client):
     from sqlalchemy import text
 
     pc, data = _fenced_workspace(client)
-    org = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": STAFF_PW}).json()
+    org = login(client, "organizer@example.com")
     oc = TestClient(client.app)
     oc.headers.update({"Authorization": f"Bearer {org['access_token']}"})
     # default off -> 403
@@ -419,7 +419,10 @@ def test_fault_hook_gating_403_when_disabled(client):
         assert bad.status_code == 422
         # participant role can never arm, even when enabled
         part = pc.post("/v1/testing/faults", json={"point": "before_commit", "workspace_id": data["workspace_id"]})
-        assert part.status_code == 403
+        # PR #71 review F2: participant tokens cannot authenticate on the
+        # staff portal — 401 at the auth layer, stronger than the old 403.
+        assert part.status_code == 401
+        assert part.json()["error"]["code"] == "AUTH_SESSION_REVOKED"
     finally:
         settings.allow_fault_injection = False
     with app_session() as s:

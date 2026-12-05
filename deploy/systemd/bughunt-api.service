@@ -1,25 +1,78 @@
 [Unit]
-Description=Bug Hunt CTF API (uvicorn)
+Description=Bug Hunt CTF participant API (uvicorn app.participant_app:app)
 Documentation=file:///opt/bughunt/docs/DEPLOYMENT_RUNBOOK.md
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=bughunt
-Group=bughunt
+# PR #71 review finding 1 (P1): each service runs under its OWN OS identity.
+# The participant API is the public-facing, most exposed process, so it gets
+# its own user/group (never the account the staff API or evaluator use), plus
+# only the shared bughunt-data group for the artifact store (the api writes
+# artifacts, the worker reads and cleans them up).
+User=bughunt-api
+Group=bughunt-api
+SupplementaryGroups=bughunt-data
 WorkingDirectory=/opt/bughunt/backend
+# REM-002 Wave 4: the participant app only. /etc/bughunt/bughunt.env is the
+# REDUCED participant env file: DATABASE_URL_APP (app_api), JWT_SECRET (the
+# participant-portal token root), VERIFICATION_SECRET (the receipt/flag/
+# audit-chain key root, D-005), ENVIRONMENT, PROFILE, FRONTEND_ORIGIN (the
+# public origin) and STAFF_PORTAL_URL (cross-portal link target), and nothing
+# else. The app fails closed at startup if any GT-flavored variable (a GT
+# DSN, an admin DSN, the retired pre-split acknowledgment, any *_GT_* name)
+# is present, so a stale shared env file with the old combined-app contents
+# makes this unit exit nonzero instead of booting pre-split. Staff env
+# belongs in bughunt-staff.env (bughunt-staff-api.service); evaluator env in
+# bughunt-worker.env (bughunt-worker.service).
 EnvironmentFile=/etc/bughunt/bughunt.env
-ExecStart=/opt/bughunt/backend/.venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8100
+ExecStart=/opt/bughunt/backend/.venv/bin/python -m uvicorn app.participant_app:app --host 127.0.0.1 --port 8100
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=60
-# Hardening.
+# Hardening: the Wave 4 baseline plus the PR #71 review finding 1 additions.
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/opt/bughunt/data
+# Review finding 1: hide other users' processes, including their
+# /proc/<pid>/environ; with the per-service users above this is defense in
+# depth against a sibling service's environment being readable at all.
+ProtectProc=invisible
+# Only the socket families the app needs: postgres over IPv4/IPv6 plus local
+# unix sockets; no netlink, no raw packet sockets.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# No Linux capabilities of any kind; nothing to inherit, nothing to regain.
+CapabilityBoundingSet=
+AmbientCapabilities=
+# Block personality() ABI switches and any writable-plus-executable page
+# (ROP/JIT hardening for a pure-CPython service).
+LockPersonality=true
+MemoryDenyWriteExecute=true
+# Allowlisted service syscall set; no 32-bit/x32 compat entry points.
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+# Kernel surface closed off: read-only /proc/sys, no module loading, no
+# kernel log access, read-only cgroupfs, no clock changes.
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+# No realtime scheduling (host DoS), no setuid/setgid file creation, and the
+# user's SysV/POSIX IPC objects are removed when the unit stops.
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RemoveIPC=true
+# New files and directories are readable by bughunt-data (artifact handoff
+# to the worker) and by no one else.
+UMask=0027
+# /dev is replaced by the pseudo-devices (null/zero/random/urandom): no raw
+# or character devices.
+PrivateDevices=true
+DevicePolicy=closed
 
 [Install]
 WantedBy=multi-user.target

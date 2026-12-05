@@ -196,10 +196,11 @@ def test_no_lock_team_gets_missed_status_not_a_fabricated_submission(client):
 
 def test_admin_can_trigger_auto_submit_scan(client):
     go_live(client)
-    from conftest import STAFF_PW
+    from conftest import STAFF_PW, login
     from fastapi.testclient import TestClient
 
-    org = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": STAFF_PW}).json()
+    # PR-71 review F4: the organizer credential is served by the STAFF portal.
+    org = login(client, "organizer@example.com")
     oc = TestClient(client.app)
     oc.headers.update({"Authorization": f"Bearer {org['access_token']}"})
     oc.post("/v1/auth/step-up", json={"password": STAFF_PW}).raise_for_status()

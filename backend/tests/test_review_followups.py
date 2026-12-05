@@ -334,7 +334,11 @@ def _insert_level_submission(level_stage_id: str, *, status: str = "matched_auto
 # --- REM-036: kill switch scope --------------------------------------------------
 
 
-def test_submissions_kill_switch_gates_classic_intake_too(client):
+def test_submissions_kill_switch_gates_classic_intake_too(client, staff_identity_app_session):
+    # staff_identity_app_session (PR #71 review finding 2): the admin flag
+    # flip writes app.feature_flags (admin-plane; the narrowed app_api role
+    # is refused, exactly as in production where the staff app runs as
+    # admin_api).
     pc = participant_client(client, "p1.team1@example.com")
     asg = pc.get("/v1/assignments").json()["assignments"][0]
     oc = _stepped_up(client, "admin@example.com")
@@ -666,7 +670,11 @@ def test_audit_tamper_detection_reports_break(client):
 # --- REM-004: first-password claim boundary ---------------------------------------
 
 
-def test_first_password_claim_requires_team_membership(client):
+def test_first_password_claim_requires_team_membership(client, staff_identity_app_session):
+    # staff_identity_app_session (PR #71 review finding 2): app_api can no
+    # longer INSERT INTO app.users (the narrowed grants pin the escalation
+    # path), so the fixture row is created with the staff-side admin_api
+    # credential — the identity that legitimately manages accounts.
     from app.db import app_session
 
     email = f"lone.{uuid.uuid4().hex[:8]}@example.com"

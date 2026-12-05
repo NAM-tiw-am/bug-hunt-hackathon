@@ -452,8 +452,11 @@ def test_release_route_requires_staff(client):
         f"/v1/review/items/{fixture['item_id']}/release",
         json={"reason": "Participants cannot release review claims."},
     )
-    assert response.status_code == 403, response.text
-    assert response.json()["error"]["code"] == "AUTH_FORBIDDEN"
+    # PR #71 review F2: participant tokens cannot authenticate on the staff
+    # portal (per-portal key chains + audiences) — 401 at the auth layer,
+    # strictly stronger than the old role-check 403.
+    assert response.status_code == 401, response.text
+    assert response.json()["error"]["code"] == "AUTH_SESSION_REVOKED"
 
     anonymous = client.post(
         f"/v1/review/items/{fixture['item_id']}/release",
