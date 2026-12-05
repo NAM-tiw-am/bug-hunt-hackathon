@@ -30,10 +30,32 @@ sys.path.insert(0, str(BACKEND))
 
 from app import security  # noqa: E402
 from app.config import settings  # noqa: E402
-from app.db import app_session, uuid7  # noqa: E402
+from app.db import uuid7  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 
 DEV_PASSWORD = "Dev-only!Passw0rd!"
+
+
+def _admin_session():
+    """Privileged provisioning identity: dev_db.sh narrows the app_api role
+    (INSERT on app.users revoked), so account provisioning here runs on the
+    admin engine — the same identity seed.py and the CI fixtures use."""
+    from contextlib import contextmanager
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    @contextmanager
+    def _ctx():
+        url = settings.database_url_app.replace("app_api:app_api_dev", "admin_api:admin_api_dev")
+        engine = create_engine(url, pool_pre_ping=True)
+        try:
+            with sessionmaker(bind=engine, expire_on_commit=False)() as s:
+                yield s
+        finally:
+            engine.dispose()
+
+    return _ctx()
 
 
 def main() -> None:
@@ -52,14 +74,24 @@ def main() -> None:
     if args.team and args.new_team:
         sys.exit("use either --team or --new-team, not both")
 
-    with app_session() as s:
+    with _admin_session() as s:
         tenant_id = s.execute(text("SELECT id FROM app.tenants ORDER BY created_at LIMIT 1")).scalar_one_or_none()
         if tenant_id is None:
             sys.exit("no tenant found; run the backend seed first (backend/.venv/bin/python backend/seed.py --reset)")
 
-        dup = s.execute(text("SELECT id FROM app.users WHERE email = :e"), {"e": args.email}).scalar_one_or_none()
-        if dup is not None:
-            sys.exit(f"user {args.email} already exists; pick another email")
+        # Post-0031 (ix_app_users_tenant_email) the same lower(email) may
+        # legally exist in several tenants, so a plain
+        # `WHERE email = :e` + scalar_one_or_none() would both miss case
+        # variants and raise MultipleResultsFound on the multi-tenant case.
+        # Probe case-insensitively with .first() semantics (LIMIT 2 to detect
+        # >1) and refuse on ANY existing row.
+        dup_rows = s.execute(
+            text("SELECT id FROM app.users WHERE lower(email) = lower(:e) LIMIT 2"),
+            {"e": args.email},
+        ).fetchall()
+        if dup_rows:
+            already = "" if len(dup_rows) == 1 else " (in more than one tenant)"
+            sys.exit(f"user {args.email} already exists{already}; pick another email")
 
         uid = str(uuid7())
         s.execute(

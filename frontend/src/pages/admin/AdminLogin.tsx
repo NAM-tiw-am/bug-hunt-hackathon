@@ -12,6 +12,10 @@ export default function AdminLogin() {
   const navigate = useNavigate()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
+  // F-011 (AUTH_EMAIL_BRIEF.md section 5 item 5): optional organization slug;
+  // staff ambiguous-email disambiguation uses the same backend LoginIn.tenant
+  // mechanism as participant login. Blank submits exactly as before.
+  const [organization, setOrganization] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<ApiRequestError | null>(null)
 
@@ -20,7 +24,7 @@ export default function AdminLogin() {
     setBusy(true)
     setError(null)
     try {
-      const res = await login(email.trim(), password)
+      const res = await login(email.trim(), password, organization)
       // REM-002 Wave 4: this is the STAFF artifact's only sign-in page, so it
       // admits every staff role: reviewers land on /review, organizers and
       // admins on /admin (staffHomePathFor - staff-only import graph, PR
@@ -68,6 +72,9 @@ export default function AdminLogin() {
             </Field>
             <Field label="Password" htmlFor="admin-login-password" required>
               <input id="admin-login-password" className="input mono" type="password" autoComplete="current-password" required value={password} onChange={(e) => setPassword(e.target.value)} />
+            </Field>
+            <Field label="Organization" htmlFor="admin-login-organization" hint="Optional. Fill it in if your email is registered with more than one organization.">
+              <input id="admin-login-organization" className="input mono" type="text" autoComplete="off" maxLength={80} value={organization} onChange={(e) => setOrganization(e.target.value)} placeholder="sdc-vitb" />
             </Field>
             <Button type="submit" variant="primary" disabled={busy || !email || !password}>{busy ? 'Signing in' : 'Sign in'}</Button>
           </form>

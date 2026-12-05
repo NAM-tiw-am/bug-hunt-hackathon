@@ -1290,9 +1290,9 @@ def submit_level(
             s.execute(
                 text(
                     "SELECT id, receipt_code, received_at, status, payload_hash FROM app.submissions "
-                    "WHERE author_id = CAST(:u AS uuid) AND idempotency_key = :k"
+                    "WHERE event_id = CAST(:e AS uuid) AND author_id = CAST(:u AS uuid) AND idempotency_key = :k"
                 ),
-                {"u": p.id, "k": idempotency_key},
+                {"u": p.id, "k": idempotency_key, "e": event_id},
             )
             .mappings()
             .first()
@@ -1356,9 +1356,9 @@ def submit_level(
                 s.execute(
                     text(
                         "SELECT id, receipt_code, received_at, payload_hash FROM app.submissions "
-                        "WHERE author_id = CAST(:u AS uuid) AND idempotency_key = :k"
+                        "WHERE event_id = CAST(:e AS uuid) AND author_id = CAST(:u AS uuid) AND idempotency_key = :k"
                     ),
-                    {"u": p.id, "k": idempotency_key},
+                    {"u": p.id, "k": idempotency_key, "e": event_id},
                 )
                 .mappings()
                 .first()
@@ -1525,9 +1525,9 @@ def submit_level(
                 s.execute(
                     text(
                         "SELECT id, receipt_code, received_at, payload_hash FROM app.submissions "
-                        "WHERE author_id = CAST(:u AS uuid) AND idempotency_key = :k"
+                        "WHERE event_id = CAST(:e AS uuid) AND author_id = CAST(:u AS uuid) AND idempotency_key = :k"
                     ),
-                    {"u": p.id, "k": idempotency_key},
+                    {"u": p.id, "k": idempotency_key, "e": event_id},
                 )
                 .mappings()
                 .first()
