@@ -1361,6 +1361,56 @@ table.table {
   }
 }
 
+/* ---------- workspace IDE bar (looksWant) ----------
+   The level workspace keeps its own full-bleed chrome; its top bar takes
+   the arena IDE-bar arrangement on tokens. */
+
+.ws-bar {
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.ws-bar__inner {
+  max-width: 1360px;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 16px;
+}
+
+.ws-bar__id {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.ws-bar__title {
+  font-weight: 600;
+  font-size: 14px;
+}
+
+.ws-bar__clock {
+  font-size: 18px;
+}
+
+.ws-bar__actions {
+  margin-left: auto;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 900px) {
+  .ws-bar__actions {
+    margin-left: 0;
+  }
+}
+
 /* ---------- arena-shaped primitives (looksWant) ----------
    Page head, stat grid, meter, and tab row: composition shapes ported
    from the pre-101 workspace prototype, restyled on doctrine tokens. */
