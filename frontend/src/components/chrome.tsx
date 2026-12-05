@@ -230,14 +230,24 @@ function ShellCountdown() {
     )
   }
   const endMs = round.ends_at_effective === null ? null : new Date(round.ends_at_effective).getTime()
-  const msLeft = endMs === null || nowMs === null ? null : endMs - nowMs
-  if (msLeft === null) {
+  // Two distinct idle causes get two distinct labels: without a deadline the
+  // schedule is the missing fact; with one, the server-clock offset estimate
+  // is still arriving. Never render a guessed time for either.
+  if (endMs === null) {
+    return (
+      <span className="shell-countdown shell-countdown--idle" title="The server has not published a deadline for this round">
+        No deadline published
+      </span>
+    )
+  }
+  if (nowMs === null) {
     return (
       <span className="shell-countdown shell-countdown--idle" title="Waiting for the server clock estimate">
         Syncing clock
       </span>
     )
   }
+  const msLeft = endMs - nowMs
   const phase = countdownPhase(msLeft)
   const text = phase === 'expired' ? '00:00:00' : fmtCountdown(msLeft)
   const phaseLabel =
@@ -401,7 +411,11 @@ function ShellSidebar({
 
 export function ConsoleShell({ area, children }: { area: '/app'; children: ReactNode }) {
   const { user, logout } = useAuth()
-  const [collapsed, setCollapsed] = useState(false)
+  // Seed from the viewport: below 1080px the CSS forces the icon rail, so the
+  // toggle must announce collapsed at load or its state contradicts the view.
+  const [collapsed, setCollapsed] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 1080px)').matches : false,
+  )
   const items = NAV[area] ?? []
   return (
     <div className="shell">
