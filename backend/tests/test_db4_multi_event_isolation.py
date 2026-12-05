@@ -462,6 +462,86 @@ def test_auto_submit_in_event_a_leaves_event_b_untouched(world, client):
     )
 
 
+def test_idempotency_key_replay_is_event_scoped(world, client):
+    """0033: a client idempotency key reused across TWO events must never
+    replay the other event's receipt — each event gets its own submission —
+    while the same key within ONE event still replays that event's receipt
+    (the contract 0001 provided, now per event). Pins PR-75 review F-5:
+    the replay lookups and the unique key are (event_id, author_id,
+    idempotency_key)."""
+    ctx = world
+    pc = flow_client(client, MULTI_EMAIL)
+    key = f"idem-cross-{uuid.uuid4().hex[:12]}"
+
+    # Event A is the live event (B is 'configured'): the participant
+    # surfaces resolve to A.
+    lock_repo(pc).raise_for_status()
+    enter_workspace(pc, 1).raise_for_status()
+    first = submit_empty(pc, 1, key)
+    assert first.status_code == 202, first.text
+    rows = _rows(
+        "SELECT id, event_id, receipt_code FROM app.submissions "
+        "WHERE author_id = CAST(:u AS uuid) AND idempotency_key = :k",
+        {"u": ctx["multi_id"], "k": key},
+    )
+    assert len(rows) == 1 and str(rows[0]["event_id"]) == ctx["event_a"]
+
+    # Flip the live event: B goes live, A drops to draft. The participant
+    # surfaces now resolve to B.
+    with app_session() as s:
+        s.execute(text("UPDATE app.events SET status = 'draft' WHERE id = CAST(:e AS uuid)"), {"e": ctx["event_a"]})
+        s.execute(text("UPDATE app.events SET status = 'live' WHERE id = CAST(:e AS uuid)"), {"e": ctx["event_b"]})
+        flow.advance_pointer(s, ctx["event_b"], ctx["multi_id"], 1, "exec")
+        flow.set_level_status(s, ctx["event_b"], ctx["multi_id"], 1, "in_progress")
+
+    # B's submit path gates on REPO_NOT_LOCKED, and world() creates no
+    # challenge version or repo option for B (only A, the seeded event, has
+    # them) — provision a published version + option so the lead can lock.
+    with app_session() as s:
+        cv_b = str(uuid.uuid4())
+        s.execute(
+            text(
+                "INSERT INTO app.challenge_versions (id, event_id, slug, title, version, status, published_at) "
+                "VALUES (CAST(:i AS uuid), CAST(:e AS uuid), :slug, 'DB-4 Idem Event B challenge', 1, 'published', now())"
+            ),
+            {"i": cv_b, "e": ctx["event_b"], "slug": f"db4-idem-{uuid.uuid4().hex[:8]}"},
+        )
+        s.execute(
+            text(
+                "INSERT INTO app.repo_options (id, event_id, option_key, label, description, challenge_version_id) "
+                "VALUES (CAST(:i AS uuid), CAST(:e AS uuid), 'A', 'DB-4 Idem option A', '', CAST(:cv AS uuid))"
+            ),
+            {"i": str(uuid.uuid4()), "e": ctx["event_b"], "cv": cv_b},
+        )
+
+    lock_repo(pc).raise_for_status()
+    second = submit_empty(pc, 1, key)
+    assert second.status_code == 202, second.text
+    assert second.json().get("replay") is not True, "a cross-event key reuse must NOT replay event A's receipt"
+
+    rows = _rows(
+        "SELECT id, event_id, receipt_code FROM app.submissions "
+        "WHERE author_id = CAST(:u AS uuid) AND idempotency_key = :k",
+        {"u": ctx["multi_id"], "k": key},
+    )
+    assert len(rows) == 2, "each event must hold its own submission for the key"
+    by_event = {str(r["event_id"]): r for r in rows}
+    assert set(by_event) == {ctx["event_a"], ctx["event_b"]}
+    assert by_event[ctx["event_a"]]["id"] != by_event[ctx["event_b"]]["id"]
+
+    # Same key, same event: still a replay of THAT event's receipt.
+    replay = submit_empty(pc, 1, key)
+    assert replay.status_code == 202, replay.text
+    body = replay.json()
+    assert body.get("replay") is True
+    assert body["receipt_code"] == by_event[ctx["event_b"]]["receipt_code"]
+    rows = _rows(
+        "SELECT count(*) AS n FROM app.submissions WHERE author_id = CAST(:u AS uuid) AND idempotency_key = :k",
+        {"u": ctx["multi_id"], "k": key},
+    )
+    assert rows[0]["n"] == 2, "the same-event replay must not create a third row"
+
+
 def test_recovery_in_event_a_leaves_event_b_pointer_unchanged(world, client):
     """Recovering a missed level in A resets only A's pointer/status."""
     ctx = world

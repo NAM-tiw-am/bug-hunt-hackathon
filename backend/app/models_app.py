@@ -61,7 +61,11 @@ class User(AppBase):
 
     id: Mapped[uuid.UUID] = pk()
     tenant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("app.tenants.id"), nullable=False, index=True)
-    email: Mapped[str] = mapped_column(String(320), unique=True, nullable=False, index=True)
+    # No ORM-level unique on email: since migration 0031_db4_tenant_scoped_email.sql
+    # uniqueness is tenant-local and case-normalized — the unique index is
+    # ix_app_users_tenant_email ON app.users (tenant_id, lower(email)) — and the
+    # global ix_app_users_email this declaration once mirrored is dropped.
+    email: Mapped[str] = mapped_column(String(320), nullable=False)
     name: Mapped[str] = mapped_column(String(160), nullable=False)
     # participant | reviewer | organizer | admin  (integrity_officer folded into reviewer for v1, documented)
     role: Mapped[str] = mapped_column(String(20), nullable=False, index=True)

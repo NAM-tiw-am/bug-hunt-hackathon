@@ -58,6 +58,7 @@ export function ConfirmDialog({
   confirmLabel = 'Confirm',
   cancelLabel = 'Cancel',
   danger,
+  confirmDisabled = false,
   onConfirm,
   onCancel,
   children,
@@ -67,6 +68,9 @@ export function ConfirmDialog({
   confirmLabel?: string
   cancelLabel?: string
   danger?: boolean
+  // PR #72 fix (R4-3): a dialog whose confirmation is invalid or whose action
+  // is in flight disables its confirm button instead of silently no-opping.
+  confirmDisabled?: boolean
   onConfirm: () => void
   onCancel: () => void
   children?: ReactNode
@@ -78,7 +82,7 @@ export function ConfirmDialog({
       actions={(
         <>
           <Button onClick={onCancel}>{cancelLabel}</Button>
-          <Button variant={danger ? 'danger' : 'primary'} onClick={onConfirm}>{confirmLabel}</Button>
+          <Button variant={danger ? 'danger' : 'primary'} disabled={confirmDisabled} onClick={onConfirm}>{confirmLabel}</Button>
         </>
       )}
     >
