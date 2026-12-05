@@ -35,6 +35,27 @@ entropy, from `secrets.token_hex`), so the baked HMAC hashes cannot be
 reversed offline while the deployment secret is strong. The generator never
 prints the values.
 
+## Packaging prerequisites and built-in verification
+
+The pack modes need Pillow in the packaging interpreter (the SQ-5 campus image
+and the shipped decode_lsb.py both use it). It is declared in
+`backend/requirements-dev.txt`; a clean machine therefore only needs:
+
+```bash
+python -m pip install -r backend/requirements.txt -r backend/requirements-dev.txt
+```
+
+Every pack-producing run (`--sidequests-only` and the full build) ends with a
+solvability gate (`verify_sidequest_pack`): the freshly written artifacts are
+re-solved the way a participant would (chained base64, log header
+reassembly, git history read, Vigenere decryption, the shipped LSB decoder)
+and each must recover exactly its packaging-time plaintext; the SQ-6..SQ-8
+audit fixtures in both challenge trees must reassemble to them too. A failed
+gate names the quest and fails the build before anything ships. The committed
+`organizer/answer-key.md` carries per-quest solving walkthroughs (mechanics
+only, plaintext-free) plus a FLAG-1 section, so the organizer key is complete
+without ever holding a value.
+
 ## Build modes
 
 ```bash
@@ -86,9 +107,11 @@ and the e2e seed.
 
 ## Event runbook (packaging-time rotation)
 
-1. On the organizer machine, run the full build with `--regenerate-flags`.
-   This generates the fresh event values, the plaintext manifests, the hash
-   manifest, the pack and the synced audit fixtures.
+1. On the organizer machine, install the packaging interpreter requirements
+   (Pillow comes from `backend/requirements-dev.txt`), then run the full build
+   with `--regenerate-flags`. This generates the fresh event values, the
+   plaintext manifests, the hash manifest, the pack and the synced audit
+   fixtures, and runs the solvability gate over all of them.
 2. Verify with the built-in lints (they run at the end of the build). Do not
    commit the rewritten audit fixtures, the pack or the plaintext manifests.
 3. Seed the platform from the same checkout so the runtime HMACs match the
@@ -96,7 +119,13 @@ and the e2e seed.
 4. Keep the plaintext manifests under organizer-only custody (encrypted
    storage or the packaging machine only). If they ever reach another medium,
    rotate again with `--regenerate-flags`.
-5. After the event, rotate once more so post-event leaks of the used values
+5. During the event, verify a team's submitted bonus code with
+   `python scripts/build_marina_challenge.py --verify-code "FLAG{...}"` (exact
+   compare against the custody manifests first, then a hash compare under the
+   build-time secret; prints only the matching key). The organizer answer key
+   (`organizer/answer-key.md`) carries the per-quest solving walkthroughs and
+   the same instructions.
+6. After the event, rotate once more so post-event leaks of the used values
    are harmless.
 
 ## Known limits

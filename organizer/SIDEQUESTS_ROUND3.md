@@ -1,5 +1,10 @@
 Status: Round 3 side quests SQ-6, SQ-7, and SQ-8 complete (2026-12-01); flag
-plaintexts redacted 2026-12-02 for AUD-041 (values are packaging-time output)
+plaintexts redacted 2026-12-02 for AUD-041 (values are packaging-time output).
+2026-12-05: the generated organizer answer key (organizer/answer-key.md) now
+carries per-quest solving walkthroughs for SQ-1..SQ-8 plus the FLAG-1 section;
+every pack-producing build runs the solvability gate (verify_sidequest_pack),
+and submitted codes verify with
+python scripts/build_marina_challenge.py --verify-code "FLAG{...}"
 
 # Round 3 Side Quests (Organizer Reference)
 
