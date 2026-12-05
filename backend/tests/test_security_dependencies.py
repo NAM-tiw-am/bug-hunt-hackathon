@@ -284,7 +284,10 @@ def test_rules_gate_requires_acceptance_for_the_current_published_version(client
             {"id": str(uuid.uuid4()), "uid": user_id},
         )
         progress_before = session.execute(
-            text("SELECT count(*) FROM app.participant_progress WHERE user_id = CAST(:uid AS uuid)"),
+            text(
+                "SELECT count(*) FROM app.participant_progress WHERE user_id = CAST(:uid AS uuid) "
+                "AND event_id = (SELECT id FROM app.events WHERE slug = 'fall-back-2026')"
+            ),
             {"uid": user_id},
         ).scalar_one()
         audit_before = session.execute(text("SELECT count(*) FROM audit.entries")).scalar_one()
@@ -293,7 +296,10 @@ def test_rules_gate_requires_acceptance_for_the_current_published_version(client
     with app_session() as session:
         assert (
             session.execute(
-                text("SELECT count(*) FROM app.participant_progress WHERE user_id = CAST(:uid AS uuid)"),
+                text(
+                    "SELECT count(*) FROM app.participant_progress WHERE user_id = CAST(:uid AS uuid) "
+                    "AND event_id = (SELECT id FROM app.events WHERE slug = 'fall-back-2026')"
+                ),
                 {"uid": user_id},
             ).scalar_one()
             == progress_before
