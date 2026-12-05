@@ -18,7 +18,7 @@
 // submission" on a staged row restores it as the submit target, closing the
 // reload hole.
 
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import type { JSX } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { ApiRequestError } from '../../lib/api'
@@ -66,14 +66,22 @@ export function ArtifactsPanel(props: {
   })
 
   // Row-level status patches from GET /v1/uploads/{artifact_id}. A new list
-  // payload is server truth, so local patches reset with it.
+  // payload is server truth, so local patches (and a stale row error) reset
+  // with it. The reset adjusts state during render: the React-documented
+  // "reset when a prop changes" pattern, rather than in an effect, which
+  // would trip react(set-state-in-effect) and skip compiler optimization.
   const [overrides, setOverrides] = useState<Record<string, ArtifactSummary>>({})
-  useEffect(() => {
+  const [rowError, setRowError] = useState<{ artifactId: string; err: ApiRequestError } | null>(null)
+  const [lastListData, setLastListData] = useState(artifactsQ.data)
+  if (lastListData !== artifactsQ.data) {
+    setLastListData(artifactsQ.data)
     setOverrides({})
-  }, [artifactsQ.data])
+    setRowError(null)
+  }
 
-  const [refreshingId, setRefreshingId] = useState<string | null>(null)
-  const [rowError, setRowError] = useState<ApiRequestError | null>(null)
+  // Per-row in-flight tracking: one hanging status read must not block
+  // checking another row, so each row's Refresh control disables only itself.
+  const [refreshingIds, setRefreshingIds] = useState<ReadonlySet<string>>(new Set())
   const [pendingDelete, setPendingDelete] = useState<ArtifactSummary | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [deleteError, setDeleteError] = useState<ApiRequestError | null>(null)
@@ -86,23 +94,29 @@ export function ArtifactsPanel(props: {
 
   async function refreshRow(artifactId: string) {
     setRowError(null)
-    setRefreshingId(artifactId)
+    setRefreshingIds((prev) => new Set(prev).add(artifactId))
     try {
       const fresh = await fetchArtifactStatus(artifactId)
       setOverrides((prev) => ({ ...prev, [artifactId]: fresh }))
     } catch (err) {
-      if (err instanceof ApiRequestError) setRowError(err)
-      else
-        setRowError(
-          new ApiRequestError({
-            code: 'REFRESH_FAILED',
-            serverMessage: 'The artifact status could not be refreshed. Try again.',
-            status: 0,
-            network: true,
-          }),
-        )
+      const apiErr =
+        err instanceof ApiRequestError
+          ? err
+          : new ApiRequestError({
+              code: 'REFRESH_FAILED',
+              serverMessage: 'The artifact status could not be refreshed. Try again.',
+              status: 0,
+              network: true,
+            })
+      // The failed id rides with the error so Retry re-runs this row's own
+      // status read instead of refetching the whole list.
+      setRowError({ artifactId, err: apiErr })
     } finally {
-      setRefreshingId(null)
+      setRefreshingIds((prev) => {
+        const next = new Set(prev)
+        next.delete(artifactId)
+        return next
+      })
     }
   }
 
@@ -144,7 +158,13 @@ export function ArtifactsPanel(props: {
       {artifactsQ.isError && (
         <ErrorBanner error={artifactsQ.error} title="Could not load artifacts" onRetry={() => void artifactsQ.refetch()} />
       )}
-      {rowError && <ErrorBanner error={rowError} title="Could not refresh this artifact" onRetry={() => void artifactsQ.refetch()} />}
+      {rowError && (
+        <ErrorBanner
+          error={rowError.err}
+          title="Could not refresh this artifact"
+          onRetry={() => void refreshRow(rowError.artifactId)}
+        />
+      )}
       {artifactsQ.data && rows.length === 0 && (
         <EmptyState
           title="No artifacts yet"
@@ -187,8 +207,12 @@ export function ArtifactsPanel(props: {
                     </Button>
                   )
                 )}
-                <Button size="sm" onClick={() => void refreshRow(artifact.artifact_id)} disabled={refreshingId !== null}>
-                  {refreshingId === artifact.artifact_id ? 'Refreshing...' : 'Refresh status'}
+                <Button
+                  size="sm"
+                  onClick={() => void refreshRow(artifact.artifact_id)}
+                  disabled={refreshingIds.has(artifact.artifact_id)}
+                >
+                  {refreshingIds.has(artifact.artifact_id) ? 'Refreshing...' : 'Refresh status'}
                 </Button>
                 {staged && (
                   <Button
