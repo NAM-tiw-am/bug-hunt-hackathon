@@ -303,3 +303,70 @@ and live in the untracked organizer-only manifests (organizer/sidequest-plaintex
 and organizer/flag-1-plaintext.json). This answer key is committed and must stay
 plaintext-free; scripts/flag_hygiene_lint.py fails when a plaintext or an encoded
 fragment of a live flag reaches a committed blob.
+
+## Side quest solving walkthroughs (organizer only)
+
+Mechanics only, so this file stays plaintext-free. The packaging-time
+solvability check (verify_sidequest_pack in scripts/build_marina_challenge.py)
+proves every artifact below actually encodes its plaintext on each packaging run.
+
+### SQ-1 (30 points, offline pack field-notes.txt)
+
+- Fragments A, B, C are base64 lines. Fragment A names fragment B and the decode
+  count; fragment B is the double-encoded body, so two base64 decodes recover the
+  code. Fragment C only confirms the flag format.
+
+### SQ-2 (30 points, offline pack gateway.log)
+
+- A 400-line campus gateway log. Two hdr lines (req_id g0087 and g0231 neighbourhood)
+  carry an x-flag-part header value in quotes; concatenate the two values in file
+  order to recover the code.
+### SQ-3 (30 points, offline pack ghost.bundle)
+
+- A git bundle whose tip reverts the notice file. Clone it and read the parent
+  commit: git show HEAD^:notice.txt.
+### SQ-4 (40 points, offline pack notice.txt)
+
+- Vigenere text with the key FALLBACK (recoverable from the crib "the library
+  closes"). Decrypt the body; the access phrase at the end is the code.
+### SQ-5 (40 points, offline pack campus.png + decode_lsb.py)
+
+- Length-prefixed LSB payload in the red channel, row-major. Run the shipped
+  decode_lsb.py (python3 decode_lsb.py; needs Pillow) to print the code.
+### SQ-6 (30 points, Marina GET /api/audit/pages)
+
+- The route promises an inclusive upper bound but selectPage drops the last row,
+  so the full default window returns rows 1 and 2 (row 2 is a dummy) and the third
+  row needs first=3&last=4. Base64-decode rows 1 and 3 and concatenate them
+  (skipping the dummy row 2). Identical surface in both challenge options.
+### SQ-7 (40 points, Marina /api/audit/digest)
+
+- POST /api/audit/digest/reset, then POST /api/audit/digest/run for EV-1, EV-2 and
+  EV-3 in order. The outbox entries carry one base64 fragment per seeded event;
+  concatenate them in ordinal order. The dedup quirk (keyed on event_id plus title)
+  lets a retried event with a changed title emit twice; it is not needed to recover
+  the code.
+### SQ-8 (30 points, Marina GET /api/audit/schedule)
+
+- The route promises 23:59 IST deadlines but classify compares against midnight
+  UTC, so the library row reads overdue at the fixed AUDIT_NOW. The two returned
+  fragment rows base64-decode and concatenate in order.
+
+Detailed reproduction steps for SQ-6..SQ-8: organizer/SIDEQUESTS_ROUND3.md.
+
+## FLAG-1 (organizer only)
+
+- FLAG-1: 30 points, max 99 awards. Surface: the admin notice returned by the
+  unauthenticated admin overview API (broken access control, Admin corner). Same
+  packaging-time custody as the side quests: the plaintext lives in the untracked
+  organizer/flag-1-plaintext.json manifest and seeding derives the runtime HMAC
+  from it; the committed answer key never carries the value.
+
+## Verifying a submitted code (organizer only)
+
+- Exact compare: read the untracked organizer/sidequest-plaintext.json and
+  organizer/flag-1-plaintext.json manifests (organizer custody) and compare the
+  submitted string, or
+- hash compare: python scripts/build_marina_challenge.py --verify-code "FLAG{...}"
+  prints only the matching key (plaintext manifests first, then the baked HMAC hash
+  manifest under the build-time JWT_SECRET) and exits nonzero when nothing matches.

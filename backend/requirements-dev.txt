@@ -7,3 +7,6 @@ pytest-cov==7.1.0
 pytest-timeout==2.4.0
 # REM-002 Wave 4: YAML assertions in scripts/check_no_evaluator_split.sh
 pyyaml>=6.0
+# Packaging: SQ-5 campus image + shipped decode_lsb.py (build_marina_challenge.py
+# pack modes and their solvability check need it in the packaging interpreter).
+pillow>=11.0

@@ -36,6 +36,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -586,6 +587,73 @@ def generate_answer_key(manifest: dict, flags: list[dict]) -> None:
         "and organizer/flag-1-plaintext.json). This answer key is committed and must stay",
         "plaintext-free; scripts/flag_hygiene_lint.py fails when a plaintext or an encoded",
         "fragment of a live flag reaches a committed blob.",
+        "",
+        "## Side quest solving walkthroughs (organizer only)",
+        "",
+        "Mechanics only, so this file stays plaintext-free. The packaging-time",
+        "solvability check (verify_sidequest_pack in scripts/build_marina_challenge.py)",
+        "proves every artifact below actually encodes its plaintext on each packaging run.",
+        "",
+        "### SQ-1 (30 points, offline pack field-notes.txt)",
+        "",
+        "- Fragments A, B, C are base64 lines. Fragment A names fragment B and the decode",
+        "  count; fragment B is the double-encoded body, so two base64 decodes recover the",
+        "  code. Fragment C only confirms the flag format.",
+        "",
+        "### SQ-2 (30 points, offline pack gateway.log)",
+        "",
+        "- A 400-line campus gateway log. Two hdr lines (req_id g0087 and g0231 neighbourhood)",
+        "  carry an x-flag-part header value in quotes; concatenate the two values in file",
+        "  order to recover the code.",
+        "### SQ-3 (30 points, offline pack ghost.bundle)",
+        "",
+        "- A git bundle whose tip reverts the notice file. Clone it and read the parent",
+        "  commit: git show HEAD^:notice.txt.",
+        "### SQ-4 (40 points, offline pack notice.txt)",
+        "",
+        '- Vigenere text with the key FALLBACK (recoverable from the crib "the library',
+        '  closes"). Decrypt the body; the access phrase at the end is the code.',
+        "### SQ-5 (40 points, offline pack campus.png + decode_lsb.py)",
+        "",
+        "- Length-prefixed LSB payload in the red channel, row-major. Run the shipped",
+        "  decode_lsb.py (python3 decode_lsb.py; needs Pillow) to print the code.",
+        "### SQ-6 (30 points, Marina GET /api/audit/pages)",
+        "",
+        "- The route promises an inclusive upper bound but selectPage drops the last row,",
+        "  so the full default window returns rows 1 and 2 (row 2 is a dummy) and the third",
+        "  row needs first=3&last=4. Base64-decode rows 1 and 3 and concatenate them",
+        "  (skipping the dummy row 2). Identical surface in both challenge options.",
+        "### SQ-7 (40 points, Marina /api/audit/digest)",
+        "",
+        "- POST /api/audit/digest/reset, then POST /api/audit/digest/run for EV-1, EV-2 and",
+        "  EV-3 in order. The outbox entries carry one base64 fragment per seeded event;",
+        "  concatenate them in ordinal order. The dedup quirk (keyed on event_id plus title)",
+        "  lets a retried event with a changed title emit twice; it is not needed to recover",
+        "  the code.",
+        "### SQ-8 (30 points, Marina GET /api/audit/schedule)",
+        "",
+        "- The route promises 23:59 IST deadlines but classify compares against midnight",
+        "  UTC, so the library row reads overdue at the fixed AUDIT_NOW. The two returned",
+        "  fragment rows base64-decode and concatenate in order.",
+        "",
+        "Detailed reproduction steps for SQ-6..SQ-8: organizer/SIDEQUESTS_ROUND3.md.",
+        "",
+        "## FLAG-1 (organizer only)",
+        "",
+        "- FLAG-1: 30 points, max 99 awards. Surface: the admin notice returned by the",
+        "  unauthenticated admin overview API (broken access control, Admin corner). Same",
+        "  packaging-time custody as the side quests: the plaintext lives in the untracked",
+        "  organizer/flag-1-plaintext.json manifest and seeding derives the runtime HMAC",
+        "  from it; the committed answer key never carries the value.",
+        "",
+        "## Verifying a submitted code (organizer only)",
+        "",
+        "- Exact compare: read the untracked organizer/sidequest-plaintext.json and",
+        "  organizer/flag-1-plaintext.json manifests (organizer custody) and compare the",
+        "  submitted string, or",
+        '- hash compare: python scripts/build_marina_challenge.py --verify-code "FLAG{...}"',
+        "  prints only the matching key (plaintext manifests first, then the baked HMAC hash",
+        "  manifest under the build-time JWT_SECRET) and exits nonzero when nothing matches.",
     ]
     (ORGANIZER / "answer-key.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -825,11 +893,201 @@ def sync_audit_fragments(flags: list[dict]) -> None:
     print("audit fragment fixtures regenerated in challenge-app and challenge-app-option-b (packaging output)")
 
 
-def build_sidequests(flags: list[dict]) -> list[dict]:
+class PackVerificationError(RuntimeError):
+    """Raised when a freshly built pack artifact does not solve back to its plaintext."""
+
+
+def _unvigenere(text: str, key: str) -> str:
+    out = []
+    ki = 0
+    for ch in text:
+        if ch.isalpha():
+            base = ord("a") if ch.islower() else ord("A")
+            shift = ord(key[ki % len(key)].lower()) - ord("a")
+            out.append(chr((ord(ch) - base - shift) % 26 + base))
+            ki += 1
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _solve_sq1(pack: Path) -> str:
+    notes = (pack / "field-notes.txt").read_text(encoding="utf-8")
+    fragments = dict(re.findall(r"^([ABC]): (\S+)$", notes, re.M))
+    if set(fragments) != {"A", "B", "C"}:
+        raise PackVerificationError("SQ-1: field-notes.txt does not carry fragments A, B and C")
+    # Fragment A names fragment B; B carries the double-encoded body.
+    if "fragment B" not in base64.b64decode(fragments["A"]).decode("utf-8"):
+        raise PackVerificationError("SQ-1: fragment A no longer points at fragment B")
+    return base64.b64decode(base64.b64decode(fragments["B"])).decode("utf-8")
+
+
+def _solve_sq2(pack: Path) -> str:
+    log = (pack / "gateway.log").read_text(encoding="utf-8")
+    parts = re.findall(r'x-flag-part: "([^"]+)"', log)
+    if len(parts) != 2 or not all(parts):
+        raise PackVerificationError(f"SQ-2: gateway.log carries {len(parts)} x-flag-part headers, expected 2")
+    return "".join(parts)
+
+
+def _solve_sq3(pack: Path) -> str:
+    with tempfile.TemporaryDirectory() as tmp:
+        clone = Path(tmp) / "clone"
+        clone.mkdir()
+        run(["git", "clone", "-q", str(pack / "ghost.bundle"), str(clone)], cwd=Path(tmp))
+        # The tip reverts the notice, so the encoded answer sits in the parent commit.
+        proc = run(["git", "-C", str(clone), "show", "HEAD^:notice.txt"], cwd=clone, check=False)
+    if proc.returncode != 0:
+        raise PackVerificationError("SQ-3: cannot read the pre-revert notice from ghost.bundle history")
+    return proc.stdout.strip()
+
+
+def _solve_sq4(pack: Path) -> str:
+    notice = (pack / "notice.txt").read_text(encoding="utf-8")
+    body = notice.split("\n\n", 1)
+    if len(body) != 2:
+        raise PackVerificationError("SQ-4: notice.txt lost its header/body separation")
+    decoded = _unvigenere(body[1].strip(), "FALLBACK")
+    codes = re.findall(r"FLAG\{[^}]+\}", decoded)
+    if len(codes) != 1:
+        raise PackVerificationError(f"SQ-4: decrypted notice carries {len(codes)} flag codes, expected 1")
+    return codes[0]
+
+
+def _solve_sq5(pack: Path) -> str:
+    proc = run([sys.executable, "decode_lsb.py"], cwd=pack, check=False)
+    if proc.returncode != 0:
+        raise PackVerificationError(
+            "SQ-5: decode_lsb.py failed on the freshly built campus.png "
+            "(is Pillow installed for the packaging interpreter?)"
+        )
+    return proc.stdout.strip()
+
+
+def _audit_fragments_from_seed(path: Path) -> dict[str, list[str]]:
+    text = path.read_text(encoding="utf-8")
+    b64_values = re.findall(r'fragment"?\s*:\s*"([^"]+)"', text)
+    if len(b64_values) != 8:
+        raise PackVerificationError(f"{path.name}: {len(b64_values)} audit fragments, expected 8")
+    decoded = [base64.b64decode(v).decode("utf-8") for v in b64_values]
+    return {"pages": decoded[0:3], "digest": decoded[3:6], "schedule": decoded[6:8]}
+
+
+def _solve_sq6_to_8(flags: list[dict], audit_js: Path, audit_py: Path) -> None:
+    """The SQ-6..SQ-8 surfaces are the audit fixtures themselves: reassemble the
+    fragments from both generated seed files and compare to the plaintexts."""
+    by_key = {flag["flag_key"]: flag["plaintext"] for flag in flags}
+    routes = (
+        ("SQ-6", "pages", lambda parts: parts[0] + parts[2]),  # row 2 is the dummy
+        ("SQ-7", "digest", lambda parts: parts[0] + parts[1] + parts[2]),
+        ("SQ-8", "schedule", lambda parts: parts[0] + parts[1]),
+    )
+    trees = {
+        "challenge-app": _audit_fragments_from_seed(audit_js),
+        "challenge-app-option-b": _audit_fragments_from_seed(audit_py),
+    }
+    if trees["challenge-app"] != trees["challenge-app-option-b"]:
+        raise PackVerificationError("SQ-6..SQ-8: the two audit seed files carry different fragments")
+    fragments = trees["challenge-app"]
+    for key, group, join in routes:
+        expected = by_key[key]
+        got = join(fragments[group])
+        if got != expected:
+            raise PackVerificationError(f"{key}: reassembled {group} fragments do not reproduce the plaintext")
+
+
+def verify_sidequest_pack(
+    flags: list[dict],
+    pack_dir: Path | None = None,
+    audit_js: Path | None = None,
+    audit_py: Path | None = None,
+) -> None:
+    """Build-gate solvability check (docs/PACKAGING_FLAG_GENERATION.md).
+
+    Re-solves every pack artifact the way a participant would and asserts each
+    one recovers exactly its packaging-time plaintext, then reassembles the
+    SQ-6..SQ-8 audit fixtures in both challenge trees. A freshly packaged event
+    must never ship a pack whose answers cannot be recovered. Raises
+    PackVerificationError naming the failed quest; prints a one-line summary."""
+    pack = Path(pack_dir) if pack_dir is not None else ORGANIZER / "sidequest-pack"
+    audit_js = audit_js if audit_js is not None else AUDIT_SEED_JS
+    audit_py = audit_py if audit_py is not None else AUDIT_SEED_PY
+    by_key = {flag["flag_key"]: flag["plaintext"] for flag in flags}
+    solvers = {
+        "SQ-1": _solve_sq1,
+        "SQ-2": _solve_sq2,
+        "SQ-3": _solve_sq3,
+        "SQ-4": _solve_sq4,
+        "SQ-5": _solve_sq5,
+    }
+    for key, solver in solvers.items():
+        try:
+            got = solver(pack)
+        except PackVerificationError:
+            raise
+        except Exception as exc:
+            raise PackVerificationError(
+                f"{key}: the pack artifact could not be re-solved ({type(exc).__name__})"
+            ) from exc
+        if got != by_key[key]:
+            raise PackVerificationError(f"{key}: the pack artifact solves to a different value than the plaintext")
+    _solve_sq6_to_8(flags, audit_js, audit_py)
+    print(f"side quest pack solvability check: SQ-1..SQ-8 recover their plaintexts from {pack.name}/")
+
+
+def verify_flag_code(
+    code: str,
+    plaintext_manifest: Path | None = None,
+    flag1_manifest: Path | None = None,
+    hash_manifest: Path | None = None,
+) -> int:
+    """Ops helper (--verify-code): match one submitted code against the
+    packaging-time custody material. Prints only the matching key, never a
+    plaintext. Manifest paths are injectable for tests; defaults are the
+    organizer custody locations. Returns 0 on a match, 1 otherwise."""
+    code = code.strip()
+    plaintext_manifest = plaintext_manifest if plaintext_manifest is not None else PLAINTEXT_MANIFEST
+    flag1_manifest = flag1_manifest if flag1_manifest is not None else FLAG1_MANIFEST
+    hash_manifest = hash_manifest if hash_manifest is not None else ORGANIZER / "sidequest-flags.json"
+    for manifest, row_key in ((plaintext_manifest, "flags"), (flag1_manifest, "flag_1")):
+        if not manifest.exists():
+            continue
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        rows = data.get(row_key, [])
+        if isinstance(rows, dict):
+            rows = [rows]
+        for row in rows:
+            if row.get("plaintext") == code:
+                points = f", {row['points']} points" if "points" in row else ""
+                print(f"MATCH {row.get('flag_key', 'FLAG-1')} (plaintext manifest{points})")
+                return 0
+    if hash_manifest.exists():
+        hash_manifest_data = json.loads(hash_manifest.read_text(encoding="utf-8"))
+        fingerprint = hashlib.sha256(
+            os.environ.get("JWT_SECRET", "dev-only-insecure-secret-replace-me").encode()
+        ).hexdigest()[:16]
+        if fingerprint != hash_manifest_data.get("secret_fingerprint"):
+            print(
+                "NO MATCH (note: the hash manifest was baked under a different JWT_SECRET; "
+                "verify against the plaintext manifests instead)"
+            )
+        else:
+            target = flag_code_hash(code)
+            for row in hash_manifest_data.get("flags", []):
+                if row.get("code_hash") == target:
+                    print(f"MATCH {row['flag_key']} (hash manifest, {row['points']} points)")
+                    return 0
+    print("NO MATCH")
+    return 1
+
+
+def build_sidequests(flags: list[dict], pack_dir: Path | None = None) -> list[dict]:
     """Deterministic side quest pack (spec 6.3), built from the packaging-time
     plaintexts. The pack encodes the answers, so it is untracked organizer
-    material regenerated on every packaging run."""
-    pack = ORGANIZER / "sidequest-pack"
+    material regenerated on every packaging run. ``pack_dir`` is injectable so
+    the solvability self-check (and its tests) can build a disposable pack."""
+    pack = pack_dir if pack_dir is not None else ORGANIZER / "sidequest-pack"
+    pack = Path(pack)
     if pack.exists():
         shutil.rmtree(pack)
     pack.mkdir(parents=True)
@@ -893,7 +1151,15 @@ def build_sidequests(flags: list[dict]) -> list[dict]:
         "Optional bonus challenges (8 quests total across the offline pack SQ-1..SQ-5\n"
         "and the Marina /api/audit/* routes SQ-6..SQ-8). Submit decoded FLAG{...}\n"
         "strings through POST /v1/submissions (kind: ctf_flag). Wrong and duplicate\n"
-        "codes are recorded. Bonus is capped at 100 points per team.\n",
+        "codes are recorded. Bonus is capped at 100 points per team.\n\n"
+        "## Tools\n\n"
+        "- SQ-1 (field-notes.txt), SQ-2 (gateway.log) and SQ-4 (notice.txt) need a\n"
+        "  text editor plus a shell or python3; no extra packages.\n"
+        "- SQ-3 (ghost.bundle) needs git installed.\n"
+        "- SQ-5 (campus.png) needs python3 with the Pillow package\n"
+        "  (python3 -m pip install pillow) for the offline decode_lsb.py helper.\n"
+        "- SQ-6..SQ-8 are the /api/audit/* routes of the Marina challenge apps and\n"
+        "  need nothing beyond the app itself.\n",
         encoding="utf-8",
     )
 
@@ -923,7 +1189,13 @@ def build_sidequests(flags: list[dict]) -> list[dict]:
     # The payload is length-prefixed so the decoder recovers any length up to
     # 255 bytes; the old hand-built pair omitted the prefix and truncated the
     # first character on decode.
-    from PIL import Image
+    try:
+        from PIL import Image
+    except ImportError:
+        fail(
+            "the SQ-5 pack artifact needs Pillow: pip install pillow "
+            "(declared in backend/requirements-dev.txt; see docs/PACKAGING_FLAG_GENERATION.md)"
+        )
 
     payload = flags[4]["plaintext"].encode()
     data = bytes([len(payload)]) + payload
@@ -1149,7 +1421,16 @@ def main() -> None:
         action="store_true",
         help="rotate: generate fresh flag plaintexts instead of loading the existing manifests",
     )
+    parser.add_argument(
+        "--verify-code",
+        metavar="CODE",
+        help="ops: verify one submitted flag code against the packaging-time manifests; "
+        "prints only the matching key and exits nonzero when nothing matches",
+    )
     args = parser.parse_args()
+
+    if args.verify_code:
+        sys.exit(verify_flag_code(args.verify_code))
 
     if args.flags_only:
         sidequest_participant_leakage_lint()
@@ -1192,6 +1473,7 @@ def main() -> None:
         flags, _flag1 = generate_flag_material(args.regenerate_flags)
         sync_audit_fragments(flags)
         build_sidequests(flags)
+        verify_sidequest_pack(flags)
         write_hash_manifest(flags)
         generate_answer_key(json.loads(MANIFEST_PATH.read_text()), flags)
         run_flag_hygiene_lint()
@@ -1212,6 +1494,7 @@ def main() -> None:
     files = participant_files()
     resolve_anchors(manifest)
     build_sidequests(flags)
+    verify_sidequest_pack(flags)
     write_hash_manifest(flags)
     generate_hidden_tests(manifest)
     generate_answer_key(manifest, flags)

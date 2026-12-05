@@ -156,6 +156,8 @@ jobs:
               tests/test_process_identity.py
               tests/test_flag_hygiene.py tests/test_per_family_rekey.py
               tests/test_packaging_flag_bootstrap.py
+              # Offline packaging gate: side quest pack solvability (no DB).
+              tests/test_sidequest_pack_solvability.py
               tests/test_portal_isolation.py tests/test_auth_portal_gate.py
               tests/test_db4_tenant_email.py
           - group: evaluator
