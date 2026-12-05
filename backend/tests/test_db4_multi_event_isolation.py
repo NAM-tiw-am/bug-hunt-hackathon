@@ -1062,7 +1062,9 @@ def test_general_submissions_route_idempotency_is_event_scoped(world, client):
             ).scalar_one()
         )
     for action in ("seal", "arm", "start"):
-        oc.post(f"/v1/admin/stages/{main_stage}/control", json={"action": action, "reason": "test setup"}).raise_for_status()
+        oc.post(
+            f"/v1/admin/stages/{main_stage}/control", json={"action": action, "reason": "test setup"}
+        ).raise_for_status()
 
     pc = flow_client(client, MULTI_EMAIL)
     key = f"gen-idem-{uuid.uuid4().hex[:12]}"
