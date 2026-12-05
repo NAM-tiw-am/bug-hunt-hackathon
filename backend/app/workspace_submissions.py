@@ -56,7 +56,7 @@ from .workspace import _workspace_deadline, lock_workspace_mutex, lock_workspace
 FINAL_SUBMISSION_INDEX = "uq_submissions_workspace_final"
 # Finding (IntegrityError convergence): the (author_id, idempotency_key)
 # duplicate (0011 UNIQUE constraint) converges like the final-submission race.
-SUBMISSION_IDEMPOTENCY_KEY_INDEX = "submissions_author_id_idempotency_key_key"
+SUBMISSION_IDEMPOTENCY_KEY_INDEX = "ux_submissions_event_author_idempotency"
 
 logger = logging.getLogger(__name__)
 
@@ -120,16 +120,20 @@ def _final_submission(session: Session, workspace_id: str) -> dict | None:
     return dict(row) if row else None
 
 
-def _submission_by_idempotency_key(session: Session, author_id: str, idempotency_key: str) -> dict | None:
-    """Finding (IntegrityError convergence): the winner of an (author_id,
-    idempotency_key) race, read back with the winner-receipt fields."""
+def _submission_by_idempotency_key(
+    session: Session, event_id: str, author_id: str, idempotency_key: str
+) -> dict | None:
+    """Finding (IntegrityError convergence): the winner of an (event_id,
+    author_id, idempotency_key) race (0033), read back with the
+    winner-receipt fields."""
     row = (
         session.execute(
             text(
                 "SELECT id, receipt_code, received_at, status, payload_hash, revision_watermark, freeze_epoch "
-                "FROM app.submissions WHERE author_id = CAST(:u AS uuid) AND idempotency_key = :k LIMIT 1"
+                "FROM app.submissions WHERE event_id = CAST(:e AS uuid) "
+                "AND author_id = CAST(:u AS uuid) AND idempotency_key = :k LIMIT 1"
             ),
-            {"u": author_id, "k": idempotency_key},
+            {"u": author_id, "k": idempotency_key, "e": event_id},
         )
         .mappings()
         .first()
@@ -239,9 +243,9 @@ def submit_workspace_level(
             s.execute(
                 text(
                     "SELECT id, receipt_code, received_at, status, payload_hash FROM app.submissions "
-                    "WHERE author_id = CAST(:u AS uuid) AND idempotency_key = :k"
+                    "WHERE event_id = CAST(:e AS uuid) AND author_id = CAST(:u AS uuid) AND idempotency_key = :k"
                 ),
-                {"u": author_id, "k": idempotency_key},
+                {"u": author_id, "k": idempotency_key, "e": event_id},
             )
             .mappings()
             .first()
@@ -463,7 +467,7 @@ def submit_workspace_level(
             if FINAL_SUBMISSION_INDEX in err:
                 raced = _final_submission(s, str(workspace_id))
             elif SUBMISSION_IDEMPOTENCY_KEY_INDEX in err:
-                raced = _submission_by_idempotency_key(s, author_id, idempotency_key)
+                raced = _submission_by_idempotency_key(s, event_id, author_id, idempotency_key)
                 if raced is not None and str(raced.get("payload_hash")) != str(payload_hash):
                     # same contract as the reservation check: a reused key with
                     # a different payload is a conflict, never a replay

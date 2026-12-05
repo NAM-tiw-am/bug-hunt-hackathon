@@ -178,7 +178,7 @@ export async function startHarness({ exposeAuthContext = false } = {}) {
 export function mockFetch(routes, { calls = [] } = {}) {
   if (savedFetch === null) savedFetch = globalThis.fetch
   globalThis.fetch = async (path, init) => {
-    calls.push({ path, method: init?.method ?? 'GET' })
+    calls.push({ path, method: init?.method ?? 'GET', body: init?.body })
     const handler = routes.find((r) => (typeof r.match === 'string' ? r.match === path : r.match.test(path)))
     if (!handler) throw new Error(`render harness: unexpected fetch ${path}`)
     return {

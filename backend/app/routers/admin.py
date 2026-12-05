@@ -1211,13 +1211,20 @@ def register_event_participant(
             raise ApiError("TEAM_FULL", details={"team_id": f"Team member cap ({settings.max_team_members}) reached."})
 
         try:
+            # DB-4 Wave 3 (0031): email uniqueness is per tenant
+            # (ix_app_users_tenant_email), so the existing-account lookup is
+            # scoped to the event's tenant. An email registered in another
+            # tenant is simply unknown here and a fresh passwordless participant
+            # account is created (AUTH_EMAIL_BRIEF §5.3); the cross-tenant
+            # reuse no longer app-blocks what the schema permits. At most one
+            # row can match per tenant, so FOR UPDATE + .first() stay exact.
             existing = (
                 s.execute(
                     text(
                         "SELECT id, tenant_id, role, password_hash FROM app.users "
-                        "WHERE lower(email) = :email FOR UPDATE"
+                        "WHERE lower(email) = :email AND tenant_id = CAST(:tenant AS uuid) FOR UPDATE"
                     ),
-                    {"email": body.email.lower()},
+                    {"email": body.email.lower(), "tenant": str(event["tenant_id"])},
                 )
                 .mappings()
                 .first()
@@ -1241,10 +1248,13 @@ def register_event_participant(
                 )
             else:
                 user_id = str(existing["id"])
-                if str(existing["tenant_id"]) != str(event["tenant_id"]) or existing["role"] != "participant":
+                # F-024: the lookup above is already tenant-scoped to the
+                # event's tenant, so a tenant mismatch is impossible here;
+                # the live guard is the role check alone.
+                if existing["role"] != "participant":
                     raise ApiError(
                         "VALIDATION_ERROR",
-                        details={"email": "This email is already registered for a different account role or tenant."},
+                        details={"email": "This email is already registered to a non-participant account."},
                     )
                 membership = s.execute(
                     text(
@@ -3159,9 +3169,7 @@ def system_health(p: Principal = Depends(require_organizer)):
                 "FROM app.outbox_events WHERE delivered_at IS NULL"
             )
         ).scalar_one()
-        review_backlog = s.execute(
-            text("SELECT count(*) FROM app.review_items WHERE status IN ('open','in_review')")
-        ).scalar_one()
+        review_backlog = s.execute(text("SELECT count(*) FROM app.review_items WHERE status <> 'decided'")).scalar_one()
         open_disputes = s.execute(text("SELECT count(*) FROM app.disputes WHERE status='open'")).scalar_one()
     # DB pool stats are cheap to read from the SQLAlchemy engine status; surface
     # them so an operator can spot pool exhaustion without a separate metrics endpoint.

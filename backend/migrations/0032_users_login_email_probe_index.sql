@@ -1,0 +1,25 @@
+-- 0032_users_login_email_probe_index.sql: serve the tenant-less login
+-- ambiguity probe with an index (audit F-027, the one deferred nit).
+--
+-- Since 0031 (ix_app_users_tenant_email ON (tenant_id, lower(email))) the
+-- tenant-less login count-probe in routers/auth.py
+-- (SELECT ... FROM app.users WHERE lower(email) = :e FOR UPDATE) has no
+-- supporting index: the tenant-scoped unique's leading column is tenant_id,
+-- so the probe ran a sequential scan (pre-existing shape, noted as immaterial
+-- at event scale by the audit). This adds a plain, NON-UNIQUE functional
+-- index on lower(email) so the probe - and any future lookup that resolves
+-- an email without a tenant - has an index it can use (the two live
+-- admin/registration lookups at time of writing are tenant-scoped and
+-- already served by the 0031 unique).
+--
+-- Deliberately NOT unique: the same lower(email) may legally exist in several
+-- tenants since 0031; this index adds lookup structure only and changes no
+-- constraint semantics, no uniqueness, no tenant coupling.
+--
+-- Conventions: guarded with IF NOT EXISTS (idempotent re-apply, 0030 style);
+-- plain CREATE INDEX (no CONCURRENTLY) matching the repo's migration
+-- discipline (single-transaction apply, fresh-chain and upgrade alike; the
+-- users table is event-scale small and the create is instant).
+-- Lexicographic slot: 0032, after the 0030/0031 DB-4 pair; depends on
+-- nothing but the app.users table (0001).
+CREATE INDEX IF NOT EXISTS ix_app_users_lower_email ON app.users (lower(email));
