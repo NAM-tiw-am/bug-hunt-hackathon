@@ -62,7 +62,9 @@ def _team_in_event(session, event_id: str, user_id: str, name: str = "Second Tea
         {"id": team_id, "e": event_id, "n": name, "jc": f"JC{team_id[:8]}"},
     )
     session.execute(
-        text("INSERT INTO app.team_members (id, team_id, user_id) VALUES (CAST(:id AS uuid), CAST(:t AS uuid), CAST(:u AS uuid))"),
+        text(
+            "INSERT INTO app.team_members (id, team_id, user_id) VALUES (CAST(:id AS uuid), CAST(:t AS uuid), CAST(:u AS uuid))"
+        ),
         {"id": str(uuid.uuid4()), "t": team_id, "u": user_id},
     )
     return team_id
@@ -110,7 +112,10 @@ def test_flow_helpers_are_event_scoped(flow_case):
         assert flow.get_pointer(s, event_b, user)["node"] == "exec"
 
         # get_pointer_for_update is event-scoped
-        assert flow.get_pointer_for_update(s, event_a, user)["event_id"] != flow.get_pointer_for_update(s, event_b, user)["event_id"]
+        assert (
+            flow.get_pointer_for_update(s, event_a, user)["event_id"]
+            != flow.get_pointer_for_update(s, event_b, user)["event_id"]
+        )
 
 
 def test_set_level_status_does_not_cross_events(flow_case):
@@ -127,7 +132,9 @@ def test_set_level_status_does_not_cross_events(flow_case):
         assert flow.get_level_status(s, event_b, user, 3) == "in_progress"
         # recreation stays inside the event when a row is missing
         s.execute(
-            text("DELETE FROM app.participant_progress WHERE user_id = CAST(:u AS uuid) AND event_id = CAST(:e AS uuid) AND level_no = 2"),
+            text(
+                "DELETE FROM app.participant_progress WHERE user_id = CAST(:u AS uuid) AND event_id = CAST(:e AS uuid) AND level_no = 2"
+            ),
             {"u": user, "e": event_b},
         )
         flow.set_level_status(s, event_b, user, 2, "available")
@@ -160,7 +167,9 @@ def test_teammate_view_and_compute_gate_joins_are_event_keyed(flow_case):
         assert row_b["pointer_node"] == "explain"
 
         # compute_gate progress join is event-scoped: event B sees teammate not done
-        gate_b = flow.compute_gate(s, event_b, user, team_b, 2, __import__("datetime").datetime.now(__import__("datetime").UTC))
+        gate_b = flow.compute_gate(
+            s, event_b, user, team_b, 2, __import__("datetime").datetime.now(__import__("datetime").UTC)
+        )
         assert gate_b["allowed"] is False
 
 
@@ -225,7 +234,9 @@ def test_concurrent_init_participant_flow_creates_exactly_one_row(flow_case):
     assert results == ["ok", "ok", "ok", "ok"], results
     with app_session() as s:
         n = s.execute(
-            text("SELECT count(*) FROM app.participant_pointers WHERE user_id = CAST(:u AS uuid) AND event_id = CAST(:e AS uuid)"),
+            text(
+                "SELECT count(*) FROM app.participant_pointers WHERE user_id = CAST(:u AS uuid) AND event_id = CAST(:e AS uuid)"
+            ),
             {"u": user, "e": event_a},
         ).scalar_one()
     assert n == 1
@@ -265,6 +276,7 @@ def test_concurrent_advance_pointer_serializes_per_event_without_cross_event_int
         pb = flow.get_pointer(s, event_b, user)
     assert pa["node"] == "exec" and pa["level_no"] == 1
     assert pb["node"] == "exec" and pb["level_no"] == 1
+
 
 def test_pending_participants_event_scoped_pointer_join(flow_case):
     """auto_submit._pending_participants joins ptr on event_id, not user_id alone."""

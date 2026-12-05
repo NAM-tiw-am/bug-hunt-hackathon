@@ -330,7 +330,9 @@ def _auto_submit_one(member: dict, user_id: str, level_no: int, stage: dict) -> 
         )
         nxt = flow.next_position(level_no, "exec")
         assert nxt is not None
-        flow.set_level_status(s, event_id, user_id, level_no, "auto_submitted", submission_id=submission_id, submitted_at=now)
+        flow.set_level_status(
+            s, event_id, user_id, level_no, "auto_submitted", submission_id=submission_id, submitted_at=now
+        )
         flow.advance_pointer(s, event_id, user_id, nxt[0], nxt[1])
         if nxt[1] == "explain" and nxt[0] <= flow.LEVEL_COUNT:
             flow.set_level_status(s, event_id, user_id, nxt[0], "locked")
