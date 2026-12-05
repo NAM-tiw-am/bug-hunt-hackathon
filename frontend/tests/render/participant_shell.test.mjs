@@ -194,7 +194,7 @@ test('shell progression list renders server levels with gate and done affordance
     assert.ok(html.includes('is-current'), 'the pointer level is marked current')
     assert.ok(html.includes('is-completed'), 'a done level is marked completed')
     assert.ok(html.includes('is-locked'), 'a gated-off level is marked locked')
-    assert.ok(html.includes('aria-disabled="true"') || html.includes('disabled'), 'locked levels are not clickable')
+    assert.ok(/<button[^>]*disabled[^>]*title="Finish the previous level to continue"/.test(html), 'the locked level button is inert with its gate reason as the tooltip')
     assert.ok(html.includes('aria-label="Open workspace"') === false, 'no fabricated actions in the sidebar')
   } finally {
     unmockFetch()

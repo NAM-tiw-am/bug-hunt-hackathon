@@ -21,8 +21,8 @@ arena tree is intact at the first parent of commit `be026b9` (commit
 directory outside the repository and used purely as a visual reference for
 layout regions, panel composition, spacing, and typography scale. The scratch
 copy is never committed, and the `frontend/src/arena/` path is never
-recreated. What this change ports is the arrangement of surfaces, not any
-arena data, provider, service, config constant, or string.
+recreated. The change ports only the arrangement of surfaces; no arena
+data, provider, service, config constant, or string returns.
 
 ## What the arena got right
 
@@ -65,8 +65,12 @@ with the existing five-item participant navigation plus a progression list
 derived from the levels query; and a scrollable content region. All data in
 the shell comes from existing server queries. The countdown derives from
 `useServerNow` plus the round window in `/v1/state`; it never reads
-`Date.now()` bare, and it degrades to an explicit "waiting for server time"
-state when no offset estimate exists yet.
+`Date.now()` bare, and it degrades to explicit waiting states (schedule
+pending, paused, syncing clock) when the server facts are not in yet. The
+shell subscribes to the levels, progress, team, and state queries on every
+console page, so records pages now share the same polls the dashboard
+already ran; the shared react-query cache keys keep this to one request
+per interval, not one per surface.
 
 ## Token translation
 
@@ -82,8 +86,9 @@ countdown pairs phase with an explicit label).
 
 ## Typographic scale
 
-The arena used a denser scale than the current console: 26px display page
-titles, 16px panel titles, 10px mono overlines, 12 to 13px body, and 9.5 to
+The arena used a denser scale than the current console: display page
+titles near 26px (the console port clamps its page titles up to 28px),
+16px panel titles, 10px mono overlines, 12 to 13px body, and 9.5 to
 10px table headers. The port keeps this scale but renders display headings
 in Fraunces and overlines, stamps, and receipts in IBM Plex Mono per the
 doctrine, with Archivo for UI copy. The 4px spacing base and the existing

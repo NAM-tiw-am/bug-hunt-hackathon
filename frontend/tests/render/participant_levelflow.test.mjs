@@ -173,3 +173,21 @@ test('LevelKnowMore keeps the brief locked for the non-locked option', async () 
     await stop()
   }
 })
+
+test('LevelGuide renders the worked example for the locked repository', async () => {
+  const { load, stop } = await startHarness()
+  try {
+    const LevelGuide = (await load('/src/pages/participant/LevelGuide.tsx')).default
+    mockFetch(COMMON_ROUTES)
+    const { html } = await renderWithQueries({ load, element: paramElement(LevelGuide, '/level/1/guide', '/level/:levelNo/guide'), queries: COMMON_QUERIES })
+    const text = plainText(html)
+    assert.ok(html.includes('page-head'), 'the arena page head renders')
+    assert.ok(hasText(html, 'Level 1 guide'), 'the title renders')
+    assert.ok(html.includes('Marina ledger') && html.includes('Option'), 'the repository option chip renders from the server content')
+    assert.ok(text.includes('Files and structure notes.'), 'the worked example markdown renders as text')
+    assert.ok(html.includes('Worked example in your repository'), 'the guide panel renders')
+  } finally {
+    unmockFetch()
+    await stop()
+  }
+})
