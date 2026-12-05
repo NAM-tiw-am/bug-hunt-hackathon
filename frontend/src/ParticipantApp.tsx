@@ -84,7 +84,7 @@ export default function ParticipantApp() {
       {/* Level routes: guards inside each page redirect to the server's
           current node; guards are UX only, the backend re-checks everything. */}
       <Route
-        path="/level/:levelNo"
+        path="/level/:levelNo/*"
         element={
           <RequireRole roles={['participant']}>
             <ConsoleShell area="/app">
@@ -103,7 +103,7 @@ export default function ParticipantApp() {
           single-round workspace are superseded by the four-level flow; their
           URLs redirect to the dashboard. */}
       <Route
-        path="/app"
+        path="/app/*"
         element={
           <RequireRole roles={['participant']}>
             <ConsoleShell area="/app">
