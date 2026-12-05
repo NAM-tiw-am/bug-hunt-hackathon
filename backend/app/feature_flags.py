@@ -4,7 +4,12 @@ Design (finding step 1 and 2):
 - ``app.feature_flags`` is a small typed table (migration 0014) holding the
   runtime overlay: flag name, enabled value, operator reason, actor, change
   time and optional expiry. Writes happen only through the admin + step-up
-  endpoint in ``routers/admin.py`` and every write is audited.
+  endpoint in ``routers/admin.py`` and every write is audited. REM-002 review
+  H-6: the WRITE itself (the upsert) lives in ``routers/admin.py``
+  (``set_runtime_flag``) — this shared module is READ-ONLY, because every
+  process imports it (participant API, evaluator) and their DB roles hold no
+  INSERT/UPDATE on app.feature_flags; the write SQL must not sit in their
+  import closure.
 - ``FLAG_CATALOG`` is a strict allow-list. It maps each flag to the Settings
   field that acts as its fail-closed ceiling (or None for functional flows
   whose ceiling is the enabled boot default). A runtime flip can therefore
@@ -62,6 +67,13 @@ _cache: dict[str, tuple[float, bool]] = {}
 
 def _ceiling(name: str) -> bool:
     """The fail-closed boot ceiling for a flag (True means the env allows it)."""
+    return ceiling(name)
+
+
+def ceiling(name: str) -> bool:
+    """Public ceiling read (REM-002 review H-6): the admin-side flag writer
+    (routers/admin.py set_runtime_flag) checks the lock with this instead of
+    a private symbol."""
     env_attr = FLAG_CATALOG[name][0]
     if env_attr is None:
         return True
@@ -116,30 +128,6 @@ def is_enabled(name: str) -> bool:
     if not _overlay(name):
         return False
     return _ceiling(name)
-
-
-def set_flag(name: str, enabled: bool, reason: str, actor_id: str) -> None:
-    """Upsert the runtime overlay row. Caller is responsible for audit + auth."""
-    if name not in FLAG_CATALOG:
-        raise KeyError(f"unknown feature flag: {name}")
-    if enabled and not _ceiling(name):
-        # Locked flag: the boot configuration denies this capability, so a
-        # runtime flip may not grant it.
-        raise PermissionError(f"flag {name} is locked by the boot configuration")
-    # A manual flip clears any expiry: an emergency OFF window must never
-    # silently re-enable the capability when the leftover expiry passes.
-    with app_session() as s:
-        s.execute(
-            text(
-                "INSERT INTO app.feature_flags (name, enabled, reason, changed_by, expires_at) "
-                "VALUES (:n, :e, :r, CAST(:a AS uuid), NULL) "
-                "ON CONFLICT (name) DO UPDATE SET enabled = EXCLUDED.enabled, "
-                "reason = EXCLUDED.reason, changed_by = EXCLUDED.changed_by, "
-                "changed_at = now(), expires_at = NULL"
-            ),
-            {"n": name, "e": enabled, "r": reason, "a": actor_id},
-        )
-    invalidate_cache()
 
 
 def status() -> list[dict]:

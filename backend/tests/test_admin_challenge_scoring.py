@@ -265,7 +265,8 @@ def test_ground_truth_bug_and_flag_paths_persist_relations_hashes_and_audit(clie
     response = _upload(organizer, challenge_id, "src/logic.py", b"def target():\n    return user_id\n")
     assert response.status_code == 200, response.text
 
-    from app.db import app_session, gt_session
+    from app.db import app_session
+    from app.db_gt import gt_session
 
     bug_body = {
         "code": "ADMIN-BUG",
@@ -414,11 +415,18 @@ def test_challenge_authoring_requires_step_up_and_an_organizer_role(client):
     response = organizer.post(f"/v1/admin/events/{event_id}/challenges", json=body)
     assert response.status_code == 403, response.text
     assert response.json()["error"]["code"] == "ADMIN_STEP_UP_REQUIRED"
-    for email in ("reviewer1@example.com", "p1.team1@example.com"):
-        denied = _staff(client, email)
-        response = denied.post(f"/v1/admin/events/{event_id}/challenges", json=body)
-        assert response.status_code == 403, response.text
-        assert response.json()["error"]["code"] == "AUTH_FORBIDDEN"
+    # PR #71 review F2: the two denials are now DIFFERENT layers. A reviewer
+    # (staff-portal token) still reaches the role check -> 403 AUTH_FORBIDDEN;
+    # a participant token is rejected at the staff portal's AUTH layer
+    # (per-portal key chains and audiences) before any role check -> 401.
+    reviewer = _staff(client, "reviewer1@example.com")
+    response = reviewer.post(f"/v1/admin/events/{event_id}/challenges", json=body)
+    assert response.status_code == 403, response.text
+    assert response.json()["error"]["code"] == "AUTH_FORBIDDEN"
+    participant = _staff(client, "p1.team1@example.com")
+    response = participant.post(f"/v1/admin/events/{event_id}/challenges", json=body)
+    assert response.status_code == 401, response.text
+    assert response.json()["error"]["code"] == "AUTH_SESSION_REVOKED"
     with app_session() as session:
         challenge_count = int(
             session.execute(
@@ -491,7 +499,8 @@ def test_test_results_enqueue_and_apply_once_for_a_matched_submission(client):
     participant = participant_client(client, "p1.team1@example.com")
     organizer = _staff(client, step_up=True)
 
-    from app.db import app_session, gt_session
+    from app.db import app_session
+    from app.db_gt import gt_session
 
     with app_session() as session:
         context = (
@@ -695,8 +704,18 @@ def test_test_results_enqueue_and_apply_once_for_a_matched_submission(client):
     assert audit_count == 2
 
 
-@pytest.mark.parametrize("email", ["reviewer1@example.com", "p1.team1@example.com"])
-def test_non_organizers_cannot_record_test_results(client, email):
+@pytest.mark.parametrize(
+    ("email", "expected_status", "expected_code"),
+    [
+        # PR #71 review F2: the reviewer (a staff-portal token) still reaches
+        # the role check -> 403 AUTH_FORBIDDEN; the participant token is
+        # refused at the staff portal's AUTH layer (per-portal key chains)
+        # before any role check -> 401 — a strictly stronger refusal.
+        ("reviewer1@example.com", 403, "AUTH_FORBIDDEN"),
+        ("p1.team1@example.com", 401, "AUTH_SESSION_REVOKED"),
+    ],
+)
+def test_non_organizers_cannot_record_test_results(client, email, expected_status, expected_code):
     denied = _staff(client, email)
     challenge_id = str(uuid.uuid4())
     submission_id = str(uuid.uuid4())
@@ -710,8 +729,8 @@ def test_non_organizers_cannot_record_test_results(client, email):
         f"/v1/admin/challenges/{challenge_id}/ground-truth/test-results",
         json={"submission_id": submission_id, "tests_passed": 1, "tests_total": 1},
     )
-    assert response.status_code == 403, response.text
-    assert response.json()["error"]["code"] == "AUTH_FORBIDDEN"
+    assert response.status_code == expected_status, response.text
+    assert response.json()["error"]["code"] == expected_code
     with app_session() as session:
         assert int(session.execute(text("SELECT count(*) FROM app.jobs")).scalar_one()) == jobs_before
         assert int(session.execute(text("SELECT count(*) FROM audit.entries")).scalar_one()) == audit_before

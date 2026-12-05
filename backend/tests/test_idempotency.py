@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
 from app.db import app_session
-from conftest import STAFF_PW, participant_client, worker_drain
+from conftest import STAFF_PW, login, participant_client, worker_drain
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
@@ -91,7 +91,7 @@ def test_committed_key_replays_original_receipt_after_deadline(client):
 
     stage_id = pc._stage_id
     # end the stage through the admin flow
-    org = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": STAFF_PW}).json()
+    org = login(client, "organizer@example.com")
     from fastapi.testclient import TestClient
 
     oc = TestClient(client.app)

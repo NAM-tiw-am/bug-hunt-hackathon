@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 
-from conftest import STAFF_PW
+from conftest import STAFF_PW, login
 from fastapi.testclient import TestClient
 from flow_helpers import TEAM1, TEAM2, enter_workspace, flow_client, go_live, lock_repo, submit_empty, submit_flags
 
@@ -83,7 +83,7 @@ def test_paused_level_blocks_entry(client):
     pcs = [flow_client(client, e) for e in TEAM1]
     lock_repo(pcs[0]).raise_for_status()
     # pause Level 1 through the audited admin control endpoint
-    org = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": STAFF_PW}).json()
+    org = login(client, "organizer@example.com")
     oc = TestClient(client.app)
     oc.headers.update({"Authorization": f"Bearer {org['access_token']}"})
     oc.post("/v1/auth/step-up", json={"password": STAFF_PW}).raise_for_status()

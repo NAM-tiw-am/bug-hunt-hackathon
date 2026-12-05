@@ -10,7 +10,12 @@ functional test results and reviewer accepts (teammates submit minimal
 .patch artifacts so the L4 team gate opens) -> L4 same per-ticket depth ->
 stage end/release -> publication -> results/leaderboard/team-score
 assertions.
-Run against a freshly seeded dev DB with API+worker on :8100.
+Run against a freshly seeded dev DB with the stack on :8100.
+
+REM-002 split stack: --staff-base selects the origin for organizer/admin and
+reviewer steps (logins, step-up, /v1/admin/*, /v1/review/*), exactly like
+scripts/e2e_journey.py. Participant steps stay on --base. Omitting
+--staff-base keeps everything on --base (single-origin gateway shape).
 
 L3/L4 scoring depth (the AUD-002 wave-1 residual): the L3/L4 phase no longer
 submits generic patches. It builds the draft from the FROZEN repair set
@@ -26,6 +31,7 @@ Cannot be executed against a stub: this script runs against the live stack
 (API + worker + seeded DB); CI/lead verification is the live gate.
 """
 
+import argparse
 import json
 import sys
 import time
@@ -34,8 +40,16 @@ import urllib.request
 from pathlib import Path
 
 BASE = "http://127.0.0.1:8100"
+# Staff/admin origin for organizer/admin + reviewer steps; set from
+# --staff-base (defaults to --base: the single-origin gateway shape).
+STAFF_BASE = "http://127.0.0.1:8100"
 PASSWORD = "Dev-only!Passw0rd!"
 results = []
+
+# Staff route families live on their own origin under the REM-002 split; call()
+# routes these prefixes to STAFF_BASE automatically (logins and step-ups pass
+# base=STAFF_BASE explicitly because /v1/auth/* exists on BOTH origins).
+STAFF_PATH_PREFIXES = ("/v1/admin", "/v1/review")
 
 # The frozen repair set the seed freezes into the L3/L4 stage config
 # (backend/seed.py REPAIR_SET_TICKETS). Ticket ids in the per-ticket
@@ -99,8 +113,9 @@ TEAMMATE_PATCH = b"--- a/app.js\n+++ b/app.js\n@@ -1 +1 @@\n-old\n+new\n"
 _session_tokens: dict[str, str] = {}
 
 
-def call(method, path, token=None, body=None, expect=200, label="", headers=None, record=True):
-    req = urllib.request.Request(BASE + path, method=method)
+def call(method, path, token=None, body=None, expect=200, label="", headers=None, record=True, base=None):
+    origin = base or (STAFF_BASE if STAFF_BASE != BASE and path.startswith(STAFF_PATH_PREFIXES) else BASE)
+    req = urllib.request.Request(origin + path, method=method)
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     for k, v in (headers or {}).items():
@@ -152,13 +167,19 @@ def _is_barrier_conflict(resp) -> bool:
     return err.get("code") == "LEVEL_ALREADY_SUBMITTED"
 
 
-def raw_request(method, path, token=None, body=None, content_type=None, headers=None):
+def raw_request(method, path, token=None, body=None, content_type=None, headers=None, base=None):
     """One HTTP round trip returning (status, text) without recording.
 
     Companion to call() for the non-JSON multipart artifact upload, whose
-    success/failure is recorded by the caller via check().
+    success/failure is recorded by the caller via check(). ``base`` selects
+    the origin; by default the SAME split-aware routing as call() applies
+    (staff path prefixes go to STAFF_BASE when the bases differ, else BASE) —
+    merge regression from main's single-origin form fixed: the dead-letter
+    baseline's GET /v1/admin/system/health hit the participant base and 404'd
+    under the split.
     """
-    req = urllib.request.Request(BASE + path, method=method)
+    origin = base or (STAFF_BASE if STAFF_BASE != BASE and path.startswith(STAFF_PATH_PREFIXES) else BASE)
+    req = urllib.request.Request(origin + path, method=method)
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     for k, v in (headers or {}).items():
@@ -172,8 +193,8 @@ def raw_request(method, path, token=None, body=None, content_type=None, headers=
         return e.code, e.read().decode()
 
 
-def login_participant(email):
-    """Login + rules acceptance for one seeded participant account.
+def login_participant(email, base=None):
+    """Login + rules acceptance for one seeded account.
 
     Tokens are cached per email: re-logging an account evicts its older live
     session and burns the per-IP login budget, so each account authenticates
@@ -181,6 +202,12 @@ def login_participant(email):
     reason). The login itself retries briefly on 429 while the per-IP login
     limiter is saturated - the journey that runs before this one has just
     spent a large share of the same 20-per-minute window.
+
+    ``base`` selects the origin: participant accounts use the public origin
+    (default); staff accounts (admin, reviewer) pass the STAFF origin so they
+    authenticate where they live (REM-002 Wave 4: /v1/auth/* and /v1/me/* are
+    shared surface on both origins, staff log in on their own origin, never
+    on the participant one).
     """
     cached = _session_tokens.get(email)
     if cached is not None:
@@ -194,6 +221,7 @@ def login_participant(email):
             None,
             body=json.dumps({"email": email, "password": PASSWORD}).encode(),
             content_type="application/json",
+            base=base,
         )
         if code == 200:
             break
@@ -216,9 +244,9 @@ def login_participant(email):
         print(f"FAIL: login {email} (200 response without an access_token: {text[:120]})")
         sys.exit(1)
     _session_tokens[email] = tok
-    me = call("GET", "/v1/me", tok, None, 200, f"me {email}", record=False)
+    me = call("GET", "/v1/me", tok, None, 200, f"me {email}", record=False, base=base)
     if not me.get("rules_accepted"):
-        call("POST", "/v1/me/acceptances", tok, {}, 200, f"rules accept ({email})", record=False)
+        call("POST", "/v1/me/acceptances", tok, {}, 200, f"rules accept ({email})", record=False, base=base)
     return tok
 
 
@@ -642,7 +670,15 @@ def repair_level_phase(atok, rtok, tok, event_id, level_no, specs):
     # elevation, so re-confirm identity before the privileged stage controls
     # and the test-results recording in this phase (same pattern as
     # e2e_journey.ensure_level_active).
-    call("POST", "/v1/auth/step-up", atok, {"password": PASSWORD}, 200, f"admin step-up refresh before L{level_no}")
+    call(
+        "POST",
+        "/v1/auth/step-up",
+        atok,
+        {"password": PASSWORD},
+        200,
+        f"admin step-up refresh before L{level_no}",
+        base=STAFF_BASE,
+    )
     ensure_level_active(atok, tok, level_no, f"L{level_no}")
     ws = call(
         "GET",
@@ -769,12 +805,16 @@ def release_stage(atok, rtok, event_id, sid, label):
                 )
             jobs_drained(atok, event_id, label=f"{label} accept-round drain (round)")
         jobs_drained(atok, event_id, label=f"{label} post-accept drain {attempt}")
+        # REM-002 split stack: /v1/admin/* lives on the staff origin; the
+        # single-origin upstream posts this without a base, which 404s on
+        # the participant base under the split.
         code, text = raw_request(
             "POST",
             f"/v1/admin/stages/{sid}/release",
             atok,
             body=json.dumps({"action": "release", "reason": "journey"}).encode(),
             content_type="application/json",
+            base=STAFF_BASE,
         )
         if code == 200:
             check(True, f"{label} (attempt {attempt})")
@@ -819,13 +859,27 @@ def poll_results(tok, sid, label, deadline_s=60.0):
 
 
 def main():
-    # The lead/admin/reviewer logins go through login_participant too so they
+    global BASE, STAFF_BASE
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base", default=BASE)
+    ap.add_argument(
+        "--staff-base",
+        default=None,
+        help="base URL for organizer/admin and reviewer steps (default: same as --base)",
+    )
+    args = ap.parse_args()
+    BASE = args.base
+    STAFF_BASE = args.staff_base or args.base
+
+    # The lead/admin/reviewer logins all go through login_participant so they
     # share the token cache and the 429-only retry; a failed login prints a
     # FAIL line and exits nonzero (PDF-NIT-31: the tautological check(True,
-    # "login ...") lines asserted nothing and are gone).
+    # "login ...") lines asserted nothing and are gone). Staff accounts pass
+    # the STAFF origin so they authenticate where they live (REM-002 Wave 4);
+    # identical to BASE in single-origin mode.
     tok = login_participant("p1.team1@example.com")
-    atok = login_participant("admin@example.com")
-    call("POST", "/v1/auth/step-up", atok, {"password": PASSWORD}, 200, "admin step-up")
+    atok = login_participant("admin@example.com", base=STAFF_BASE)
+    call("POST", "/v1/auth/step-up", atok, {"password": PASSWORD}, 200, "admin step-up", base=STAFF_BASE)
 
     # event lifecycle: configured -> ready -> live (tick readiness items)
     ev = call("GET", "/v1/admin/events", atok, None, 200, "admin events list")
@@ -1004,7 +1058,7 @@ def main():
         sys.exit(1)
 
     # reviewer drains the L1/L2 queue before the artifact phase starts
-    rtok = login_participant("reviewer1@example.com")
+    rtok = login_participant("reviewer1@example.com", base=STAFF_BASE)
     # The whole-event L1 phase and the TEAM1 L2 phase create one review item
     # per submission (13 report submissions total); drain generously with a
     # queue refresh between rounds (12 x 3 covers the full queue).
@@ -1055,7 +1109,15 @@ def main():
 
     # end + release every level stage (step-up refresh: the artifact phases
     # above can outlive the 300 s elevation window the phases last refreshed)
-    call("POST", "/v1/auth/step-up", atok, {"password": PASSWORD}, 200, "admin step-up refresh before release")
+    call(
+        "POST",
+        "/v1/auth/step-up",
+        atok,
+        {"password": PASSWORD},
+        200,
+        "admin step-up refresh before release",
+        base=STAFF_BASE,
+    )
     for n in (1, 2, 3, 4):
         lv = next((entry for entry in levels["levels"] if entry["level_no"] == n), None)
         if not lv:

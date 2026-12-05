@@ -29,6 +29,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 
+from ..config import is_production as config_is_production
 from ..config import settings
 from ..errors import ApiError
 
@@ -376,7 +377,9 @@ class SubprocessSandboxTestDouble(Executor):
         self.last_invocation: dict | None = None
 
     def _require_gate(self) -> None:
-        if not (settings.allow_insecure_local_runner and settings.environment != "production"):
+        # REM-002 review M-12: normalized production check — a capitalized
+        # ENVIRONMENT must not silently re-enable the local subprocess double.
+        if not (settings.allow_insecure_local_runner and not config_is_production()):
             raise ApiError(
                 "EXECUTION_DISABLED",
                 message="The local subprocess test double is disabled; enable allow_insecure_local_runner in a non-production environment.",

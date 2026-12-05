@@ -9,14 +9,14 @@ from types import SimpleNamespace
 import jwt
 import pytest
 from app import deps, security
-from app.config import settings
+from app.config import cors_origins, settings
 from app.db import app_session
 from app.errors import ApiError
-from conftest import STAFF_PW
+from conftest import STAFF_PW, login
 from fastapi import Request
 from sqlalchemy import text
 
-CSRF_HEADERS = {"Origin": settings.frontend_origin, "X-BHCTF-Client": "web"}
+CSRF_HEADERS = {"Origin": cors_origins()[0], "X-BHCTF-Client": "web"}
 
 
 def _assert_error(response, status: int, code: str) -> dict:
@@ -31,13 +31,11 @@ def _assert_error(response, status: int, code: str) -> dict:
 
 
 def _login(client, email: str) -> dict:
-    response = client.post(
-        "/v1/auth/login",
-        json={"email": email, "password": STAFF_PW},
-        headers={"X-Request-Id": f"login-{uuid.uuid4().hex[:12]}"},
-    )
-    assert response.status_code == 200, response.text
-    return response.json()
+    # PR-71 review F4: conftest.login posts the credential to the portal that
+    # serves the account (staff accounts to the staff app, participants to
+    # the public origin), so this file's role-boundary matrix keeps working
+    # across both portals.
+    return login(client, email)
 
 
 def _auth(token: str) -> dict:
@@ -45,8 +43,13 @@ def _auth(token: str) -> dict:
 
 
 def _principal(client, email: str) -> deps.Principal:
-    token = _login(client, email)["access_token"]
-    claims = security.decode_access_token(token)
+    login = _login(client, email)
+    # PR-71 review F2: decode with the audience of the portal that owns the
+    # logged-in role (participant vs staff chains no longer cross-verify).
+    role = login["user"]["role"]
+    claims = security.decode_access_token(
+        login["access_token"], expected_audience=security.audience_for_portal(security.portal_for_role(role))
+    )
     with app_session() as session:
         row = (
             session.execute(
@@ -185,7 +188,7 @@ def test_principal_maps_expired_and_invalid_token_failures_to_distinct_envelopes
 
 def test_principal_rejects_unknown_session_and_stale_token_version(client):
     login = _login(client, "p1.team1@example.com")
-    claims = security.decode_access_token(login["access_token"])
+    claims = security.decode_access_token(login["access_token"], expected_audience=security.AUD_PARTICIPANT)
     unknown_session = {**claims, "sid": str(uuid.uuid4())}
     stale_version = {**claims, "tv": claims["tv"] + 1}
 
@@ -196,7 +199,7 @@ def test_principal_rejects_unknown_session_and_stale_token_version(client):
 
 def test_principal_rejects_revoked_session(client):
     login = _login(client, "p1.team1@example.com")
-    session_id = security.decode_access_token(login["access_token"])["sid"]
+    session_id = security.decode_access_token(login["access_token"], expected_audience=security.AUD_PARTICIPANT)["sid"]
     with app_session() as session:
         session.execute(
             text("UPDATE app.sessions SET revoked_at = now() WHERE id = CAST(:sid AS uuid)"),
@@ -224,8 +227,12 @@ def test_http_role_boundaries_cover_participant_staff_organizer_and_admin(client
     assert step_up.status_code == 200, step_up.text
     before = _state_counts()
 
-    _assert_error(client.get("/v1/admin/events", headers=_auth(participant)), 403, "AUTH_FORBIDDEN")
-    _assert_error(client.get("/v1/review/queue", headers=_auth(participant)), 403, "AUTH_FORBIDDEN")
+    # PR-71 review F2: a participant token cannot even AUTHENTICATE on the
+    # staff portal anymore (its signature is participant-chain material), so
+    # the staff surfaces answer 401 AUTH_SESSION_REVOKED, not 403: the role
+    # gate never runs for a token from the other portal.
+    _assert_error(client.get("/v1/admin/events", headers=_auth(participant)), 401, "AUTH_SESSION_REVOKED")
+    _assert_error(client.get("/v1/review/queue", headers=_auth(participant)), 401, "AUTH_SESSION_REVOKED")
     assert client.get("/v1/review/queue", headers=_auth(reviewer)).status_code == 200
     _assert_error(client.get("/v1/admin/events", headers=_auth(reviewer)), 403, "AUTH_FORBIDDEN")
     assert client.get("/v1/admin/events", headers=_auth(organizer)).status_code == 200
@@ -243,26 +250,30 @@ def test_http_role_boundaries_cover_participant_staff_organizer_and_admin(client
     # REM-009 (PR #61): pre-release results are hard-gated with 409
     # RELEASE_BLOCKED instead of a soft 200 with released=false.
     _assert_error(client.get(f"/v1/results/{stage_id}", headers=_auth(participant)), 409, "RELEASE_BLOCKED")
+    # A staff token is valid on the staff app; the participant-only results
+    # route still refuses it by role (403, not a portal rejection).
     _assert_error(client.get(f"/v1/results/{stage_id}", headers=_auth(organizer)), 403, "AUTH_FORBIDDEN")
     assert _state_counts() == before
 
 
 def test_signed_role_claim_cannot_elevate_the_database_principal(client):
+    """PR-71 review F2: a forged role claim (or a DB role changed after the
+    token was minted) no longer falls through to the role gate — the signed
+    role claim must equal the DATABASE role, so the whole token is rejected
+    with AUTH_SESSION_REVOKED on every surface."""
     login = _login(client, "p1.team1@example.com")
-    claims = security.decode_access_token(login["access_token"])
+    claims = security.decode_access_token(login["access_token"], expected_audience=security.AUD_PARTICIPANT)
     forged = jwt.encode({**claims, "role": "admin"}, settings.jwt_secret, algorithm=settings.jwt_algorithm)
     before = _state_counts()
 
-    _assert_error(client.get("/v1/admin/events", headers=_auth(forged)), 403, "AUTH_FORBIDDEN")
-    profile = client.get("/v1/me", headers=_auth(forged))
-    assert profile.status_code == 200, profile.text
-    assert profile.json()["role"] == "participant"
+    _assert_error(client.get("/v1/admin/events", headers=_auth(forged)), 401, "AUTH_SESSION_REVOKED")
+    _assert_error(client.get("/v1/me", headers=_auth(forged)), 401, "AUTH_SESSION_REVOKED")
     assert _state_counts() == before
 
 
 def test_rules_gate_requires_acceptance_for_the_current_published_version(client):
     participant = _login(client, "p1.team1@example.com")["access_token"]
-    user_id = security.decode_access_token(participant)["sub"]
+    user_id = security.decode_access_token(participant, expected_audience=security.AUD_PARTICIPANT)["sub"]
     with app_session() as session:
         session.execute(text("UPDATE app.events SET status = 'ready', rules_version = 2"))
         session.execute(
@@ -356,13 +367,13 @@ def test_step_up_gate_rejects_roles_without_organizer_privileges(client, email):
         ({}, "Origin not allowed."),
         ({"X-BHCTF-Client": "web"}, "Origin not allowed."),
         ({"Origin": "https://attacker.example"}, "Origin not allowed."),
-        ({"Origin": settings.frontend_origin}, "Missing client header."),
-        ({"Origin": settings.frontend_origin, "X-BHCTF-Client": ""}, "Missing client header."),
+        ({"Origin": cors_origins()[0]}, "Missing client header."),
+        ({"Origin": cors_origins()[0], "X-BHCTF-Client": ""}, "Missing client header."),
     ],
 )
 def test_refresh_csrf_denials_do_not_rotate_or_revoke_state(client, headers, message):
     login = _login(client, "p1.team1@example.com")
-    session_id = security.decode_access_token(login["access_token"])["sid"]
+    session_id = security.decode_access_token(login["access_token"], expected_audience=security.AUD_PARTICIPANT)["sid"]
     with app_session() as session:
         before = (
             session.execute(
