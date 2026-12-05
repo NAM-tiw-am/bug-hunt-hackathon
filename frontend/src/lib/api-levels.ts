@@ -378,7 +378,7 @@ export function uploadArtifact(level: number, file: File): Promise<UploadResult>
 
 /** REM-045: list the caller's own artifacts with lifecycle status and the team quota. */
 export function fetchArtifacts(status?: ArtifactStatus): Promise<ArtifactsResponse> {
-  const suffix = status ? `?status=${status}` : ''
+  const suffix = status ? `?status=${encodeURIComponent(status)}` : ''
   return api<ArtifactsResponse>(`/v1/uploads${suffix}`)
 }
 
