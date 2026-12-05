@@ -605,3 +605,133 @@ export function CheckRow({
     </div>
   )
 }
+
+/* ---------------- arena-shaped primitives (looksWant) ----------------
+   Composition shapes recovered from the pre-101 workspace prototype and
+   re-expressed against real server data and the doctrine tokens. These are
+   layout primitives only: every value a page passes in comes from a
+   server query, never from a fixture. */
+
+/**
+ * Console page header: mono overline eyebrow, display-serif title, one-line
+ * lede, and an optional right-aligned chip/action row (the arena page head
+ * arrangement, restyled on tokens).
+ */
+export function PageHeader({
+  eyebrow,
+  title,
+  lede,
+  chips,
+}: {
+  eyebrow: string
+  title: string
+  lede?: ReactNode
+  chips?: ReactNode
+}) {
+  return (
+    <header className="page-head">
+      <div className="page-head__main">
+        <div className="overline">{eyebrow}</div>
+        <h1 className="display page-head__title">{title}</h1>
+        {lede !== undefined && <p className="page-head__lede">{lede}</p>}
+      </div>
+      {chips !== undefined && <div className="page-head__chips">{chips}</div>}
+    </header>
+  )
+}
+
+/** Label-over-value datum with an optional tone and sub-line (arena Stat). */
+export function Stat({
+  label,
+  value,
+  sub,
+  tone,
+}: {
+  label: string
+  value: ReactNode
+  sub?: ReactNode
+  tone?: Tone
+}) {
+  return (
+    <div className="stat">
+      <span className="stat__label">{label}</span>
+      <span className={`stat__value ${tone ? `stat-tone-${tone}` : ''}`}>{value}</span>
+      {sub !== undefined && <span className="stat__sub">{sub}</span>}
+    </div>
+  )
+}
+
+/** Responsive auto-fit row of Stat datums (arena stat grid). */
+export function StatGrid({ children, ariaLabel }: { children: ReactNode; ariaLabel?: string }) {
+  return (
+    <div className="stat-grid" aria-label={ariaLabel}>
+      {children}
+    </div>
+  )
+}
+
+/**
+ * Hairline meter for a real value-over-total ratio (arena Progress). The
+ * ratio is computed from props the page derives from server payloads; the
+ * bar pairs its fill with an aria label so the value is never color alone.
+ */
+export function Progress({
+  value,
+  total,
+  tone = 'signal',
+  label,
+}: {
+  value: number
+  total: number
+  tone?: 'signal' | 'ok' | 'warn' | 'info'
+  label?: string
+}) {
+  const pct = total > 0 ? Math.min(100, Math.max(0, Math.round((value / total) * 100))) : 0
+  return (
+    <div
+      className={`progress progress-tone-${tone}`}
+      role="progressbar"
+      aria-valuenow={value}
+      aria-valuemin={0}
+      aria-valuemax={total > 0 ? total : undefined}
+      aria-label={label}
+    >
+      <div className="progress__fill" style={{ width: `${pct}%` }} />
+    </div>
+  )
+}
+
+/**
+ * Underline tab row (arena Tabs). Fully keyboard-operable buttons with
+ * tablist/tab semantics; `disabled` entries render inert with their label
+ * intact so a locked tab still communicates why.
+ */
+export function Tabs<T extends string>({
+  tabs,
+  active,
+  onChange,
+  ariaLabel,
+}: {
+  tabs: Array<{ id: T; label: string; disabled?: boolean }>
+  active: T
+  onChange: (id: T) => void
+  ariaLabel: string
+}) {
+  return (
+    <div className="tabs" role="tablist" aria-label={ariaLabel}>
+      {tabs.map((tab) => (
+        <button
+          key={tab.id}
+          type="button"
+          role="tab"
+          aria-selected={active === tab.id}
+          className={`tab ${active === tab.id ? 'is-active' : ''}`}
+          disabled={tab.disabled}
+          onClick={() => onChange(tab.id)}
+        >
+          {tab.label}
+        </button>
+      ))}
+    </div>
+  )
+}

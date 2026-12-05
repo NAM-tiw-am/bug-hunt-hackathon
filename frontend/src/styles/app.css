@@ -1361,6 +1361,159 @@ table.table {
   }
 }
 
+/* ---------- arena-shaped primitives (looksWant) ----------
+   Page head, stat grid, meter, and tab row: composition shapes ported
+   from the pre-101 workspace prototype, restyled on doctrine tokens. */
+
+.page-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 18px;
+}
+
+.page-head__title {
+  font-size: clamp(1.5rem, 3vw, 1.75rem);
+  margin: 4px 0 5px;
+}
+
+.page-head__lede {
+  color: var(--muted);
+  font-size: 13px;
+  margin: 0;
+  max-width: 720px;
+  line-height: 1.5;
+}
+
+.page-head__chips {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+}
+
+.stat {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 0;
+  min-width: 0;
+}
+
+.stat__label {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.stat__value {
+  font-family: var(--font-display);
+  font-size: 26px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stat-tone-signal {
+  color: var(--signal);
+}
+
+.stat-tone-ok {
+  color: var(--ok);
+}
+
+.stat-tone-warn {
+  color: var(--warn);
+}
+
+.stat-tone-danger {
+  color: var(--danger);
+}
+
+.stat-tone-info {
+  color: var(--info);
+}
+
+.stat__sub {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 14px;
+}
+
+.progress {
+  height: 5px;
+  background: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+
+.progress__fill {
+  height: 100%;
+  background: var(--signal);
+  transition: width var(--speed) ease;
+}
+
+.progress-tone-ok .progress__fill {
+  background: var(--ok);
+}
+
+.progress-tone-warn .progress__fill {
+  background: var(--warn);
+}
+
+.progress-tone-info .progress__fill {
+  background: var(--info);
+}
+
+.tabs {
+  display: flex;
+  gap: 0;
+  border-bottom: 1px solid var(--line);
+  overflow-x: auto;
+}
+
+.tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 13px;
+  background: none;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-family: var(--font-ui);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.tab:hover:not(:disabled) {
+  color: var(--paper);
+}
+
+.tab.is-active {
+  color: var(--signal);
+  border-bottom-color: var(--signal);
+}
+
+.tab:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
 /* ---------- footer ---------- */
 
 .footer {
