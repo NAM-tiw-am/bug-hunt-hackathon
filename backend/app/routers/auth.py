@@ -185,11 +185,19 @@ def login(body: LoginIn, request: Request, response: Response):
                 raise ApiError("AUTH_INVALID_CREDENTIALS")
             tenant_id = str(tenant_row[0])
         if tenant_id is not None:
+            # Review round 2 (M3): the hot-path lookup is LOCK-FREE. The old
+            # FOR UPDATE serialized every concurrent login of the same account
+            # and held the row lock through Argon2 verification (a slow hash)
+            # for no correctness the normal path needs: password verification
+            # is read-only, and a concurrent password reset only makes a token
+            # minted here fail-open invalid one request later. The first-claim
+            # write below is the one section that needs row serialization, and
+            # it takes its own lock there.
             user = (
                 s.execute(
                     text(
                         "SELECT id, tenant_id, email, name, role, password_hash, token_version "
-                        "FROM app.users WHERE lower(email) = :e AND tenant_id = CAST(:t AS uuid) FOR UPDATE"
+                        "FROM app.users WHERE lower(email) = :e AND tenant_id = CAST(:t AS uuid)"
                     ),
                     {"e": body.email.lower(), "t": tenant_id},
                 )
@@ -205,16 +213,17 @@ def login(body: LoginIn, request: Request, response: Response):
             # generic error itself never reveals which tenants hold the email;
             # the login page ships an optional organization field (AEB §5.5)
             # a user can fill to disambiguate on the next attempt.
-            # Lock narrowing (review P3): the count runs WITHOUT row locks
-            # (served by 0032's ix_app_users_lower_email), so an ambiguous-email
-            # login no longer holds FOR UPDATE row locks on OTHER tenants'
-            # accounts until the transaction ends. The row lock is taken only
-            # after the count proves at most one candidate - i.e. only for the
-            # row that will actually be authenticated. Race note: a same-email
-            # row committed between the count and the lock fetch can only make
-            # the world MORE ambiguous than the count saw, never less, and the
-            # fetch authenticates only a row whose password_hash verifies - so
-            # no cross-tenant path is opened by the narrowed window.
+            # Lock narrowing (review P3 + round 2 M3): the count runs WITHOUT row
+            # locks (served by 0032's ix_app_users_lower_email), so an
+            # ambiguous-email login holds no locks on OTHER tenants' accounts,
+            # and the single-candidate fetch is lock-free too - the old FOR
+            # UPDATE held the row through Argon2 (slow) for no normal-path
+            # benefit; the first-claim write below takes its own lock when it
+            # must actually write. Race note: a same-email row committed
+            # between the count and the fetch can only make the world MORE
+            # ambiguous than the count saw, never less, and the fetch
+            # authenticates only a row whose password_hash verifies - so no
+            # cross-tenant path is opened by the lock-free window.
             match_count = s.execute(
                 text("SELECT count(*) FROM app.users WHERE lower(email) = :e"),
                 {"e": body.email.lower()},
@@ -228,7 +237,7 @@ def login(body: LoginIn, request: Request, response: Response):
                 s.execute(
                     text(
                         "SELECT id, tenant_id, email, name, role, password_hash, token_version "
-                        "FROM app.users WHERE lower(email) = :e FOR UPDATE"
+                        "FROM app.users WHERE lower(email) = :e"
                     ),
                     {"e": body.email.lower()},
                 )
@@ -276,22 +285,41 @@ def login(body: LoginIn, request: Request, response: Response):
             if user["role"] != "participant" or user["role"] not in roles_served:
                 security.verify_password(body.password, None)
                 raise ApiError("AUTH_INVALID_CREDENTIALS")
-            pw_hash = security.hash_password(body.password)
-            s.execute(
-                text("UPDATE app.users SET password_hash = :pw WHERE id = CAST(:uid AS uuid)"),
-                {"pw": pw_hash, "uid": str(user["id"])},
-            )
-            audit_write(
-                s,
-                actor_id=str(user["id"]),
-                actor_role=user["role"],
-                action="auth.first_password_claimed",
-                entity_type="user",
-                entity_id=str(user["id"]),
-                request_id=request.state.request_id,
-                details={"email": user["email"]},
-            )
-            user = {**user, "password_hash": pw_hash}
+            # Review round 2 (M3): the claim write is the one login section
+            # that genuinely needs row serialization - two concurrent
+            # first-claims on the same passwordless account must not each set
+            # their own password. The hot path above is lock-free, so the
+            # lock is taken HERE, immediately before the write, and the
+            # claim is re-decided under it: the claim winner is whoever takes
+            # the row lock first; a loser re-reads the winner's hash and
+            # verifies against it below instead of overwriting it (exactly
+            # the serial semantics the old hot-path FOR UPDATE provided,
+            # without holding any lock through Argon2 on the normal path).
+            locked_hash = s.execute(
+                text("SELECT password_hash FROM app.users WHERE id = CAST(:uid AS uuid) FOR UPDATE"),
+                {"uid": str(user["id"])},
+            ).scalar_one()
+            if locked_hash:
+                if not security.verify_password(body.password, locked_hash):
+                    raise ApiError("AUTH_INVALID_CREDENTIALS")
+                user = {**user, "password_hash": locked_hash}
+            else:
+                pw_hash = security.hash_password(body.password)
+                s.execute(
+                    text("UPDATE app.users SET password_hash = :pw WHERE id = CAST(:uid AS uuid)"),
+                    {"pw": pw_hash, "uid": str(user["id"])},
+                )
+                audit_write(
+                    s,
+                    actor_id=str(user["id"]),
+                    actor_role=user["role"],
+                    action="auth.first_password_claimed",
+                    entity_type="user",
+                    entity_id=str(user["id"]),
+                    request_id=request.state.request_id,
+                    details={"email": user["email"]},
+                )
+                user = {**user, "password_hash": pw_hash}
         elif not security.verify_password(body.password, user["password_hash"]):
             raise ApiError("AUTH_INVALID_CREDENTIALS")
 

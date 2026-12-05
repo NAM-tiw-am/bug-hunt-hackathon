@@ -446,3 +446,120 @@ def test_scan_honors_user_scoped_time_adjustment_windows(client):
         assert row is not None, "X must now be auto-submitted from X's saved draft"
         assert row["payload"]["auto"] is True
         assert row["payload"]["flags"][0]["title"] == "Search never matches notes"
+
+
+def test_scan_selects_stage_at_earliest_per_user_close(client):
+    """Review round 2 (H1) regression: a personal deadline REDUCTION (negative
+    delta_seconds; the admin validator caps only the absolute value) closes
+    that participant's own window EARLIER than the stage's global close.
+
+    Stage 1's global close is 50 minutes in the FUTURE; participant X holds a
+    personal -3600 s reduction, so X's own window is already closed (their
+    access is cut at their own deadline), while participant Y (no adjustment)
+    still has the whole global window ahead. The scan must select the stage at
+    the EARLIEST per-user close and auto-submit X from X's saved draft now -
+    the old global-only prefilter never selected the stage until the global
+    deadline passed, stranding X for the remaining 50 minutes. Y must be left
+    untouched: their own window is still open (the per-user gate is a silent
+    no-op, so early stage selection can never mis-submit them).
+    """
+    from app import auto_submit
+    from app.db import app_session
+    from flow_helpers import db_exec
+    from sqlalchemy import text
+
+    go_live(client)
+    lead, other = (flow_client(client, email) for email in (TEAM1[0], TEAM1[1]))
+    lock_repo(lead).raise_for_status()
+    for pc in (lead, other):
+        enter_workspace(pc, 1).raise_for_status()
+    draft = {
+        "flags": [
+            {
+                "title": "Search never matches notes",
+                "category": "input_validation",
+                "description": "The LIKE comparison binds the raw term so wildcards are never applied.",
+                "locations": [{"file_path": "config/env.js", "line_start": 20, "line_end": 21}],
+            }
+        ]
+    }
+    saved = lead.put("/v1/levels/1/draft", json={"payload": draft})
+    assert saved.status_code == 200, saved.text
+
+    user_x = lead.get("/v1/me").json()["id"]
+    user_y = other.get("/v1/me").json()["id"]
+    with app_session() as s:
+        stage_id = str(s.execute(text("SELECT id FROM app.stages WHERE kind = 'level' AND ordinal = 1")).scalar_one())
+        admin_id = str(s.execute(text("SELECT id FROM app.users WHERE email = 'admin@example.com'")).scalar_one())
+        pointer_y = tuple(
+            s.execute(
+                text(
+                    "SELECT level_no, node FROM app.participant_pointers "
+                    "WHERE user_id = CAST(:u AS uuid) AND event_id = "
+                    "(SELECT event_id FROM app.stages WHERE id = CAST(:s AS uuid))"
+                ),
+                {"u": user_y, "s": stage_id},
+            ).one()
+        )
+
+    # the GLOBAL close is far in the future (50 minutes); the global-only
+    # prefilter would not select this stage at all yet
+    db_exec("UPDATE app.stages SET ends_at = now() + interval '50 minutes' WHERE kind = 'level' AND ordinal = 1", {})
+    # X's personal -3600 s reduction (the per-call cap) closes X's OWN window
+    # 59 minutes before the global close: already closed at scan time
+    db_exec(
+        "INSERT INTO app.time_adjustments (id, stage_id, user_id, delta_seconds, reason_code, created_by) "
+        "VALUES (CAST(:i AS uuid), CAST(:s AS uuid), CAST(:u AS uuid), -3600, 'penalty', CAST(:c AS uuid))",
+        {"i": str(uuid.uuid4()), "s": stage_id, "u": user_x, "c": admin_id},
+    )
+
+    first = auto_submit.scan_and_submit()
+    assert first >= 1, "the scan must select the stage at X's earliest per-user close and process X"
+
+    # X is auto-submitted at X's OWN (reduced) deadline, from X's saved draft
+    progress_x = lead.get("/v1/progress").json()
+    l1_x = next(lvl for lvl in progress_x["levels"] if lvl["level_no"] == 1)
+    assert l1_x["status"] == "auto_submitted", progress_x
+    assert progress_x["pointer"]["level_no"] == 2, progress_x
+    with app_session() as s:
+        row = (
+            s.execute(
+                text(
+                    "SELECT payload FROM app.submissions WHERE author_id = CAST(:u AS uuid) "
+                    "AND kind = 'level_report' ORDER BY received_at DESC LIMIT 1"
+                ),
+                {"u": user_x},
+            )
+            .mappings()
+            .first()
+        )
+        assert row is not None, "X must be auto-submitted at their own reduced deadline, not at the global one"
+        assert row["payload"]["auto"] is True
+        assert row["payload"]["flags"][0]["title"] == "Search never matches notes"
+
+    # Y is untouched: their own window is still open (global close ahead), and
+    # the per-user gate makes the early stage selection a silent no-op for them
+    progress_y = other.get("/v1/progress").json()
+    l1_y = next(lvl for lvl in progress_y["levels"] if lvl["level_no"] == 1)
+    assert l1_y["status"] == "in_progress", progress_y
+    with app_session() as s:
+        assert (
+            s.execute(
+                text("SELECT count(*) FROM app.submissions WHERE author_id = CAST(:u AS uuid)"),
+                {"u": user_y},
+            ).scalar_one()
+            == 0
+        ), "Y's own window is still open: the scan must not auto-submit them"
+        assert (
+            tuple(
+                s.execute(
+                    text(
+                        "SELECT level_no, node FROM app.participant_pointers "
+                        "WHERE user_id = CAST(:u AS uuid) AND event_id = "
+                        "(SELECT event_id FROM app.stages WHERE id = CAST(:s AS uuid))"
+                    ),
+                    {"u": user_y, "s": stage_id},
+                ).one()
+            )
+            == pointer_y
+        ), "Y's pointer must be unchanged"
