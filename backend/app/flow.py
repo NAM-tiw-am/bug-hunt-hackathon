@@ -89,6 +89,22 @@ def get_pointer_for_update(session: Session, event_id: str, user_id: str) -> dic
     return dict(row) if row else None
 
 
+def _require_event(session: Session, event_id: str) -> None:
+    """Fail closed with a non-enumerating NOT_FOUND when the event is missing.
+
+    Called before any pointer/progress insert so a missing event surfaces as a
+    deliberate 4xx (FlowError NOT_FOUND) instead of a foreign-key IntegrityError
+    / 500. The message never reveals whether the event, the user or the pointer
+    row is the missing piece.
+    """
+    row = session.execute(
+        text("SELECT 1 FROM app.events WHERE id = CAST(:e AS uuid)"),
+        {"e": str(event_id)},
+    ).first()
+    if row is None:
+        raise FlowError("NOT_FOUND", message="Event not found.")
+
+
 def init_participant_flow(session: Session, event_id: str, user_id: str) -> dict:
     """Create pointer + progress rows on first touch: start at L1 explain.
 
@@ -103,6 +119,7 @@ def init_participant_flow(session: Session, event_id: str, user_id: str) -> dict
     documented deterministic outcome for a multi-membership user whose rows
     live in another event (DB-4 / PLAN §6 mode 1), not an abnormal crash.
     """
+    _require_event(session, event_id)
     ptr = get_pointer(session, event_id, user_id)
     if ptr is not None:
         return ptr
@@ -181,10 +198,12 @@ def set_level_status(
     if updated.rowcount == 0:
         # the row should exist from init; create defensively so an organizer
         # change never dead-ends a participant. The event comes from the trusted
-        # caller parameter, never a pointer subquery. Bare ON CONFLICT DO
-        # NOTHING keeps the insert schema-agnostic (DB-4 / PLAN §6 strategy
-        # item 2): swallowed under the pre-0025 user-global keys, precise
-        # under the event-scoped keys.
+        # caller parameter, never a pointer subquery. A missing event is a
+        # non-enumerating NOT_FOUND (never an FK IntegrityError / 500); the bare
+        # ON CONFLICT DO NOTHING keeps the insert schema-agnostic (DB-4 / PLAN
+        # §6 strategy item 2): swallowed under the pre-0025 user-global keys,
+        # precise under the event-scoped keys.
+        _require_event(session, event_id)
         session.execute(
             text(
                 "INSERT INTO app.participant_progress (id, user_id, event_id, level_no, status, submission_id, submitted_at) "
