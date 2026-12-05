@@ -560,7 +560,7 @@ jobs:
       - name: Frontend rendering regression tests
         run: npm test
         working-directory: frontend
-      - name: Build frontend (tsc -b && vite build)
+      - name: Build frontend (tsc -b + participant and staff artifacts)
         run: npm run build
         working-directory: frontend
       # Stack review P2 (PR #127): `npm run build` only typechecks the SPA
