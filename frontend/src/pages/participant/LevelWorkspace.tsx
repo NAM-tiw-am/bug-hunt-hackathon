@@ -39,7 +39,7 @@ import {
   submitLevelWithKey,
   fetchProgress,
 } from '../../lib/api-levels'
-import type { FlagDraft, LevelSubmitBody } from '../../lib/api-levels'
+import type { ArtifactSummary, FlagDraft, LevelSubmitBody } from '../../lib/api-levels'
 import { guardRedirect, nodePath } from '../../lib/guards'
 import { useLevelsQuery, useProgressQuery, useServerNow } from '../../lib/event-session'
 import { api, ApiRequestError, newIdempotencyKey } from '../../lib/api'
@@ -75,6 +75,7 @@ import {
 } from '../../lib/workspace-sync/legacy-draft'
 import type { DraftAutosaveStatus } from '../../lib/workspace-sync/legacy-draft'
 import { BuildPanel } from '../../components/workspace/BuildPanel'
+import { ArtifactsPanel } from '../../components/workspace/ArtifactsPanel'
 import { UploadDialog } from '../../components/workspace/UploadDialog'
 import type { StagedArtifact } from '../../components/workspace/UploadDialog'
 import { Button, Chip, ErrorBanner, EmptyState, LoadingShell, Panel, StatusChip } from '../../ui/components'
@@ -136,6 +137,8 @@ export default function LevelWorkspace() {
   const [baseFiles, setBaseFiles] = useState<Record<string, string>>({})
   const [flagPanelOpen, setFlagPanelOpen] = useState(false)
   const [artifact, setArtifact] = useState<StagedArtifact | null>(null)
+  const [artifactsOpen, setArtifactsOpen] = useState(false)
+  const [artifactsTick, setArtifactsTick] = useState(0)
   const [uploadOpen, setUploadOpen] = useState(false)
   const [submitOpen, setSubmitOpen] = useState(false)
   const [submitConfirmEmpty, setSubmitConfirmEmpty] = useState(false)
@@ -419,6 +422,34 @@ export default function LevelWorkspace() {
   const onDeadline = useCallback(() => {
     void flushNow()
   }, [flushNow])
+
+  /* ---------- artifact lifecycle surface (REM-045 frontend wiring) ---------- */
+
+  // A fresh upload becomes the submit target and bumps the artifacts tick so
+  // an open My artifacts panel re-reads server truth.
+  const onArtifactStaged = useCallback((staged: StagedArtifact) => {
+    setArtifact(staged)
+    setArtifactsTick((t) => t + 1)
+  }, [])
+
+  // "Use for submission" on a staged row restores it as the submit target,
+  // closing the reload hole where the staged chip lived only in page-local
+  // state (after a reload the submit dialog wrongly claimed nothing was
+  // staged while the server still had the artifact rows).
+  const useArtifactRow = useCallback((row: ArtifactSummary) => {
+    setArtifact({
+      artifact_id: row.artifact_id,
+      kind: row.kind,
+      filename: row.filename,
+      size_bytes: row.size_bytes,
+      entry_count: null,
+    })
+  }, [])
+
+  // A deleted artifact can no longer be the submit target.
+  const onArtifactDeleted = useCallback((artifactId: string) => {
+    setArtifact((current) => (current !== null && current.artifact_id === artifactId ? null : current))
+  }, [])
 
   /* ---------- submission ---------- */
 
@@ -915,10 +946,26 @@ export default function LevelWorkspace() {
                     {artifact ? (
                       <Chip tone="ok">{`staged: ${artifact.filename} (${artifact.kind})`}</Chip>
                     ) : (
-                      <span className="small muted">No artifact staged yet. Submitting uses the computed draft diff.</span>
+                      <span className="small muted">No artifact staged yet. Submitting uses the computed draft diff. Open My artifacts to reuse one staged earlier.</span>
                     )}
                     <Button size="sm" onClick={() => requestSubmit(false)} disabled={wsFrozen}>Submit level</Button>
+                    <Button
+                      size="sm"
+                      variant={artifactsOpen ? 'primary' : 'ghost'}
+                      onClick={() => setArtifactsOpen((o) => !o)}
+                      ariaPressed={artifactsOpen}
+                    >
+                      My artifacts
+                    </Button>
                   </div>
+                  <ArtifactsPanel
+                    open={artifactsOpen}
+                    levelNo={n}
+                    refreshTick={artifactsTick}
+                    submitTargetId={artifact?.artifact_id ?? null}
+                    onUseForSubmission={useArtifactRow}
+                    onDeleted={onArtifactDeleted}
+                  />
                   <div className="notice-inline small">
                     Submitting locks this level: the server takes the latest saved draft or your staged artifact and you
                     cannot return to this level afterwards.
@@ -930,7 +977,7 @@ export default function LevelWorkspace() {
         )}
       </div>
 
-      <UploadDialog open={uploadOpen} levelNo={n} onClose={() => setUploadOpen(false)} onStaged={setArtifact} />
+      <UploadDialog open={uploadOpen} levelNo={n} onClose={() => setUploadOpen(false)} onStaged={onArtifactStaged} />
 
       <ConfirmModal
         open={submitOpen}

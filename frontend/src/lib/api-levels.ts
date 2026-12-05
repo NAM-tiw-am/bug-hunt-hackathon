@@ -269,6 +269,47 @@ export interface UploadResult {
   status: string
 }
 
+/* ---------- artifact lifecycle (REM-045) and missed-level recovery (F-B-02) ---------- */
+
+/** Lifecycle of an uploaded artifact, mirroring the backend CHECK constraint. */
+export type ArtifactStatus = 'staged' | 'submitted' | 'used' | 'abandoned'
+
+/** One row of GET /v1/uploads; the whole payload of GET /v1/uploads/{artifact_id}. */
+export interface ArtifactSummary {
+  artifact_id: string
+  level_no: number
+  kind: 'zip' | 'diff' | 'patch'
+  filename: string
+  size_bytes: number
+  status: ArtifactStatus
+  created_at: string
+}
+
+/** GET /v1/uploads: the caller's own artifacts plus the team quota state. */
+export interface ArtifactsResponse {
+  artifacts: ArtifactSummary[]
+  used_bytes: number
+  quota_bytes: number
+}
+
+/** DELETE /v1/uploads/{artifact_id}: staged rows only; frees team quota. */
+export interface DeleteArtifactResult {
+  ok: boolean
+  artifact_id: string
+}
+
+/**
+ * POST /v1/levels/{n}/recover: a level the deadline auto-submit recorded as
+ * missed reopens. The pointer moves back to that level's explain node and the
+ * participant status resets to available; a second call fails with
+ * VALIDATION_ERROR because the level is no longer missed.
+ */
+export interface RecoverResult {
+  ok: boolean
+  level_no: number
+  status: LevelStatus
+}
+
 /* ---------- endpoints ---------- */
 
 export function fetchLevels(): Promise<LevelsResponse> {
@@ -333,6 +374,27 @@ export function uploadArtifact(level: number, file: File): Promise<UploadResult>
   const form = new FormData()
   form.append('file', file)
   return api<UploadResult>(`/v1/uploads?level=${level}`, { method: 'POST', body: form })
+}
+
+/** REM-045: list the caller's own artifacts with lifecycle status and the team quota. */
+export function fetchArtifacts(status?: ArtifactStatus): Promise<ArtifactsResponse> {
+  const suffix = status ? `?status=${status}` : ''
+  return api<ArtifactsResponse>(`/v1/uploads${suffix}`)
+}
+
+/** REM-045: current status of one of the caller's own artifacts (404 for a foreign id). */
+export function fetchArtifactStatus(artifactId: string): Promise<ArtifactSummary> {
+  return api<ArtifactSummary>(`/v1/uploads/${encodeURIComponent(artifactId)}`)
+}
+
+/** REM-045: delete one of the caller's own staged artifacts; the row is immutable once submitted. */
+export function deleteArtifact(artifactId: string): Promise<DeleteArtifactResult> {
+  return api<DeleteArtifactResult>(`/v1/uploads/${encodeURIComponent(artifactId)}`, { method: 'DELETE' })
+}
+
+/** F-B-02: reopen a level recorded as missed while its window plus grace is open. */
+export function recoverLevel(levelNo: number): Promise<RecoverResult> {
+  return api<RecoverResult>(`/v1/levels/${levelNo}/recover`, { method: 'POST' })
 }
 
 export function submitLevel(level: number, body: LevelSubmitBody): Promise<LevelSubmitReceipt> {
