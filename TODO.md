@@ -378,3 +378,7 @@ Gated / deferred: Wave 3 tenant-local email uniqueness (`0027_users_email_tenant
 - [ ] **Docs**: new `docs/implementation/REM-002/*` (SPEC, WAVE_PLAN, STATUS, WAVE_LOG, DECISIONS, DB_ROLE_MATRIX, ARCHITECTURE, OPERATIONS, EVIDENCE, reviews) + SYSTEM_ARCHITECTURE/CI_CD_PIPELINE/TESTING_STRATEGY/DEPLOYMENT_RUNBOOK/SECURITY_ARCHITECTURE sync.
 
 Gated / deferred: D-003 (admin hostname / Cloudflare Access, production cutover date, same-VM 8101 reachability, `gt_admin`/`scheduler` revocation) and D-004 (`worker.py::main()` retirement) are owner decisions; `verify_split.py` DB probe `[g]` needs a real PostgreSQL run; the certifying `verify_split` run must come from the deployment environment with zero FAIL/SKIP.
+
+## 10. Small but important fixes
+- [ ] add admin and organizer login point
+- [ ] connecting the backend and frontend
