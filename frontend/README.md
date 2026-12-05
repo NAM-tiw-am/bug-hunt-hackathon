@@ -17,15 +17,16 @@ chunks; spec REM-002 section 4.8).
 |---|---|---|
 | HTML entry | `index.html` | `admin.html` |
 | Bootstrap | `src/main.tsx` | `src/staff-main.tsx` |
-| Router | `src/ParticipantApp.tsx` (public, auth, levels/workspace, submissions, leaderboard, announcements, arena demo, account) | `src/StaffApp.tsx` (review console, admin console incl. ground-truth bugs/flags, staff sign-in) |
+| Router | `src/ParticipantApp.tsx` (public, auth, levels/workspace, submissions, results, leaderboard, announcements, account) | `src/StaffApp.tsx` (review console, admin console incl. ground-truth bugs/flags, staff sign-in) |
 | Vite config | `vite.config.ts` | `vite.config.staff.ts` |
 | Output | `dist/participant` (sourcemaps OFF) | `dist/staff` (sourcemaps ON) |
-
-> Split-order note: the `dist/participant` output name arrives with the
-> participant-extraction slice (it rewires `vite.config.ts`); until then the
-> participant build emits to `dist/`. The artifact scan
-> `scripts/check_participant_bundle.sh` lands with the artifact-gates slice.
 | Dev server | `npm run dev` (5173; staff /v1 families proxied to :8101, rest to :8100) | `npm run dev:staff` (5174; ALL /v1 proxied to the staff API on :8101) |
+
+> Split-order note: slices 1-6 are merged on the base this branch updates,
+> so `dist/participant`, the ParticipantApp extraction and the staff-family
+> dev proxy are all present here. What THIS slice (10) adds is the artifact
+> scan `scripts/check_participant_bundle.sh`; the marker list below documents
+> the same contract the scan enforces.
 
 - `npm run build` builds BOTH artifacts (`build:participant`, `build:staff`).
   `tsc -b` typechecks both entries (both live under `src/`, and both vite
