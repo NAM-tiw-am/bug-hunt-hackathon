@@ -1362,55 +1362,11 @@ table.table {
   }
 }
 
-/* ---------- workspace IDE bar (looksWant) ----------
-   The level workspace keeps its own full-bleed chrome; its top bar takes
-   the arena IDE-bar arrangement on tokens. */
-
-.ws-bar {
-  border-bottom: 1px solid var(--line);
-  background: var(--panel);
-}
-
-.ws-bar__inner {
-  max-width: 1360px;
-  margin: 0 auto;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 10px 16px;
-}
-
-.ws-bar__id {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  min-width: 0;
-}
-
-.ws-bar__title {
-  font-weight: 600;
-  font-size: 14px;
-}
-
-.ws-bar__clock {
-  font-size: 18px;
-}
-
-.ws-bar__actions {
-  margin-left: auto;
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  flex-wrap: wrap;
-}
-
-@media (max-width: 900px) {
-  .ws-bar__actions {
-    margin-left: 0;
-  }
-}
+/* ---------- workspace IDE chrome ----------
+   The level workspace keeps its own full-bleed chrome. Its IDE composition
+   (title bar, activity rail, explorer sidebar, editor group, right dock,
+   bottom panel, status bar) lives in
+   components/workspace/codespace/codespace.css on doctrine tokens. */
 
 /* ---------- arena-shaped primitives (looksWant) ----------
    Page head, stat grid, meter, and tab row: composition shapes ported
@@ -1869,30 +1825,6 @@ table.table {
   }
 }
 
-/* ---------- workspace ---------- */
-
-.workspace {
-  display: grid;
-  grid-template-columns: 250px minmax(0, 1fr) 380px;
-  gap: 14px;
-  align-items: start;
-}
-
-@media (max-width: 1180px) {
-  .workspace {
-    grid-template-columns: minmax(0, 1fr) 340px;
-  }
-  .ws-files {
-    grid-column: 1 / -1;
-  }
-}
-
-@media (max-width: 860px) {
-  .workspace {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
 .filetree {
   font-family: var(--font-mono);
   font-size: 13px;
@@ -1983,34 +1915,6 @@ table.table {
   gap: 10px;
   padding: 10px 12px;
   border-bottom: 1px solid var(--line);
-}
-
-.report-tabs {
-  display: flex;
-  border-bottom: 1px solid var(--line);
-}
-
-.report-tab {
-  flex: 1;
-  background: none;
-  border: 0;
-  border-bottom: 2px solid transparent;
-  color: var(--muted);
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  text-transform: uppercase;
-  letter-spacing: 0.1em;
-  padding: 10px 6px;
-  cursor: pointer;
-}
-
-.report-tab:hover {
-  color: var(--paper);
-}
-
-.report-tab.active {
-  color: var(--signal);
-  border-bottom-color: var(--signal);
 }
 
 /* ---------- receipts ---------- */
