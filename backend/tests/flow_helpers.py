@@ -140,9 +140,11 @@ def organizer_client(client: TestClient) -> TestClient:
     """A signed-in ORGANIZER client that has confirmed identity (step-up).
 
     Admin lifecycle routes are step-up gated and require documented reasons
-    (REM-003/005); flow tests drive them through this helper.
+    (REM-003/005); flow tests drive them through this helper. PR-71 review
+    F4: the organizer credential is served by the STAFF portal, so the
+    sign-in goes through conftest.login() (staff-app-backed).
     """
-    org = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": STAFF_PW}).json()
+    org = login(client, "organizer@example.com")
     oc = TestClient(client.app)
     oc.headers.update({"Authorization": f"Bearer {org['access_token']}"})
     oc.post("/v1/auth/step-up", json={"password": STAFF_PW}).raise_for_status()
@@ -150,8 +152,12 @@ def organizer_client(client: TestClient) -> TestClient:
 
 
 def go_live(client: TestClient) -> str:
-    """Move the seeded event to live (idempotent). Returns the event id."""
-    org = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": STAFF_PW}).json()
+    """Move the seeded event to live (idempotent). Returns the event id.
+
+    PR-71 review F4: the organizer bootstrap signs in through conftest.login()
+    (staff credentials are served by the staff app).
+    """
+    org = login(client, "organizer@example.com")
     oc = TestClient(client.app)
     oc.headers.update({"Authorization": f"Bearer {org['access_token']}"})
     # Lifecycle transitions are step-up gated and require a documented reason
