@@ -62,14 +62,22 @@ def _member(s, p: Principal) -> dict:
     # require_event_in_tenant are the canonical helpers; here the join already
     # carries tenant_id on app.events, so we add the predicate directly and the
     # dedicated endpoints below additionally re-verify via the helpers.
+    # DECISIONS.md D-2/Q3 RESOLVED (review round 3, M3): the caller's explicit
+    # active-event selection (app.participant_event_selections, set only through the
+    # validated POST /v1/me/events/{id}/activate route) takes precedence; the
+    # recorded deterministic fallback (live first, then newest) applies when no
+    # selection exists. A NULL selection keeps the fallback ordering
+    # byte-for-byte.
     row = (
         s.execute(
             text(
                 "SELECT tm.team_id, t.name AS team_name, t.event_id, "
                 "e.tenant_id, e.status AS event_status, e.config AS event_config "
                 "FROM app.team_members tm JOIN app.teams t ON t.id = tm.team_id "
+                "LEFT JOIN app.participant_event_selections sel ON sel.user_id = tm.user_id "
                 "JOIN app.events e ON e.id = t.event_id "
-                "WHERE tm.user_id = CAST(:u AS uuid) AND e.tenant_id = CAST(:tid AS uuid) LIMIT 1"
+                "WHERE tm.user_id = CAST(:u AS uuid) AND e.tenant_id = CAST(:tid AS uuid) "
+                "ORDER BY (t.event_id = sel.event_id) DESC NULLS LAST, (e.status = 'live') DESC, e.created_at DESC, t.event_id, tm.team_id LIMIT 1"
             ),
             {"u": p.id, "tid": p.tenant_id},
         )
@@ -109,7 +117,7 @@ def _require_released_stage_content(s, member: dict, p: Principal, level_no: int
     """
     event_id = str(member["event_id"])
     if level_no is None:
-        ptr = flow.get_pointer(s, p.id)
+        ptr = flow.get_pointer(s, event_id, p.id)
         level_no = int(ptr["level_no"]) if ptr else 1
     stage = flow.level_stage(s, event_id, int(level_no))
     if stage is None:
@@ -231,8 +239,8 @@ def list_levels(p: Principal = Depends(get_principal)):
             .mappings()
             .all()
         )
-        ptr = flow.get_pointer(s, p.id)
-        progress = {r["level_no"]: r["status"] for r in flow.get_all_progress(s, p.id)}
+        ptr = flow.get_pointer(s, str(member["event_id"]), p.id)
+        progress = {r["level_no"]: r["status"] for r in flow.get_all_progress(s, str(member["event_id"]), p.id)}
         now = db_now(s)
         levels = []
         for r in rows:
@@ -301,7 +309,7 @@ def level_content(level_no: int, p: Principal = Depends(get_principal)):
             instructions = row[0] if row else None
         eff_end = flow._effective_end(s, stage, p.id)
         content_md = cfg.get("explain_md") or ""
-        ptr = flow.get_pointer(s, p.id)
+        ptr = flow.get_pointer(s, str(member["event_id"]), p.id)
         return {
             "level_no": level_no,
             "stage_id": str(stage["id"]),
@@ -369,7 +377,7 @@ def level_workspace(level_no: int, p: Principal = Depends(get_principal)):
         now = db_now(s)
         flow.require_gate(s, str(member["event_id"]), p.id, str(member["team_id"]), level_no, now)
         stage = _level_stage_for_event(s, str(member["event_id"]), level_no)
-        ptr = flow.get_pointer_for_update(s, p.id)
+        ptr = flow.get_pointer_for_update(s, str(member["event_id"]), p.id)
         assert ptr is not None
         if int(ptr["level_no"]) != level_no:
             raise ApiError(
@@ -377,8 +385,8 @@ def level_workspace(level_no: int, p: Principal = Depends(get_principal)):
                 message="Your current node is another level.",
             )
         if str(ptr["node"]) == "explain":
-            flow.advance_pointer(s, p.id, level_no, "exec")
-            flow.set_level_status(s, p.id, level_no, "in_progress")
+            flow.advance_pointer(s, str(member["event_id"]), p.id, level_no, "exec")
+            flow.set_level_status(s, str(member["event_id"]), p.id, level_no, "in_progress")
         elif str(ptr["node"]) == "done":
             raise ApiError("LEVEL_ALREADY_SUBMITTED")
         choice = _team_choice(s, str(member["team_id"]))
@@ -477,7 +485,7 @@ def put_level_draft(level_no: int, body: DraftIn, p: Principal = Depends(get_pri
         raise ApiError("NOT_FOUND")
     with app_session() as s:
         member = _member(s, p)
-        ptr = flow.get_pointer(s, p.id)
+        ptr = flow.get_pointer(s, str(member["event_id"]), p.id)
         if ptr is None or int(ptr["level_no"]) != level_no:
             raise ApiError(
                 "LEVEL_ALREADY_SUBMITTED" if ptr is not None and int(ptr["level_no"]) > level_no else "LEVEL_NOT_OPEN",
@@ -523,7 +531,12 @@ def put_level_draft(level_no: int, body: DraftIn, p: Principal = Depends(get_pri
             {"u": p.id, "e": str(member["event_id"]), "l": level_no},
         ).first()
         if row is None:
-            raise ApiError("INTERNAL_ERROR")
+            # DB-4 §5 item 3: transitional mixed-rows shape — the event-scoped
+            # FOR UPDATE found no row after a swallowed insert; 4xx, not 500.
+            raise ApiError(
+                "NOT_FOUND",
+                message="Draft state for this level in the current event could not be found; retry the save.",
+            )
         if body.version is not None and int(body.version) != int(row[0]):
             raise ApiError("DRAFT_VERSION_CONFLICT")
         s.execute(
@@ -561,17 +574,18 @@ def recover_missed_level(level_no: int, request: Request, p: Principal = Depends
             eff_end is not None and now > eff_end + timedelta(seconds=grace)
         ):
             raise ApiError("ROUND_ENDED", message="The level window is closed.")
-        if flow.get_level_status(s, p.id, level_no) != "missed":
+        if flow.get_level_status(s, str(member["event_id"]), p.id, level_no) != "missed":
             raise ApiError(
                 "VALIDATION_ERROR",
                 details={"status": "Only a level recorded as missed can be recovered."},
             )
-        flow.set_level_status(s, p.id, level_no, "available")
+        flow.set_level_status(s, str(member["event_id"]), p.id, level_no, "available")
         s.execute(
             text(
-                "UPDATE app.participant_pointers SET level_no = :l, node = 'explain' WHERE user_id = CAST(:u AS uuid)"
+                "UPDATE app.participant_pointers SET level_no = :l, node = 'explain' "
+                "WHERE user_id = CAST(:u AS uuid) AND event_id = CAST(:e AS uuid)"
             ),
-            {"l": level_no, "u": p.id},
+            {"l": level_no, "u": p.id, "e": str(member["event_id"])},
         )
         audit_write(
             s,
@@ -676,10 +690,10 @@ def repo_lock(
         s.execute(
             text(
                 "UPDATE app.participant_progress SET status = 'available', updated_at = now() "
-                "WHERE level_no = 1 AND status = 'locked' AND user_id IN "
+                "WHERE level_no = 1 AND status = 'locked' AND event_id = CAST(:e AS uuid) AND user_id IN "
                 "(SELECT user_id FROM app.team_members WHERE team_id = CAST(:t AS uuid))"
             ),
-            {"t": team_id},
+            {"e": event_id, "t": team_id},
         )
         audit_write(
             s,
@@ -717,7 +731,7 @@ def my_team(p: Principal = Depends(get_principal)):
         require_team_in_tenant(s, str(member["team_id"]), p.tenant_id)
         require_event_in_tenant(s, str(member["event_id"]), p.tenant_id)
         team_id = str(member["team_id"])
-        members = flow.teammate_view(s, team_id)
+        members = flow.teammate_view(s, str(member["event_id"]), team_id)
         choice = _team_choice(s, team_id)
         lead_id_row = s.execute(
             text("SELECT user_id FROM app.team_members WHERE team_id = CAST(:t AS uuid) AND is_lead LIMIT 1"),
@@ -883,9 +897,9 @@ def my_progress(p: Principal = Depends(get_principal)):
         require_event_in_tenant(s, str(member["event_id"]), p.tenant_id)
         _require_live_event(member)
         flow.init_participant_flow(s, str(member["event_id"]), p.id)
-        ptr = flow.get_pointer(s, p.id)
-        progress = flow.get_all_progress(s, p.id)
-        teammates = flow.teammate_view(s, str(member["team_id"]))
+        ptr = flow.get_pointer(s, str(member["event_id"]), p.id)
+        progress = flow.get_all_progress(s, str(member["event_id"]), p.id)
+        teammates = flow.teammate_view(s, str(member["event_id"]), str(member["team_id"]))
         choice = _team_choice(s, str(member["team_id"]))
         now = db_now(s)
         gates = {
@@ -930,10 +944,10 @@ def my_progress(p: Principal = Depends(get_principal)):
 
 
 def _readable_level(s, p: Principal, member: dict, requested: int | None) -> int:
-    ptr = flow.get_pointer(s, p.id)
+    ptr = flow.get_pointer(s, str(member["event_id"]), p.id)
     if ptr is None:
         flow.init_participant_flow(s, str(member["event_id"]), p.id)
-        ptr = flow.get_pointer(s, p.id)
+        ptr = flow.get_pointer(s, str(member["event_id"]), p.id)
     assert ptr is not None
     level = int(ptr["level_no"]) if requested is None else int(requested)
     if not 1 <= level <= flow.LEVEL_COUNT:
@@ -1087,13 +1101,13 @@ def upload_artifact(
     with app_session() as s:
         member = _member(s, p)
         _require_live_event(member)
-        ptr = flow.get_pointer_for_update(s, p.id)
+        ptr = flow.get_pointer_for_update(s, str(member["event_id"]), p.id)
         if ptr is None or int(ptr["level_no"]) != level:
             raise ApiError(
                 "LEVEL_ALREADY_SUBMITTED" if ptr is not None and int(ptr["level_no"]) > level else "LEVEL_NOT_OPEN"
             )
         # a submitted level cannot accept new artifacts (immutability, spec 4.5)
-        st = flow.get_level_status(s, p.id, level)
+        st = flow.get_level_status(s, str(member["event_id"]), p.id, level)
         if st in flow.DONE_STATUSES:
             raise ApiError("LEVEL_ALREADY_SUBMITTED")
         # REM-045: per-team quota, server-owned. Checked before the bytes are
@@ -1307,9 +1321,9 @@ def submit_level(
             s.execute(
                 text(
                     "SELECT id, receipt_code, received_at, status, payload_hash FROM app.submissions "
-                    "WHERE author_id = CAST(:u AS uuid) AND idempotency_key = :k"
+                    "WHERE event_id = CAST(:e AS uuid) AND author_id = CAST(:u AS uuid) AND idempotency_key = :k"
                 ),
-                {"u": p.id, "k": idempotency_key},
+                {"u": p.id, "k": idempotency_key, "e": event_id},
             )
             .mappings()
             .first()
@@ -1335,7 +1349,34 @@ def submit_level(
         # locked FOR UPDATE before the acceptance clock is read once. The repo
         # file path read in /repo/files uses parameterized bind params (:p), so
         # it is not injectable. (F-B02A-22 / F-CKLA-31.)
-        ptr = flow.get_pointer_for_update(s, p.id)
+        # REM-002 review M-7: lock the STAGE row before the participant
+        # pointer — the same stage -> pointer order as the workspace fence
+        # (workspace_submissions: "stage -> workspace -> pointers"). The old
+        # pointer-first order inverted it, so a participant submit racing the
+        # evaluator's fenced auto-submit for the same team could deadlock at
+        # the deadline rush (PostgreSQL aborts one side; the participant got
+        # a 500 and had to retry). The locked read is also the POST-LOCK
+        # re-read: status/grace below are validated from the row UNDER the
+        # lock (matching the fence's Finding-13 pattern), never from the
+        # pre-lock snapshot.
+        stage = _level_stage_for_event(s, event_id, level_no)
+        stage = (
+            s.execute(
+                text(
+                    "SELECT id, status, ends_at, starts_at, grace_seconds, config, name "
+                    "FROM app.stages WHERE id = CAST(:s AS uuid) FOR UPDATE"
+                ),
+                {"s": str(stage["id"])},
+            )
+            .mappings()
+            .first()
+        )
+        if stage is None:  # pragma: no cover - the lookup above just saw it
+            raise ApiError("NOT_FOUND", message="This level is not configured.")
+        # DB-4: the pointer is fetched with the server-derived event scope so
+        # the row lock (and the idempotency decision below) binds to this
+        # participant's rows in THIS event only.
+        ptr = flow.get_pointer_for_update(s, event_id, p.id)
         assert ptr is not None
         if int(ptr["level_no"]) > level_no or (int(ptr["level_no"]) == level_no and str(ptr["node"]) == "done"):
             # REM-053: a concurrent same-key replay can lose the pointer race:
@@ -1346,9 +1387,9 @@ def submit_level(
                 s.execute(
                     text(
                         "SELECT id, receipt_code, received_at, payload_hash FROM app.submissions "
-                        "WHERE author_id = CAST(:u AS uuid) AND idempotency_key = :k"
+                        "WHERE event_id = CAST(:e AS uuid) AND author_id = CAST(:u AS uuid) AND idempotency_key = :k"
                     ),
-                    {"u": p.id, "k": idempotency_key},
+                    {"u": p.id, "k": idempotency_key, "e": event_id},
                 )
                 .mappings()
                 .first()
@@ -1367,8 +1408,7 @@ def submit_level(
             raise ApiError("LEVEL_ALREADY_SUBMITTED")
         if int(ptr["level_no"]) < level_no:
             raise ApiError("LEVEL_NOT_OPEN", message="Your current node is an earlier level.")
-        stage = _level_stage_for_event(s, event_id, level_no)
-        s.execute(text("SELECT id FROM app.stages WHERE id = CAST(:s AS uuid) FOR UPDATE"), {"s": str(stage["id"])})
+        # (stage row locked + re-read above, BEFORE the pointer lock — M-7.)
         now = s.execute(text("SELECT clock_timestamp()")).scalar_one()  # the ONLY acceptance clock
         cfg = stage["config"] or {}
 
@@ -1388,7 +1428,7 @@ def submit_level(
         if eff_end is not None and now > eff_end + timedelta(seconds=grace):
             raise ApiError("ROUND_ENDED")
         # authoritative gate re-check (teammates may still be working)
-        if flow.get_level_status(s, p.id, level_no) not in ("in_progress", "available"):
+        if flow.get_level_status(s, event_id, p.id, level_no) not in ("in_progress", "available"):
             raise ApiError("LEVEL_ALREADY_SUBMITTED")
 
         choice = _team_choice(s, team_id)
@@ -1516,9 +1556,9 @@ def submit_level(
                 s.execute(
                     text(
                         "SELECT id, receipt_code, received_at, payload_hash FROM app.submissions "
-                        "WHERE author_id = CAST(:u AS uuid) AND idempotency_key = :k"
+                        "WHERE event_id = CAST(:e AS uuid) AND author_id = CAST(:u AS uuid) AND idempotency_key = :k"
                     ),
-                    {"u": p.id, "k": idempotency_key},
+                    {"u": p.id, "k": idempotency_key, "e": event_id},
                 )
                 .mappings()
                 .first()
@@ -1574,10 +1614,10 @@ def submit_level(
         # --- advance the pointer (monotonic, same transaction) ---------------
         nxt = flow.next_position(level_no, "exec")
         assert nxt is not None
-        flow.set_level_status(s, p.id, level_no, "submitted", submission_id=submission_id, submitted_at=now)
-        flow.advance_pointer(s, p.id, nxt[0], nxt[1])
+        flow.set_level_status(s, event_id, p.id, level_no, "submitted", submission_id=submission_id, submitted_at=now)
+        flow.advance_pointer(s, event_id, p.id, nxt[0], nxt[1])
         if nxt[1] == "explain" and nxt[0] <= flow.LEVEL_COUNT:
-            flow.set_level_status(s, p.id, nxt[0], "locked")
+            flow.set_level_status(s, event_id, p.id, nxt[0], "locked")
 
     return {
         "submission_id": submission_id,
@@ -1639,6 +1679,16 @@ def get_run(run_id: str, p: Principal = Depends(get_principal)):
 # plain subprocess here is the operator's explicit opt-in.
 
 
+def _build_runner_env() -> dict[str, str]:
+    """REM-002 (spec §5.1): the hidden-test runner subprocess must never inherit
+    the API process environment (DB URLs, JWT secrets, GT credentials). The
+    child receives ONLY the process-launch essentials below, each taken from
+    os.environ when set and omitted when absent (m8: the allowlist is
+    intentionally PATH/LANG/TZ/HOME only; the runner env contract is
+    documented in the deployment runbook)."""
+    return {name: os.environ[name] for name in ("PATH", "LANG", "TZ", "HOME") if name in os.environ}
+
+
 @router.post("/levels/{level_no}/tests/run")
 def run_hidden_tests(level_no: int, request: Request, p: Principal = Depends(get_principal)):
     """Run hidden functional tests for this level's locked repo (REM-043)."""
@@ -1678,7 +1728,7 @@ def run_hidden_tests(level_no: int, request: Request, p: Principal = Depends(get
         # the level argument.
         flow.init_participant_flow(s, str(member["event_id"]), p.id)
         flow.require_gate(s, str(member["event_id"]), p.id, str(member["team_id"]), level_no, db_now(s))
-        ptr = flow.get_pointer(s, p.id)
+        ptr = flow.get_pointer(s, str(member["event_id"]), p.id)
         if ptr is None or int(ptr["level_no"]) != level_no:
             raise ApiError(
                 "LEVEL_ALREADY_SUBMITTED" if ptr is not None and int(ptr["level_no"]) > level_no else "LEVEL_NOT_OPEN",
@@ -1707,6 +1757,7 @@ def run_hidden_tests(level_no: int, request: Request, p: Principal = Depends(get
             capture_output=True,
             timeout=timeout,
             check=False,
+            env=_build_runner_env(),
         )
     except subprocess.TimeoutExpired:
         raise ApiError(

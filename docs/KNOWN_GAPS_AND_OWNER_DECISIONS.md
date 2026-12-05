@@ -95,16 +95,19 @@ enforce the blocking ones).
    Levels 3-4, an isolated runner design and capacity review must pass.
    Owner decision: approve or keep disabled; blocks READY only if Run is
    expected on event day.
-9. REM-002 (CRITICAL) evaluator split. The participant API process still
-   holds the GT database credential and serves the admin/GT routes in the
-   same process, so the answer-key boundary is process-level, not only
-   SQL-role-level. Owner: platform owner. Decision: complete the evaluator
-   split before D1 (separate evaluator service with its own credential;
-   participant API runs as `app_api` only); blocks READY. Interim controls:
-   production boot requires `EVALUATOR_SPLIT=1` to acknowledge the
-   pre-split state, role isolation is tested by `tests/test_gt_isolation.py`,
-   and GT writes stay behind step-up (docs/SECURITY_ARCHITECTURE.md
-   section 13).
+9. REM-002 (CRITICAL) evaluator split. RESOLVED IN CODE (Waves 1-4, 2026-12-05;
+   see `docs/implementation/REM-002/ARCHITECTURE.md`): the combined API process
+   was deleted; the participant API (`app.participant_app`) runs as `app_api`
+   only with NO GT credential (fail-closed startup), GT authoring lives in the
+   separate staff API (`admin_api` + `gt_author`), and the evaluator
+   (`evaluator_worker.py`) runs on `evaluator_app` + read-only `gt_reader`.
+   The interim acknowledgment variable was retired and is guarded out of
+   runtime manifests (`scripts/check_no_evaluator_split.sh`). Remaining before
+   the item can be closed: Wave 5 adversarial verification + evidence
+   (`scripts/verify_split.py`), legacy `gt_admin`/`scheduler` revocation after
+   owner sign-off, and the D-003 network-segmentation decision. Owner:
+   platform owner; blocks READY until the Wave 5 evidence lands
+   (docs/SECURITY_ARCHITECTURE.md section 13).
 
 ## Non-blocking (tracked, with owners)
 

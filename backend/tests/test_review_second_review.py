@@ -25,7 +25,10 @@ def _insert_second_review_fixture(
     (the public carrier conftest's participant_client sets), not from a
     private client attribute. Returns the ids and values the tests assert on.
     """
-    from app.db import app_session, gt_session
+    # REM-002 Wave 1: gt_session lives in app.db_gt now (app.db no longer
+    # exports it — the participant API process is structurally GT-free).
+    from app.db import app_session
+    from app.db_gt import gt_session
 
     participant = participant_client(client, "p1.team1@example.com")
     stage_id = participant.headers["X-Stage-Id"]

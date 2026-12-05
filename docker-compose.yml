@@ -1,13 +1,47 @@
 # Bug Hunt CTF stack (dev/D1 profile).
 #
 # Runtime verification: NOT built or started in this environment. Validate with
-# `docker compose config` (no daemon needed). Images are pinned by multi-arch
-# digest, never "latest". Secrets come from the environment; the defaults below
-# are dev-only placeholders, override them for any real deployment.
+# `docker compose config` (no daemon needed) or scripts/check_no_evaluator_split.sh
+# --compose-check (YAML assertions, no docker required; that script lands with
+# the isolation-test-suites slice, slice 5 / PR #129). Images are pinned by
+# multi-arch digest, never "latest". Secrets come from the environment; the
+# defaults below are dev-only placeholders, override them for any real deployment.
+#
+# REM-002 Wave 4 process/credential model — one image, THREE runtime services,
+# one DB role pair each (docs/implementation/REM-002/DB_ROLE_MATRIX.md):
+#
+#   api        participant API  app.participant_app:app  — app_api ONLY.
+#              REM-002: this process holds NO gt credential and NO pre-split
+#              acknowledgment variable (retired with the combined app in
+#              Wave 4): the env block below deliberately omits them, and the
+#              participant app FAILS CLOSED at startup if any GT-flavored
+#              variable reaches it (backend/app/config.py:
+#              validate_participant_startup), so the omission IS the
+#              enforcement — a hand-edited env re-adding a GT DSN makes the
+#              container exit nonzero, not run.
+#   staff-api  staff/admin API  app.staff_app:app  — admin_api (app schema) +
+#              gt_author (gt schema). Internal compose network ONLY: no
+#              published port; the admin-origin gateway (Cloudflare Access,
+#              owner decision D-001) is the only intended route in. The
+#              participant app has NO address, route or credential configured
+#              to call it (see docs/DEPLOYMENT_RUNBOOK.md §6 route map); full
+#              network segmentation is an owner decision (DECISIONS D-003).
+#   worker     evaluator        evaluator_worker.py  — evaluator_app (app
+#              schema) + gt_reader (gt schema, SELECT-only). The legacy
+#              combined entrypoint (worker.py) is retired from every
+#              deployment manifest; identity pinning inside evaluator_worker.py
+#              refuses any other role pair.
 #
 # Usage:
-#   POSTGRES_PASSWORD=... APP_API_PASSWORD=... GT_ADMIN_PASSWORD=... \
-#     JWT_SECRET=... docker compose up --build
+#   POSTGRES_PASSWORD=... APP_API_PASSWORD=... ADMIN_API_PASSWORD=... \
+#     EVALUATOR_APP_PASSWORD=... GT_READER_PASSWORD=... GT_AUTHOR_PASSWORD=... \
+#     JWT_SECRET=... JWT_SECRET_STAFF=... VERIFICATION_SECRET=... \
+#     STAFF_FRONTEND_ORIGIN=... docker compose up --build
+#   (JWT_SECRET signs participant tokens; JWT_SECRET_STAFF signs staff-portal
+#   tokens; VERIFICATION_SECRET is the receipt/flag/audit-chain key root shared
+#   by api + staff-api + worker — decision D-005. GT_ADMIN_PASSWORD/
+#   SCHEDULER_PASSWORD remain for the frozen legacy roles the bootstrap still
+#   creates for rollback safety until Wave 5 revokes them.)
 
 services:
   postgres:
@@ -17,7 +51,13 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: pgadmin
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dev-only-insecure-change-me}
+      # REM-002 review M-18: required-variable form. pgadmin OWNS the schemas
+      # (it can re-grant GT to anyone), so the dev-default password with no
+      # production fail-closed was the one credential this hardening pass
+      # missed: an operator overriding every runtime role but forgetting this
+      # one left the owner account on a well-known value. Dev/local:
+      # POSTGRES_PASSWORD=dev-only-insecure-change-me docker compose up.
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD (generate one; dev uses dev-only-insecure-change-me)}"
       POSTGRES_DB: bughunt
     volumes:
       - pgdata:/var/lib/postgresql/data
@@ -54,8 +94,18 @@ services:
       PGUSER: pgadmin
       PGPASSWORD: ${POSTGRES_PASSWORD:-dev-only-insecure-change-me}
       # Synced into the roles by ci_bootstrap_db.sh (which re-runs idempotently
-      # and re-sets the role passwords from these on every boot).
+      # and re-sets the role passwords from these on every boot). Runtime role
+      # passwords (REM-002 Wave 3 role set; legacy roles kept frozen for
+      # rollback until Wave 5): app_api -> api, admin_api + gt_author ->
+      # staff-api, evaluator_app + gt_reader -> worker.
       APP_API_PASSWORD: ${APP_API_PASSWORD:-app_api_dev}
+      ADMIN_API_PASSWORD: ${ADMIN_API_PASSWORD:-admin_api_dev}
+      EVALUATOR_APP_PASSWORD: ${EVALUATOR_APP_PASSWORD:-evaluator_app_dev}
+      GT_READER_PASSWORD: ${GT_READER_PASSWORD:-gt_reader_dev}
+      GT_AUTHOR_PASSWORD: ${GT_AUTHOR_PASSWORD:-gt_author_dev}
+      # Frozen legacy roles: created-and-granted for rollback safety, used by
+      # NO runtime service in this file (revoked in Wave 5 after owner
+      # sign-off + credential rotation).
       GT_ADMIN_PASSWORD: ${GT_ADMIN_PASSWORD:-gt_admin_dev}
       SCHEDULER_PASSWORD: ${SCHEDULER_PASSWORD:-scheduler_dev}
     depends_on:
@@ -67,6 +117,11 @@ services:
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
 
+  # Participant API: PUBLIC origin. app_api only — no GT credential, no
+  # retired acknowledgment variable (the participant app fails closed on
+  # both; see the header comment). This env block is the complete list of
+  # variables the service receives; anything GT-flavored added here breaks
+  # the boot by design.
   api:
     build:
       context: .
@@ -78,12 +133,17 @@ services:
       # validate_production_config (the dev role password is a refusal
       # trigger), so a forgotten override fails closed.
       DATABASE_URL_APP: postgresql+psycopg://app_api:${APP_API_PASSWORD:-app_api_dev}@postgres:5432/bughunt
-      DATABASE_URL_GT: postgresql+psycopg://gt_admin:${GT_ADMIN_PASSWORD:-gt_admin_dev}@postgres:5432/bughunt
       ENVIRONMENT: ${ENVIRONMENT:-development}
       PROFILE: ${PROFILE:-d0-local}
       FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:5173}
       JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET}
-      EVALUATOR_SPLIT: "1"
+      # PR #71 review (per-process secrets, decision D-005): the participant
+      # API mints submission receipts and writes audit-chain entries, and that
+      # key family derives from VERIFICATION_SECRET — NOT from the JWT root.
+      # This service must never receive JWT_SECRET_STAFF (the staff-portal
+      # signing root) or DATABASE_URL_GT (the participant app fails closed on
+      # it by design).
+      VERIFICATION_SECRET: ${VERIFICATION_SECRET:?set VERIFICATION_SECRET}
     depends_on:
       db-init:
         condition: service_completed_successfully
@@ -98,7 +158,14 @@ services:
     ports:
       - "127.0.0.1:8100:8100"
     healthcheck:
-      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/health')\""]
+      # PR #71 review: READINESS, not liveness — the staff service already
+      # probed /readyz while this one probed /health (liveness only), so an
+      # api that booted against a missing or half-migrated schema (no
+      # app.schema_migrations / app.jobs / app.feature_flags) looked
+      # "healthy" while failing every real request. /readyz verifies the
+      # schema surface; /health stays the lightweight public liveness probe.
+      # Timing values unchanged (boot follows db-init: bootstrap + migrations).
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/readyz')\""]
       # Boot follows db-init (bootstrap + migrations); do not mark the api
       # unhealthy while it is still starting.
       start_period: 30s
@@ -112,6 +179,61 @@ services:
       # cannot see each other's bytes.
       - artifacts:/app/data
 
+  # Staff/admin API: ADMIN origin only. Own credential pair (admin_api on the
+  # app schema + gt_author for GT authoring). NO published port: reachable
+  # only on the internal compose network, where the admin-origin gateway
+  # (caddy/cloudflared, added at rehearsal time) is the intended sole route
+  # in. The participant api service has no address or credential to reach
+  # this service (residual same-network reachability is recorded as owner
+  # decision D-003; segmentation hardening or explicit risk acceptance).
+  staff-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: bughunt-backend:dev
+    # Entrypoint override (see db-init): the image ENTRYPOINT is the
+    # participant app, and a compose `command` would be appended to it.
+    entrypoint:
+      ["python", "-m", "uvicorn", "app.staff_app:app", "--host", "0.0.0.0", "--port", "8101"]
+    environment:
+      DATABASE_URL_APP: postgresql+psycopg://admin_api:${ADMIN_API_PASSWORD:-admin_api_dev}@postgres:5432/bughunt
+      DATABASE_URL_GT: postgresql+psycopg://gt_author:${GT_AUTHOR_PASSWORD:-gt_author_dev}@postgres:5432/bughunt
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      PROFILE: ${PROFILE:-d0-local}
+      # CORS origin for the staff/admin frontend artifact (admin origin),
+      # not the participant origin. REM-002 review L-3: required-variable
+      # form — the silent fallback to the PARTICIPANT origin gave the staff
+      # console credentials-CORS against the public origin. Dev:
+      # STAFF_FRONTEND_ORIGIN=http://localhost:5174 (the staff dev server).
+      FRONTEND_ORIGIN: "${STAFF_FRONTEND_ORIGIN:?set STAFF_FRONTEND_ORIGIN (the staff/admin origin; dev uses http://localhost:5174)}"
+      # PR #71 review F2/F4 (per-process secrets): the staff portal signs its
+      # tokens with its OWN root (JWT_SECRET_STAFF), so a participant-root
+      # token can never authenticate as staff and vice versa; the receipt/
+      # flag/audit-chain key family derives from VERIFICATION_SECRET (the
+      # staff process writes audit and receipt material). This service
+      # deliberately receives NO plain JWT_SECRET (the participant signing
+      # root) — only the staff root and the shared verification root.
+      JWT_SECRET_STAFF: ${JWT_SECRET_STAFF:?set JWT_SECRET_STAFF}
+      VERIFICATION_SECRET: ${VERIFICATION_SECRET:?set VERIFICATION_SECRET}
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    stop_grace_period: 60s
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8101/readyz')\""]
+      start_period: 30s
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # Evaluator: identity-pinned to evaluator_app + gt_reader (refuses any other
+  # role pair at boot — backend/evaluator_worker.py). No HTTP surface, so no
+  # healthcheck: judge liveness from GET /v1/admin/system/health on the
+  # staff-api and `docker compose logs worker` (the startup line lists the
+  # registered handlers).
   worker:
     build:
       context: .
@@ -119,19 +241,19 @@ services:
     image: bughunt-backend:dev
     # Entrypoint override (see db-init): `command` would be appended to the
     # image ENTRYPOINT and uvicorn would reject the extra args.
-    entrypoint: ["python", "worker.py"]
+    entrypoint: ["python", "evaluator_worker.py"]
     environment:
-      # Role passwords match the roles the db-init bootstrap creates; with the
-      # dev defaults left in place any production boot is refused by
-      # validate_production_config (the dev role password is a refusal
-      # trigger), so a forgotten override fails closed.
-      DATABASE_URL_APP: postgresql+psycopg://app_api:${APP_API_PASSWORD:-app_api_dev}@postgres:5432/bughunt
-      DATABASE_URL_GT: postgresql+psycopg://gt_admin:${GT_ADMIN_PASSWORD:-gt_admin_dev}@postgres:5432/bughunt
+      DATABASE_URL_APP: postgresql+psycopg://evaluator_app:${EVALUATOR_APP_PASSWORD:-evaluator_app_dev}@postgres:5432/bughunt
+      DATABASE_URL_GT: postgresql+psycopg://gt_reader:${GT_READER_PASSWORD:-gt_reader_dev}@postgres:5432/bughunt
       ENVIRONMENT: ${ENVIRONMENT:-development}
-      PROFILE: ${PROFILE:-d0-local}
-      FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:5173}
-      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET}
-      EVALUATOR_SPLIT: "1"
+      # Decision D-005, executed (PR #71 review): the receipt/flag/
+      # audit-chain key family now derives from VERIFICATION_SECRET, so the
+      # worker carries ONLY that root — the evaluator has no HTTP surface and
+      # no longer holds the platform's auth JWT root at all. Required-variable
+      # form so a verbatim production deploy fails at `docker compose config`
+      # instead of at runtime (replaces the pre-D-005 JWT_SECRET wiring from
+      # REM-002 review H-1; docs/implementation/REM-002/DECISIONS.md).
+      VERIFICATION_SECRET: ${VERIFICATION_SECRET:?set VERIFICATION_SECRET}
     depends_on:
       db-init:
         condition: service_completed_successfully
@@ -147,6 +269,62 @@ services:
       # Shared with the api: artifact cleanup and materialization scans touch
       # the same storage adapter path the API writes to.
       - artifacts:/app/data
+
+  # Participant frontend (static SPA). Serves the built participant artifact and
+  # proxies /v1 and /health to the participant API. Build the frontend first:
+  #   cd frontend && npm ci && npm run build
+  frontend:
+    image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5173:80"
+    volumes:
+      - ./frontend/dist/participant:/usr/share/nginx/html:ro
+      - ./deploy/nginx-participant.conf:/etc/nginx/conf.d/default.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/ || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    # Hardening parity with the backend services (review R-7): drop every
+    # capability, then re-add exactly the ones the official nginx image needs:
+    # CHOWN for the entrypoint's cache-directory ownership setup, SETUID and
+    # SETGID for the master's worker demotion to the nginx user, and
+    # NET_BIND_SERVICE for :80. NET_BIND_SERVICE alone (the original set)
+    # crash-loops the container at startup: the entrypoint's chown(
+    # /var/cache/nginx/client_temp) fails with EPERM, the master exits
+    # [emerg], and compose up --wait reports the service unhealthy.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETUID, SETGID, NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+
+  # Staff/admin frontend (static SPA). Separate origin from the participant app.
+  # Proxies /v1 to the staff API on the internal compose network only.
+  staff-frontend:
+    image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
+    depends_on:
+      staff-api:
+        condition: service_healthy
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5174:80"
+    volumes:
+      - ./frontend/dist/staff:/usr/share/nginx/html:ro
+      - ./deploy/nginx-staff.conf:/etc/nginx/conf.d/default.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/admin.html || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    # Same capability reasoning as the participant frontend above: CHOWN for
+    # the entrypoint's cache-directory setup, SETUID/SETGID for worker
+    # demotion, NET_BIND_SERVICE for :80.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETUID, SETGID, NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
 
 volumes:
   pgdata:

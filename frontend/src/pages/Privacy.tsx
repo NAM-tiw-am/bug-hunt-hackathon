@@ -3,13 +3,13 @@ import { Chip, Panel } from '../ui/components'
 export default function Privacy() {
   return (
     <div className="wrap page stack" style={{ maxWidth: 'min(100%, 800px)' }}>
-      <header style={{ display: 'grid', gap: 10, paddingTop: 10 }}>
+      <header className="scroll-reveal" style={{ display: 'grid', gap: 10, paddingTop: 10 }}>
         <span className="exhibit-num">EX-PRIVACY</span>
         <h1 className="display" style={{ margin: 0 }}>Privacy notice</h1>
         <Chip tone="muted">v1 draft {'·'} local development deployment</Chip>
       </header>
 
-      <Panel exhibit="EX-01" title="What the platform stores">
+      <Panel className="scroll-reveal" exhibit="EX-01" title="What the platform stores">
         <p>
           The platform keeps only the records the competition needs to run and to stay auditable. Accounts carry
           your email, your name as provided at registration and your role. Sessions are
@@ -29,7 +29,7 @@ export default function Privacy() {
         </p>
       </Panel>
 
-      <Panel exhibit="EX-02" title="What the platform does not do">
+      <Panel className="scroll-reveal" exhibit="EX-02" title="What the platform does not do">
         <ul style={{ margin: 0, paddingLeft: 20, display: 'grid', gap: 8 }}>
           <li>No third-party analytics, trackers or advertising of any kind.</li>
           <li>No cookies beyond the first-party, HttpOnly refresh session cookie scoped to the refresh endpoint path.</li>
@@ -38,7 +38,7 @@ export default function Privacy() {
         </ul>
       </Panel>
 
-      <Panel exhibit="EX-03" title="Deployment context and retention">
+      <Panel className="scroll-reveal" exhibit="EX-03" title="Deployment context and retention">
         <p>
           This deployment runs as a local development instance for the Fall Back event. Database backups and CSV
           exports (results, submissions, score ledger) are controlled by the organizers. After the event is
@@ -50,7 +50,7 @@ export default function Privacy() {
           this platform handles data are covered by the same safe harbor as security reports.
         </p>
       </Panel>
-      <Panel exhibit="EX-04" title="Integrity monitoring and login events">
+      <Panel className="scroll-reveal" exhibit="EX-04" title="Integrity monitoring and login events">
         <p>
           Each sign-in creates a login event with a hashed IP (truncated HMAC, not the raw address), the browser
           user agent, and timestamps. These events are recorded for anti-collusion analysis: organizers compare
@@ -61,7 +61,7 @@ export default function Privacy() {
         </p>
       </Panel>
 
-      <Panel exhibit="EX-05" title="Your sessions and workspace drafts">
+      <Panel className="scroll-reveal" exhibit="EX-05" title="Your sessions and workspace drafts">
         <p>
           You can see your own active sessions on the Account page (device, sign-in date, last-seen time) and
           revoke any of them remotely; revoking a session signs that device out immediately, and signing out

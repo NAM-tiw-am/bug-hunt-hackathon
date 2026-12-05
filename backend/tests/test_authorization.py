@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 
-from conftest import STAFF_PW, participant_client
+from conftest import login, participant_client
 
 
 def test_participant_cannot_read_other_teams_submission(client):
@@ -34,20 +34,28 @@ def test_participant_cannot_read_other_teams_submission(client):
 
 def test_participant_cannot_use_admin_endpoints(client):
     pc = participant_client(client, "p2.team1@example.com")
+    # PR-71 review F2: a participant token cannot even AUTHENTICATE on the
+    # staff portal (participant-chain signature, staff audience expected), so
+    # the staff surfaces answer 401 AUTH_SESSION_REVOKED — the role gate
+    # never runs for a token from the other portal.
     r = pc.get("/v1/admin/events")
-    assert r.status_code == 403
+    assert r.status_code == 401
+    assert r.json()["error"]["code"] == "AUTH_SESSION_REVOKED"
     r = pc.get("/v1/admin/audit")
-    assert r.status_code == 403
+    assert r.status_code == 401
+    assert r.json()["error"]["code"] == "AUTH_SESSION_REVOKED"
     r = pc.get("/v1/review/queue")
-    assert r.status_code == 403
+    assert r.status_code == 401
+    assert r.json()["error"]["code"] == "AUTH_SESSION_REVOKED"
 
 
 def test_reviewer_cannot_use_admin_event_creation(client):
     from fastapi.testclient import TestClient
 
-    token = client.post("/v1/auth/login", json={"email": "reviewer1@example.com", "password": STAFF_PW}).json()[
-        "access_token"
-    ]
+    # PR-71 review F4: reviewer1 is a STAFF account; login() signs it in
+    # against the staff app (the participant origin refuses it with
+    # AUTH_WRONG_PORTAL).
+    token = login(client, "reviewer1@example.com")["access_token"]
     rc = TestClient(client.app)
     rc.headers.update({"Authorization": f"Bearer {token}"})
     r = rc.post("/v1/admin/events", json={"name": "Sneaky Event", "slug": "sneaky-event"})

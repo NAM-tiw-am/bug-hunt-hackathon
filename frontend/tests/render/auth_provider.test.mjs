@@ -138,10 +138,14 @@ test('logout signs out through POST /v1/auth/logout and drops every cached query
 test('homePathFor routes each role to its own console', async () => {
   const { load, stop } = await startHarness()
   try {
+    // PR final R3 (reviewer 4 F-7): the SHARED homePathFor is the
+    // participant-surface contract — staff console paths live ONLY in the
+    // staff-only import graph (src/staff/paths.ts) so they never ship in the
+    // public participant artifact (banned by the CI bundle scan).
     const { homePathFor } = await load('/src/lib/auth.tsx')
-    assert.equal(homePathFor('reviewer'), '/review', 'reviewers land on the review queue')
-    assert.equal(homePathFor('organizer'), '/admin', 'organizers land on the admin console')
-    assert.equal(homePathFor('admin'), '/admin', 'admins land on the admin console')
+    assert.equal(homePathFor('reviewer'), '/', 'staff roles on the public origin get the landing page (their consoles live on the admin origin)')
+    assert.equal(homePathFor('organizer'), '/', 'staff roles on the public origin get the landing page (their consoles live on the admin origin)')
+    assert.equal(homePathFor('admin'), '/', 'staff roles on the public origin get the landing page (their consoles live on the admin origin)')
     // Participants land on the arena prototype ONLY in demo builds
     // (VITE_ARENA_DEMO fails closed); every other build sends them to the
     // server-driven dashboard. Both targets are the module's documented
@@ -150,7 +154,49 @@ test('homePathFor routes each role to its own console', async () => {
       ['/dashboard', '/arena/overview'].includes(homePathFor('participant')),
       'participants land on the dashboard or the demo arena, never a staff console',
     )
+    // The staff-only entry keeps the per-role console targets.
+    const { staffHomePathFor } = await load('/src/staff/paths.ts')
+    assert.equal(staffHomePathFor('reviewer'), '/review', 'reviewers land on the review queue (staff artifact)')
+    assert.equal(staffHomePathFor('organizer'), '/admin', 'organizers land on the admin console (staff artifact)')
+    assert.equal(staffHomePathFor('admin'), '/admin', 'admins land on the admin console (staff artifact)')
   } finally {
+    await stop()
+  }
+})
+
+test('login sends the tenant slug only when non-blank, trimmed (PR #72 tenant login contract)', async () => {
+  const { load, stop } = await startHarness()
+  const apiMod = await load('/src/lib/api.ts')
+  apiMod.setAccessToken(null)
+  try {
+    const calls = mockFetch([
+      { match: '/v1/auth/login', body: LOGIN_RESPONSE },
+      { match: '/v1/me', body: ME },
+    ])
+    const { captured } = await renderWithProbe(load)
+
+    // blank/whitespace organization: the key is OMITTED - the request body is
+    // byte-identical to the pre-tenant login (the DEPLOYMENT_RUNBOOK claim).
+    await captured.login('p1.team1@example.com', 'Dev-only!Passw0rd!', '   ')
+    // path-filtered, not index-based: the login under test is the /v1/auth/login
+    // call itself, wherever the provider's boot requests land in `calls`.
+    let sent = JSON.parse(calls.filter((c) => c.path === '/v1/auth/login')[0].body)
+    assert.deepEqual(Object.keys(sent).sort(), ['email', 'password'], 'a blank organization must not send a tenant key')
+    assert.equal(sent.email, 'p1.team1@example.com')
+
+    // a filled organization is sent TRIMMED, alongside the credentials.
+    await captured.login('p1.team1@example.com', 'Dev-only!Passw0rd!', '  sdc-vitb  ')
+    sent = JSON.parse(calls.filter((c) => c.path === '/v1/auth/login')[1].body)
+    assert.deepEqual(
+      Object.keys(sent).sort(),
+      ['email', 'password', 'tenant'],
+      'a non-blank organization sends the tenant slug'
+    )
+    assert.equal(sent.tenant, 'sdc-vitb', 'the slug is trimmed before sending')
+    assert.equal(sent.email, 'p1.team1@example.com')
+  } finally {
+    apiMod.setAccessToken(null)
+    unmockFetch()
     await stop()
   }
 })

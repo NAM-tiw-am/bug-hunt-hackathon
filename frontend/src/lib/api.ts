@@ -3,6 +3,8 @@
 // - The access token lives in memory only (module variable). It is obtained at
 //   login and on reload via POST /v1/auth/refresh using the HttpOnly,
 //   path-scoped refresh cookie (Origin + X-BHCTF-Client headers required).
+// - Every request echoes the readable csrf-token cookie as x-csrf-token when
+//   present, so the server's double-submit CSRF middleware accepts it.
 // - A 401 with code AUTH_TOKEN_EXPIRED triggers one silent refresh and one
 //   retry of the original request.
 // - Every failure is normalized to ApiRequestError carrying the server error
@@ -156,16 +158,28 @@ function markSessionRevoked(): void {
 
 let refreshInFlight: Promise<boolean> | null = null
 
+/* ---------- CSRF double-submit echo ---------- */
+
+// The server plants a readable `csrf-token` cookie alongside the HttpOnly
+// refresh cookie and requires every request to echo that value back in the
+// `x-csrf-token` header while the cookie is present (double-submit pattern).
+// With no cookie yet (first-visit bootstrap) no header is sent.
+function withCsrfHeader(headers: Record<string, string> = {}): Record<string, string> {
+  const match =
+    typeof document !== 'undefined' && document.cookie.match(/(?:^|;\s*)csrf-token=([^;]+)/)
+  return match ? { ...headers, 'x-csrf-token': decodeURIComponent(match[1]) } : headers
+}
+
 async function performRefresh(): Promise<boolean> {
   try {
     const res = await fetch('/v1/auth/refresh', {
       method: 'POST',
       credentials: 'include',
-      headers: {
+      headers: withCsrfHeader({
         Origin: window.location.origin,
         'X-BHCTF-Client': 'web',
         'X-Client-Version': CLIENT_VERSION,
-      },
+      }),
     })
     if (!res.ok) {
       if (res.status === 401) {
@@ -262,7 +276,10 @@ function cachedBody(path: string): unknown {
 
 export async function api<T>(path: string, options: ApiOptions = {}): Promise<T> {
   const method = options.method ?? 'GET'
-  const headers: Record<string, string> = { 'X-BHCTF-Client': 'web', 'X-Client-Version': CLIENT_VERSION }
+  const headers: Record<string, string> = withCsrfHeader({
+    'X-BHCTF-Client': 'web',
+    'X-Client-Version': CLIENT_VERSION,
+  })
   if (accessToken) headers['Authorization'] = `Bearer ${accessToken}`
   const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData
   if (options.body !== undefined && !isFormData) headers['Content-Type'] = 'application/json'

@@ -2,7 +2,15 @@
 
 Claims jobs with FOR UPDATE SKIP LOCKED + leases, runs handlers outside the
 claim transaction, retries with backoff, dead-letters after max attempts.
-Run with:  python worker.py  (see scripts/run_dev.sh)
+
+REM-002 Wave 3: the LOOP lives in :func:`run_loop` so the real evaluator
+entrypoint (``backend/evaluator_worker.py``: evaluator_app + gt_reader
+identities — what compose/systemd/run_dev.sh all run) executes the exact
+same semantics as this legacy combined entrypoint. REM-002 review M-6 /
+D-004: ``main()`` here is a legacy rollback entrypoint, identity-pinned to
+the SAME pair (evaluator_app + gt_reader — it refuses anything else at
+boot), wired into NO deployment manifest; it is kept only until the
+legacy-role revocation sign-off, then deleted.
 
 REM-021: the singleton auto-submit deadline scan is guarded by a PostgreSQL
 session advisory lock, so with N workers running only the elected leader runs
@@ -24,14 +32,22 @@ from app import (
     artifact_lifecycle,
     artifacts,
     auto_submit,
-    deps,  # noqa: F401  (DEC-6: validates role_matrix.json at worker boot too; no role-gated routes run here)
+    # REM-002 Wave 3: module import — the engine is read at CALL time (the
+    # evaluator entrypoint rebinds it via db.init_app_engine).
+    db,
+    # DEC-6 (PR #67): validates role_matrix.json at worker boot too; no
+    # role-gated routes run here.
+    deps,  # noqa: F401
     evaluator,  # noqa: F401  (registers all handlers)
     evaluator_level,  # noqa: F401  (registers the level evaluation handler)
     jobs,
     workspace_submissions,
 )
 from app.auto_submit import AUTO_SUBMIT_LEADER_LOCK_KEY
-from app.db import app_engine, app_session, requeue_owned_leases
+from app.config import settings, validate_app_dsn_for_production, validate_gt_dsn_for_production
+from app.config_evaluator import get_evaluator_settings
+from app.db import app_session, requeue_owned_leases
+from app.db_gt import init_gt_engine
 from app.jobs import requeue_expired_leases
 from sqlalchemy import text
 
@@ -101,15 +117,30 @@ def _try_acquire_leader_lock() -> bool:
             _release_leader_lock()
         else:
             return True
-    conn = app_engine.connect().execution_options(isolation_level="AUTOCOMMIT")
-    acquired = conn.execute(
-        text("SELECT pg_try_advisory_lock(:k) AS acquired"),
-        {"k": AUTO_SUBMIT_LEADER_LOCK_KEY},
-    ).scalar()
+    # REM-002 Wave 3: read the engine as a module attribute at call time so a
+    # process that rebound it via db.init_app_engine (the evaluator entrypoint,
+    # evaluator_app DSN) locks on ITS OWN identity instead of the import-time
+    # app_api default a ``from app.db import app_engine`` binding would freeze.
+    conn = db.app_engine.connect().execution_options(isolation_level="AUTOCOMMIT")
+    try:
+        acquired = conn.execute(
+            text("SELECT pg_try_advisory_lock(:k) AS acquired"),
+            {"k": AUTO_SUBMIT_LEADER_LOCK_KEY},
+        ).scalar()
+    except BaseException:
+        # REM-002 review L-9: a failure between connect() and the lock query
+        # used to leak the pool connection until GC; close it deterministically.
+        conn.close()
+        raise
     if not acquired:
         conn.close()
         return False
     _leader_lock_conn = conn
+    # PR #72 fix (R5-4): keep auto_submit's leader-state flag truthful so the
+    # admin-triggered auto_submit_levels job handler can honor the singleton
+    # scan contract (this module cannot be imported from app.auto_submit —
+    # it would be circular).
+    auto_submit.set_leader_lock_state(True)
     log.info(
         "acquired scheduler leader lock (key %d): this worker runs the auto-submit scan", AUTO_SUBMIT_LEADER_LOCK_KEY
     )
@@ -129,6 +160,9 @@ def _release_leader_lock() -> None:
         with contextlib.suppress(Exception):
             _leader_lock_conn.close()
         _leader_lock_conn = None
+        # PR #72 fix (R5-4): the flag must track reality on every release
+        # path (graceful shutdown, dead-connection probe, re-acquire).
+        auto_submit.set_leader_lock_state(False)
         log.info("released scheduler leader lock (key %d)", AUTO_SUBMIT_LEADER_LOCK_KEY)
 
 
@@ -141,18 +175,33 @@ def _run_auto_submit_scan_if_leader() -> None:
         return
     # the scheduler is the authority for deadline auto-submits even
     # when every browser is closed (baseline 7.5)
-    submitted = auto_submit.scan_and_submit()
-    if submitted:
-        log.warning("auto-submitted %d participant(s) at level deadline", submitted)
-    # v3.6 §7.2: the fenced workspace levels (3-4) auto-submit through the same
-    # leader cycle via the canonical submission fence; a workspace that already
-    # carries its final submission is skipped (idempotent scan).
+    # REM-002 review follow-up (M-10): the scan is individually wrapped like
+    # every other leader-cycle task — a scan-PHASE DB failure (not the
+    # per-participant failures auto_submit isolates internally) must not skip
+    # the fenced scan, materialization and dispatch that follow in this cycle.
+    #
+    # PR #72 fix (R5-2): the FENCED workspace scan now runs BEFORE the legacy
+    # per-participant scan. Both scanners cover the same pending L3/L4
+    # participants; the fence closes the level for the WHOLE team (advancing
+    # every member's status), so the legacy scan that follows finds nobody for
+    # a fenced team and no longer mints an extra per-member draft-based
+    # submission next to the team's workspace submission (N+1 submissions,
+    # N+1 evaluation jobs and review items per team per deadline otherwise).
+    # The reverse order could not converge: the fence's final-submission check
+    # cannot see the legacy rows (they carry no workspace_id).
     try:
         fenced = workspace_submissions.scan_and_submit_fenced()
         if fenced:
             log.warning("fenced auto-submitted %d workspace(s) at level deadline", fenced)
     except Exception:
         log.exception("workspace fence auto-submit scan failed")
+    try:
+        submitted = auto_submit.scan_and_submit()
+    except Exception:
+        log.exception("auto-submit scan failed")
+        submitted = 0
+    if submitted:
+        log.warning("auto-submitted %d participant(s) at level deadline", submitted)
     # v3.6 §7.3/§8: artifact materialization (P0_CORE, performed on the VPS
     # without execution slots) runs in the same singleton leader cycle; the
     # scan is idempotent per submission and drives the §9 two-pass judging
@@ -228,7 +277,17 @@ def _run_auto_submit_scan_if_leader() -> None:
         log.exception("advisory scan failed")
 
 
-def main() -> None:
+def run_loop() -> None:
+    """The durable job loop (REM-002 Wave 3: shared entrypoint body).
+
+    Extracted VERBATIM from ``main()`` so ``worker.main()`` (legacy combined
+    entrypoint, identity-pinned to the SAME evaluator_app + gt_reader pair —
+    REM-002 review M-6) and ``evaluator_worker.main()`` (the real entrypoint;
+    both engines initialized and probed explicitly before the loop) run
+    IDENTICAL loop semantics:
+    signal handlers, the REM-021 advisory leader lock, lease recovery, the
+    auto-submit/artifact/execution leader scans and the REM-070 drain.
+    """
     signal.signal(signal.SIGTERM, _request_shutdown)
     signal.signal(signal.SIGINT, _request_shutdown)
     log.info("worker starting (handlers: %s)", ", ".join(sorted(jobs.HANDLERS)))
@@ -262,6 +321,76 @@ def main() -> None:
         # once the shutdown event is set, so drain is not delayed by a poll.
         _shutdown.wait(POLL_INTERVAL_S)
     _on_shutdown()
+
+
+def main() -> None:
+    # REM-002 Wave 1: the evaluator worker is the process that reads ground
+    # truth, so it initializes the gt engine EXPLICITLY from its own settings
+    # (env DATABASE_URL_GT) before the loop. Without a GT URL there is no way
+    # to evaluate anything, so fail fast instead of crashing per job.
+    gt_url = get_evaluator_settings().database_url_gt
+    if not gt_url:
+        raise SystemExit(
+            "DATABASE_URL_GT is not configured: the evaluator worker cannot read ground truth "
+            "(REM-002: the gt engine is initialized explicitly per process; there is no ambient default)"
+        )
+    # W1-R2-a MAJOR-3: the evaluator process refuses to boot in production on
+    # the dev-only GT credential, exactly like the staff API (the check is a
+    # no-op outside production).
+    gt_violations = validate_gt_dsn_for_production(gt_url, process_name="bughunt-evaluator")
+    if gt_violations:
+        raise SystemExit(
+            "Refusing to start the evaluator worker with an insecure GT configuration: " + "; ".join(gt_violations)
+        )
+    # PR final R3 (reviewer 1 F-2): interim identity PINNING for the legacy
+    # entrypoint (D-004 amendment — main() is kept until the legacy-role
+    # revocation sign-off, but muscle-memory `python worker.py` must not be
+    # able to resurrect a broad-credential evaluator either). The evaluator
+    # only ever SELECTs from the gt schema, so gt_reader is sufficient even
+    # for rollback; a wrong-but-present DSN (gt_admin, gt_author) must not
+    # boot silently — same standard as evaluator_worker.py (W23-R1-a M1).
+    from app.config import _dsn_role, dsn_has_identity_override
+
+    if dsn_has_identity_override(gt_url):
+        raise SystemExit(
+            "Legacy evaluator identity pinning failed: a user=/username= query parameter would override "
+            "the connect role (W23-R2-a M1); configure the DSN role in the userinfo, not the query"
+        )
+    gt_role = _dsn_role(gt_url)
+    if gt_role != "gt_reader":
+        raise SystemExit(
+            "Legacy evaluator identity pinning failed: the GT DSN must use the gt_reader role "
+            f"(got {gt_role or 'an unparseable DSN'}); use backend/evaluator_worker.py for the "
+            "identity-pinned evaluator entrypoint"
+        )
+    init_gt_engine(gt_url, "bughunt-evaluator")
+    # REM-002 review M-6: the APP side is pinned too. The legacy entrypoint
+    # must not run the whole job loop as the over-privileged admin_api (what
+    # the staff env file carries under DATABASE_URL_APP) or the participant
+    # app_api: this is the evaluator workload, so the app identity is
+    # evaluator_app — the same contract as backend/evaluator_worker.py. In
+    # the staff environment the boot now refuses loudly with a pointer to the
+    # real entrypoint instead of silently evaluating jobs as admin_api.
+    app_url = settings.database_url_app
+    app_violations = validate_app_dsn_for_production(app_url, process_name="bughunt-evaluator")
+    if app_violations:
+        raise SystemExit(
+            "Refusing to start the evaluator worker with an insecure app configuration: " + "; ".join(app_violations)
+        )
+    if dsn_has_identity_override(app_url):
+        raise SystemExit(
+            "Legacy evaluator identity pinning failed: a user=/username= query parameter would override "
+            "the connect role (W23-R2-a M1); configure the DSN role in the userinfo, not the query"
+        )
+    app_role = _dsn_role(app_url)
+    if app_role != "evaluator_app":
+        raise SystemExit(
+            "Legacy evaluator identity pinning failed: the app DSN must use the evaluator_app role "
+            f"(got {app_role or 'an unparseable DSN'}); use backend/evaluator_worker.py — the "
+            "identity-pinned evaluator entrypoint"
+        )
+    db.init_app_engine(app_url, "bughunt-evaluator")
+    run_loop()
 
 
 def _on_shutdown() -> None:

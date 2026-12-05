@@ -39,6 +39,14 @@ const OPERATIONS_NAV: NavItem[] = [
   { to: '/admin/notifications', label: 'Notification Centre', icon: BellIcon },
 ]
 
+// REM-002 Wave 4: ground-truth authoring surfaces (bugs/flags) are staff-only
+// routes served by the staff artifact (src/StaffApp.tsx). The nav entries stay
+// in this staff-only shell, never in the shared participant chrome.
+const GROUND_TRUTH_NAV: NavItem[] = [
+  { to: '/admin/ground-truth-bugs', label: 'Ground-truth bugs', icon: ClipboardCheckIcon },
+  { to: '/admin/ground-truth-flags', label: 'Ground-truth flags', icon: KeyIcon },
+]
+
 const EVENT_TONE: Record<string, 'info' | 'ok' | 'signal' | 'warn' | 'muted'> = {
   draft: 'info',
   configured: 'info',
@@ -161,7 +169,9 @@ function ShellInner({ children }: { children: ReactNode }) {
 
   async function signOut() {
     await logout()
-    navigate('/login', { replace: true })
+    // REM-002 Wave 4: the staff artifact has no /login (participant sign-in)
+    // route; sign out lands on the staff login page.
+    navigate('/admin/login', { replace: true })
   }
 
   return (
@@ -202,6 +212,16 @@ function ShellInner({ children }: { children: ReactNode }) {
           })}
           <span className="admin-nav-section">Platform</span>
           {OPERATIONS_NAV.map((item) => {
+            const Icon = item.icon
+            return (
+              <NavLink key={item.to} to={item.to} className={({ isActive }) => `admin-nav-link ${isActive ? 'active' : ''}`} onClick={() => setNavOpen(false)}>
+                <Icon size={17} />
+                <span>{item.label}</span>
+              </NavLink>
+            )
+          })}
+          <span className="admin-nav-section">Ground truth</span>
+          {GROUND_TRUTH_NAV.map((item) => {
             const Icon = item.icon
             return (
               <NavLink key={item.to} to={item.to} className={({ isActive }) => `admin-nav-link ${isActive ? 'active' : ''}`} onClick={() => setNavOpen(false)}>

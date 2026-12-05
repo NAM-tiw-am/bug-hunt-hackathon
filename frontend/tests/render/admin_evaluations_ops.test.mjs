@@ -27,7 +27,8 @@ import { createElement } from 'react'
 import { startHarness, mockFetch, unmockFetch, renderWithQueries, hasText, grepSrc, assertQueryContract, assert } from './harness.mjs'
 
 const SRC_ROOT = fileURLToPath(new URL('../../src', import.meta.url))
-const APP_SRC = join(SRC_ROOT, 'App.tsx')
+// REM-002 split: admin routes live in the STAFF artifact (StaffApp.tsx).
+const APP_SRC = join(SRC_ROOT, 'StaffApp.tsx')
 const PAGE_SRC = join(SRC_ROOT, 'pages/admin/Evaluations.tsx')
 const LIVE_HOOK_SRC = join(SRC_ROOT, 'admin/useAdminLive.ts')
 // Issue #106: the shared events-list query lives in the SelectedEvent
@@ -256,7 +257,8 @@ test('the mock EventConfig twin is removed and Setup serves event-config', async
   const refs = await grepSrc(['admin/EventConfig', 'AdminEventConfig'])
   assert.deepEqual(refs, [], 'no source file may reference the removed EventConfig twin')
   const appSrc = await readFile(APP_SRC, 'utf8')
-  assert.ok(appSrc.includes("path=\"event-config\" element={<AdminSetup />}"), 'App.tsx must route event-config to the real Setup page')
+  assert.ok(appSrc.includes("path=\"event-config\" element={<AdminSetup />}"), 'StaffApp.tsx must route event-config to the real Setup page')
+  assert.ok(!appSrc.includes('/admin/setup'), 'StaffApp.tsx must not route a legacy /admin/setup path (event-config is the route)')
 })
 
 test('the rewired pages no longer import the demo store', async () => {

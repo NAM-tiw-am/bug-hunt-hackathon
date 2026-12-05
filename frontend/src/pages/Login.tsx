@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { useAuth, homePathFor } from '../lib/auth'
 import { ApiRequestError } from '../lib/api'
-import { Button, ErrorBanner, Field, Panel } from '../ui/components'
+import { Button, ErrorBanner, Field, Panel, PortalHandoffNotice, isWrongPortal } from '../ui/components'
 
 export default function Login() {
   const { login, user, status } = useAuth()
@@ -10,6 +10,10 @@ export default function Login() {
   const location = useLocation()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
+  // F-011 (AUTH_EMAIL_BRIEF.md §5 item 5): optional organization slug. The
+  // auth provider omits the key when it is blank, so an empty value submits
+  // exactly as before.
+  const [organization, setOrganization] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<ApiRequestError | null>(null)
 
@@ -26,7 +30,7 @@ export default function Login() {
     setBusy(true)
     setError(null)
     try {
-      const res = await login(email.trim(), password)
+      const res = await login(email.trim(), password, organization)
       const from = (location.state as { from?: string } | null)?.from
       navigate(from ?? homePathFor(res.user.role), { replace: true })
     } catch (err) {
@@ -48,7 +52,16 @@ export default function Login() {
           </p>
         </header>
 
-        {error && <ErrorBanner error={error} title="Sign in failed" />}
+        {/* PR #71 review finding 4: a valid STAFF credential on the public
+            portal is a handoff, not a failure: the server answers
+            AUTH_WRONG_PORTAL with the staff portal URL and this notice
+            navigates the user there instead of dumping them on the landing
+            page. Everything else keeps the generic error banner. */}
+        {isWrongPortal(error) ? (
+          <PortalHandoffNotice error={error} />
+        ) : (
+          error && <ErrorBanner error={error} title="Sign in failed" />
+        )}
 
         <Panel as="section" ariaLabel="Sign in form">
           <form onSubmit={onSubmit} className="stack" style={{ gap: 14 }}>
@@ -76,6 +89,22 @@ export default function Login() {
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="Your account password"
+              />
+            </Field>
+            <Field label="Organization" htmlFor="login-organization" hint="Optional. Fill it in if your email is registered with more than one organization.">
+              <input
+                id="login-organization"
+                className="input mono"
+                type="text"
+                autoComplete="off"
+                maxLength={80}
+                value={organization}
+                onChange={(e) => setOrganization(e.target.value)}
+                // Review round 2 (L4): never echo a REAL tenant slug into the
+                // page source every visitor downloads - a generic example
+                // keeps the field self-explanatory without publishing the
+                // seeded tenant's identifier.
+                placeholder="your-organization-slug"
               />
             </Field>
             <Button type="submit" variant="primary" disabled={busy || !email || !password}>

@@ -194,8 +194,23 @@ class Principal:
 def get_principal(request: Request, creds: HTTPAuthorizationCredentials | None = Depends(_bearer)) -> Principal:
     if creds is None or creds.scheme.lower() != "bearer":
         raise ApiError("AUTH_TOKEN_EXPIRED")
+    # PR-71 review F2/F4: the app factory declares which portal this process
+    # serves (app.state.portal). Fail CLOSED when it is missing or unknown:
+    # an app that never stated its portal must not fall back to some default
+    # audience, because that would silently re-blur the portal boundary the
+    # split exists to enforce. HTTPConnection-compatible requests (Request
+    # and WebSocket) both carry .app, and a scope without an app at all
+    # (Starlette raises KeyError there, not AttributeError) is treated as
+    # "no portal stated" rather than crashing the auth stack.
     try:
-        claims = security.decode_access_token(creds.credentials)
+        app = request.app
+    except (AttributeError, KeyError):
+        app = None
+    portal = getattr(getattr(app, "state", None), "portal", None)
+    if portal not in (security.PORTAL_PARTICIPANT, security.PORTAL_STAFF):
+        raise ApiError("AUTH_SESSION_REVOKED")
+    try:
+        claims = security.decode_access_token(creds.credentials, expected_audience=security.audience_for_portal(portal))
     except jwt.ExpiredSignatureError:
         raise ApiError("AUTH_TOKEN_EXPIRED") from None
     except jwt.InvalidTokenError:
@@ -220,6 +235,19 @@ def get_principal(request: Request, creds: HTTPAuthorizationCredentials | None =
     if row["revoked_at"] is not None:
         raise ApiError("AUTH_SESSION_REVOKED")
     if int(claims.get("tv", 1)) != int(row["token_version"]):
+        raise ApiError("AUTH_SESSION_REVOKED")
+    # PR-71 review F2: the signed role claim must still equal the DATABASE
+    # role. Without this, a participant-process SQL injection that flips
+    # app.users.role to a staff role would turn an outstanding participant
+    # token into staff authorization. A role change now invalidates every
+    # outstanding token of that user (they re-authenticate and receive a
+    # token with the new role, portal chain and audience).
+    if claims.get("role") != row["role"]:
+        raise ApiError("AUTH_SESSION_REVOKED")
+    # Portal membership: the participant portal serves only participants and
+    # the staff portal only reviewer/organizer/admin, so even a correctly
+    # signed token cannot act on the portal that does not serve its role.
+    if row["role"] not in security.roles_for_portal(portal):
         raise ApiError("AUTH_SESSION_REVOKED")
     return Principal(row)
 

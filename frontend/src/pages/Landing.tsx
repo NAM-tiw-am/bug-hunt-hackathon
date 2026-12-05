@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { api } from '../lib/api'
@@ -8,35 +8,6 @@ import { CountdownTimer, ErrorBanner, LoadingLine, Panel, SectionHeading, Status
 import { FlagIcon, ShieldIcon, TerminalCaretIcon } from '../ui/icons'
 
 const EVENT_DATE_LINE = 'Proposed date: 6 December 2026, Asia/Kolkata (IST)'
-
-function useScrollReveal(): void {
-  useLayoutEffect(() => {
-    if (typeof window === 'undefined' || !('IntersectionObserver' in window)) return
-
-    // Opt elements into hiding only once the reveal machinery is confirmed
-    // to run, and before first paint (useLayoutEffect). Without this class
-    // the CSS keeps .scroll-reveal content visible, so users without JS or
-    // without IntersectionObserver never lose access to the sections.
-    document.documentElement.classList.add('js-reveal')
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) {
-            entry.target.classList.add('is-revealed')
-            observer.unobserve(entry.target)
-          }
-        }
-      },
-      { threshold: 0.08, rootMargin: '0px 0px -30px 0px' }
-    )
-
-    const elements = document.querySelectorAll('.scroll-reveal')
-    elements.forEach((el) => observer.observe(el))
-
-    return () => observer.disconnect()
-  }, [])
-}
 
 function usePrefersReducedMotion(): boolean {
   const [reduced, setReduced] = useState(
@@ -61,101 +32,442 @@ function useServerOffset(): number | null {
   return null
 }
 
-/* ---------- decorative flag illustration ---------- */
+/* ---------- physics-driven flag illustration ---------- */
 
-/* Banner shapes for the cloth sway: the base shape plus the in-between
-   keyframes, shared by the carbon fill and the weave overlay so both paths
-   morph in lockstep. Only the fabric moves; the mast, collar, pedestal and
-   ground line are static. */
-const CLOTH_PATHS = [
-  'M131 48 C165 46, 200 56, 228 62 L228 104 C200 116, 165 124, 131 118 Z',
-  'M131 48 C168 49, 202 61, 226 68 L226 108 C200 119, 162 121, 131 118 Z',
-  'M131 48 C163 44, 197 54, 229 60 L229 102 C199 114, 162 122, 131 118 Z',
-  'M131 48 C166 47, 199 53, 227 64 L227 106 C201 117, 163 123, 131 118 Z',
-  'M131 48 C165 46, 200 56, 228 62 L228 104 C200 116, 165 124, 131 118 Z',
-]
+const CLOTH_COLS = 19
+const CLOTH_ROWS = 7
+const HOIST_X = 110
+const HOIST_TOP_Y = 48
+const REST_DX = 7.9
+const REST_DY = 15.8
 
-const CLOTH_SWAY_VALUES = `${CLOTH_PATHS.join('; ')}`
+interface ClothParticle {
+  x: number
+  y: number
+  px: number
+  py: number
+  pinned: boolean
+  pinX: number
+  pinY: number
+}
+
+interface ClothConstraint {
+  a: number
+  b: number
+  rest: number
+  stiffness: number
+}
+
+function createClothSim() {
+  const particles: ClothParticle[] = []
+  const constraints: ClothConstraint[] = []
+  const idx = (c: number, r: number) => r * CLOTH_COLS + c
+
+  for (let r = 0; r < CLOTH_ROWS; r++) {
+    for (let c = 0; c < CLOTH_COLS; c++) {
+      // Slight initial natural sag toward the trailing swallowtail edge
+      const u = c / (CLOTH_COLS - 1)
+      const x = HOIST_X + c * REST_DX
+      const y = HOIST_TOP_Y + r * REST_DY + Math.sin(u * Math.PI) * 1.8
+      particles.push({
+        x,
+        y,
+        px: x,
+        py: y,
+        pinned: c === 0,
+        pinX: HOIST_X,
+        pinY: HOIST_TOP_Y + r * REST_DY,
+      })
+    }
+  }
+
+  const addLink = (a: number, b: number, stiffness: number) => {
+    const dx = particles[b].x - particles[a].x
+    const dy = particles[b].y - particles[a].y
+    constraints.push({ a, b, rest: Math.hypot(dx, dy), stiffness })
+  }
+
+  for (let r = 0; r < CLOTH_ROWS; r++) {
+    for (let c = 0; c < CLOTH_COLS; c++) {
+      if (c + 1 < CLOTH_COLS) addLink(idx(c, r), idx(c + 1, r), 0.96)
+      if (r + 1 < CLOTH_ROWS) addLink(idx(c, r), idx(c, r + 1), 0.94)
+      if (c + 1 < CLOTH_COLS && r + 1 < CLOTH_ROWS) {
+        addLink(idx(c, r), idx(c + 1, r + 1), 0.55)
+        addLink(idx(c + 1, r), idx(c, r + 1), 0.55)
+      }
+      if (c + 2 < CLOTH_COLS) addLink(idx(c, r), idx(c + 2, r), 0.34)
+      if (r + 2 < CLOTH_ROWS) addLink(idx(c, r), idx(c, r + 2), 0.28)
+    }
+  }
+
+  return { particles, constraints, idx }
+}
+
+/** Catmull-Rom spline converted cleanly to SVG cubic Bezier commands. */
+function pointsToSmoothCurve(pts: Array<{ x: number; y: number }>, moveFirst = true): string {
+  if (pts.length < 2) return ''
+  let d = moveFirst ? `M${pts[0].x.toFixed(2)} ${pts[0].y.toFixed(2)}` : ''
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[Math.max(0, i - 1)]
+    const p1 = pts[i]
+    const p2 = pts[i + 1]
+    const p3 = pts[Math.min(pts.length - 1, i + 2)]
+    const cp1x = p1.x + (p2.x - p0.x) / 6
+    const cp1y = p1.y + (p2.y - p0.y) / 6
+    const cp2x = p2.x - (p3.x - p1.x) / 6
+    const cp2y = p2.y - (p3.y - p1.y) / 6
+    d += ` C${cp1x.toFixed(2)} ${cp1y.toFixed(2)}, ${cp2x.toFixed(2)} ${cp2y.toFixed(2)}, ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}`
+  }
+  return d
+}
 
 function FlagIllustration() {
   const reducedMotion = usePrefersReducedMotion()
+  const svgRef = useRef<SVGSVGElement | null>(null)
+  const clothRef = useRef<SVGPathElement | null>(null)
+  const clipClothRef = useRef<SVGPathElement | null>(null)
+  const weaveRef = useRef<SVGPathElement | null>(null)
+  const topTrimRef = useRef<SVGPathElement | null>(null)
+  const bottomTrimRef = useRef<SVGPathElement | null>(null)
+  const foldGroupRef = useRef<SVGGElement | null>(null)
+  const emblemRef = useRef<SVGGElement | null>(null)
+
+  useEffect(() => {
+    const sim = createClothSim()
+    const foldEls: SVGPathElement[] = []
+
+    if (foldGroupRef.current) {
+      foldGroupRef.current.replaceChildren()
+      for (let c = 0; c < CLOTH_COLS - 1; c++) {
+        const p = document.createElementNS('http://www.w3.org/2000/svg', 'path')
+        p.setAttribute('stroke', 'none')
+        foldGroupRef.current.appendChild(p)
+        foldEls.push(p)
+      }
+    }
+
+    const pointer = { active: false, x: 0, y: 0, vx: 0, vy: 0 }
+
+    const stepPhysics = (t: number, dt: number) => {
+      const { particles, constraints, idx } = sim
+      const dtSq = dt * dt
+      const damping = 0.986
+      const gust = Math.max(0, Math.sin(t * 0.62) * Math.sin(t * 1.07))
+
+      for (let r = 0; r < CLOTH_ROWS; r++) {
+        const v = r / (CLOTH_ROWS - 1)
+        for (let c = 0; c < CLOTH_COLS; c++) {
+          const p = particles[idx(c, r)]
+          if (p.pinned) {
+            p.x = p.pinX
+            p.y = p.pinY
+            p.px = p.pinX
+            p.py = p.pinY
+            continue
+          }
+
+          const u = c / (CLOTH_COLS - 1)
+          const vx = (p.x - p.px) * damping
+          const vy = (p.y - p.py) * damping
+
+          // Traveling multi-harmonic aerodynamic flutter from hoist to swallowtail tips
+          const envelope = Math.pow(u, 1.08)
+          const wave1 = Math.sin(t * 4.8 - u * 7.6 + v * 0.55)
+          const wave2 = Math.sin(t * 7.9 - u * 11.8 - v * 1.1) * 0.42
+          const wave3 = Math.cos(t * 2.4 - u * 4.1 + v * 0.35) * 0.35
+          const tailSnap = Math.sin(t * 10.4 - u * 14.2) * Math.pow(u, 2.2) * (0.28 + gust * 0.45)
+
+          // Wind lifts horizontally and drives traveling vertical ripples; gravity pulls gently down
+          const ax = 520 + gust * 190 + wave1 * 38 * envelope
+          const ay = 26 + (wave1 * 185 + wave2 * 145 + wave3 * 95 + tailSnap * 210) * envelope
+
+          let ix = 0
+          let iy = 0
+          if (pointer.active) {
+            const dx = p.x - pointer.x
+            const dy = p.y - pointer.y
+            const distSq = dx * dx + dy * dy
+            if (distSq < 2600) {
+              const falloff = 1 - distSq / 2600
+              ix = pointer.vx * 18 * falloff
+              iy = (pointer.vy * 22 + (dy >= 0 ? 45 : -45)) * falloff
+            }
+          }
+
+          p.px = p.x
+          p.py = p.y
+          p.x += vx + (ax + ix) * dtSq
+          p.y += vy + (ay + iy) * dtSq
+        }
+      }
+
+      pointer.vx *= 0.85
+      pointer.vy *= 0.85
+
+      // Constraint solver iterations for inextensible, fluid cloth
+      for (let iter = 0; iter < 7; iter++) {
+        for (let k = 0; k < constraints.length; k++) {
+          const con = constraints[k]
+          const pa = particles[con.a]
+          const pb = particles[con.b]
+          const dx = pb.x - pa.x
+          const dy = pb.y - pa.y
+          const dist = Math.hypot(dx, dy) || 0.0001
+          const diff = ((dist - con.rest) / dist) * con.stiffness
+
+          if (pa.pinned && pb.pinned) continue
+          if (pa.pinned) {
+            pb.x -= dx * diff
+            pb.y -= dy * diff
+          } else if (pb.pinned) {
+            pa.x += dx * diff
+            pa.y += dy * diff
+          } else {
+            const half = diff * 0.5
+            pa.x += dx * half
+            pa.y += dy * half
+            pb.x -= dx * half
+            pb.y -= dy * half
+          }
+        }
+        // Keep column 1 softly aligned off the hoist spine so the fabric leaves cleanly
+        for (let r = 0; r < CLOTH_ROWS; r++) {
+          const p1 = particles[idx(1, r)]
+          if (p1.x < HOIST_X + REST_DX * 0.85) p1.x = HOIST_X + REST_DX * 0.85
+        }
+      }
+    }
+
+    const renderCloth = () => {
+      const { particles, idx } = sim
+      const topPts: Array<{ x: number; y: number }> = []
+      const bottomPts: Array<{ x: number; y: number }> = []
+
+      for (let c = 0; c < CLOTH_COLS; c++) {
+        topPts.push(particles[idx(c, 0)])
+      }
+      for (let c = CLOTH_COLS - 1; c >= 0; c--) {
+        bottomPts.push(particles[idx(c, CLOTH_ROWS - 1)])
+      }
+
+      // Dynamic swallowtail notch pulled inward along the mid-row cloth line
+      const midTail = particles[idx(CLOTH_COLS - 1, 3)]
+      const midInner = particles[idx(CLOTH_COLS - 4, 3)]
+      const notch = {
+        x: midTail.x * 0.16 + midInner.x * 0.84,
+        y: midTail.y * 0.4 + midInner.y * 0.6,
+      }
+
+      const topCurve = pointsToSmoothCurve(topPts, true)
+      const bottomCurve = pointsToSmoothCurve(bottomPts, true)
+      const bottomContinuation = pointsToSmoothCurve(bottomPts, false)
+      const fullPennant = `${topCurve} L${notch.x.toFixed(2)} ${notch.y.toFixed(2)} L${bottomPts[0].x.toFixed(2)} ${bottomPts[0].y.toFixed(2)}${bottomContinuation} Z`
+
+      clothRef.current?.setAttribute('d', fullPennant)
+      clipClothRef.current?.setAttribute('d', fullPennant)
+      weaveRef.current?.setAttribute('d', fullPennant)
+      topTrimRef.current?.setAttribute('d', topCurve)
+      bottomTrimRef.current?.setAttribute('d', bottomCurve)
+
+      // 3D fabric fold-normal shading across each column strip
+      for (let c = 0; c < CLOTH_COLS - 1; c++) {
+        const el = foldEls[c]
+        if (!el) continue
+        const pTopA = particles[idx(c, 0)]
+        const pTopB = particles[idx(c + 1, 0)]
+        const pMidA = particles[idx(c, 3)]
+        const pMidB = particles[idx(c + 1, 3)]
+        const pBotA = particles[idx(c, CLOTH_ROWS - 1)]
+        const pBotB = particles[idx(c + 1, CLOTH_ROWS - 1)]
+
+        const dx = pMidB.x - pMidA.x
+        const dy = pMidB.y - pMidA.y
+        const slope = dy / Math.max(2, dx)
+        const compress = Math.max(0, 1 - dx / REST_DX)
+
+        if (slope > 0.03) {
+          // Crease facing away from rim light -> deep pinkish-black fold shadow
+          const alpha = Math.min(0.55, slope * 0.9 + compress * 0.45)
+          el.setAttribute('fill', '#040207')
+          el.setAttribute('fill-opacity', alpha.toFixed(3))
+        } else {
+          // Crest catching ambient violet/pink light
+          const alpha = Math.min(0.32, Math.abs(slope) * 0.55 + compress * 0.28)
+          el.setAttribute('fill', slope < -0.14 ? '#eb5293' : '#6c42b8')
+          el.setAttribute('fill-opacity', alpha.toFixed(3))
+        }
+
+        const strip = `M${pTopA.x.toFixed(1)} ${(pTopA.y - 4).toFixed(1)} L${pTopB.x.toFixed(1)} ${(pTopB.y - 4).toFixed(1)} L${pBotB.x.toFixed(1)} ${(pBotB.y + 4).toFixed(1)} L${pBotA.x.toFixed(1)} ${(pBotA.y + 4).toFixed(1)} Z`
+        el.setAttribute('d', strip)
+      }
+
+      // Lock the center cipher reticle directly to the live cloth surface
+      if (emblemRef.current) {
+        const pCenter = particles[idx(8, 3)]
+        const pRight = particles[idx(10, 3)]
+        const pLeft = particles[idx(6, 3)]
+        const dx = pRight.x - pLeft.x
+        const dy = pRight.y - pLeft.y
+        const angle = (Math.atan2(dy, dx) * 180) / Math.PI
+        const stretch = Math.min(1.03, Math.max(0.84, Math.hypot(dx, dy) / (REST_DX * 4)))
+        emblemRef.current.setAttribute(
+          'transform',
+          `translate(${pCenter.x.toFixed(2)} ${pCenter.y.toFixed(2)}) rotate(${(angle * 0.78).toFixed(2)}) scale(${stretch.toFixed(3)} 1)`,
+        )
+      }
+    }
+
+    // Warm up physics so initial frame already has natural aerodynamic tension & drape
+    for (let i = 0; i < 65; i++) {
+      stepPhysics(i * 0.016, 0.016)
+    }
+    renderCloth()
+
+    if (reducedMotion) return
+
+    const svgEl = svgRef.current
+    const onPointerMove = (e: PointerEvent) => {
+      if (!svgEl) return
+      const rect = svgEl.getBoundingClientRect()
+      if (!rect.width || !rect.height) return
+      const sx = ((e.clientX - rect.left) / rect.width) * 280
+      const sy = ((e.clientY - rect.top) / rect.height) * 340
+      pointer.vx = sx - (pointer.active ? pointer.x : sx)
+      pointer.vy = sy - (pointer.active ? pointer.y : sy)
+      pointer.x = sx
+      pointer.y = sy
+      pointer.active = true
+    }
+    const onPointerLeave = () => {
+      pointer.active = false
+    }
+
+    svgEl?.addEventListener('pointermove', onPointerMove)
+    svgEl?.addEventListener('pointerleave', onPointerLeave)
+
+    let rafId = 0
+    let lastMs = performance.now()
+    let simTime = 1.04
+
+    const tick = (nowMs: number) => {
+      const dt = Math.min(0.024, Math.max(0.004, (nowMs - lastMs) / 1000))
+      lastMs = nowMs
+      simTime += dt
+      stepPhysics(simTime, dt)
+      renderCloth()
+      rafId = requestAnimationFrame(tick)
+    }
+
+    rafId = requestAnimationFrame(tick)
+    return () => {
+      cancelAnimationFrame(rafId)
+      svgEl?.removeEventListener('pointermove', onPointerMove)
+      svgEl?.removeEventListener('pointerleave', onPointerLeave)
+    }
+  }, [reducedMotion])
+
   return (
     <svg
-      viewBox="0 0 260 320"
-      width={280}
-      height={344}
+      ref={svgRef}
+      viewBox="0 0 280 340"
+      width={300}
+      height={364}
       fill="none"
       aria-hidden="true"
-      style={{ maxWidth: '100%', height: 'auto' }}
+      style={{ maxWidth: '100%', height: 'auto', touchAction: 'pan-y' }}
     >
       <defs>
-        {/* Carbon weave: offset horizontal and vertical strands */}
-        <pattern id="carbonWeave" width="8" height="8" patternUnits="userSpaceOnUse">
-          <path d="M0 2h4M4 6h4" stroke="#3f474f" strokeWidth="1" opacity="0.5" />
-          <path d="M2 0v4M6 4v4" stroke="#3f474f" strokeWidth="1" opacity="0.32" />
+        {/* Tactical hex-circuit weave in ultraviolet and rose-pink */}
+        <pattern id="sciFiWeave" width="12" height="12" patternUnits="userSpaceOnUse">
+          <path d="M0 3h6l3 3-3 3H0" stroke="#5a3880" strokeWidth="0.9" opacity="0.52" />
+          <path d="M6 0v3M6 9v3" stroke="#8558c4" strokeWidth="0.9" opacity="0.34" />
+          <rect x="8.5" y="5.5" width="1.3" height="1.3" fill="var(--pink)" opacity="0.4" />
         </pattern>
+
+        <clipPath id="pennantClip">
+          <path ref={clipClothRef} d="M110 48 L252 48 L230 95 L252 142 L110 142 Z" />
+        </clipPath>
       </defs>
 
-      {/* Ground line */}
-      <line x1="84" y1="292.5" x2="176" y2="292.5" stroke="var(--line-strong)" strokeWidth="1.2" />
+      {/* Architectural plate corner registration ticks */}
+      <path d="M18 28V16h12M262 314v12h-12" stroke="var(--line-strong)" strokeWidth="1" opacity="0.7" />
 
-      {/* Weighted pedestal: base plate, tapered riser, collar */}
-      <rect x="96" y="282" width="68" height="10" fill="#1d2126" stroke="#3a4046" strokeWidth="1" />
-      <polygon points="120,262 140,262 146,282 114,282" fill="#1a1e23" stroke="#3a4046" strokeWidth="1" />
-      <rect x="122" y="254" width="16" height="9" fill="#23282e" stroke="#3a4046" strokeWidth="1" />
-      {/* Status strip on the base */}
-      <rect x="122" y="285.5" width="16" height="2" fill="var(--signal)" />
+      {/* Ground calibration datum plane with endpoint crosshairs */}
+      <line x1="42" y1="312" x2="228" y2="312" stroke="var(--line-strong)" strokeWidth="1.2" />
+      <path d="M38 312h8M42 308v8" stroke="var(--purple)" strokeWidth="1.2" />
+      <path d="M224 312h8M228 308v8" stroke="var(--pink)" strokeWidth="1.2" />
+      <line x1="68" y1="312" x2="68" y2="316" stroke="var(--line-strong)" strokeWidth="1" />
+      <line x1="140" y1="312" x2="140" y2="316" stroke="var(--line-strong)" strokeWidth="1" />
+      <line x1="184" y1="312" x2="184" y2="316" stroke="var(--line-strong)" strokeWidth="1" />
 
-      {/* Mast: tone-stepped steel with a bright specular core */}
-      <rect x="127.5" y="28" width="5" height="226" fill="#454d55" />
-      <rect x="128.3" y="28" width="3.4" height="226" fill="#8f99a1" />
-      <rect x="129.5" y="28" width="1.2" height="226" fill="#e8edf1" />
+      {/* Armored chamfered pedestal: pinkish-black plinth, bevel riser, collar clamp */}
+      <polygon points="60,312 68,295 140,295 148,312" fill="#0d0811" stroke="var(--line-strong)" strokeWidth="1.1" />
+      <rect x="74" y="302" width="16" height="3" fill="var(--pink)" />
+      <rect x="95" y="302" width="18" height="3" fill="var(--gold)" />
+      <rect x="118" y="302" width="16" height="3" fill="var(--purple)" />
 
-      {/* Mast finial */}
-      <circle cx="130" cy="25" r="3.5" fill="var(--signal)" />
+      <polygon points="82,295 90,273 118,273 126,295" fill="#170f1d" stroke="#5e3a6e" strokeWidth="1.1" />
+      <line x1="92" y1="278" x2="116" y2="278" stroke="var(--line)" strokeWidth="1" />
+      <line x1="88" y1="288" x2="120" y2="288" stroke="var(--line)" strokeWidth="1" />
 
-      {/* Tapered carbon-weave banner with continuous, fluid cloth sway.
-          SMIL animations cannot be disabled by CSS media queries, so the
-          cloth wave renders only when the user has not asked the OS for
-          reduced motion. The static base shape remains. */}
-      <path d={CLOTH_PATHS[0]} fill="#1c2126" stroke="#3a4046" strokeWidth="1">
-        {!reducedMotion && (
-          <animate
-            attributeName="d"
-            dur="2.4s"
-            repeatCount="indefinite"
-            values={CLOTH_SWAY_VALUES}
-            calcMode="spline"
-            keySplines="0.4 0 0.2 1; 0.4 0 0.2 1; 0.4 0 0.2 1; 0.4 0 0.2 1"
-            keyTimes="0; 0.25; 0.5; 0.75; 1"
-          />
-        )}
-      </path>
-      {/* Weave overlay: same shape, same sway, rendered as a strand grid */}
-      <path d={CLOTH_PATHS[0]} fill="url(#carbonWeave)">
-        {!reducedMotion && (
-          <animate
-            attributeName="d"
-            dur="2.4s"
-            repeatCount="indefinite"
-            values={CLOTH_SWAY_VALUES}
-            calcMode="spline"
-            keySplines="0.4 0 0.2 1; 0.4 0 0.2 1; 0.4 0 0.2 1; 0.4 0 0.2 1"
-            keyTimes="0; 0.25; 0.5; 0.75; 1"
-          />
-        )}
-      </path>
+      {/* Mast locking collar clamp */}
+      <rect x="94" y="263" width="20" height="10" fill="#1f1426" stroke="var(--pink)" strokeWidth="1" />
+      <rect x="97" y="266.5" width="3" height="3" fill="var(--pink)" />
+      <rect x="108" y="266.5" width="3" height="3" fill="var(--gold)" />
 
-      {/* Code symbol on the banner (gently undulating in sync) */}
-      <g className="flag-glyph-wave">
+      {/* Anodized pinkish-black & amethyst mast */}
+      <rect x="101" y="36" width="6" height="227" fill="#211428" />
+      <rect x="102.2" y="36" width="3.6" height="227" fill="#7c56a8" />
+      <rect x="103.5" y="36" width="1.1" height="227" fill="var(--paper)" />
+
+      {/* Halyard clamp collars and rigging lines */}
+      <rect x="98" y="46" width="12" height="4" fill="#211428" stroke="var(--purple)" strokeWidth="0.9" />
+      <rect x="98" y="150" width="12" height="4" fill="#211428" stroke="var(--purple)" strokeWidth="0.9" />
+      <line x1="104" y1="35" x2="110" y2="48" stroke="#7c56a8" strokeWidth="1" />
+      <line x1="104" y1="152" x2="110" y2="142.8" stroke="#7c56a8" strokeWidth="1" />
+
+      {/* Faceted octahedral beacon finial */}
+      <polygon points="104,11 112,24 104,35 96,24" fill="#180f20" stroke="var(--purple)" strokeWidth="1.2" />
+      <polygon points="104,11 112,24 104,24" fill="var(--pink)" opacity="0.92" />
+      <polygon points="104,17.5 108,24 104,30 100,24" fill="var(--gold)" />
+
+      {/* Physics-driven swallowtail pennant */}
+      <path ref={clothRef} d="M110 48 L252 48 L230 95 L252 142 L110 142 Z" fill="#0d0811" stroke="#5b396c" strokeWidth="1.1" />
+
+      {/* Hex-circuit weave overlay */}
+      <path ref={weaveRef} d="M110 48 L252 48 L230 95 L252 142 L110 142 Z" fill="url(#sciFiWeave)" />
+
+      {/* Real-time 3D fold shading driven by cloth surface slopes */}
+      <g ref={foldGroupRef} clipPath="url(#pennantClip)" />
+
+      {/* Static hoist spine anchor strip */}
+      <polygon points="110,48 117,48 117,142.8 110,142.8" fill="#3a2047" />
+      <rect x="110" y="48.5" width="7" height="3" fill="var(--pink)" />
+      <rect x="110" y="139.5" width="7" height="3" fill="var(--gold)" />
+
+      {/* Leading rose-pink upper edge & muted champagne-gold lower edge */}
+      <path ref={topTrimRef} d="M110 48 L252 48" stroke="var(--pink)" strokeWidth="2.4" strokeLinecap="round" />
+      <path ref={bottomTrimRef} d="M252 142 L110 142" stroke="var(--gold)" strokeWidth="1.9" strokeLinecap="round" />
+
+      {/* Angled cyber-shield reticle & champagne-gold cipher sigil locked to local cloth node */}
+      <g ref={emblemRef} transform="translate(174 95)">
+        <polygon
+          points="-28,-16 28,-16 36,0 28,16 -28,16 -36,0"
+          fill="#120b17"
+          fillOpacity="0.88"
+          stroke="var(--purple)"
+          strokeWidth="1.2"
+        />
+        <path d="M-32 -10l4-6h10M32 10l-4 6h-10" stroke="var(--pink)" strokeWidth="1.6" />
         <text
-          x="180"
-          y="91"
+          x="0"
+          y="7"
           fontFamily="'IBM Plex Mono', ui-monospace, monospace"
-          fontSize="24"
-          fill="var(--signal)"
+          fontSize="20"
+          fill="var(--gold)"
           textAnchor="middle"
           fontWeight="600"
+          letterSpacing="0.04em"
         >
           {'</>'}
         </text>
@@ -187,64 +499,66 @@ function EventStatusStrip() {
     : null
 
   return (
-    <section className="panel landing-reveal landing-d5" aria-label="Live event status">
-      <div className="landing-clock-header">
-        {!eventQ.isError && <span className="landing-clock-live">Live</span>}
-        <span className="landing-clock-label">Event clock</span>
-      </div>
-      <div className="landing-clock-body">
-        <div className="landing-clock-info">
-          {eventQ.isLoading && <LoadingLine label="Loading event record" />}
-          {eventQ.isError && <ErrorBanner error={eventQ.error} onRetry={() => void eventQ.refetch()} />}
-          {eventQ.data?.event === null && (
-            <>
-              <div className="landing-clock-event-row">
-                <StatusChip value="pending" />
-                <span className="mono small">Proposed date: {proposedDateLabel()}</span>
-              </div>
-              <p className="muted small" style={{ margin: 0 }}>
-                Event details pending publication. The organizers publish the final schedule, rules version and
-                assignments here once the event record goes live.
-              </p>
-            </>
-          )}
-          {event && (
-            <>
-              <div className="landing-clock-event-row">
-                <span className="landing-clock-event-name">{event.name}</span>
-                <StatusChip value={event.status} size="lg" />
-              </div>
-              <div className="muted small mono">
-                {event.starts_at
-                  ? `Starts ${fmtDateTime(event.starts_at)}`
-                  : 'Start time not announced'}{' '}
-                · {event.duration_minutes} min · {event.max_teams} teams max
-              </div>
-            </>
-          )}
+    <div className="landing-reveal landing-d5">
+      <section className="panel scroll-reveal" aria-label="Live event status">
+        <div className="landing-clock-header">
+          {!eventQ.isError && <span className="landing-clock-live">Live</span>}
+          <span className="landing-clock-label">Event clock</span>
         </div>
-        <div className="landing-countdown-block">
-          {event?.starts_at && !timeQ.isError && (
-            <CountdownTimer
-              targetMs={new Date(event.starts_at).getTime()}
-              nowMs={nowMs + (offset ?? 0)}
-              label={countdownDateLabel ? `Starts in · ${countdownDateLabel}` : 'Starts in'}
-            />
-          )}
-          {(!eventQ.data || !event?.starts_at) && (
-            <div style={{ display: 'grid', gap: 4 }}>
-              <span className="overline">Server clock</span>
-              <span className="countdown" style={{ fontSize: 18 }}>
-                {timeQ.data ? fmtDateTime(new Date(timeQ.data.server_time).toISOString()) : '--'}
-              </span>
+        <div className="landing-clock-body">
+          <div className="landing-clock-info">
+            {eventQ.isLoading && <LoadingLine label="Loading event record" />}
+            {eventQ.isError && <ErrorBanner error={eventQ.error} onRetry={() => void eventQ.refetch()} />}
+            {eventQ.data?.event === null && (
+              <>
+                <div className="landing-clock-event-row">
+                  <StatusChip value="pending" />
+                  <span className="mono small">Proposed date: {proposedDateLabel()}</span>
+                </div>
+                <p className="muted small" style={{ margin: 0 }}>
+                  Event details pending publication. The organizers publish the final schedule, rules version and
+                  assignments here once the event record goes live.
+                </p>
+              </>
+            )}
+            {event && (
+              <>
+                <div className="landing-clock-event-row">
+                  <span className="landing-clock-event-name">{event.name}</span>
+                  <StatusChip value={event.status} size="lg" />
+                </div>
+                <div className="muted small mono">
+                  {event.starts_at
+                    ? `Starts ${fmtDateTime(event.starts_at)}`
+                    : 'Start time not announced'}{' '}
+                  · {event.duration_minutes} min · {event.max_teams} teams max
+                </div>
+              </>
+            )}
+          </div>
+          <div className="landing-countdown-block">
+            {event?.starts_at && !timeQ.isError && (
+              <CountdownTimer
+                targetMs={new Date(event.starts_at).getTime()}
+                nowMs={nowMs + (offset ?? 0)}
+                label={countdownDateLabel ? `Starts in · ${countdownDateLabel}` : 'Starts in'}
+              />
+            )}
+            {(!eventQ.data || !event?.starts_at) && (
+              <div style={{ display: 'grid', gap: 4 }}>
+                <span className="overline">Server clock</span>
+                <span className="countdown" style={{ fontSize: 18 }}>
+                  {timeQ.data ? fmtDateTime(new Date(timeQ.data.server_time).toISOString()) : '--'}
+                </span>
+              </div>
+            )}
+            <div className="muted small mono" style={{ marginTop: 6 }}>
+              Time source: platform server, rendered in IST
             </div>
-          )}
-          <div className="muted small mono" style={{ marginTop: 6 }}>
-            Time source: platform server, rendered in IST
           </div>
         </div>
-      </div>
-    </section>
+      </section>
+    </div>
   )
 }
 
@@ -577,14 +891,13 @@ function Faq() {
 
 export default function Landing() {
   useServerOffset()
-  useScrollReveal()
 
   return (
     <div className="wrap page stack-lg">
       {/* Hero: the copy is split in two so the banner stand can sit between
           the title block and the description on narrow screens, while the
           desktop grid keeps the two-column layout. */}
-      <section className="landing-hero" aria-labelledby="hero-h">
+      <section className="landing-hero scroll-reveal" aria-labelledby="hero-h">
         <div className="landing-hero-copy">
           <div className="landing-meta landing-reveal landing-d1">
             <span>SDC, VIT Bhopal</span>

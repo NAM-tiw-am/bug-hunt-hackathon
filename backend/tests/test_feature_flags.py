@@ -26,7 +26,11 @@ def _staff(client, email: str) -> TestClient:
 def test_flags_view_is_staff_only(client):
     participant = _staff(client, "p1.team1@example.com")
     r = participant.get("/v1/ops/flags")
-    assert r.status_code == 403, r.text
+    # PR #71 review F2: a participant token cannot authenticate on the staff
+    # portal at all (per-portal key chains + audiences) — 401 at the auth
+    # layer, strictly stronger than the old role-check 403.
+    assert r.status_code == 401, r.text
+    assert r.json()["error"]["code"] == "AUTH_SESSION_REVOKED"
 
     reviewer = _staff(client, "reviewer1@example.com")
     r = reviewer.get("/v1/ops/flags")
@@ -36,7 +40,11 @@ def test_flags_view_is_staff_only(client):
     assert "flag_runner_enabled" in names
 
 
-def test_flag_flip_requires_admin_step_up_and_reason(client):
+def test_flag_flip_requires_admin_step_up_and_reason(client, staff_identity_app_session):
+    # staff_identity_app_session (PR #71 review finding 2): the admin flag
+    # route writes app.feature_flags — an admin-plane table the narrowed
+    # app_api role can no longer write — so the in-process staff surface
+    # runs on the production staff credential (admin_api).
     organizer = _staff(client, "organizer@example.com")
     # without step-up: rejected
     no_step = organizer.post(
@@ -117,8 +125,10 @@ def test_locked_flag_cannot_be_enabled_at_runtime(client):
     assert runner["effective_enabled"] is False
 
 
-def test_submission_kill_switch_gates_intake(client):
+def test_submission_kill_switch_gates_intake(client, staff_identity_app_session):
     """Flipping flag_submissions_enabled off returns SUBMISSIONS_DISABLED."""
+    # staff_identity_app_session: the flag flip is an admin-plane write
+    # (app.feature_flags) — see test_flag_flip_requires_admin_step_up_and_reason.
     from flow_helpers import enter_workspace, flow_client, go_live, lock_repo
 
     go_live(client)

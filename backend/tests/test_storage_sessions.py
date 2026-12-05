@@ -5,7 +5,8 @@ from __future__ import annotations
 import uuid
 
 import pytest
-from app.db import app_session, db_now, gt_session, health_probe, short_code, uuid7
+from app.db import app_session, db_now, health_probe, short_code, uuid7
+from app.db_gt import gt_session
 from app.jobs import enqueue
 from sqlalchemy import text
 

@@ -8,9 +8,18 @@ export function homePathFor(role: Role): string {
   // Participants land on the server-driven Dashboard; the former demo arena
   // prototype (VITE_ARENA_DEMO) was removed from the module graph entirely,
   // so no build path can route real participants into sample data.
+  //
+  // REM-002 PR final R3 (reviewer 4 F-7): staff console paths ('/review',
+  // '/admin') no longer live in this SHARED module (it ships in the public
+  // participant artifact): the participant SPA has no such routes. Since the
+  // PR #71 review (finding 4) the SERVER also refuses a valid staff
+  // credential at the participant login with 403 AUTH_WRONG_PORTAL (the
+  // portal-handoff UI lands with the wrong-portal-notices slice, which
+  // renders the notice for that code), so the staff-role branch below is unreachable
+  // belt-only: it exists so a future regression still lands somewhere sane
+  // instead of crashing on a missing route.
   if (role === 'participant') return '/dashboard'
-  if (role === 'reviewer') return '/review'
-  return '/admin'
+  return '/'
 }
 
 interface AuthContextValue {
@@ -30,7 +39,13 @@ interface AuthContextValue {
    * auto-dismissed; a successful login resets it.
    */
   sessionRevoked: boolean
-  login: (email: string, password: string) => Promise<LoginResponse>
+  /**
+   * F-011 (AUTH_EMAIL_BRIEF.md §5 item 5): an optional organization slug
+   * (backend LoginIn.tenant) that scopes the login lookup to one tenant,
+   * disambiguating emails registered under several. Omitted or blank keeps
+   * the tenant-less request exactly as before.
+   */
+  login: (email: string, password: string, tenant?: string) => Promise<LoginResponse>
   logout: () => Promise<void>
   refreshMe: () => Promise<void>
   acceptRules: () => Promise<void>
@@ -213,10 +228,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   )
 
   const login = useCallback(
-    async (email: string, password: string): Promise<LoginResponse> => {
+    async (email: string, password: string, tenant?: string): Promise<LoginResponse> => {
+      // F-011: pass the organization slug ONLY when it is non-empty after
+      // trimming; the key is omitted otherwise so an empty field submits the
+      // same request body as before (the backend folds blank values into the
+      // tenant-less login path).
+      const tenantSlug = tenant?.trim()
       const res = await api<LoginResponse>('/v1/auth/login', {
         method: 'POST',
-        body: { email, password },
+        body: tenantSlug ? { email, password, tenant: tenantSlug } : { email, password },
       })
       setAccessToken(res.access_token)
       const me = await loadMe().catch(() => null)

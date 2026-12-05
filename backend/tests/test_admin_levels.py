@@ -172,9 +172,9 @@ def test_first_time_admin_repo_lock_assigns_all_levels_and_opens_level_one(clien
             session.execute(
                 text(
                     "SELECT status FROM app.participant_progress pp JOIN app.team_members tm ON tm.user_id = pp.user_id "
-                    "WHERE tm.team_id = CAST(:team AS uuid) AND pp.level_no = 1"
+                    "WHERE tm.team_id = CAST(:team AS uuid) AND pp.level_no = 1 AND pp.event_id = CAST(:event AS uuid)"
                 ),
-                {"team": team_id},
+                {"team": team_id, "event": event_id},
             )
             .scalars()
             .all()
@@ -458,9 +458,9 @@ def test_manual_auto_submit_trigger_enqueues_and_worker_applies_server_side(clie
             session.execute(
                 text(
                     "SELECT status FROM app.participant_progress pp JOIN app.team_members tm ON tm.user_id = pp.user_id "
-                    "WHERE tm.team_id = CAST(:team AS uuid) AND pp.level_no = 1"
+                    "WHERE tm.team_id = CAST(:team AS uuid) AND pp.level_no = 1 AND pp.event_id = CAST(:event AS uuid)"
                 ),
-                {"team": team_id},
+                {"team": team_id, "event": event_id},
             )
             .scalars()
             .all()
@@ -469,9 +469,9 @@ def test_manual_auto_submit_trigger_enqueues_and_worker_applies_server_side(clie
             session.execute(
                 text(
                     "SELECT status FROM app.participant_progress pp JOIN app.team_members tm ON tm.user_id = pp.user_id "
-                    "WHERE tm.team_id = CAST(:team AS uuid) AND pp.level_no = 1"
+                    "WHERE tm.team_id = CAST(:team AS uuid) AND pp.level_no = 1 AND pp.event_id = CAST(:event AS uuid)"
                 ),
-                {"team": other_team_id},
+                {"team": other_team_id, "event": event_id},
             )
             .scalars()
             .all()

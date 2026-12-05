@@ -24,7 +24,7 @@
   overflow: hidden;
   text-align: right;
   padding: 10px 12px 10px 0;
-  color: #5f594f;
+  color: #6a5e85;
   user-select: none;
   border-right: 1px solid var(--line);
   background: var(--panel);
@@ -111,4 +111,41 @@
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
+}
+
+/* ---------- my artifacts panel (REM-045 frontend wiring) ---------- */
+
+.art-panel {
+  display: grid;
+  gap: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+  background: var(--panel-2);
+}
+
+.art-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.art-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+
+.art-row:first-child {
+  border-top: 0;
+  padding-top: 0;
+}
+
+.art-main {
+  display: grid;
+  min-width: 0;
 }
