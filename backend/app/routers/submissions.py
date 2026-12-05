@@ -100,14 +100,21 @@ def _replay_idempotent(s, p, idempotency_key: str, payload_hash: str, member) ->
     (REM-053): a concurrent same-key request can commit between the two, and
     the loser must replay the winner's receipt rather than surface cooldown,
     caps, or deadline errors caused by the winner's now-visible rows.
+
+    Review round 3 (M1): the lookup is EVENT-SCOPED — since 0033 the unique key
+    is (event_id, author_id, idempotency_key), and the event is the
+    server-resolved membership's event (`member["event_id"]`), never a request
+    parameter. A per-author lookup here replayed the OTHER event's receipt (or
+    raised IDEMPOTENCY_CONFLICT) for a key reused across events, defeating the
+    0033 contract on this route.
     """
     existing = (
         s.execute(
             text(
                 "SELECT id, receipt_code, received_at, status, payload_hash FROM app.submissions "
-                "WHERE author_id = CAST(:u AS uuid) AND idempotency_key = :k"
+                "WHERE event_id = CAST(:ev AS uuid) AND author_id = CAST(:u AS uuid) AND idempotency_key = :k"
             ),
-            {"u": p.id, "k": idempotency_key},
+            {"ev": str(member["event_id"]), "u": p.id, "k": idempotency_key},
         )
         .mappings()
         .first()
@@ -146,15 +153,20 @@ def create_submission(
             {"lock_key": f"{p.id}:{idempotency_key}"},
         )
         # --- identity context (server-side only) -------------------------------
-        # DECISIONS.md D-2: deterministic interim pending owner Q3; upgrade path = explicit active-event selection contract.
+        # DECISIONS.md D-2/Q3 RESOLVED (review round 3, M3): the caller's explicit
+        # active-event selection (app.participant_event_selections, set only through the
+        # validated POST /v1/me/events/{id}/activate route) takes precedence; the
+        # recorded deterministic fallback (live first, then newest) applies when no
+        # selection exists. A NULL selection keeps the fallback ordering
+        # byte-for-byte.
         member = (
             s.execute(
                 text(
                     "SELECT tm.team_id, t.event_id, e.tenant_id, e.status AS event_status "
-                    "FROM app.team_members tm JOIN app.teams t ON t.id = tm.team_id "
+                    "FROM app.team_members tm JOIN app.teams t ON t.id = tm.team_id LEFT JOIN app.participant_event_selections sel ON sel.user_id = tm.user_id "
                     "JOIN app.events e ON e.id = t.event_id WHERE tm.user_id = CAST(:u AS uuid) "
                     "AND e.tenant_id = CAST(:tid AS uuid) "
-                    "ORDER BY (e.status = 'live') DESC, e.created_at DESC, t.event_id, tm.team_id LIMIT 1"
+                    "ORDER BY (t.event_id = sel.event_id) DESC NULLS LAST, (e.status = 'live') DESC, e.created_at DESC, t.event_id, tm.team_id LIMIT 1"
                 ),
                 {"u": p.id, "tid": p.tenant_id},
             )
@@ -164,7 +176,7 @@ def create_submission(
         if member is None:
             raise ApiError("AUTH_FORBIDDEN", message="You are not assigned to a team for this event.")
 
-        # --- idempotency reservation (unique (author_id, idempotency_key)) -----
+        # --- idempotency reservation (unique (event_id, author_id, idempotency_key), 0033) -----
         replay = _replay_idempotent(s, p, idempotency_key, payload_hash, member)
         if replay is not None:
             return replay
@@ -372,16 +384,21 @@ def create_submission(
                     },
                 )
         except IntegrityError as exc:
-            # concurrent same (author_id, idempotency_key) INSERT won the race
-            if "idempotency_key" not in str(exc.orig) and "uq_submissions_author_idempotency_key" not in str(exc.orig):
+            # concurrent same (event_id, author_id, idempotency_key) INSERT won
+            # the race (0033's ux_submissions_event_author_idempotency). Review
+            # round 3 (M1): the old match keyed on the retired 0001 constraint
+            # name, so a real 0033 violation raised a 500 instead of converging;
+            # the recovery lookup is now event-scoped like the reservation above.
+            err = str(getattr(exc, "orig", "") or exc)
+            if "ux_submissions_event_author_idempotency" not in err and "idempotency_key" not in err:
                 raise
             raced = (
                 s.execute(
                     text(
                         "SELECT id, receipt_code, received_at, status, payload_hash FROM app.submissions "
-                        "WHERE author_id = CAST(:u AS uuid) AND idempotency_key = :k"
+                        "WHERE event_id = CAST(:ev AS uuid) AND author_id = CAST(:u AS uuid) AND idempotency_key = :k"
                     ),
-                    {"u": p.id, "k": idempotency_key},
+                    {"ev": str(member["event_id"]), "u": p.id, "k": idempotency_key},
                 )
                 .mappings()
                 .first()

@@ -14,7 +14,9 @@ this against production or user data without explicit owner authorization.**
 > `0031_db4_tenant_scoped_email` -> `0032_users_login_email_probe_index` ->
 > `0033_submissions_idempotency_event_scope` ->
 > `0034_challenge_commands_created_by_fk` (split out of 0031 by the
-> review round 2 M1 one-concern-per-migration rule). Earlier
+> review round 2 M1 one-concern-per-migration rule) ->
+> `0035_user_active_event` (review round 3 M3: the Q3 explicit
+> active-event selection table). Earlier
 > sections below that quote 0029/0030/0031/0026_level_ticket_results pre-renumber slots
 > are historical record (DECISIONS D-3 and the WAVE_LOG entries carry the full lineage);
 > the current filenames are the ones in this box.
@@ -88,6 +90,12 @@ DO-block pre-check refuses to run over dirty data (0004/0005 convention).
      `fk_challenge_commands_created_by`: app.challenge_commands.created_by ->
      app.users(id) ON DELETE RESTRICT (Q5 default), created_by stays nullable; orphan
      preflight + conrelid-qualified guard, same discipline as 0030's FKs.
+  11. `0035_user_active_event.sql` (Devansh's; review round 3 M3, the Q3 resolution) -
+     creates `app.participant_event_selections` (user_id PK -> app.users CASCADE,
+     event_id -> app.events CASCADE, selected_at) and grants app_api the DML quartet on
+     it. The explicit active-event selection lives in its OWN participant-writable table
+     because the app_api role deliberately holds no UPDATE on app.users (PR-74 revoke);
+     empty-on-arrival, so no preflight is needed or wanted.
   - Renumber note: `0025_event_scoped_flow_uniqueness.sql` (Archit's) is never renumbered.
 - Deploy order constraint (code ↔ schema):
   - Wave 2 query predicates are event-scoped in code FIRST - they are correct under both

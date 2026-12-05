@@ -23,13 +23,18 @@ MAX_QUERY_CHARS = 100  # REM-024: bounded search input
 
 
 def _participant_team_id(s, p: Principal) -> str | None:
-    # DECISIONS.md D-2: deterministic interim pending owner Q3; upgrade path = explicit active-event selection contract.
+    # DECISIONS.md D-2/Q3 RESOLVED (review round 3, M3): the caller's explicit
+    # active-event selection (app.participant_event_selections, set only through the
+    # validated POST /v1/me/events/{id}/activate route) takes precedence; the
+    # recorded deterministic fallback (live first, then newest) applies when no
+    # selection exists.
     row = s.execute(
         text(
             "SELECT tm.team_id FROM app.team_members tm JOIN app.teams t ON t.id = tm.team_id "
-            "JOIN app.events e ON e.id = t.event_id WHERE tm.user_id = CAST(:u AS uuid) "
+            "JOIN app.events e ON e.id = t.event_id LEFT JOIN app.participant_event_selections sel ON sel.user_id = tm.user_id "
+            "WHERE tm.user_id = CAST(:u AS uuid) "
             "AND e.tenant_id = CAST(:tid AS uuid) "
-            "ORDER BY (e.status = 'live') DESC, e.created_at DESC, t.event_id, tm.team_id LIMIT 1"
+            "ORDER BY (t.event_id = sel.event_id) DESC NULLS LAST, (e.status = 'live') DESC, e.created_at DESC, t.event_id, tm.team_id LIMIT 1"
         ),
         {"u": p.id, "tid": p.tenant_id},
     ).first()

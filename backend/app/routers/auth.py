@@ -44,6 +44,7 @@ from ..deps import (
     get_principal,
     rate_limit,
     require_admin,
+    require_role,
     step_up_verified,
 )
 from ..errors import ApiError
@@ -207,43 +208,41 @@ def login(body: LoginIn, request: Request, response: Response):
         else:
             # AEB §5.1 count-probe: since 0031 the same lower(email) may legally
             # exist in several tenants (ix_app_users_email is dropped for
-            # ix_app_users_tenant_email). A tenant-less login must COUNT the
-            # matches and fail closed on more than one — never pick an arbitrary
-            # row (AEB §7: that would be a cross-tenant account takeover). The
-            # generic error itself never reveals which tenants hold the email;
-            # the login page ships an optional organization field (AEB §5.5)
-            # a user can fill to disambiguate on the next attempt.
-            # Lock narrowing (review P3 + round 2 M3): the count runs WITHOUT row
-            # locks (served by 0032's ix_app_users_lower_email), so an
-            # ambiguous-email login holds no locks on OTHER tenants' accounts,
-            # and the single-candidate fetch is lock-free too - the old FOR
-            # UPDATE held the row through Argon2 (slow) for no normal-path
-            # benefit; the first-claim write below takes its own lock when it
-            # must actually write. Race note: a same-email row committed
-            # between the count and the fetch can only make the world MORE
-            # ambiguous than the count saw, never less, and the fetch
-            # authenticates only a row whose password_hash verifies - so no
-            # cross-tenant path is opened by the lock-free window.
-            match_count = s.execute(
-                text("SELECT count(*) FROM app.users WHERE lower(email) = :e"),
-                {"e": body.email.lower()},
-            ).scalar_one()
-            if match_count > 1:
-                # Ambiguous email: same dummy-Argon2 path and same generic error
-                # as a wrong password (non-enumerating), with no row locks held.
-                security.verify_password(body.password, None)
-                raise ApiError("AUTH_INVALID_CREDENTIALS")
-            user = (
+            # ix_app_users_tenant_email). A tenant-less login must fail closed
+            # when the email matches more than one account — never pick an
+            # arbitrary row (AEB §7: that would be a cross-tenant account
+            # takeover). The generic error never reveals which tenants hold the
+            # email; the login page ships an optional organization field
+            # (AEB §5.5) a user can fill to disambiguate on the next attempt.
+            #
+            # Review round 3 (M2): ONE statement, LIMIT 2. The previous
+            # count-then-fetch pair was two separate snapshots under READ
+            # COMMITTED: a second tenant could register the same email after
+            # the COUNT and before the FETCH, so the fetch could see two rows
+            # where the count saw one — and .first() would then authenticate an
+            # arbitrary matching account. A single statement reads one
+            # snapshot, so "at most one" is decided atomically: two rows ->
+            # reject; exactly one -> authenticate it. Lock-free (served by
+            # 0032's ix_app_users_lower_email; the old FOR UPDATE held the row
+            # through Argon2 for no normal-path benefit — the first-claim
+            # write below takes its own lock when it must actually write).
+            candidates = (
                 s.execute(
                     text(
                         "SELECT id, tenant_id, email, name, role, password_hash, token_version "
-                        "FROM app.users WHERE lower(email) = :e"
+                        "FROM app.users WHERE lower(email) = :e LIMIT 2"
                     ),
                     {"e": body.email.lower()},
                 )
                 .mappings()
-                .first()
+                .all()
             )
+            if len(candidates) > 1:
+                # Ambiguous email: same dummy-Argon2 path and same generic error
+                # as a wrong password (non-enumerating), with no row locks held.
+                security.verify_password(body.password, None)
+                raise ApiError("AUTH_INVALID_CREDENTIALS")
+            user = candidates[0] if candidates else None
         # Participant first-claim is allowed only for an account that is already
         # attached to a team. Staff credentials are always assigned by an admin.
         # (REM-004's stricter no-self-service-claim proposal was superseded by
@@ -842,10 +841,18 @@ def me(p: Principal = Depends(get_principal)):
                     "SELECT t.id, t.name, t.join_code, e.id AS event_id, e.slug, e.status AS event_status "
                     "FROM app.team_members tm JOIN app.teams t ON t.id = tm.team_id "
                     "JOIN app.events e ON e.id = t.event_id "
+                    "LEFT JOIN app.participant_event_selections sel ON sel.user_id = tm.user_id "
                     "WHERE tm.user_id = CAST(:u AS uuid) AND e.tenant_id = CAST(:tid AS uuid) "
-                    # DECISIONS.md D-2: deterministic interim pending owner Q3;
-                    # upgrade path = explicit active-event selection contract.
-                    "ORDER BY (e.status = 'live') DESC, e.created_at DESC, t.event_id, tm.team_id "
+                    # DECISIONS.md D-2/Q3 RESOLVED (review round 3, M3): the
+                    # caller's EXPLICIT active-event selection
+                    # (app.participant_event_selections, set only through the validated
+                    # POST /v1/me/events/{id}/activate route) takes
+                    # precedence; the recorded deterministic fallback (live
+                    # first, then newest) applies when no selection exists.
+                    # A NULL selection keeps the fallback ordering
+                    # byte-for-byte.
+                    "ORDER BY (t.event_id = sel.event_id) DESC NULLS LAST, (e.status = 'live') DESC, "
+                    "e.created_at DESC, t.event_id, tm.team_id "
                     "LIMIT 1"
                 ),
                 {"u": p.id, "tid": p.tenant_id},
@@ -906,6 +913,127 @@ def my_sessions(p: Principal = Depends(get_principal)):
         }
         for r in rows
     ]
+
+
+@router.get("/me/events")
+def list_my_events(p: Principal = Depends(get_principal)):
+    """DB-4 Q3 resolution (review round 3, M3): the caller's event memberships.
+
+    Returns every event the caller holds a team membership in (scoped to the
+    caller's tenant), each with its status and whether it is the caller's
+    explicit active-event selection. The response is the data a participant
+    needs to see "you are in two events" and choose between them via the
+    activate route — the surface the recorded D-2 interim never had.
+    """
+    require_role("participant")(p)
+    rate_limit(f"me-events:{p.id}", limit=30, window_s=60)
+    with app_session() as s:
+        rows = (
+            s.execute(
+                text(
+                    "SELECT t.event_id, e.name, e.slug, e.status, tm.team_id, t.name AS team_name, "
+                    "(sel.event_id = t.event_id) AS is_active "
+                    "FROM app.team_members tm "
+                    "JOIN app.teams t ON t.id = tm.team_id "
+                    "JOIN app.events e ON e.id = t.event_id "
+                    "LEFT JOIN app.participant_event_selections sel ON sel.user_id = tm.user_id "
+                    "WHERE tm.user_id = CAST(:u AS uuid) AND e.tenant_id = CAST(:tid AS uuid) "
+                    "ORDER BY (e.status = 'live') DESC, e.created_at DESC, t.event_id, tm.team_id"
+                ),
+                {"u": p.id, "tid": p.tenant_id},
+            )
+            .mappings()
+            .all()
+        )
+    return [
+        {
+            "event_id": str(r["event_id"]),
+            "name": r["name"],
+            "slug": r["slug"],
+            "status": r["status"],
+            "team_id": str(r["team_id"]),
+            "team_name": r["team_name"],
+            "is_active": bool(r["is_active"]),
+        }
+        for r in rows
+    ]
+
+
+@router.post("/me/events/{event_id}/activate")
+def activate_my_event(event_id: str, request: Request, p: Principal = Depends(get_principal)):
+    """DB-4 Q3 resolution: explicitly select which event the API serves for
+    this multi-event account. Server-side validation only: the event must be
+    in the caller's tenant AND the caller must hold a team membership in it —
+    the selection is never taken on the client's word for either."""
+    require_role("participant")(p)
+    rate_limit(f"me-events:{p.id}", limit=30, window_s=60)
+    with app_session() as s:
+        # membership + tenant validation in one row: the caller's own team in
+        # the requested event inside the caller's tenant (never a request
+        # parameter beyond the validated path id).
+        member = (
+            s.execute(
+                text(
+                    "SELECT tm.team_id, t.event_id, e.tenant_id "
+                    "FROM app.team_members tm JOIN app.teams t ON t.id = tm.team_id "
+                    "JOIN app.events e ON e.id = t.event_id "
+                    "WHERE tm.user_id = CAST(:u AS uuid) AND t.event_id = CAST(:e AS uuid) "
+                    "AND e.tenant_id = CAST(:tid AS uuid)"
+                ),
+                {"u": p.id, "e": event_id, "tid": p.tenant_id},
+            )
+            .mappings()
+            .first()
+        )
+        if member is None:
+            raise ApiError(
+                "AUTH_FORBIDDEN",
+                message="You are not a member of that event in your organization.",
+            )
+        s.execute(
+            text(
+                "INSERT INTO app.participant_event_selections (user_id, event_id) "
+                "VALUES (CAST(:u AS uuid), CAST(:e AS uuid)) "
+                "ON CONFLICT (user_id) DO UPDATE SET event_id = CAST(:e AS uuid), selected_at = now()"
+            ),
+            {"e": event_id, "u": p.id},
+        )
+        audit_write(
+            s,
+            actor_id=p.id,
+            actor_role=p.role,
+            action="me.active_event_selected",
+            entity_type="event",
+            entity_id=event_id,
+            request_id=request.state.request_id,
+            details={"team_id": str(member["team_id"])},
+            event_scope=f"event:{event_id}",
+        )
+    return {"ok": True, "event_id": event_id, "team_id": str(member["team_id"])}
+
+
+@router.post("/me/events/active/clear")
+def clear_my_active_event(request: Request, p: Principal = Depends(get_principal)):
+    """Return to the deterministic fallback (live event first, then newest)
+    by clearing the explicit selection. Idempotent: clearing with no
+    selection set is a no-op success."""
+    require_role("participant")(p)
+    rate_limit(f"me-events:{p.id}", limit=30, window_s=60)
+    with app_session() as s:
+        s.execute(
+            text("DELETE FROM app.participant_event_selections WHERE user_id = CAST(:u AS uuid)"),
+            {"u": p.id},
+        )
+        audit_write(
+            s,
+            actor_id=p.id,
+            actor_role=p.role,
+            action="me.active_event_cleared",
+            entity_type="user",
+            entity_id=p.id,
+            request_id=request.state.request_id,
+        )
+    return {"ok": True}
 
 
 @router.delete("/me/sessions/{session_id}")

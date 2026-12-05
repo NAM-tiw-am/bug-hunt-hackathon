@@ -76,6 +76,21 @@ class User(AppBase):
     created_at: Mapped[datetime] = ts()
 
 
+class ParticipantEventSelection(AppBase):
+    """DB-4 Q3 resolution (0035_user_active_event.sql): the caller's explicit
+    active-event selection. Participant-writable state in its own table — the
+    app_api role holds no UPDATE on app.users, so the selection cannot live
+    there. One row per user (PK); no row keeps the D-2 fallback resolution.
+    Metadata-only mirror of the migrated table (no create_all exists)."""
+
+    __tablename__ = "participant_event_selections"
+    __table_args__ = {"schema": "app"}
+
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("app.users.id", ondelete="CASCADE"), primary_key=True)
+    event_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("app.events.id", ondelete="CASCADE"), nullable=False)
+    selected_at: Mapped[datetime] = ts()
+
+
 class SessionRow(AppBase):
     __tablename__ = "sessions"
     __table_args__ = {"schema": "app"}
