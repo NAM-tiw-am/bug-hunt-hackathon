@@ -1,9 +1,10 @@
 # Participant console looksWant layout note
 
-Status: active (2026-12-05). Describes the visual target for the participant
-console restyle. Prose only: no code, no mock data. Claims about the recovered
-blueprint are verified against the repository history; claims about future
-work are provisional until the implementing change lands.
+Status: active (2026-12-05). Describes the visual target for the
+participant console restyle and the mapping the implementing branch
+landed. Prose only: no code, no mock data. Claims about the recovered
+blueprint are verified against the repository history; per-page evidence
+lives in the pull request body.
 
 ## Purpose and recovery method
 
@@ -101,10 +102,16 @@ identifiers must stay clean before each commit.
 
 ## Verification intent
 
-Each round of the restyle lands as a granular commit with the focused render
-tests green. The final branch runs the full gate set: oxlint, the node test
-suite, both build artifacts, the function typecheck, the participant bundle
-boundary scan, the staff graph route scan, the flag and docs hygiene lints,
-and the backend pytest suite. Live end-to-end verification against a running
-split stack is provisionally out of scope for this change and will be marked
-as unrun if no stack is available.
+Each round of the restyle landed as a granular commit with the focused
+render tests green: the shell rebuild carries
+`frontend/tests/render/participant_shell.test.mjs`, the primitives carry
+`participant_primitives.test.mjs`, the dashboard carries
+`participant_dashboard.test.mjs`, the records pages carry
+`participant_records.test.mjs`, and the level flow pages carry
+`participant_levelflow.test.mjs`. The final branch runs the full gate
+set: oxlint, the node test suite, both build artifacts, the function
+typecheck, the participant bundle boundary scan, the staff graph route
+scan, the flag and docs hygiene lints, and the backend pytest suite.
+Live end-to-end verification against a running split stack is
+provisionally out of scope for this change and is marked unrun in the
+pull request body unless a stack was available.
