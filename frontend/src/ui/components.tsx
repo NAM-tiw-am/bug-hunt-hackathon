@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { ApiRequestError } from '../lib/api'
-import { countdownPhase, fmtCountdown, type CountdownPhase } from '../lib/format'
+import { countdownPhase, fmtCountdown, fmtPoints, type CountdownPhase } from '../lib/format'
 import { AlertTriangleIcon, CheckIcon, ClockIcon, CrossIcon, MagnifierIcon } from './icons'
 
 /* ---------------- chips and stamps ---------------- */
@@ -731,6 +731,40 @@ export function Tabs<T extends string>({
         >
           {tab.label}
         </button>
+      ))}
+    </div>
+  )
+}
+
+/**
+ * Top-of-board place cards for the leading rows of a published snapshot
+ * (arena podium composition). Pure presentation: rank, team name, and score
+ * render verbatim from the server rows; the own-team card is marked with a
+ * text badge, never color alone.
+ */
+export function Podium({
+  rows,
+  myTeamId,
+}: {
+  rows: Array<{ team_id: string; team_name: string; rank: number; score: number }>
+  myTeamId?: string
+}) {
+  if (rows.length === 0) return null
+  return (
+    <div className="podium">
+      {rows.map((r) => (
+        <div
+          key={r.team_id}
+          className={`podium__card ${r.rank === 1 ? 'is-place-1' : ''} ${r.team_id === myTeamId ? 'is-own' : ''}`}
+        >
+          <span className="podium__rank">RANK {r.rank}</span>
+          <strong>{r.team_name}</strong>
+          <span className="podium__score">
+            {fmtPoints(r.score)}
+            <small>pts</small>
+          </span>
+          {r.team_id === myTeamId && <span className="podium__you">Your team</span>}
+        </div>
       ))}
     </div>
   )

@@ -37,7 +37,7 @@ import { api, ApiRequestError } from '../../lib/api'
 import type { LeaderboardResponse } from '../../lib/types'
 import { useAuth } from '../../lib/auth'
 import { fmtDateTime, fmtPoints } from '../../lib/format'
-import { PageHeader, Panel, Progress, Stat, StatGrid, Button, Chip, EmptyState, ErrorBanner, LoadingShell, StatusChip } from '../../ui/components'
+import { PageHeader, Panel, Podium, Progress, Stat, StatGrid, Button, Chip, EmptyState, ErrorBanner, LoadingShell, StatusChip } from '../../ui/components'
 import {
   ChevronRightIcon,
   ReceiptIcon,
@@ -511,7 +511,7 @@ function LeaderboardCard({
       )}
       {boardQ.data?.visible && boardQ.data.snapshot && (
         <>
-          <LeaderboardPodium rows={boardQ.data.snapshot.rows.slice(0, 3)} myTeamId={myTeamId} />
+          <Podium rows={boardQ.data.snapshot.rows.slice(0, 3)} myTeamId={myTeamId} />
           <div className="table-scroll table-dense">
             <table className="table">
               <caption className="sr-only">Leaderboard for the selected level</caption>
@@ -542,39 +542,6 @@ function LeaderboardCard({
         <p className="small muted">Snapshot generated {fmtDateTime(boardQ.data.snapshot.generated_at)}</p>
       )}
     </Panel>
-  )
-}
-
-/**
- * Top-of-board place cards for the three leading teams (arena podium
- * composition). Pure presentation over the published snapshot rows: rank,
- * team name, and score come verbatim from the server payload.
- */
-function LeaderboardPodium({
-  rows,
-  myTeamId,
-}: {
-  rows: Array<{ team_id: string; team_name: string; rank: number; score: number }>
-  myTeamId: string | undefined
-}) {
-  if (rows.length === 0) return null
-  return (
-    <div className="podium">
-      {rows.map((r) => (
-        <div
-          key={r.team_id}
-          className={`podium__card ${r.rank === 1 ? 'is-place-1' : ''} ${r.team_id === myTeamId ? 'is-own' : ''}`}
-        >
-          <span className="podium__rank">RANK {r.rank}</span>
-          <strong>{r.team_name}</strong>
-          <span className="podium__score">
-            {fmtPoints(r.score)}
-            <small>pts</small>
-          </span>
-          {r.team_id === myTeamId && <span className="podium__you">Your team</span>}
-        </div>
-      ))}
-    </div>
   )
 }
 

@@ -16,7 +16,7 @@ export default function SubmissionDetail() {
   })
 
   return (
-    <div className="stack-lg">
+    <div className="console-page stack-lg">
       <header style={{ display: 'flex', gap: 12, alignItems: 'baseline', flexWrap: 'wrap' }}>
         <Link to="/app/submissions" className="muted small">Submission history</Link>
         <span className="muted">/</span>

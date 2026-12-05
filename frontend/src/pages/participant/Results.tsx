@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { api, ApiRequestError } from '../../lib/api'
 import type { ResultsResponse, StateResponse, SubmissionRow } from '../../lib/types'
 import { fmtDateTime, fmtPoints } from '../../lib/format'
-import { Chip, EmptyState, ErrorBanner, LoadingShell, Panel, StatusChip } from '../../ui/components'
+import { Chip, EmptyState, ErrorBanner, LoadingShell, PageHeader, Panel, Stat, StatGrid, StatusChip } from '../../ui/components'
 import { DisputeForm } from '../../components/DisputeForm'
 
 const COMPONENT_LABELS: Record<string, string> = {
@@ -87,15 +87,18 @@ export default function Results() {
   }
 
   return (
-    <div className="stack-lg">
-      <header style={{ display: 'grid', gap: 8 }}>
-        <span className="exhibit-num">EX-RESULTS</span>
-        <h1 className="display" style={{ margin: 0, fontSize: 'clamp(1.6rem, 4vw, 2.4rem)' }}>Team results</h1>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-          <StatusChip value={stateQ.data?.round?.status ?? null} />
-          <Chip tone="muted">stage {stageId.slice(0, 8)}</Chip>
-        </div>
-      </header>
+    <div className="console-page stack-lg">
+      <PageHeader
+        eyebrow="Participant console / Records"
+        title="Team results"
+        lede="Per-stage points, verdicts, and the score ledger once the server releases them."
+        chips={
+          <>
+            <StatusChip value={stateQ.data?.round?.status ?? null} />
+            <Chip tone="muted">stage {stageId.slice(0, 8)}</Chip>
+          </>
+        }
+      />
 
       {resultsQ.isLoading && <LoadingShell label="Loading results" />}
       {resultsQ.isError && !blocked && <ErrorBanner error={resultsQ.error} onRetry={() => void resultsQ.refetch()} />}
@@ -136,28 +139,22 @@ export default function Results() {
         <>
           <div className="grid-split">
             <Panel exhibit="EX-01" title="Points breakdown">
-              <div style={{ display: 'flex', gap: 20, alignItems: 'baseline', flexWrap: 'wrap', marginBottom: 14 }}>
-                <div>
-                  <span className="overline" style={{ display: 'block' }}>Total points</span>
-                  {/* Pre-release payloads carry null total; never render a null as 0. */}
-                  <span className="countdown" style={{ fontSize: 'clamp(2rem, 5vw, 3rem)' }}>
-                    {total === null ? fmtPoints(preReleasePoints ?? null) : fmtPoints(total)}
-                  </span>
-                </div>
+              <StatGrid ariaLabel="Points summary" >
+                {/* Pre-release payloads carry null total; never render a null as 0. */}
+                <Stat
+                  label="Total points"
+                  value={total === null ? fmtPoints(preReleasePoints ?? null) : fmtPoints(total)}
+                  sub={total === null ? 'Pre-release team score' : 'Released for this stage'}
+                  tone="signal"
+                />
                 {(resultsQ.data.penalties ?? 0) !== 0 && (
-                  <div>
-                    <span className="overline" style={{ display: 'block' }}>Penalties</span>
-                    <span className="mono" style={{ color: 'var(--danger)', fontSize: 20 }}>{fmtPoints(resultsQ.data.penalties)}</span>
-                  </div>
+                  <Stat label="Penalties" value={fmtPoints(resultsQ.data.penalties)} sub="Applied at finalization" tone="danger" />
                 )}
-              </div>
-              {/* REM-049: rank headline when the backend ships one. */}
-              {resultsQ.data.rank !== null && resultsQ.data.rank !== undefined && resultsQ.data.rank > 0 && (
-                <div style={{ display: 'flex', gap: 10, alignItems: 'center', marginBottom: 14 }}>
-                  <Chip tone="signal" size="lg">{`You placed #${resultsQ.data.rank}`}</Chip>
-                </div>
-              )}
-              <div className="ruled">
+                {resultsQ.data.rank !== null && resultsQ.data.rank !== undefined && resultsQ.data.rank > 0 && (
+                  <Stat label="Placement" value={`#${resultsQ.data.rank}`} sub="This stage" tone="info" />
+                )}
+              </StatGrid>
+              <div className="ruled" style={{ marginTop: 14 }}>
                 {Object.entries(resultsQ.data.by_component ?? {}).map(([comp, pts]) => (
                   <div key={comp} style={{ display: 'flex', justifyContent: 'space-between', gap: 12, padding: '9px 0' }}>
                     <span>{COMPONENT_LABELS[comp] ?? comp.replaceAll('_', ' ')}</span>
@@ -186,7 +183,7 @@ export default function Results() {
             {(resultsQ.data.entries ?? []).length === 0 ? (
               <EmptyState title="No ledger entries" note="The score ledger for your team is empty for this stage." />
             ) : (
-              <div className="table-scroll">
+              <div className="table-scroll table-dense">
                 <table className="table">
                   <caption className="sr-only">Score ledger entries for this team</caption>
                   <thead>
