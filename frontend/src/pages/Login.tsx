@@ -100,7 +100,11 @@ export default function Login() {
                 maxLength={80}
                 value={organization}
                 onChange={(e) => setOrganization(e.target.value)}
-                placeholder="sdc-vitb"
+                // Review round 2 (L4): never echo a REAL tenant slug into the
+                // page source every visitor downloads - a generic example
+                // keeps the field self-explanatory without publishing the
+                // seeded tenant's identifier.
+                placeholder="your-organization-slug"
               />
             </Field>
             <Button type="submit" variant="primary" disabled={busy || !email || !password}>
