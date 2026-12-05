@@ -17,6 +17,7 @@ participants. Once the publication marker commits, the scan is a no-op.
 
 from __future__ import annotations
 
+import contextlib
 import json as jsonlib
 import logging
 from datetime import timedelta
@@ -62,8 +63,17 @@ def _expired_levels(session) -> list[dict]:
     now = session.execute(text("SELECT clock_timestamp()")).scalar_one()
     out = []
     for r in rows:
+        # F-001 / BUG-003: this PREFILTER uses global (user_id IS NULL)
+        # adjustments only. Summing per-user accommodation rows here shifted
+        # every participant's auto-submit deadline whenever any one
+        # participant received an adjustment. Each participant's own window is
+        # re-derived per user inside _auto_submit_one via flow._effective_end,
+        # mirroring the gate the participant actually faces.
         adj = session.execute(
-            text("SELECT COALESCE(SUM(delta_seconds), 0) FROM app.time_adjustments WHERE stage_id = CAST(:s AS uuid)"),
+            text(
+                "SELECT COALESCE(SUM(delta_seconds), 0) FROM app.time_adjustments "
+                "WHERE stage_id = CAST(:s AS uuid) AND user_id IS NULL"
+            ),
             {"s": str(r["id"])},
         ).scalar_one()
         # The effective close is the scheduled deadline, or the actual end
@@ -84,11 +94,11 @@ def _pending_participants(session, stage_id: str, level_no: int) -> list[str]:
         text(
             "SELECT pp.user_id FROM app.participant_progress pp "
             "JOIN app.participant_pointers ptr ON ptr.user_id = pp.user_id "
+            "AND ptr.event_id = (SELECT event_id FROM app.stages WHERE id = CAST(:s AS uuid)) "
             "WHERE pp.level_no = :l AND pp.status IN ('locked', 'available', 'in_progress') "
             "AND ptr.level_no = :l AND ptr.node IN ('explain', 'exec') "
             "AND EXISTS (SELECT 1 FROM app.team_members tm JOIN app.teams t ON t.id = tm.team_id "
             "            WHERE tm.user_id = pp.user_id AND t.event_id = pp.event_id) "
-            "AND EXISTS (SELECT 1 FROM app.stages st2 WHERE st2.id = CAST(:s AS uuid)) "
             "AND pp.event_id = (SELECT event_id FROM app.stages WHERE id = CAST(:s AS uuid)) "
             "ORDER BY pp.user_id"
         ),
@@ -252,10 +262,14 @@ def _auto_submit_one(member: dict, user_id: str, level_no: int, stage: dict) -> 
             .mappings()
             .first()
         )
-        ptr = flow.get_pointer_for_update(s, user_id)
+        # DB-4: every pointer/progress read and write below keys on the
+        # stage's event_id together with the user id (the merged flow.py
+        # signature is event-scoped), never the user id alone — a user's
+        # rows in another event must stay invisible to this scan.
+        ptr = flow.get_pointer_for_update(s, event_id, user_id)
         if ptr is None or int(ptr["level_no"]) != level_no or str(ptr["node"]) not in ("explain", "exec"):
             return None  # already advanced elsewhere; idempotent no-op
-        st = flow.get_level_status(s, user_id, level_no)
+        st = flow.get_level_status(s, event_id, user_id, level_no)
         if st in flow.DONE_STATUSES:
             return None
         if stage_state is None or stage_state["results_published_at"] is not None:
@@ -270,9 +284,25 @@ def _auto_submit_one(member: dict, user_id: str, level_no: int, stage: dict) -> 
         if stage_state["status"] == "paused":
             return None
         now = s.execute(text("SELECT clock_timestamp()")).scalar_one()
+        # F-001 / BUG-003: each participant faces their OWN effective close:
+        # the stage deadline (early-close aware via ended_at, which the
+        # participant-facing status gate expresses as the stage moving past
+        # 'active') plus the global adjustment rows plus their personal rows,
+        # plus grace - for scheduled closes, exactly the window compute_gate
+        # applies via flow._effective_end on the participant-facing paths.
+        # The scan prefilter is global-only, so a user whose personal
+        # accommodation keeps their window open must not be auto-submitted
+        # (or marked missed) by this scan; a later scan owns them once their
+        # own window closes.
+        eff_close = stage["ends_at"]
+        if stage["ended_at"] is not None and stage["ended_at"] < eff_close:
+            eff_close = stage["ended_at"]
+        eff_end = flow._effective_end(s, {"id": stage["id"], "ends_at": eff_close}, user_id)
+        if eff_end is not None and now <= eff_end + timedelta(seconds=int(stage["grace_seconds"] or 0)):
+            return None  # this participant's own window is still open
         if choice is None:
             # repo never locked and the window closed: record the miss, do not fabricate a submission
-            flow.set_level_status(s, user_id, level_no, "missed")
+            flow.set_level_status(s, event_id, user_id, level_no, "missed")
             audit_write(
                 s,
                 actor_id=None,
@@ -286,7 +316,7 @@ def _auto_submit_one(member: dict, user_id: str, level_no: int, stage: dict) -> 
             )
             nxt = flow.next_position(level_no, "exec")
             assert nxt is not None
-            flow.advance_pointer(s, user_id, nxt[0], nxt[1])
+            flow.advance_pointer(s, event_id, user_id, nxt[0], nxt[1])
             return "missed"
         submission_id = str(uuid7())
         receipt = security.receipt_code(submission_id, now)
@@ -345,10 +375,12 @@ def _auto_submit_one(member: dict, user_id: str, level_no: int, stage: dict) -> 
         )
         nxt = flow.next_position(level_no, "exec")
         assert nxt is not None
-        flow.set_level_status(s, user_id, level_no, "auto_submitted", submission_id=submission_id, submitted_at=now)
-        flow.advance_pointer(s, user_id, nxt[0], nxt[1])
+        flow.set_level_status(
+            s, event_id, user_id, level_no, "auto_submitted", submission_id=submission_id, submitted_at=now
+        )
+        flow.advance_pointer(s, event_id, user_id, nxt[0], nxt[1])
         if nxt[1] == "explain" and nxt[0] <= flow.LEVEL_COUNT:
-            flow.set_level_status(s, user_id, nxt[0], "locked")
+            flow.set_level_status(s, event_id, user_id, nxt[0], "locked")
         return submission_id
 
 
@@ -371,14 +403,17 @@ def scan_and_submit() -> int:
         for stage in expired:
             stage_info = dict(stage)
             for user_id in _pending_participants(session, str(stage["id"]), int(stage["ordinal"])):
+                # DECISIONS.md D-2: deterministic interim pending owner Q3; upgrade path = explicit active-event selection contract.
                 member = (
                     session.execute(
                         text(
                             "SELECT tm.team_id, t.event_id, e.tenant_id "
                             "FROM app.team_members tm JOIN app.teams t ON t.id = tm.team_id "
-                            "JOIN app.events e ON e.id = t.event_id WHERE tm.user_id = CAST(:u AS uuid) LIMIT 1"
+                            "JOIN app.events e ON e.id = t.event_id WHERE tm.user_id = CAST(:u AS uuid) "
+                            "AND t.event_id = CAST(:e AS uuid) "
+                            "ORDER BY (e.status = 'live') DESC, e.created_at DESC, t.event_id, tm.team_id LIMIT 1"
                         ),
-                        {"u": user_id},
+                        {"u": user_id, "e": str(stage["event_id"])},
                     )
                     .mappings()
                     .first()
@@ -407,6 +442,81 @@ def scan_and_submit() -> int:
     return count
 
 
+# REM-021 leader state for the ADMIN-TRIGGERED scan. The scheduler lock is
+# acquired/released by worker.py on its dedicated connection; this module
+# cannot import worker (worker imports this module), so the flag lives here
+# and worker.py keeps it truthful via set_leader_lock_state().
+_this_process_holds_leader_lock = False
+
+
+def set_leader_lock_state(held: bool) -> None:
+    """worker.py calls this when its dedicated connection acquires or loses
+    the scheduler advisory lock (REM-021)."""
+    global _this_process_holds_leader_lock
+    _this_process_holds_leader_lock = held
+
+
 @handler("auto_submit_levels")
 def auto_submit_levels(payload: dict) -> None:
-    scan_and_submit()
+    """REM-021 singleton discipline for the admin-triggered scan.
+
+    The deadline scan MUST run under the scheduler leader's advisory lock:
+    the leader cycle acquires it on a dedicated connection, but a queued job
+    is claimed by WHICHEVER worker is draining, including a non-leader (the
+    POST /v1/admin/jobs/auto-submit trigger). Three cases, one contract —
+    never two concurrent scans:
+
+    1. this process holds the leader lock: run the scan directly. The worker
+       loop is single-threaded, so the handler never overlaps this process's
+       own leader-cycle scan, and this process IS the singleton scanner by
+       definition.
+    2. another live leader holds the lock: skip with a log line. The
+       leader's next cycle — at most one scan interval away — is the
+       executor of record.
+    3. no one holds the lock (leadership lost or not yet acquired): acquire
+       the same key on a dedicated AUTOCOMMIT connection for exactly one
+       scan, then release, mirroring worker.py's dedicated-connection
+       discipline (a pooled session-scoped lock can strand silently).
+
+    Recorded residual (R8-6): the leader-state flag is a process-local cache
+    refreshed by the leader-cycle liveness probe. If the dedicated leader
+    connection dies silently between probes, case 1 can trust a stale flag
+    for at most one scan interval and run one scan concurrently with the new
+    leader's cycle. The scans are per-participant idempotent (pointer-row
+    gate + unique submission indexes converge duplicate work), so the
+    bounded outcome is duplicate scan work, never a double submission.
+    """
+    if _this_process_holds_leader_lock:
+        scan_and_submit()
+        return
+    from . import db  # module attribute at call time (REM-002 Wave 3)
+
+    conn = db.app_engine.connect().execution_options(isolation_level="AUTOCOMMIT")
+    try:
+        acquired = conn.execute(
+            text("SELECT pg_try_advisory_lock(:k) AS acquired"),
+            {"k": AUTO_SUBMIT_LEADER_LOCK_KEY},
+        ).scalar()
+    except BaseException:
+        # REM-002 review L-9: a failure between connect() and the lock query
+        # must not leak the connection; close it deterministically. R8-4:
+        # if the failure arrived AFTER the server acquired the lock (a client
+        # transport error mid-result), close() on a pooled connection returns
+        # it to the pool WITHOUT ending the DB session, and the session-level
+        # lock would strand (worker.py's own release path documents exactly
+        # this) - so the unlock is attempted first, best-effort.
+        with contextlib.suppress(Exception):
+            conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": AUTO_SUBMIT_LEADER_LOCK_KEY})
+        conn.close()
+        raise
+    if not acquired:
+        conn.close()
+        log.info("admin-triggered auto-submit scan skipped: the scheduler leader holds the scan lock")
+        return
+    try:
+        scan_and_submit()
+    finally:
+        with contextlib.suppress(Exception):
+            conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": AUTO_SUBMIT_LEADER_LOCK_KEY})
+        with contextlib.suppress(Exception):
+            conn.close()

@@ -124,6 +124,10 @@ def _compute_diff_from_draft(s: Session, user_id: str, event_id: str, level_no: 
     draft for this level. Computed on the server from authoritative copies."""
     import difflib
 
+    # DB-4 event authority: the draft read is keyed on the caller-provided
+    # server-derived event (the participant's membership event already in
+    # scope for the owning submission's level/stage) — never HTTP input, and
+    # the same trusted (event_id, user) key every participant query uses.
     draft_row = (
         s.execute(
             text(

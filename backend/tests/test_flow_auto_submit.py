@@ -3,6 +3,8 @@ idempotence and the manual-submit race (spec 7.5, acceptance 8/14)."""
 
 from __future__ import annotations
 
+import uuid
+
 from conftest import worker_drain
 from flow_helpers import TEAM1, TEAM2, enter_workspace, flow_client, go_live, lock_repo, submit_empty, submit_flags
 
@@ -310,3 +312,137 @@ def test_paused_stage_is_not_auto_submitted(client):
             {"u": pcs[TEAM1[0]].get("/v1/me").json()["id"]},
         ).scalar_one()
     assert count == 0
+
+
+def test_scan_honors_user_scoped_time_adjustment_windows(client):
+    """F-001 / BUG-003 regression: the auto-submit scan's prefilter sums only
+    the GLOBAL (user_id IS NULL) adjustment rows; each participant's OWN window
+    (global rows plus their personal rows, plus grace) decides their
+    auto-submit.
+
+    A level stage whose global close has just passed (30 s ago, grace 3 s):
+    participant X holds a personal +60 s time_adjustment row keeping X's own
+    window OPEN, participant Y holds none. The first scan auto-submits Y and
+    leaves X untouched (in_progress, no submission, pointer unchanged);
+    without the per-user fix the prefilter summed ALL adjustment rows, both
+    users shared one shifted deadline and X would have been auto-submitted
+    inside their still-open window. Flipping X's accommodation to -60 s
+    (deterministic, no sleeping) closes X's own window, and the second scan
+    auto-submits X from X's saved draft.
+    """
+    from app import auto_submit
+    from app.db import app_session
+    from flow_helpers import db_exec
+    from sqlalchemy import text
+
+    go_live(client)
+    lead, other = (flow_client(client, email) for email in (TEAM1[0], TEAM1[1]))
+    lock_repo(lead).raise_for_status()
+    for pc in (lead, other):
+        enter_workspace(pc, 1).raise_for_status()
+    draft = {
+        "flags": [
+            {
+                "title": "Search never matches notes",
+                "category": "input_validation",
+                "description": "The LIKE comparison binds the raw term so wildcards are never applied.",
+                "locations": [{"file_path": "config/env.js", "line_start": 20, "line_end": 21}],
+            }
+        ]
+    }
+    saved = lead.put("/v1/levels/1/draft", json={"payload": draft})
+    assert saved.status_code == 200, saved.text
+
+    user_x = lead.get("/v1/me").json()["id"]
+    user_y = other.get("/v1/me").json()["id"]
+    with app_session() as s:
+        stage_id = str(s.execute(text("SELECT id FROM app.stages WHERE kind = 'level' AND ordinal = 1")).scalar_one())
+        admin_id = str(s.execute(text("SELECT id FROM app.users WHERE email = 'admin@example.com'")).scalar_one())
+        pointer_x = tuple(
+            s.execute(
+                text(
+                    "SELECT level_no, node FROM app.participant_pointers "
+                    "WHERE user_id = CAST(:u AS uuid) AND event_id = "
+                    "(SELECT event_id FROM app.stages WHERE id = CAST(:s AS uuid))"
+                ),
+                {"u": user_x, "s": stage_id},
+            ).one()
+        )
+
+    # the global close has passed (30 s ago; grace is 3 s) and the scan
+    # prefilter must see the stage as expired
+    db_exec("UPDATE app.stages SET ends_at = now() - interval '30 seconds' WHERE kind = 'level' AND ordinal = 1", {})
+    # X's personal +60 s accommodation keeps X's OWN window open
+    adjustment = str(uuid.uuid4())
+    db_exec(
+        "INSERT INTO app.time_adjustments (id, stage_id, user_id, delta_seconds, reason_code, created_by) "
+        "VALUES (CAST(:i AS uuid), CAST(:s AS uuid), CAST(:u AS uuid), 60, 'accommodation', CAST(:c AS uuid))",
+        {"i": adjustment, "s": stage_id, "u": user_x, "c": admin_id},
+    )
+
+    first = auto_submit.scan_and_submit()
+    assert first >= 1, "the scan must still process the globally-expired stage for the unadjusted participants"
+
+    # Y is auto-submitted at the global close
+    progress_y = other.get("/v1/progress").json()
+    l1_y = next(lvl for lvl in progress_y["levels"] if lvl["level_no"] == 1)
+    assert l1_y["status"] == "auto_submitted", progress_y
+    with app_session() as s:
+        assert (
+            s.execute(
+                text("SELECT count(*) FROM app.submissions WHERE author_id = CAST(:u AS uuid)"),
+                {"u": user_y},
+            ).scalar_one()
+            >= 1
+        ), "Y (no accommodation) must be auto-submitted by the first scan"
+
+    # X is NOT: still in_progress, no submission, pointer unchanged
+    progress_x = lead.get("/v1/progress").json()
+    l1_x = next(lvl for lvl in progress_x["levels"] if lvl["level_no"] == 1)
+    assert l1_x["status"] == "in_progress", progress_x
+    with app_session() as s:
+        assert (
+            s.execute(
+                text("SELECT count(*) FROM app.submissions WHERE author_id = CAST(:u AS uuid)"),
+                {"u": user_x},
+            ).scalar_one()
+            == 0
+        ), "X's own window is still open: the first scan must not auto-submit them"
+        assert (
+            tuple(
+                s.execute(
+                    text(
+                        "SELECT level_no, node FROM app.participant_pointers "
+                        "WHERE user_id = CAST(:u AS uuid) AND event_id = "
+                        "(SELECT event_id FROM app.stages WHERE id = CAST(:s AS uuid))"
+                    ),
+                    {"u": user_x, "s": stage_id},
+                ).one()
+            )
+            == pointer_x
+        )
+
+    # deterministically close X's window (no sleeping): flip the accommodation to -60 s
+    db_exec("UPDATE app.time_adjustments SET delta_seconds = -60 WHERE id = CAST(:i AS uuid)", {"i": adjustment})
+    second = auto_submit.scan_and_submit()
+    assert second >= 1, "the second scan must now own X"
+
+    progress_x2 = lead.get("/v1/progress").json()
+    l1_x2 = next(lvl for lvl in progress_x2["levels"] if lvl["level_no"] == 1)
+    assert l1_x2["status"] == "auto_submitted", progress_x2
+    assert progress_x2["pointer"]["level_no"] == 2
+    with app_session() as s:
+        row = (
+            s.execute(
+                text(
+                    "SELECT payload FROM app.submissions WHERE author_id = CAST(:u AS uuid) "
+                    "AND kind = 'level_report' ORDER BY received_at DESC LIMIT 1"
+                ),
+                {"u": user_x},
+            )
+            .mappings()
+            .first()
+        )
+        assert row is not None, "X must now be auto-submitted from X's saved draft"
+        assert row["payload"]["auto"] is True
+        assert row["payload"]["flags"][0]["title"] == "Search never matches notes"

@@ -6,12 +6,35 @@ behavior, the frozen transition hook, and fault-hook gating.
 from __future__ import annotations
 
 import uuid
+from contextlib import contextmanager as _admin_contextmanager
 
 from app.config import settings
 from app.workspace import encode_document, reset_admission_state
-from conftest import login
+from conftest import ADMIN_URL, login
 from fastapi.testclient import TestClient
 from flow_helpers import TEAM1, advance_team, db_exec, enter_workspace, flow_client, go_live, open_level_window
+from sqlalchemy import create_engine as _admin_create_engine
+from sqlalchemy.orm import sessionmaker as _admin_sessionmaker
+
+# Fixture identity: main's PR #74 review fix revoked INSERT on app.users from
+# the app_api runtime role, so account-provisioning fixtures below run on the
+# privileged admin engine (the same identity seed.py uses for provisioning).
+# admin_session mirrors app.db.app_session's commit-on-exit semantics.
+_admin_engine_obj = _admin_create_engine(ADMIN_URL)
+_AdminSessionMaker = _admin_sessionmaker(bind=_admin_engine_obj, expire_on_commit=False)
+
+
+@_admin_contextmanager
+def admin_session():
+    s = _AdminSessionMaker()
+    try:
+        yield s
+        s.commit()
+    except Exception:
+        s.rollback()
+        raise
+    finally:
+        s.close()
 
 
 def _fenced_workspace(client: TestClient, emails=None):
@@ -517,14 +540,18 @@ def test_ended_stage_manual_submit_still_refused(client):
 def test_ended_stage_auto_still_respects_not_due(client):
     """Finding (ended-stage fence): the 'ended' semantics do not bypass the
     §7.2 deadline gate - an auto fence on an ended stage whose live deadline
-    is still in the future stays NOT_DUE (the scan retries until due)."""
+    (PR #72: the early-close base ended_at, tightened from ends_at) plus its
+    grace window is still open stays NOT_DUE (the scan retries until due).
+    The stage's grace is widened for the test so the window is deterministic
+    wall-clock margin, not a milliseconds race with the statement clock."""
     from app.errors import ApiError
     from app.workspace_submissions import submit_workspace_level
 
     pc, data = _fenced_workspace(client)
     db_exec(
         "UPDATE app.stages SET status = 'ended', ended_at = now(), "
-        "ends_at = now() + interval '30 minutes' WHERE kind = 'level' AND ordinal = 3"
+        "ends_at = now() + interval '30 minutes', grace_seconds = 300 "
+        "WHERE kind = 'level' AND ordinal = 3"
     )
     try:
         submit_workspace_level(
@@ -538,3 +565,167 @@ def test_ended_stage_auto_still_respects_not_due(client):
         raise AssertionError("auto fence on an ended stage before the deadline must be NOT_DUE")
     except ApiError as exc:
         assert exc.code == "NOT_DUE"
+
+
+def test_fence_deadline_contract_grace_window_and_early_close(client):
+    """PR #72 fix (R5-3): the workspace fence applies the SAME deadline
+    contract as every acceptance path - the stage's grace window on both
+    triggers, and an early admin close (ended_at) tightening the base.
+
+    Phase A (grace window): the deadline passed by 1 second while the
+    stage's grace (default 3 s) still covers the instant. The fence must NOT
+    fire (the auto scan finds nothing due), and a manual submit is ACCEPTED
+    (202) - where the old fence refused with 409 ROUND_ENDED at the bare
+    deadline while a levels-API submit in the same instant was accepted.
+
+    Phase B (early close): a second team's stage is ended by an admin well
+    before its scheduled end (ends_at stays 30 minutes out, ended_at is 1
+    minute past). The fence must fire at the early-close base, not wait for
+    the scheduled end - matching the legacy scanner and the participant
+    gates.
+    """
+    from app.db import app_session
+    from app.workspace_submissions import scan_and_submit_fenced
+    from sqlalchemy import text
+
+    # Phase A: grace window
+    pc, data = _fenced_workspace(client)
+    db_exec("UPDATE app.stages SET ends_at = now() - interval '1 second' WHERE kind = 'level' AND ordinal = 3")
+    assert scan_and_submit_fenced() == 0, "the fence must not fire while the grace window is open"
+    manual = _submit(pc, data["workspace_id"], "grace-window-manual-key-0001")
+    assert manual.status_code == 202, manual.text
+    assert manual.json()["replay"] is False
+
+    # Phase B: early close on the second team's stage
+    _pc2, data2 = _fenced_workspace(client, emails=__import__("flow_helpers").TEAM2)
+    db_exec(
+        "UPDATE app.stages SET status = 'ended', ended_at = now() - interval '1 minute', "
+        "ends_at = now() + interval '30 minutes' WHERE kind = 'level' AND ordinal = 3"
+    )
+    assert scan_and_submit_fenced() == 1, "the fence must fire at the early-close base (ended_at), not ends_at"
+    with app_session() as s:
+        ws = (
+            s.execute(
+                text("SELECT status, write_epoch FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"),
+                {"w": data2["workspace_id"]},
+            )
+            .mappings()
+            .one()
+        )
+        assert ws["status"] == "materializing", "the early-closed stage's workspace was fenced"
+        assert int(ws["write_epoch"]) == 2
+
+
+def test_fence_closes_a_cold_member_whose_rows_were_preseeded_outside_the_transaction(client):
+    """PR #72 fix (R8-1, adversarial round): the fence's flow-row pre-seed.
+
+    _close_team_level initializes members with no flow rows INSIDE the fence
+    transaction, under the stage and workspace locks. A cold member (an
+    admin-added member who never opened the levels page; admin.py's add-member
+    inserts only team_members) whose own manual submit inserts those rows
+    pre-stage created an AB-BA cycle through the INSERT row lock: the fence's
+    under-lock INSERT waited on the cold member's uncommitted insert while the
+    manual transaction waited on the stage row the fence held. The pre-seed
+    (submit_workspace_level -> _preseed_team_flow_rows) commits every member's
+    rows BEFORE the fence transaction opens, so the in-transaction init
+    becomes a no-op re-read and no pointer INSERT ever runs under the stage
+    lock.
+
+    This test builds the cold-member world and proves the fence closes them
+    (the pre-seed is observable: the cold member's rows exist and are marked
+    auto_submitted by the fence), and pins the pre-seed's call ordering.
+    """
+    import ast as _ast
+
+    from sqlalchemy import text
+
+    _pc, data = _fenced_workspace(client)
+
+    # a cold member: in the team, with a user row, with NO participant rows
+    # (the admin add-member shape - admin.py inserts only team_members)
+    with admin_session() as s:
+        lead = s.execute(text("SELECT id FROM app.users WHERE email = :e"), {"e": "p1.team1@example.com"}).scalar_one()
+        cold = str(__import__("uuid").uuid4())
+        s.execute(
+            text(
+                "INSERT INTO app.users (id, tenant_id, email, name, role) "
+                "SELECT CAST(:id AS uuid), tenant_id, :email, 'Cold Member', 'participant' "
+                "FROM app.users WHERE id = CAST(:lead AS uuid)"
+            ),
+            {"id": cold, "email": f"cold-{cold[:8]}@example.com", "lead": str(lead)},
+        )
+        s.execute(
+            text(
+                "INSERT INTO app.team_members (id, team_id, user_id, is_lead) "
+                "SELECT CAST(:tm AS uuid), team_id, CAST(:u AS uuid), false "
+                "FROM app.workspace_state WHERE workspace_id = CAST(:w AS uuid)"
+            ),
+            {"tm": str(__import__("uuid").uuid4()), "u": cold, "w": data["workspace_id"]},
+        )
+        have = s.execute(
+            text("SELECT count(*) FROM app.participant_pointers WHERE user_id = CAST(:u AS uuid)"),
+            {"u": cold},
+        ).scalar_one()
+        assert have == 0, "test setup: the cold member starts with no flow rows"
+
+    # the deadline passes; the fence closes the level for the whole team
+    db_exec("UPDATE app.stages SET ends_at = now() - interval '1 minute' WHERE kind = 'level' AND ordinal = 3")
+    from app.workspace_submissions import scan_and_submit_fenced
+
+    assert scan_and_submit_fenced() == 1
+
+    with admin_session() as s:
+        rows = s.execute(
+            text("SELECT count(*) FROM app.participant_pointers WHERE user_id = CAST(:u AS uuid)"),
+            {"u": cold},
+        ).scalar_one()
+        assert rows == 1, "the cold member's flow rows were seeded by the fence path"
+        status = s.execute(
+            text("SELECT status FROM app.participant_progress WHERE user_id = CAST(:u AS uuid) AND level_no = 3"),
+            {"u": cold},
+        ).scalar_one()
+        assert status == "auto_submitted", "the cold member's L3 was closed by the fence"
+
+    # the pre-seed ordering pin: submit_workspace_level must call the
+    # pre-seed BEFORE opening the fence transaction (with app_session()), and
+    # no flow.init_participant_flow call may sit after the stage FOR UPDATE
+    # inside submit_workspace_level's own body (the manual pre-stage init is
+    # the allowed one; the belt-and-braces fallback lives in _close_team_level
+    # and never INSERTs once the pre-seed ran).
+    with open("app/workspace_submissions.py") as fh:
+        src = fh.read()
+    tree = _ast.parse(src)
+    fn = next(n for n in _ast.walk(tree) if isinstance(n, _ast.FunctionDef) and n.name == "submit_workspace_level")
+    preseed_line = tx_open_line = stage_line = -1
+    for node in _ast.walk(fn):
+        if (
+            isinstance(node, _ast.Call)
+            and isinstance(node.func, _ast.Name)
+            and node.func.id == "_preseed_team_flow_rows"
+        ):
+            preseed_line = node.lineno
+        if isinstance(node, _ast.With):
+            for item in node.items:
+                ctx = item.context_expr
+                if isinstance(ctx, _ast.Call) and isinstance(ctx.func, _ast.Name) and ctx.func.id == "app_session":
+                    tx_open_line = node.lineno
+        if (
+            isinstance(node, _ast.Constant)
+            and isinstance(node.value, str)
+            and "FROM app.stages" in node.value
+            and "FOR UPDATE" in node.value
+        ):
+            stage_line = max(stage_line, node.lineno)
+    assert preseed_line > 0 and tx_open_line > 0 and stage_line > 0, "the fence transaction shape changed"
+    assert preseed_line < tx_open_line, "the pre-seed must run before the fence transaction opens (R8-1)"
+    for node in _ast.walk(fn):
+        if (
+            isinstance(node, _ast.Call)
+            and isinstance(node.func, _ast.Attribute)
+            and node.func.attr == "init_participant_flow"
+        ):
+            assert node.lineno < stage_line, (
+                f"flow init at line {node.lineno} runs after the stage lock "
+                "inside submit_workspace_level - an INSERT under the stage lock re-creates "
+                "the R8-1 AB-BA cycle; use the pre-seed"
+            )
