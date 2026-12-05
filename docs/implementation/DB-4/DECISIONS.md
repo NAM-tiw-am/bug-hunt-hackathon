@@ -17,10 +17,10 @@ answered, the items they gate stay blocked as noted; independent work proceeds.
 | --- | --- | --- | --- | --- |
 | Q1 | Email identity: globally unique, or unique within a tenant? | Tenant-local ONLY if login gains a safe tenant-resolution mechanism (slug, never a raw unauthenticated UUID). Global answer → record decision, NO tenant-local index, raise retiring AUD-026 with the owner. Full consequences + preflight: AUTH_EMAIL_BRIEF.md §5/§4 | ANSWERED (recommended default) - **Activated 2026-12-04 under owner directive "fix everything in DB-4 scope"; pending owner ratification** (D-6) | Wave 3 activation: the `(tenant_id, lower(email))` unique index and any login contract change - ACTIVATED (0031 + LoginIn.tenant) |
 | Q2 | If tenant-local, what does a user enter/select at login? | Stable tenant slug/code (`app.tenants.slug`, unique today - `0001_init.sql:56-59`), resolved server-side; full option analysis: AUTH_EMAIL_BRIEF.md §3 | ANSWERED (recommended default) - **Activated 2026-12-04 under owner directive "fix everything in DB-4 scope"; pending owner ratification** (D-6) | Same as Q1 - ACTIVATED (additive `LoginIn.tenant`, non-enumerating) |
-| Q3 | Can one participant hold memberships in multiple events at once? | Yes (historical/multi-event support retained); explicit active-event selection with validated membership; never arbitrary `LIMIT 1` | PENDING | Final event-selection contract; see D-2 interim |
+| Q3 | Can one participant hold memberships in multiple events at once? | Yes (historical/multi-event support retained); explicit active-event selection with validated membership; never arbitrary `LIMIT 1` | **RESOLVED (2026-12-05, review round 3 M3)** - the explicit selection mechanism shipped: `app.participant_event_selections` (0035) + `GET /v1/me/events` + `POST /v1/me/events/{id}/activate` / `active/clear`, membership + tenant validated server-side; the D-2 deterministic ordering remains the fallback for unselected users | Final event-selection contract landed; see D-2b below |
 | Q4 | Confirm Archit remains owner of the migration-0003 event-ID uniqueness DDL | Preserve the existing TODO §6 assignment | PENDING (evidence supports preserving; see ARCHIT_STATUS.md) | Any reassignment/absorption of his migration |
 | Q5 | Block worker deletion while lease/result history references it? | RESTRICT/NO ACTION; retain evidence; keep nullable refs nullable where lifecycle requires | PENDING (recommended default assumed for the migration draft; see D-3) | Final delete semantics in migration 0029 |
-| Q6 | Add adjacent `challenge_commands.created_by` FK to DB-4 or track separately? | Track separately unless owner includes it | INCLUDED - **Activated 2026-12-04 under owner directive "fix everything in DB-4 scope"; pending owner ratification** (D-6): `fk_challenge_commands_created_by` (RESTRICT) landed in 0031 | 0031 (migration 0031_db4_tenant_scoped_email.sql) |
+| Q6 | Add adjacent `challenge_commands.created_by` FK to DB-4 or track separately? | Track separately unless owner includes it | INCLUDED - **Activated 2026-12-04 under owner directive "fix everything in DB-4 scope"; pending owner ratification** (D-6): `fk_challenge_commands_created_by` (RESTRICT) landed in **0034** (split out of 0031 by review round 2 M1's one-concern-per-migration rule) | 0034 (migration 0034_challenge_commands_created_by_fk.sql) |
 
 ## Orchestrator interim rulings (within approved scope, dated)
 
@@ -65,6 +65,32 @@ PR description):
   membership + tenant check, intentional ambiguity error rather than silent pick), or an
   owner-approved at-most-one-active-membership constraint. The deterministic ORDER BY
   remains correct input for either.
+
+### D-2b (2026-12-05, review round 3 M3) - Q3 resolved: the explicit selection shipped
+
+The round-3 reviewer required an explicit resolution before multi-event support is
+treated as complete; the selection mechanism (not the prohibition - the DB-4 event-scoped
+state deliberately supports multi-event rows) landed as slice 11:
+
+- **State**: `app.participant_event_selections (user_id PK -> app.users, event_id ->
+  app.events, selected_at)` (migration 0035), participant-writable in its OWN table with
+  the DML quartet grant for app_api - the selection cannot live on app.users because the
+  participant runtime role deliberately holds no UPDATE on that table (the PR-74 GT
+  isolation revoke); a missing row keeps the D-2 fallback ordering byte-for-byte.
+- **API**: `GET /v1/me/events` (both memberships + is_active), `POST
+  /v1/me/events/{event_id}/activate` (membership + tenant validated server-side, audited
+  `me.active_event_selected`), `POST /v1/me/events/active/clear` (audited
+  `me.active_event_cleared`; idempotent).
+- **Resolvers**: every D-2 site now prefers the selection
+  (`ORDER BY (t.event_id = sel.event_id) DESC NULLS LAST` before the live-first terms);
+  a selection whose membership is gone degrades to the fallback (LEFT JOIN), and event or
+  user deletion CASCADES the row away. The auto-scan's event-pinned site is unchanged.
+- **Tests**: test_db4_multi_event_isolation.py covers listing, activation overriding the
+  live-first fallback, invalid-event refusal, clear-to-fallback, and /v1/me + /v1/levels
+  following the selection.
+- **Residual (recorded)**: the participant SPA has no event-picker surface yet - the
+  mechanism is API-complete and tested; a visible selector for multi-event users is the
+  recorded UX follow-up.
 
 ### D-3 (2026-12-03, renumbered again 2026-12-04 pre-merge - audit F-003) - Migration filename and single-file scope
 
@@ -147,7 +173,9 @@ WAVE_LOG's wave3-activation entry):
   the same generic `AUTH_INVALID_CREDENTIALS` as a bad password. Slug omitted → the AEB
   §5.1 count-probe exactly: 0/1 matches → unchanged behavior; >1 → generic
   invalid-credentials (fail closed - never an arbitrary row, AEB §7).
-- **Q6 - adjacent `challenge_commands.created_by` FK: included.** 0031 adds
+- **Q6 - adjacent `challenge_commands.created_by` FK: included.** Originally drafted into
+  0031; review round 2 (M1, one-concern-per-migration) split it verbatim into its own
+  0034_challenge_commands_created_by_fk.sql, which adds
   `fk_challenge_commands_created_by FOREIGN KEY (created_by) REFERENCES app.users(id)
   ON DELETE RESTRICT` (Q5's recorded delete default; the nullable column stays nullable).
   The directive's "everything in DB-4 scope" supersedes the prior "track separately"
