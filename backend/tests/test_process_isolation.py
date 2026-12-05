@@ -1302,10 +1302,18 @@ def test_forbidden_env_scan_uses_token_boundaries():
     """W1-R1-a MINOR-3/4, W1-R1-b MINOR-4: GROUND_TRUTH_* spellings are
     forbidden; innocent names containing the letters GT (PGTARGETSESSIONATTRS,
     TARGET, PGTZ) must NOT brick the participant boot."""
-    from app.config import _forbidden_env_violations
+    from app.config import _forbidden_env_violations, is_forbidden_participant_env
 
     base = {"PATH": "/usr/bin", "HOME": "/root", "TARGET": "release", "PGTZ": "UTC", "PGTARGETSESSIONATTRS": "primary"}
-    monkeypatch_env = {**os.environ}
+    # The ambient pytest environment deliberately carries a harness secret
+    # (conftest sets JWT_SECRET_STAFF so the staff fixtures can exercise key
+    # separation exactly like production), so the fixture copies it with every
+    # forbidden name scrubbed out — the same convention as the subprocess
+    # launcher at the top of this file. What this test pins is the SCANNER's
+    # token-boundary precision, not the ambient environment's purity; without
+    # the scrub the copied harness secret would make the clean-env assertion
+    # below fail for a reason unrelated to what it exists to prove.
+    monkeypatch_env = {k: v for k, v in os.environ.items() if not is_forbidden_participant_env(k)}
     for name in ("TARGET", "PGTZ", "PGTARGETSESSIONATTRS"):
         monkeypatch_env.pop(name, None)
     monkeypatch_env.update(base)
@@ -1317,10 +1325,17 @@ def test_forbidden_env_scan_uses_token_boundaries():
         os.environ["GROUND_TRUTH_DB"] = "postgresql://x/y"
         os.environ["GT_URL"] = "postgresql://x/y"
         os.environ["SECRET_FOR_GT"] = "x"
+        # Review-audit round 1 also forbids the staff signing root (the shared
+        # Settings carries it, and the GT token-boundary scan cannot see it) —
+        # pin its detection here explicitly, since the harness environment is
+        # exactly the shape this check exists to catch: a staff root that
+        # reached a participant-shaped environment.
+        os.environ["JWT_SECRET_STAFF"] = "harness-value-never-a-real-secret"
         flagged = _forbidden_env_violations()
         assert any("GROUND_TRUTH_DB" in v for v in flagged)
         assert any("GT_URL" in v for v in flagged)
         assert any("SECRET_FOR_GT" in v for v in flagged)
+        assert any("JWT_SECRET_STAFF" in v for v in flagged)
     finally:
         os.environ.clear()
         os.environ.update(original)

@@ -133,10 +133,18 @@ def test_verify_split_script_runs_and_exits_zero_in_clean_env(tmp_path):
     # The frontend artifact check is environment-dependent: dist/ is
     # gitignored, so a fresh CI checkout without a prior build SKIPs it
     # (honestly, with the build instruction) — in a tree where the artifacts
-    # were built it must PASS.
-    artifacts_built = (REPO_ROOT / "frontend" / "dist" / "participant").is_dir() and (
-        REPO_ROOT / "frontend" / "dist" / "staff"
-    ).is_dir()
+    # were built it must PASS. The scan script itself ships with the frontend
+    # artifact-gates slice (10/10), so on THIS branch the check SKIPs whenever
+    # the script is absent — including in a tree where a developer has already
+    # built the artifacts locally. Gate the PASS expectation on BOTH the
+    # artifacts and the script, matching what verify_split's [f] check itself
+    # requires; otherwise a built-but-scriptless tree fails here spuriously.
+    scan_script_present = (REPO_ROOT / "scripts" / "check_participant_bundle.sh").is_file()
+    artifacts_built = (
+        scan_script_present
+        and (REPO_ROOT / "frontend" / "dist" / "participant").is_dir()
+        and (REPO_ROOT / "frontend" / "dist" / "staff").is_dir()
+    )
     if artifacts_built:
         assert "PASS  [f]" in result.stdout, result.stdout
     else:
