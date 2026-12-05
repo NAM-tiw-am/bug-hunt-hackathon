@@ -289,12 +289,12 @@ def run_self_test() -> int:
     # --- method-awareness cases (REM-002 review H-3 follow-up) ---------------
     case(
         "right method passes (POST on a POST-only route)",
-        "var x=api(`/v1/admin/events/${eventId}/assignment`,{method:\"POST\"});",
+        'var x=api(`/v1/admin/events/${eventId}/assignment`,{method:"POST"});',
         True,
     )
     case(
         "WRONG method fails (GET on a POST-only route — the review's example)",
-        "var x=api(`/v1/admin/events/${eventId}/assignment`,{method:\"GET\"});",
+        'var x=api(`/v1/admin/events/${eventId}/assignment`,{method:"GET"});',
         False,
     )
     case(
@@ -314,7 +314,9 @@ def run_self_test() -> int:
     )
     case(
         "method literal beyond the window (next call's method, 500 chars later) is not mis-associated",
-        'var a=api("/v1/auth/refresh");var pad="' + "x" * 500 + '";var b=api(`/v1/admin/events/${e}/assignment`,{method:"POST"});',
+        'var a=api("/v1/auth/refresh");var pad="'
+        + "x" * 500
+        + '";var b=api(`/v1/admin/events/${e}/assignment`,{method:"POST"});',
         False,
     )
     case(
