@@ -15,6 +15,12 @@ This was reproduced in a clean cloud environment (Linux, Node 22, Python 3.13, P
 Browser -> localhost:5173 (Vite) --proxy /v1, /health--> 127.0.0.1:8100 (FastAPI) -> PostgreSQL 127.0.0.1:5434
 ```
 
+> Split-stack update: on the REM-002 process split the admin console is its
+> own artifact — `npm run dev:staff` on `localhost:5174`, proxying ALL `/v1`
+> to the staff API on `127.0.0.1:8101` (`logs/staff-api.log`). A 502 on the
+> ADMIN console follows the same tree below with :8101/:5174 substituted;
+> the original participant-origin diagnosis is unchanged.
+
 `frontend/vite.config.ts`:
 
 ```ts
@@ -64,26 +70,27 @@ DB=bughunt PGUSER=pgadmin scripts/migrate.sh
 # 4. demo data. WARNING: --reset wipes existing data; use only on a dev database you can discard
 (cd backend && .venv/bin/python seed.py --reset)
 
-# 5. API: leave this terminal open
-cd backend && .venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8100
+# 5. processes: leave these terminals open (REM-002 process split)
+cd backend && env -u DATABASE_URL_GT -u DATABASE_URL_ADMIN .venv/bin/python -m uvicorn app.participant_app:app --host 127.0.0.1 --port 8100
 ```
 
-In a second terminal (background jobs; sign-in worked without it in testing):
+In two more terminals (staff/admin API on 8101; background jobs — sign-in worked without the evaluator in testing):
 
 ```bash
-cd backend && .venv/bin/python worker.py
+cd backend && DATABASE_URL_APP=postgresql+psycopg://admin_api:admin_api_dev@127.0.0.1:5434/bughunt DATABASE_URL_GT=postgresql+psycopg://gt_author:gt_author_dev@127.0.0.1:5434/bughunt .venv/bin/python -m uvicorn app.staff_app:app --host 127.0.0.1 --port 8101
+cd backend && DATABASE_URL_APP=postgresql+psycopg://evaluator_app:evaluator_app_dev@127.0.0.1:5434/bughunt DATABASE_URL_GT=postgresql+psycopg://gt_reader:gt_reader_dev@127.0.0.1:5434/bughunt .venv/bin/python evaluator_worker.py
 ```
 
 Keep `npm run dev` running in `frontend/`. Then sign in with `organizer@example.com` / `Dev-only!Passw0rd!` (dev-only seed account).
 
-If setup was already done once, `scripts/run_dev.sh --no-seed` starts the database, API and worker. Its logs are in `logs/api.log` and `logs/worker.log`.
+If setup was already done once, `scripts/run_dev.sh --no-seed` starts the database and all three processes. Its logs are in `logs/api.log`, `logs/staff-api.log` and `logs/worker.log`.
 
 ### Windows (not tested)
 
-The `.sh` scripts need a Bash environment; WSL is the simplest route. If the database is already set up natively, the API start command from `backend\` is:
+The `.sh` scripts need a Bash environment; WSL is the simplest route. If the database is already set up natively, the participant API start command from `backend\` is:
 
 ```powershell
-.venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port 8100
+.venv\Scripts\python -m uvicorn app.participant_app:app --host 127.0.0.1 --port 8100
 ```
 
 ## If the API will not stay up
@@ -113,8 +120,16 @@ serverMessage:
 
 This only improves the message. It does not fix the 502, and it has not been tested.
 
-## Verification checklist
+## Verification checklist (split-stack update)
 
-- [ ] `http://127.0.0.1:8100/health` shows `status: ok`, `database_app: up`, `database_gt: up`
-- [ ] `http://localhost:5173/health` shows the same (proves the proxy works)
-- [ ] Organizer sign-in opens `/admin` with no 502 errors
+Participant origin (the original scenario):
+
+- [ ] `http://127.0.0.1:8100/health` shows `status: ok`, `database_app: up`, and `database_gt: "owned-by-evaluator"` — an OWNERSHIP MARKER, not a probe: the participant process holds no GT credential, so this value is correct on a healthy split stack (the pre-split checklist demanding `database_gt: up` would fail a HEALTHY stack)
+- [ ] `http://localhost:5173/health` shows the same (proves the participant proxy works)
+- [ ] Participant sign-in works with no 502 errors
+
+Staff/admin origin (the post-split admin console — check this when the 502 is on `localhost:5174` or `/admin`):
+
+- [ ] `http://127.0.0.1:8101/health` shows `status: ok` and `database_app: up`
+- [ ] `http://localhost:5174/health` shows the same (proves the staff dev proxy works — the staff console runs `npm run dev:staff`, which proxies ALL `/v1` to :8101)
+- [ ] Organizer/admin sign-in opens `/admin` with no 502 errors; if it does not, read `logs/staff-api.log` (not `logs/api.log`)

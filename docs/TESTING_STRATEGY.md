@@ -1,4 +1,4 @@
-Status: describes the implementation as of 2026-11-28; exact-commit CI result remains pending for this branch
+Status: describes the implementation as of 2026-12-05 (REM-002 Waves 1-5 included); exact-commit CI result remains pending for this branch
 
 # Testing Strategy
 
@@ -6,15 +6,10 @@ The pyramid as actually implemented:
 
 - A pytest integration-heavy suite against real PostgreSQL.
 - Pure-function unit tests for the deterministic matcher and scoring math.
-- End-to-end journey scripts against a running stack: the legacy v1 loop and
-  the four-level flow (`scripts/e2e_journey.py` carries both sections;
-  `scripts/four_level_journey.py` walks the four-level flow standalone with
-  per-ticket L3/L4 scoring assertions).
-- Frontend type-check, build, lint, the lib-level `node --test` suites, and
-  the zero-dependency `renderToString` render-test harness under
-  `frontend/tests/render/` (real pages/components through the app's `api()`
-  with a mocked `fetch`: loading, error/retry, role and empty states; no
-  jsdom or Testing Library by repo decision).
+- Structural process-isolation tests (no database): participant fail-closed startup, import graph, route registries, allowlists (tests/test_process_isolation.py) plus the Wave 5 adversarial file (tests/test_adversarial_isolation.py: the evidence tool, compose/systemd manifests, the journey's 404 contract, the derived readiness item).
+- Per-role PostgreSQL grant-matrix tests (tests/test_db_role_grants.py): app_api gt-denied, gt_reader SELECT-only, gt_author write matrix — asserted against the real roles, not mocks.
+- End-to-end journey scripts against the RUNNING SPLIT STACK (participant API + staff API + evaluator): the legacy v1 loop and the four-level flow (`scripts/e2e_journey.py --staff-base` carries both sections and asserts the split; `scripts/four_level_journey.py` walks the four-level flow standalone with per-ticket L3/L4 scoring assertions, also split-stack aware).
+- Frontend type-check, build (two artifacts), lint, the lib-level `node --test` suites, the zero-dependency `renderToString` render-test harness under `frontend/tests/render/` (real pages/components through the app's `api()` with a mocked `fetch`: loading, error/retry, role and empty states; no jsdom or Testing Library by repo decision), server-rendered security regression tests, and a participant-artifact scan for staff markers.
 - The gt-isolation tests that assert the database boundary itself.
 
 The required workflow is `.github/workflows/ci.yml`. The advisory CodeQL workflow at `.github/workflows/codeql.yml` publishes code scanning feedback and is not a required check.
@@ -75,7 +70,7 @@ Because `matching.decide` is a pure function of (report, candidates, rule set, c
 
 ## 3. E2E journey (`scripts/e2e_journey.py`)
 
-Runs against a live stack (`bash scripts/run_dev.sh` first; API on 8100, worker draining). One participant-team-organizer-reviewer journey exercising the P0 paths:
+Runs against the live SPLIT stack (`bash scripts/run_dev.sh` first; participant API on 8100, staff API on 8101, evaluator draining). One participant-team-organizer-reviewer journey exercising the P0 paths. With `--staff-base` differing from `--base` (the CI and production shape), the journey additionally asserts the split contract: every staff route family 404s on the PARTICIPANT base (`/v1/admin`, `/v1/review`, `/v1/ops`, `/v1/testing` samples and the staff-owned `POST /v1/execution/jobs/{id}/cancel`), the participant `/health?detail=full` carries no staff worker/queue signals, and organizer/reviewer logins + step-ups run against the STAFF origin only.
 
 - Health probes real (both databases up).
 - Organizer lifecycle: event ready (readiness gate) -> live; stage seal -> arm -> start.
@@ -96,7 +91,11 @@ Runs against a live stack (`bash scripts/run_dev.sh` first; API on 8100, worker 
 Run:
 
 ```bash
-bash scripts/run_dev.sh && python scripts/e2e_journey.py   # pass --base for a remote stack
+# run_dev.sh starts the split stack: participant :8100 + staff :8101. The
+# journey needs BOTH bases (REM-002 review M-15: without --staff-base the
+# first organizer admin call hits the participant origin's 404 envelope).
+bash scripts/run_dev.sh && python scripts/e2e_journey.py --base http://127.0.0.1:8100 --staff-base http://127.0.0.1:8101
+# For a remote stack, pass --base/--staff-base explicitly.
 ```
 
 - Exit code 0 required; prints the checks-passed summary when green.
@@ -116,8 +115,9 @@ Automated:
   pages; loading, error/retry, role and empty states) against a mocked fetch.
   The submission-payload security regression (hostile markup is escaped)
   lives in this suite as well.
-- `npm run build` (runs `tsc -b && vite build`).
-- These are targeted rendering regression tests, not a full browser/component E2E suite.
+- `npm run build` (runs `tsc -b && vite build` for BOTH REM-002 artifacts: `dist/participant` and `dist/staff`).
+- `scripts/check_participant_bundle.sh`: greps the EMITTED participant bytes for staff markers (admin/review page modules, AdminShell, GT-authoring strings, `/v1/admin`, `/v1/review`, staff entry references, source maps). Fails CI on any hit; self-tested against fixture trees.
+- These are targeted rendering/boundary regression tests, not a full browser/component E2E suite.
 
 Safety greps that must stay clean:
 
@@ -138,25 +138,30 @@ Manual matrix (pre-event):
 
 ## 5. Ground-truth isolation tests
 
-Both verification layers are described in `GROUND_TRUTH_ISOLATION.md`:
+All four verification layers (see `GROUND_TRUTH_ISOLATION.md` and `docs/implementation/REM-002/`):
 
-- The psycopg role tests inside pytest (real `app_api` denial, positive gt_admin control).
+- Process isolation (no DB): tests/test_process_isolation.py — participant fail-closed startup on every forbidden env name, import-graph and route-registry boundaries, gt import allowlist, committed route inventories; tests/test_adversarial_isolation.py — the verify_split evidence tool, compose/systemd manifest assertions, the journey's 404 contract, the derived readiness item.
+- Grant matrix (PostgreSQL): tests/test_db_role_grants.py — the real roles' behavior: `app_api` gt-denied; `gt_reader` SELECT-only on exactly the four evaluator tables (denied writes/CREATE/hidden tests/app schema); `gt_author` INSERT/UPDATE on the five authoring tables (denied DELETE/TRUNCATE/CREATE/app schema).
+- Behavioral probes inside pytest: tests/test_gt_isolation.py.
 - The answer-key-not-served assertion in the e2e journey.
 
-Re-run the role tests against PRODUCTION after any database grant change; this is the `gt_isolation` readiness item.
+Re-run the role tests against PRODUCTION after any database grant change — `scripts/verify_split.py` bundles them for deployment use (check [g]); this is the `gt_isolation` readiness item, and the `gt_process_split` item additionally requires the full verify_split report with zero FAIL and zero SKIP.
 
 ## 6. CI wiring
 
-See `CI_CD_PIPELINE.md`. The committed workflow has eight logical jobs: secret scan, backend quality, the matrix guard, eight backend test shards, the backend coverage gate, backend e2e, frontend quality and source hygiene. Contract:
+See `CI_CD_PIPELINE.md`. The committed workflow has twelve logical jobs: secret scan, backend quality, the matrix guard, eight backend test shards, the backend coverage gate, process isolation, backend e2e on the split stack, frontend quality, option-b tests, challenge parity, source hygiene and container smoke. Contract:
 
 - `secret-scan`: gitleaks over the full pull-request commit range.
 - `backend-quality`: Ruff lint/format, Bandit and pip-audit.
 - `backend-test-matrix-guard`: fails in seconds when the shard matrix and `backend/tests` disagree in either direction (a file no shard runs, or a shard entry with no matching file). Required check in its own right.
-- `backend-test-shards`: eight pytest runners, each with its own PostgreSQL 17 service container and migrations (conftest is service-compatible: it calls `dev_db.sh`/`migrate.sh`, which need `psql` on PATH and `PGPORT=5433`).
+- `backend-test-shards`: eight pytest runners, each with its own PostgreSQL 17 service container and migrations (conftest is service-compatible: it calls `dev_db.sh`/`migrate.sh`, which need `psql` on PATH and `PGPORT=5433`); a REM-081 guard step fails the check when any `backend/tests/test_*.py` file is not referenced by the workflow.
 - `backend-tests`: combines the eight shard coverage artifacts and enforces the 80% combined branch and statement gate (4 points below the 84% combined total measured locally with `--cov=app --cov-branch`); this keeps the original backend tests check name.
-- `backend-e2e`: seeded PostgreSQL 17, API and worker, then the journey.
-- `frontend-quality`: npm audit, lint, rendering tests and production build on Node 22.
+- `process-isolation`: test_process_isolation.py (+ the Wave 5 adversarial file) with NO database, then `scripts/check_no_evaluator_split.sh --compose-check` (retired-acknowledgment guard + compose/Dockerfile structural assertions).
+- `backend-e2e`: seeded PostgreSQL 17 and the THREE-process split stack (participant :8100 / staff :8101 / evaluator), then the journeys with `--staff-base`.
+- `frontend-quality`: npm audit, lint, rendering tests, both production builds and the participant artifact scan on Node 22.
+- `option-b-tests` / `challenge-parity`: challenge-content gates.
 - `source-hygiene`: frontend em-dash and platform placeholder gates.
+- `container-smoke`: compose build + `up --wait` on dev-placeholder secrets, then `/health` (`database_app: up`) and a structured 401 login probe through the `app_api` role.
 - Check the exact pull-request head commit on GitHub; the successful upstream `main` run is not evidence that this branch passes. Record the branch's successful run as readiness evidence only after it completes (OPS-02: never let the live event be the first full run).
 
 ## 7. Pre-event test gate list
@@ -165,12 +170,13 @@ All of these must be green before the event goes live. They map to the seeded `a
 
 1. `load_test_50`: 50-user full-path load test passes the D1 thresholds (PERFORMANCE_AND_CAPACITY.md; report in `docs/LOAD_TEST_REPORT.md`, currently UNRUN).
 2. `gt_isolation`: role tests + answer-key check green against the production database.
-3. `backup_restore`: dump + restore rehearsal completed with measured RPO/RTO recorded in BACKUP_AND_RECOVERY.md Section 5 (currently UNRUN).
-4. `pen_test`: security review completed; high/critical closed (SECURITY_ARCHITECTURE.md Section 11 lists what is not yet covered).
-5. `challenge_audit`: two independent reviewers certified the challenge for unplanned defects (INT-02 pre-flight).
-6. `dry_run`: full dry run with real users on the venue network (OPS-02).
-7. `rules_published`: rules, privacy notice and consent flows published and frozen.
-8. `runbooks`: event-day runbook rehearsed; roles assigned.
+3. `gt_process_split` (evidence-derived, REM-002): `python3 scripts/verify_split.py` run in the DEPLOYMENT environment with every check PASS and the DB role-matrix check not SKIPped; the generated `docs/implementation/REM-002/EVIDENCE.md` is attached before the item may be checked.
+4. `backup_restore`: dump + restore rehearsal completed with measured RPO/RTO recorded in BACKUP_AND_RECOVERY.md Section 5 (currently UNRUN).
+5. `pen_test`: security review completed; high/critical closed (SECURITY_ARCHITECTURE.md Section 11 lists what is not yet covered).
+6. `challenge_audit`: two independent reviewers certified the challenge for unplanned defects (INT-02 pre-flight).
+7. `dry_run`: full dry run with real users on the venue network (OPS-02).
+8. `rules_published`: rules, privacy notice and consent flows published and frozen.
+9. `runbooks`: event-day runbook rehearsed; roles assigned.
 
 Per-suite gates for every code change:
 

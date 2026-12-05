@@ -1,9 +1,10 @@
-Status: describes the implementation as of 2026-11-22
+Status: describes the implementation as of 2026-12-05 (REM-002 process split included)
 
 # Product Spec: Web Sections (Fall Back platform, v1)
 
 This document inventories every user-facing surface that actually exists in the
-frontend (`frontend/src/App.tsx` and `frontend/src/pages/`), the states each
+frontend (`frontend/src/ParticipantApp.tsx` + `frontend/src/StaffApp.tsx` and
+`frontend/src/pages/`), the states each
 surface supports, and the API behaviors each surface exposes to its role. It is
 a description of the built product, not a wish list. Anything not built is
 listed in "Not implemented in v1" at the end.
@@ -12,10 +13,18 @@ Supporting reading: `docs/FRONTEND_DESIGN_DIRECTION.md` (visual system), the
 routers under `backend/app/routers/` (endpoint behavior), and
 `docs/AI_TOOLING_RESEARCH_AND_DECISION.md` (why AI-assisted scoring is off).
 
+REM-002 note (2026-12-05): the single SPA described below is now TWO build
+artifacts — `frontend/dist/participant` (public + participant surfaces only;
+entry `index.html` -> `ParticipantApp.tsx`) and `frontend/dist/staff`
+(reviewer + organizer/admin surfaces; entry `admin.html` -> `StaffApp.tsx`).
+The per-surface descriptions below remain accurate; route OWNERSHIP follows
+the split (reviewer/admin sections are served from the admin origin only).
+
 ## 1. Platform-wide behaviors
 
 These apply to every surface and come from the API pipeline
-(`backend/app/main.py`, `backend/app/errors.py`, `frontend/src/lib/api.ts`).
+(`backend/app/http_stack.py` mounted by `app/participant_app.py` and
+`app/staff_app.py`, `backend/app/errors.py`, `frontend/src/lib/api.ts`).
 
 - Error envelope. Every failure is a single JSON shape:
   `{error: {code, message, request_id, details}}`. The frontend normalizes it
