@@ -59,7 +59,7 @@ arrival order and refreshes every 8 seconds.
 
 ## 3. How to evaluate a report
 
-Reproduce first, always. The challenge app runs locally (`npm install`,
+Reproduce first, always. The challenge app runs locally (`npm ci`,
 `npm start`, http://localhost:4173). You have the same files the teams have.
 For any report that will receive an acceptance or a rejection, reproduce the
 symptom on your own copy before recording the decision. A report you could
