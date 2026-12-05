@@ -41,7 +41,15 @@ from app import auto_submit, flow
 from app.db import app_session, db_now
 from conftest import ADMIN_URL, login
 from fastapi.testclient import TestClient
-from flow_helpers import enter_workspace, flow_client, go_live, lock_repo, open_level_window, submit_empty
+from flow_helpers import (
+    enter_workspace,
+    flow_client,
+    go_live,
+    lock_repo,
+    open_level_window,
+    organizer_client,
+    submit_empty,
+)
 from sqlalchemy import create_engine as _admin_create_engine
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -968,3 +976,232 @@ def test_draft_save_with_stale_version_maps_to_412_conflict(world, client):
     draft_a = _draft_row(ctx["event_a"], ctx["multi_id"], 1)
     assert draft_a is not None and draft_a["version"] == 2
     assert draft_a["payload"]["flags"][0]["title"] == "Two-tab draft flag, winning tab"
+
+
+# --- review round 3 (2026-12-05) --------------------------------------------
+
+
+def _report_body(**over):
+    body = {
+        "kind": "bug_report",
+        "file_path": "http/routes/notes.js",
+        "line_start": 44,
+        "line_end": 46,
+        "category": "data_handling",
+        "title": "Delete uses author id as note id",
+        "description": "The delete route passes note.author_id into a query that matches by note id, so the wrong note disappears.",
+        "evidence": "DELETE /api/notes/2 removed note 1 for user id 1.",
+    }
+    body.update(over)
+    return body
+
+
+def _provision_classic_round_for_b(ctx) -> None:
+    """Give event B a submittable classic round: a 'main' stage (active,
+    open window), a published challenge version, one challenge file and a
+    team_b assignment — the minimum POST /v1/submissions needs."""
+    with app_session() as s:
+        stage_b = str(uuid.uuid4())
+        s.execute(
+            text(
+                "INSERT INTO app.stages (id, event_id, name, kind, ordinal, status, starts_at, ends_at, config) "
+                "VALUES (CAST(:i AS uuid), CAST(:e AS uuid), 'DB-4 B Main Challenge', 'main', 1, 'active', "
+                "now() - interval '1 hour', now() + interval '2 hours', CAST(:c AS jsonb))"
+            ),
+            {"i": stage_b, "e": ctx["event_b"], "c": json.dumps({})},
+        )
+        cv_b = str(uuid.uuid4())
+        s.execute(
+            text(
+                "INSERT INTO app.challenge_versions (id, event_id, slug, title, version, status, published_at) "
+                "VALUES (CAST(:i AS uuid), CAST(:e AS uuid), :slug, 'DB-4 B classic challenge', 1, 'published', now())"
+            ),
+            {"i": cv_b, "e": ctx["event_b"], "slug": f"db4-classic-{uuid.uuid4().hex[:8]}"},
+        )
+        s.execute(
+            text(
+                "INSERT INTO app.challenge_files (id, challenge_version_id, path, lang, content, sha256, size_bytes, line_count) "
+                "VALUES (CAST(:i AS uuid), CAST(:cv AS uuid), 'http/routes/notes.js', 'js', "
+                "'module.exports = {};', :sha, 21, 1)"
+            ),
+            {"i": str(uuid.uuid4()), "cv": cv_b, "sha": "0" * 64},
+        )
+        s.execute(
+            text(
+                "INSERT INTO app.assignments (id, event_id, stage_id, challenge_version_id, team_id) "
+                "VALUES (CAST(:i AS uuid), CAST(:e AS uuid), CAST(:st AS uuid), CAST(:cv AS uuid), CAST(:t AS uuid))"
+            ),
+            {"i": str(uuid.uuid4()), "e": ctx["event_b"], "st": stage_b, "cv": cv_b, "t": ctx["team_b"]},
+        )
+
+
+def test_general_submissions_route_idempotency_is_event_scoped(world, client):
+    """Review round 3 (M1): the GENERAL POST /v1/submissions route honors the
+    0033 event-scoped idempotency contract — a client key reused across two
+    events yields ONE submission per event with each event's own receipt
+    (never the other event's receipt, never a cross-event
+    IDEMPOTENCY_CONFLICT), and the same key within one event still replays
+    that event's receipt.
+
+    The pre-fix lookup matched (author_id, idempotency_key) only: event B's
+    request found event A's row first — with a same payload it replayed A's
+    receipt as the answer to B's request; with a different payload it raised
+    a bogus IDEMPOTENCY_CONFLICT. Both cross-event outcomes were wrong."""
+    ctx = world
+    # Advance event A's seeded main (classic) stage to active through the
+    # admin controls (seal -> arm -> start), exactly like conftest's
+    # participant_client does for the single-event suites: the general
+    # submissions route serves the classic round, which is still 'draft'
+    # after go_live().
+    oc = organizer_client(client)
+    with app_session() as s:
+        main_stage = str(
+            s.execute(
+                text("SELECT id FROM app.stages WHERE event_id = CAST(:e AS uuid) AND kind = 'main'"),
+                {"e": ctx["event_a"]},
+            ).scalar_one()
+        )
+    for action in ("seal", "arm", "start"):
+        oc.post(f"/v1/admin/stages/{main_stage}/control", json={"action": action, "reason": "test setup"}).raise_for_status()
+
+    pc = flow_client(client, MULTI_EMAIL)
+    key = f"gen-idem-{uuid.uuid4().hex[:12]}"
+
+    # Default resolution: A is the live event; A's classic round is now active.
+    r_a = pc.post("/v1/submissions", json=_report_body(), headers={"Idempotency-Key": key})
+    assert r_a.status_code == 202, r_a.text
+    receipt_a = r_a.json()
+    assert receipt_a["replay"] is not True
+
+    # Flip the live event to B and give B a submittable classic round.
+    with app_session() as s:
+        s.execute(text("UPDATE app.events SET status = 'draft' WHERE id = CAST(:e AS uuid)"), {"e": ctx["event_a"]})
+        s.execute(text("UPDATE app.events SET status = 'live' WHERE id = CAST(:e AS uuid)"), {"e": ctx["event_b"]})
+    _provision_classic_round_for_b(ctx)
+
+    # Same key, DIFFERENT payload (from A's), as B's FIRST submission: the
+    # per-event key namespace is free in B, so B must receive its OWN fresh
+    # submission — the pre-fix code found A's row first and answered this
+    # with a bogus IDEMPOTENCY_CONFLICT born in another event.
+    r_b = pc.post(
+        "/v1/submissions",
+        json=_report_body(title="A different report entirely"),
+        headers={"Idempotency-Key": key},
+    )
+    assert r_b.status_code == 202, r_b.text
+    receipt_b = r_b.json()
+    assert receipt_b["replay"] is not True, "a cross-event key reuse must NOT replay event A's receipt"
+    assert receipt_b["submission_id"] != receipt_a["submission_id"]
+    assert receipt_b["receipt_code"] != receipt_a["receipt_code"]
+
+    # Same key, A's ORIGINAL payload, in event B: now a REAL within-B
+    # conflict (B's own row holds a different payload) — the conflict is
+    # B's own business, never A's.
+    r_conflict = pc.post("/v1/submissions", json=_report_body(), headers={"Idempotency-Key": key})
+    assert r_conflict.status_code == 409, r_conflict.text
+    assert r_conflict.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+
+    # Each event holds exactly its own row; A's row was never re-returned.
+    rows = _rows(
+        "SELECT event_id, receipt_code FROM app.submissions "
+        "WHERE author_id = CAST(:u AS uuid) AND idempotency_key = :k",
+        {"u": ctx["multi_id"], "k": key},
+    )
+    by_event = {str(r["event_id"]): r for r in rows}
+    assert set(by_event) == {ctx["event_a"], ctx["event_b"]}
+    assert by_event[ctx["event_a"]]["receipt_code"] == receipt_a["receipt_code"]
+    assert by_event[ctx["event_b"]]["receipt_code"] == receipt_b["receipt_code"]
+
+    # Same key, same event (B), same payload as B's own: still a replay of
+    # THAT event's receipt.
+    r_replay = pc.post(
+        "/v1/submissions",
+        json=_report_body(title="A different report entirely"),
+        headers={"Idempotency-Key": key},
+    )
+    assert r_replay.status_code == 202, r_replay.text
+    body = r_replay.json()
+    assert body["replay"] is True
+    assert body["receipt_code"] == by_event[ctx["event_b"]]["receipt_code"]
+
+
+def test_explicit_active_event_selection_routes_participant_surfaces(world, client):
+    """Review round 3 (M3): a multi-event account can EXPLICITLY select which
+    event the API serves, with server-side membership + tenant validation.
+
+    GET /v1/me/events lists both memberships with the active flag;
+    POST /v1/me/events/{id}/activate routes /v1/me and /v1/levels to the
+    selected event even when the deterministic fallback would pick the other
+    live event; clearing the selection restores the fallback. Activating an
+    event the caller has no membership in is refused."""
+    ctx = world
+    # Both events live, B strictly newer: the D-2 fallback serves B.
+    with app_session() as s:
+        s.execute(text("UPDATE app.events SET status = 'live' WHERE id = CAST(:e AS uuid)"), {"e": ctx["event_b"]})
+    a_stages = _level_stage_ids(ctx["event_a"])
+    b_stages = _level_stage_ids(ctx["event_b"])
+
+    pc = flow_client(client, MULTI_EMAIL)
+
+    listing = pc.get("/v1/me/events")
+    assert listing.status_code == 200, listing.text
+    events = listing.json()
+    assert {e["event_id"] for e in events} == {ctx["event_a"], ctx["event_b"]}
+    assert all(e["is_active"] is False for e in events), "no selection exists yet"
+    assert {e["event_id"]: e["team_id"] for e in events}[ctx["event_a"]] == ctx["team_a"]
+
+    # Fallback first: /v1/levels serves B (live + newer).
+    assert [lvl["stage_id"] for lvl in pc.get("/v1/levels").json()["levels"]] == b_stages
+
+    # Explicit selection: A wins even though B is live and newer.
+    act = pc.post(f"/v1/me/events/{ctx['event_a']}/activate")
+    assert act.status_code == 200, act.text
+    assert act.json()["event_id"] == ctx["event_a"]
+
+    listed = {e["event_id"]: e for e in pc.get("/v1/me/events").json()}
+    assert listed[ctx["event_a"]]["is_active"] is True
+    assert listed[ctx["event_b"]]["is_active"] is False
+
+    me = pc.get("/v1/me").json()
+    assert me["team"]["event_id"] == ctx["event_a"], "the explicit selection must override the live-first fallback"
+    assert [lvl["stage_id"] for lvl in pc.get("/v1/levels").json()["levels"]] == a_stages
+
+    # Selecting an event without a membership is refused, selection unchanged.
+    bogus = pc.post(f"/v1/me/events/{uuid.uuid4()}/activate")
+    assert bogus.status_code == 403, bogus.text
+    assert pc.get("/v1/me").json()["team"]["event_id"] == ctx["event_a"]
+
+    # Clearing restores the deterministic fallback (B, live + newer).
+    cleared = pc.post("/v1/me/events/active/clear")
+    assert cleared.status_code == 200, cleared.text
+    assert [lvl["stage_id"] for lvl in pc.get("/v1/levels").json()["levels"]] == b_stages
+    assert all(e["is_active"] is False for e in pc.get("/v1/me/events").json())
+
+    # The selection is per user, server-side state (not a request parameter):
+    # re-activating A then reading progress through the API follows A.
+    pc.post(f"/v1/me/events/{ctx['event_a']}/activate").raise_for_status()
+    progress = pc.get("/v1/progress").json()
+    assert progress["teammates"], "A's roster (the seeded team) is served under the explicit selection"
+
+
+def test_admin_repo_override_scopes_the_level_unlock_to_its_event(world, client):
+    """Review round 3 (m3): an admin repo-lock override in event A unlocks
+    ONLY event A's participant progress. The bulk participant-progress UPDATE
+    keys on the team + event; a user holding memberships in events A and B
+    must keep B's level locked when A is overridden."""
+    ctx = world
+    # Both levels start locked for the multi user in both events (the world
+    # fixture asserts this on creation; assert here for the test's own contract).
+    assert _level_status(ctx["event_a"], ctx["multi_id"], 1) == "locked"
+    assert _level_status(ctx["event_b"], ctx["multi_id"], 1) == "locked"
+
+    oc = organizer_client(client)
+    r = oc.post(
+        f"/v1/admin/teams/{ctx['team_a']}/repo-lock",
+        json={"option_key": "A", "reason": "review round 3 m3: unlock event A only"},
+    )
+    assert r.status_code == 200, r.text
+
+    # Event A unlocked; event B untouched.
+    assert _level_status(ctx["event_a"], ctx["multi_id"], 1) == "available", "A's L1 must unlock"
+    assert _level_status(ctx["event_b"], ctx["multi_id"], 1) == "locked", "B's L1 must stay locked"
