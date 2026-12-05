@@ -449,7 +449,12 @@ export function SidequestSection({ eventId, role }: { eventId: string; role: str
           </div>
         )}
 
-        {needsConfirm && (
+        {/* F-03 (audit): the panel used to render only after an action had
+            already failed with ADMIN_STEP_UP_REQUIRED, while every authoring
+            button is disabled until the session is elevated - a circular gate
+            with no entry point. Offer the confirmation up front, like the
+            Challenges/Setup pages do. */}
+        {canAct && (
           <StepUpPanel stepUpUntil={stepUpUntil} onStepUp={setStepUpUntil} nowMs={nowMs}
             note="Confirm your identity to save or publish the side quest." />
         )}

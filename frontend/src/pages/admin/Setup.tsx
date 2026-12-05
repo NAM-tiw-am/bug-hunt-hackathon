@@ -34,6 +34,13 @@ interface Participant {
   created_at: string
 }
 
+/** One page of the cursor-paginated roster endpoint (F-09). */
+interface ParticipantPage {
+  participants: Participant[]
+  next_cursor: string | null
+  total: number
+}
+
 interface ConfigRevision {
   version: number
   config: Record<string, unknown>
@@ -48,6 +55,13 @@ const EMPTY_TEAMS: Team[] = []
 const EMPTY_PARTICIPANTS: Participant[] = []
 
 const TIME_REASONS = ['ACCOMMODATION', 'OUTAGE', 'DEVICE_FAILURE', 'OTHER'] as const
+
+// The roster endpoint caps every page at 500 rows (F-09); follow the cursor
+// chain instead of a single unpaginated request, with a safety bound so a
+// pathological roster cannot loop forever. The dropdown lists the full roster
+// up to this bound and says so when it stops early.
+const PARTICIPANT_PAGE_LIMIT = 500
+const PARTICIPANT_MAX_PAGES = 40
 
 export default function AdminSetup() {
   const { user } = useAuth()
@@ -77,9 +91,27 @@ export default function AdminSetup() {
     queryFn: () => api<{ teams: Team[] }>(`/v1/admin/events/${eventId}/teams`),
     enabled: !!eventId,
   })
+  // F-09: the roster endpoint is cursor-paginated with a hard 500-row page
+  // cap; a single unpaginated request silently truncated the selector beyond
+  // the first page. Follow the cursor chain (distinct query key so this full
+  // fetch never fights the Participants page's paged cache).
   const participantsQ = useQuery({
-    queryKey: ['admin-participants', eventId],
-    queryFn: () => api<{ participants: Participant[] }>(`/v1/admin/events/${eventId}/participants`),
+    queryKey: ['admin-participants-full', eventId],
+    queryFn: async (): Promise<{ participants: Participant[]; total: number; truncated: boolean }> => {
+      const rows: Participant[] = []
+      let cursor: string | null = null
+      let total = 0
+      for (let page = 0; page < PARTICIPANT_MAX_PAGES; page += 1) {
+        const params = new URLSearchParams({ limit: String(PARTICIPANT_PAGE_LIMIT) })
+        if (cursor) params.set('cursor', cursor)
+        const data = await api<ParticipantPage>(`/v1/admin/events/${eventId}/participants?${params.toString()}`)
+        rows.push(...data.participants)
+        total = data.total
+        cursor = data.next_cursor
+        if (!cursor) break
+      }
+      return { participants: rows, total, truncated: cursor !== null }
+    },
     enabled: !!eventId,
   })
   const configQ = useQuery({
@@ -102,7 +134,7 @@ export default function AdminSetup() {
   const [configDirty, setConfigDirty] = useState(false)
   const [configReason, setConfigReason] = useState('')
   const [freezeConfig, setFreezeConfig] = useState(false)
-  const [timeForm, setTimeForm] = useState({ delta: '300', reason: 'OUTAGE', user_id: '' })
+  const [timeForm, setTimeForm] = useState({ delta: '300', reason: 'OUTAGE', reason_text: '', user_id: '' })
   const [scoreForm, setScoreForm] = useState({ team_id: '', points: '', reason: '', confirmed: false })
 
   useEffect(() => {
@@ -121,7 +153,7 @@ export default function AdminSetup() {
     setConfigDirty(false)
     setConfigReason('')
     setFreezeConfig(false)
-    setTimeForm({ delta: '300', reason: 'OUTAGE', user_id: '' })
+    setTimeForm({ delta: '300', reason: 'OUTAGE', reason_text: '', user_id: '' })
     setScoreForm({ team_id: '', points: '', reason: '', confirmed: false })
     setNewTeamJoinCode(null)
     setShowTeamJoinCode(false)
@@ -214,7 +246,10 @@ export default function AdminSetup() {
 
   async function adjustTime(e: React.FormEvent) {
     e.preventDefault()
-    if (!eventId || !stageId) return
+    // The endpoint requires step-up verification for every staff role, so the
+    // submit stays gated on the elevation window opened by the panel above
+    // (F-02: organizers previously had no way to elevate on this page).
+    if (!eventId || !stageId || !elevated) return
     setBusy(true)
     clearMessages()
     try {
@@ -224,6 +259,9 @@ export default function AdminSetup() {
           stage_id: stageId,
           delta_seconds: Number(timeForm.delta),
           reason_code: timeForm.reason,
+          // F-02: the backend model requires a free-text audit reason
+          // (3..500 chars) that this form never sent.
+          reason: timeForm.reason_text.trim(),
           user_id: timeForm.user_id || null,
         },
       })
@@ -308,14 +346,12 @@ export default function AdminSetup() {
 
       {eventId && (
         <>
-          {isAdmin && (
-            <StepUpPanel
-              stepUpUntil={stepUpUntil}
-              onStepUp={setStepUpUntil}
-              nowMs={nowMs}
-              note="Team creation and manual score adjustments require admin access and a fresh password confirmation."
-            />
-          )}
+          <StepUpPanel
+            stepUpUntil={stepUpUntil}
+            onStepUp={setStepUpUntil}
+            nowMs={nowMs}
+            note="Time adjustments require a fresh password confirmation for every staff role; team creation and manual score adjustments additionally require admin access."
+          />
 
           <div className="grid-2">
             <Panel
@@ -337,9 +373,12 @@ export default function AdminSetup() {
                   <input id="stage-name" className="input" minLength={2} maxLength={120} required value={stageForm.name} onChange={(e) => setStageForm({ ...stageForm, name: e.target.value })} />
                 </Field>
                 <div className="grid-2">
-                  <Field label="Stage kind" htmlFor="stage-kind" required>
+                  <Field label="Stage kind" htmlFor="stage-kind" required hint="Only main stages can be created here; the four level stages come from the bootstrap flow.">
                     <select id="stage-kind" className="select" value={stageForm.kind} onChange={(e) => setStageForm({ ...stageForm, kind: e.target.value })}>
-                      <option value="main">main</option><option value="practice">practice</option><option value="bonus">bonus</option>
+                      {/* F-04: the backend rejects every kind except main here
+                          ("Only main stages can be created here; use level
+                          bootstrap."), so only main is offered. */}
+                      <option value="main">main</option>
                     </select>
                   </Field>
                   <Field label="Grace seconds" htmlFor="stage-grace">
@@ -445,13 +484,22 @@ export default function AdminSetup() {
                     {stages.map((stage) => <option key={stage.id} value={stage.id}>{stage.name} ({stage.status})</option>)}
                   </select>
                 </Field>
-                <Field label="Time delta (seconds)" htmlFor="time-delta" required>
-                  <input id="time-delta" className="input mono-input" type="number" min={-86400} max={86400} step={1} required value={timeForm.delta} onChange={(e) => setTimeForm({ ...timeForm, delta: e.target.value })} />
+                <Field label="Time delta (seconds)" htmlFor="time-delta" required
+                  hint="The server accepts ±3600 seconds per adjustment.">
+                  {/* F-02: the input advertised ±86400 while the server caps
+                      the absolute delta at 3600 seconds; keep the bounds in
+                      step with the documented per-action ceiling. */}
+                  <input id="time-delta" className="input mono-input" type="number" min={-3600} max={3600} step={1} required value={timeForm.delta} onChange={(e) => setTimeForm({ ...timeForm, delta: e.target.value })} />
                 </Field>
-                <Field label="Reason" htmlFor="time-reason" required>
+                <Field label="Reason code" htmlFor="time-reason" required>
                   <select id="time-reason" className="select" value={timeForm.reason} onChange={(e) => setTimeForm({ ...timeForm, reason: e.target.value })}>
                     {TIME_REASONS.map((reason) => <option key={reason}>{reason}</option>)}
                   </select>
+                </Field>
+                <Field label="Reason (audit trail)" htmlFor="time-reason-text" required>
+                  {/* F-02: the backend model requires a free-text reason; the
+                      code dropdown alone made every submission a 422. */}
+                  <input id="time-reason-text" className="input" minLength={3} maxLength={500} required value={timeForm.reason_text} onChange={(e) => setTimeForm({ ...timeForm, reason_text: e.target.value })} />
                 </Field>
                 <Field label="Participant (optional)" htmlFor="time-participant">
                   <select id="time-participant" className="select" value={timeForm.user_id} onChange={(e) => setTimeForm({ ...timeForm, user_id: e.target.value })}>
@@ -460,7 +508,13 @@ export default function AdminSetup() {
                   </select>
                 </Field>
               </div>
-              <Button type="submit" variant="primary" disabled={busy || !stageId || Number(timeForm.delta) === 0}>Record time adjustment</Button>
+              {participantsQ.data?.truncated && (
+                <p className="muted small" role="note">
+                  Roster larger than {PARTICIPANT_MAX_PAGES * PARTICIPANT_PAGE_LIMIT} entries; only the first {participants.length} are listed in the selector above.
+                </p>
+              )}
+              <Button type="submit" variant="primary" disabled={busy || !elevated || !stageId || Number(timeForm.delta) === 0 || timeForm.reason_text.trim().length < 3}>Record time adjustment</Button>
+              {!elevated && <p className="muted small">Confirm your password above to record a time adjustment.</p>}
             </form>
           </Panel>
 

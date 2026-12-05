@@ -106,6 +106,7 @@ let savedFetch = null
  * with { exposeAuthContext: true }.
  */
 const AUTH_CONTEXT_PROP = '__bhctfRenderHarnessAuthContext'
+const SELECTED_EVENT_CONTEXT_PROP = '__bhctfRenderHarnessSelectedEventContext'
 
 function exposeAuthContextPlugin() {
   return {
@@ -115,6 +116,22 @@ function exposeAuthContextPlugin() {
       if (id.split('?')[0].endsWith('/src/lib/auth.tsx')) {
         return {
           code: `${code}\n;globalThis.${AUTH_CONTEXT_PROP} = AuthContext;\n`,
+          map: null,
+        }
+      }
+      return undefined
+    },
+  }
+}
+
+function exposeSelectedEventContextPlugin() {
+  return {
+    name: 'render-harness-expose-selected-event-context',
+    enforce: 'post',
+    transform(code, id) {
+      if (id.split('?')[0].endsWith('/src/admin/SelectedEvent.tsx')) {
+        return {
+          code: `${code}\n;globalThis.${SELECTED_EVENT_CONTEXT_PROP} = SelectedEventContext;\n`,
           map: null,
         }
       }
@@ -137,11 +154,34 @@ export function exposedAuthContext() {
     throw new Error('render harness: start the harness with { exposeAuthContext: true } before reading the context')
   }
   return ctx
-} 
+}
 
 /** Drop the side-channel property after the tests in a file finished. */
 export function clearExposedAuthContext() {
   delete globalThis[AUTH_CONTEXT_PROP]
+}
+
+/**
+ * The real SelectedEventContext object from src/admin/SelectedEvent.tsx (the
+ * same object SelectedEventProvider feeds). Only available on a harness
+ * started with { exposeSelectedEventContext: true }; tests use it to render a
+ * page with a CONTROLLED selected event while keeping the real hook wiring
+ * (the context object itself is module-private by design: pages consume it
+ * through useSelectedEvent()). The value shape is SelectedEventContextValue
+ * (events/event/eventId/setEventId/selectCreatedEvent/isLoading/isError/
+ * error/refetch).
+ */
+export function exposedSelectedEventContext() {
+  const ctx = globalThis[SELECTED_EVENT_CONTEXT_PROP]
+  if (!ctx) {
+    throw new Error('render harness: start the harness with { exposeSelectedEventContext: true } before reading the context')
+  }
+  return ctx
+}
+
+/** Drop the side-channel property after the tests in a file finished. */
+export function clearExposedSelectedEventContext() {
+  delete globalThis[SELECTED_EVENT_CONTEXT_PROP]
 }
 
 /**
@@ -150,7 +190,10 @@ export function clearExposedAuthContext() {
  * servers keep isolation simple at ~40ms each. Keep the server alive
  * across a file's tests only if its modules hold no per-test state.
  */
-export async function startHarness({ exposeAuthContext = false } = {}) {
+export async function startHarness({ exposeAuthContext = false, exposeSelectedEventContext = false } = {}) {
+  const plugins = []
+  if (exposeAuthContext) plugins.push(exposeAuthContextPlugin())
+  if (exposeSelectedEventContext) plugins.push(exposeSelectedEventContextPlugin())
   const server = await createServer({
     configFile: './vite.config.ts',
     // `ws: false` is load-bearing in Vite 8: middlewareMode alone still spins
@@ -163,7 +206,7 @@ export async function startHarness({ exposeAuthContext = false } = {}) {
     server: { middlewareMode: true, ws: false },
     appType: 'custom',
     logLevel: 'error',
-    plugins: exposeAuthContext ? [exposeAuthContextPlugin()] : [],
+    plugins,
   })
   const load = (path) => server.ssrLoadModule(path)
   const stop = () => server.close()

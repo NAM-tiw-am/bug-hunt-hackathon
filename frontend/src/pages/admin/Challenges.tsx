@@ -147,6 +147,10 @@ export default function AdminChallenges() {
 
   async function publishChallenge(e: React.FormEvent) {
     e.preventDefault()
+    // F-05: the endpoint requires step-up verification (admin.py
+    // publish_challenge depends on step_up_verified); never let the submit
+    // fire outside the elevation window opened by the panel above.
+    if (!elevated) return
     await guard(() =>
       api<{ ok: boolean }>(`/v1/admin/challenges/${challengeId}/publish`, {
         method: 'POST',
@@ -183,9 +187,10 @@ export default function AdminChallenges() {
         <span className="exhibit-num">CHALLENGE TOOLS</span>
         <h1 className="display" style={{ margin: 0, fontSize: 'clamp(1.6rem, 4vw, 2.4rem)' }}>Challenge content</h1>
         <p className="muted small" style={{ maxWidth: '78ch' }}>
-          The API exposes no challenge-version listing endpoint, so ids created here are kept in this browser and
-          can also be pasted by hand. Creating, uploading and freezing content requires a fresh identity
-          confirmation (step-up); publishing needs a stage to attach to.
+          The API lists challenge versions per event (GET /v1/admin/events/{'{'}event_id{'}'}/challenges) and the
+          ground-truth tabs on this page pick from that list. Ids created on this tab are additionally kept in this
+          browser and can be pasted by hand. Creating, uploading and freezing content requires a fresh identity
+          confirmation (step-up); publishing needs the same confirmation plus a stage to attach to.
         </p>
         <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
           <div className="field" style={{ width: 320, maxWidth: '100%' }}>
@@ -267,7 +272,7 @@ export default function AdminChallenges() {
               </form>
             </Panel>
 
-            <Panel exhibit="EX-03" title="Publish to a stage">
+            <Panel exhibit="EX-03" title="Publish to a stage" actions={!elevated ? <StepUpGateHint /> : undefined}>
               <form onSubmit={publishChallenge} className="stack" style={{ gap: 12 }}>
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
                   <Field label="Challenge version id" htmlFor="pub-ch">
@@ -285,8 +290,11 @@ export default function AdminChallenges() {
                   </Field>
                 </div>
                 <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
-                  <Button type="submit" disabled={busy || !publishStage || !challengeId}>Publish and assign</Button>
-                  <span className="muted small">Requires the version to be sealed (frozen). No step-up needed; this is an organizer action.</span>
+                  {/* F-05: the backend requires step-up for publish even though
+                      the call is organizer-level; gate the control like the
+                      create/upload/freeze siblings instead of failing at 403. */}
+                  <Button type="submit" disabled={busy || !elevated || !publishStage || !challengeId}>Publish and assign</Button>
+                  <span className="muted small">Requires the version to be sealed (frozen) and a fresh identity confirmation (step-up).</span>
                 </div>
               </form>
               {stages.length === 0 && <p className="muted small" style={{ marginTop: 8 }}>No stages exist for this event yet; create one first (stages are created via the stage API).</p>}

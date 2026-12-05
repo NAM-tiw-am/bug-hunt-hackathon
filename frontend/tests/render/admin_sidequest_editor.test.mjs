@@ -176,6 +176,13 @@ test('an organizer with no open draft sees the create affordance and no publish'
     })
     assert.ok(hasText(html, 'New draft revision'), 'the create control renders without an open draft')
     assert.ok(!hasText(html, 'Publish revision'), 'publish is hidden without an open draft')
+    // F-03 (audit): the unelevated initial state must offer the elevation
+    // control up front. The old gating rendered the step-up panel only after
+    // an action had already failed with ADMIN_STEP_UP_REQUIRED, while every
+    // authoring button stays disabled until elevated — a circular gate with
+    // no entry point.
+    assert.ok(html.includes('Step-up confirmation'), 'the step-up panel renders up front for an authoring role, not only after a failed action')
+    assert.ok(hasText(html, 'Confirm identity for privileged operations'), 'the elevation banner renders in the unelevated state')
   } finally {
     stop()
   }
@@ -194,6 +201,7 @@ test('a non-authoring role sees the read-only surface without action controls', 
     assert.ok(hasText(html, 'Read only'), 'the read-only state renders')
     assert.ok(!hasText(html, 'Save draft'), 'no authoring controls for a non-authoring role')
     assert.ok(!hasText(html, 'New draft revision'), 'no create control for a non-authoring role')
+    assert.ok(!html.includes('Step-up confirmation'), 'no elevation control for a non-authoring role')
   } finally {
     stop()
   }

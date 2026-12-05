@@ -30,7 +30,8 @@ export default function NotificationCentre() {
           <h1 className="display admin-page-title">Notification Centre</h1>
           <p className="muted small" style={{ marginTop: 6 }}>
             Staff announcements published from live operations, plus the audit trail of staff activity. Announcements
-            resolve the caller's event server-side; read-state is kept locally in this browser.
+            follow the event selected in this console (including events still being prepared, before go-live);
+            read-state is kept locally in this browser.
           </p>
         </div>
       </div>
@@ -79,8 +80,12 @@ function AnnouncementsTab() {
       </div>
       {announcementsQ.isLoading && <p className="muted small">Loading announcements.</p>}
       {announcementsQ.isError && <p className="muted small">Announcements are unavailable right now; retry shortly.</p>}
-      {announcementsQ.data && rows.length === 0 && (
-        <EmptyState title="No announcements match" note="Adjust the filters, or publish one from Live Operations." />
+      {!announcementsQ.isLoading && !announcementsQ.isError && rows.length === 0 && (
+        severity || unreadOnly ? (
+          <EmptyState title="No announcements match" note="Adjust the filters, or publish one from Live Operations." />
+        ) : (
+          <EmptyState title="No announcements published yet" note="Publish one from Live Operations; it appears here for every signed-in console immediately, including before the event goes live." />
+        )
       )}
       {rows.length > 0 && (
         <div className="ruled">

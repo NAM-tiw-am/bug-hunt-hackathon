@@ -109,7 +109,7 @@ function NotificationsBell() {
           </div>
           {announcementsQ.isLoading && <div className="feed-item muted small">Loading announcements.</div>}
           {announcementsQ.isError && <div className="feed-item muted small">Announcements are unavailable right now.</div>}
-          {announcementsQ.data && announcements.length === 0 && <div className="feed-item muted small">No announcements published yet.</div>}
+          {!announcementsQ.isLoading && !announcementsQ.isError && announcements.length === 0 && <div className="feed-item muted small">No announcements published yet.</div>}
           {announcements.slice(0, 30).map((a) => (
             <div key={a.id} className={`feed-item ${readIds.has(a.id) ? '' : 'unread'}`}>
               <button

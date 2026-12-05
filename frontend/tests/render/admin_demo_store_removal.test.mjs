@@ -34,6 +34,8 @@ import {
   renderWithQueries,
   grepSrc,
   assertQueryContract,
+  exposedSelectedEventContext,
+  clearExposedSelectedEventContext,
   assert,
 } from './harness.mjs'
 
@@ -402,15 +404,46 @@ test('Staff Accounts renders the real staff directory with no sample markers', a
 })
 
 test('Notification Centre renders the real announcements feed with no sample markers', async () => {
-  const { load, stop } = await startHarness()
+  const { load, stop } = await startHarness({ exposeSelectedEventContext: true })
   try {
     const NotificationCentre = (await load('/src/pages/admin/NotificationCentre.tsx')).default
-    const feedPath = '/v1/announcements?limit=50'
+    // F-06 (audit): the staff feed addresses the console's SELECTED event
+    // explicitly now — the endpoint resolves the tenant's latest ACTIVE event
+    // when no event_id is sent, which 404'd for the whole preparation phase
+    // and ignored multi-event selection. The fixture renders the page with a
+    // controlled selected event (event still in `configured`) and pins the
+    // feed URL carrying the event_id parameter.
+    const eventId = '11111111-1111-4111-8111-111111111111'
+    const selectedEvent = {
+      id: eventId,
+      name: 'Demo Event',
+      slug: 'demo-event',
+      status: 'configured',
+      config_version: 1,
+      timezone: 'UTC',
+    }
+    const SelectedEventContext = exposedSelectedEventContext()
+    const selectedEventValue = {
+      events: [selectedEvent],
+      event: selectedEvent,
+      eventId,
+      setEventId: () => {},
+      selectCreatedEvent: () => {},
+      isLoading: false,
+      isError: false,
+      error: null,
+      refetch: async () => {},
+    }
+    const feedPath = `/v1/announcements?limit=50&event_id=${eventId}`
     const calls = mockFetch([{ match: feedPath, body: announcementsPayload() }])
     const { html } = await renderWithQueries({
       load,
-      element: createElement(NotificationCentre),
-      queries: [{ key: ['staff-announcements', 50], path: feedPath }],
+      element: createElement(
+        SelectedEventContext.Provider,
+        { value: selectedEventValue },
+        createElement(NotificationCentre),
+      ),
+      queries: [{ key: ['staff-announcements', eventId, 50], path: feedPath }],
       routerPath: '/admin/notifications',
     })
     assert.ok(html.includes('Notification Centre'), 'the page heading renders')
@@ -421,12 +454,13 @@ test('Notification Centre renders the real announcements feed with no sample mar
     assert.ok(!html.includes('Sample'), 'no sample-store wording may render')
     assertQueryContract(
       await readFile(ANNOUNCEMENTS_HOOK_SRC, 'utf8'),
-      [{ key: "'staff-announcements'", url: '/v1/announcements?limit=' }],
+      [{ key: "'staff-announcements'", url: '&event_id=' }],
       'admin/useStaffAnnouncements.ts',
     )
-    assert.deepEqual(calls.map((c) => c.path), [feedPath], 'only the announcements feed is requested')
+    assert.deepEqual(calls.map((c) => c.path), [feedPath], 'only the selected-event announcements feed is requested')
   } finally {
     unmockFetch()
+    clearExposedSelectedEventContext()
     await stop()
   }
 })

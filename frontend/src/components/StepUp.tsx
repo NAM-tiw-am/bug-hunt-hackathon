@@ -104,10 +104,39 @@ export function StepUpGateHint() {
   return <Chip tone="warn" title="Requires identity confirmation above">step-up required</Chip>
 }
 
+/**
+ * F-07 (audit): FastAPI request-validation 422s arrive as
+ * details: { errors: [{ loc: ['body','reason'], type: 'missing', msg: 'Field required' }, ...] }.
+ * String()ing that array produced "[object Object]" in every staff error
+ * banner, hiding which field failed and why. Render `loc: msg` for each
+ * entry; scalar/known shapes keep rendering exactly as before.
+ */
+function detailText(value: unknown): string {
+  if (Array.isArray(value)) {
+    return value.map((item) => detailText(item)).filter((part) => part.length > 0).join('; ')
+  }
+  if (value !== null && typeof value === 'object') {
+    const rec = value as Record<string, unknown>
+    const loc = Array.isArray(rec['loc']) ? rec['loc'].map(String).join('.') : ''
+    const msg = typeof rec['msg'] === 'string' ? rec['msg'] : ''
+    const composed = [loc, msg].filter(Boolean).join(': ')
+    if (composed.length > 0) return composed
+    try {
+      return JSON.stringify(rec)
+    } catch {
+      return 'Invalid request payload.'
+    }
+  }
+  return String(value)
+}
+
 export function adminErrorText(err: unknown): string {
   if (err instanceof ApiRequestError) {
     const firstDetail = Object.entries(err.details)[0]
-    if (firstDetail) return `${err.serverMessage} (${String(firstDetail[1])})`
+    if (firstDetail) {
+      const text = detailText(firstDetail[1])
+      if (text.length > 0) return `${err.serverMessage} (${text})`
+    }
     return err.serverMessage
   }
   return 'Operation failed.'
