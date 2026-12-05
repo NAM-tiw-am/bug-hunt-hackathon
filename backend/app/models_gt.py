@@ -131,10 +131,26 @@ class GtRevision(GtBase):
     """Immutable revision history of the answer key (DAT-04)."""
 
     __tablename__ = "gt_revisions"
-    __table_args__ = {"schema": "gt"}
+    # F-004: declarative metadata synced to the migrated catalog
+    # (0030_db4_constraint_hardening): the FK
+    # fk_gt_revisions_challenge_version -> app.challenge_versions(id) ON
+    # DELETE RESTRICT and the UNIQUE (challenge_version_id, revision_no)
+    # served by uq_gt_revisions_challenge_version_revision_no are real
+    # constraints now; the redundant single-column index the old
+    # index=True declaration mirrored (ix_gt_gt_revisions_challenge_version_id)
+    # is dropped by the same migration. Metadata-only: no create_all exists
+    # anywhere, this mirrors the User.email fix in models_app.py.
+    __table_args__ = (
+        UniqueConstraint("challenge_version_id", "revision_no", name="uq_gt_revisions_challenge_version_revision_no"),
+        {"schema": "gt"},
+    )
 
     id: Mapped[uuid.UUID] = pk()
-    challenge_version_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False, index=True)
+    challenge_version_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("app.challenge_versions.id", name="fk_gt_revisions_challenge_version", ondelete="RESTRICT"),
+        nullable=False,
+    )
     revision_no: Mapped[int] = mapped_column(Integer, nullable=False)
     reason: Mapped[str] = mapped_column(Text, nullable=False)
     payload: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
