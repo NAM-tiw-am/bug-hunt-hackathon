@@ -12,7 +12,9 @@ this against production or user data without explicit owner authorization.**
 > `0027_submission_ticket_result_bounds` -> `0028_audit_action_prefix_index` ->
 > `0029_level_ticket_results` -> `0030_db4_constraint_hardening` ->
 > `0031_db4_tenant_scoped_email` -> `0032_users_login_email_probe_index` ->
-> `0033_submissions_idempotency_event_scope`. Earlier
+> `0033_submissions_idempotency_event_scope` ->
+> `0034_challenge_commands_created_by_fk` (split out of 0031 by the
+> review round 2 M1 one-concern-per-migration rule). Earlier
 > sections below that quote 0029/0030/0031/0026_level_ticket_results pre-renumber slots
 > are historical record (DECISIONS D-3 and the WAVE_LOG entries carry the full lineage);
 > the current filenames are the ones in this box.
@@ -81,6 +83,11 @@ DO-block pre-check refuses to run over dirty data (0004/0005 convention).
      client key across events was answered with the OTHER event's receipt. The replacement
      key is strictly weaker than 0001's, so no existing row can violate it (no data
      removal); the duplicate pre-check refuses to hide pre-existing bad data, like 0025's.
+  10. `0034_challenge_commands_created_by_fk.sql` (Devansh's; the Q6 adjacent FK, moved
+     verbatim out of 0031 by review round 2 M1 so 0031 owns the email unique alone) -
+     `fk_challenge_commands_created_by`: app.challenge_commands.created_by ->
+     app.users(id) ON DELETE RESTRICT (Q5 default), created_by stays nullable; orphan
+     preflight + conrelid-qualified guard, same discipline as 0030's FKs.
   - Renumber note: `0025_event_scoped_flow_uniqueness.sql` (Archit's) is never renumbered.
 - Deploy order constraint (code ↔ schema):
   - Wave 2 query predicates are event-scoped in code FIRST - they are correct under both

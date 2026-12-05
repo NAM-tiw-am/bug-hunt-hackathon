@@ -18,7 +18,7 @@ D-6, AUTH_EMAIL_BRIEF.md §5). The contract proven here:
   takeover coupling).
 * The registration 4xx mapping ("This email is already registered.") now serves
   the within-tenant duplicate under the NEW index name, and
-  fk_challenge_commands_created_by (Q6, 0031) rejects orphan creators.
+  fk_challenge_commands_created_by (Q6, 0034) rejects orphan creators.
 
 FAIL-ON-PRE-FIX contract (same discipline as test_db4_catalog_integrity.py):
 on a migration chain without 0031 the duplicate-row and catalog tests FAIL
@@ -382,7 +382,7 @@ def test_login_with_unknown_tenant_slug_is_generic_non_enumerating(client):
         assert body["request_id"]
 
 
-# --- 4. fk_challenge_commands_created_by (Q6, 0031) -----------------------------
+# --- 4. fk_challenge_commands_created_by (Q6, 0034) -----------------------------
 
 
 def test_challenge_commands_created_by_fk_valid_insert_ok_orphan_rejected(client):
