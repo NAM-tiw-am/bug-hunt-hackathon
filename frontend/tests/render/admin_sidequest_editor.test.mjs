@@ -106,7 +106,7 @@ function previewPayload(audience) {
 /** The three GET routes the section reads, with the literal query keys. */
 const QUERY_CONTRACT = [
   { key: "['admin-sidequest-revisions', eventId]", url: '/sidequest/revisions' },
-  { key: "['admin-sidequest-revision', eventId,", url: '/sidequest/revisions/${openDraft?.version_no}' },
+  { key: "['admin-sidequest-revision', eventId,", url: '/sidequest/revisions/${openDraft!.version_no}' },
   { key: "['admin-sidequest-preview', eventId,", url: '/preview?audience=' },
 ]
 
