@@ -515,6 +515,15 @@ jobs:
       - name: Build frontend (tsc -b && vite build)
         run: npm run build
         working-directory: frontend
+      # Stack review P2 (PR #127): `npm run build` only typechecks the SPA
+      # tsconfig project (tsconfig.app.json includes src/) - the Pages
+      # Functions under frontend/functions/ run in production but were never
+      # compiled by this gate, so a green build proved nothing about them.
+      # Typecheck them as their own gate (tsconfig.functions.json +
+      # @cloudflare/workers-types for the PagesFunction runtime globals).
+      - name: Typecheck Pages Functions (tsc --noEmit -p tsconfig.functions.json)
+        run: npm run typecheck:functions
+        working-directory: frontend
 
   # ------------------------------------------------ challenge option B tests ---
   # The clean FastAPI tree has its own pytest suite, next to the Option A
