@@ -99,7 +99,14 @@ export default function AdminAccounts() {
 
   async function registerStaff(e: React.FormEvent) {
     e.preventDefault()
-    if (!isAdmin || !elevated) return
+    // Same live re-check as the other privileged handlers on this page: this
+    // is a <form>, so a stale render can still accept an Enter-key implicit
+    // submission while a request is in flight, and the five-minute step-up
+    // window can lapse between the render and the submit. The submit button
+    // disables on the same terms; this guard keeps the wire silent if a
+    // submit slips through a stale render (the API still enforces
+    // authorization independently).
+    if (!isAdmin || !elevated || busy) return
     setBusy(true)
     clearMessages()
     try {
