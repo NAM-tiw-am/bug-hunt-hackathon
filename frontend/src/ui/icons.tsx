@@ -67,8 +67,11 @@ export function FileIcon(props: IconProps) {
 export function FlagIcon(props: IconProps) {
   return svg(
     <>
-      <line x1="5" y1="3.5" x2="5" y2="21" />
-      <path d="M5 4.5h13.5l-3.2 4 3.2 4H5" />
+      <line x1="4.5" y1="4.5" x2="4.5" y2="21" />
+      <line x1="2.5" y1="21" x2="7.5" y2="21" />
+      <path d="M4.5 2L6 3.25 4.5 4.5 3 3.25z" />
+      <path d="M4.5 5h15l-3.5 4.25L19.5 13.5H4.5" />
+      <line x1="8" y1="9.25" x2="12.5" y2="9.25" />
     </>,
     props,
   )
