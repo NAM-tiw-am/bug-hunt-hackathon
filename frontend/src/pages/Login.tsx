@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { useAuth, homePathFor } from '../lib/auth'
 import { ApiRequestError } from '../lib/api'
-import { Button, ErrorBanner, Field, Panel } from '../ui/components'
+import { Button, ErrorBanner, Field, Panel, PortalHandoffNotice, isWrongPortal } from '../ui/components'
 
 export default function Login() {
   const { login, user, status } = useAuth()
@@ -48,7 +48,16 @@ export default function Login() {
           </p>
         </header>
 
-        {error && <ErrorBanner error={error} title="Sign in failed" />}
+        {/* PR #71 review finding 4: a valid STAFF credential on the public
+            portal is a handoff, not a failure: the server answers
+            AUTH_WRONG_PORTAL with the staff portal URL and this notice
+            navigates the user there instead of dumping them on the landing
+            page. Everything else keeps the generic error banner. */}
+        {isWrongPortal(error) ? (
+          <PortalHandoffNotice error={error} />
+        ) : (
+          error && <ErrorBanner error={error} title="Sign in failed" />
+        )}
 
         <Panel as="section" ariaLabel="Sign in form">
           <form onSubmit={onSubmit} className="stack" style={{ gap: 14 }}>
