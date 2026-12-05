@@ -32,6 +32,7 @@ conflict-target flip to ON CONFLICT (event_id, author_id, level_no).
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from contextlib import contextmanager as _admin_contextmanager
 
@@ -43,7 +44,7 @@ from fastapi.testclient import TestClient
 from flow_helpers import enter_workspace, flow_client, go_live, lock_repo, open_level_window, submit_empty
 from sqlalchemy import create_engine as _admin_create_engine
 from sqlalchemy import text
-from sqlalchemy.exc import InterfaceError, OperationalError
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker as _admin_sessionmaker
 
 MULTI_EMAIL = "p1.team1@example.com"
@@ -89,7 +90,7 @@ def _event_scoped_keys_present() -> bool:
                     "AND conrelid = 'app.level_drafts'::regclass)"
                 )
             ).scalar_one()
-    except (OperationalError, InterfaceError):
+    except SQLAlchemyError:
         # No reachable test database at collection time (the per-test fixtures
         # own DB bootstrapping); skip honestly instead of failing collection.
         return False
@@ -145,8 +146,32 @@ def _insert_draft(event_id: str, user_id: str, level_no: int, payload: dict) -> 
         )
 
 
+_STAGE_COLUMNS = frozenset(
+    {"status", "starts_at", "ends_at", "ended_at", "results_published_at"}
+)
+# Values are SQL *expressions* by design (deadline shifts need now()), so they
+# cannot be bound parameters. Instead of interpolating arbitrary strings, each
+# value must match this strict grammar: a NULL, a single-quoted word literal,
+# or a now()-based interval shift. Anything else is rejected before it can
+# reach the SQL text, keeping the helper injection-proof by construction.
+_STAGE_EXPR = re.compile(
+    r"^NULL$|^'[A-Za-z_][A-Za-z0-9_]*'$"
+    r"|^now\(\)\s*[+-]\s*interval\s*'[^']*'$"
+)
+
+
 def _set_stage(event_id: str, ordinal: int, **columns: str) -> None:
-    assignments = ", ".join(f"{name} = {value}" for name, value in columns.items())
+    if not columns:
+        raise ValueError("_set_stage requires at least one column")
+    unknown = set(columns) - _STAGE_COLUMNS
+    if unknown:
+        raise ValueError(f"unknown stage columns: {sorted(unknown)}")
+    assignments = ", ".join(
+        f"{name} = {value.strip()}" for name, value in columns.items()
+    )
+    for name, value in columns.items():
+        if not _STAGE_EXPR.match(value.strip()):
+            raise ValueError(f"unsupported expression for {name}: {value!r}")
     with app_session() as s:
         s.execute(
             text(

@@ -772,7 +772,7 @@ def scan_and_submit_fenced() -> int:
                 text(
                     "SELECT w.workspace_id, w.team_id, w.event_id, e.tenant_id, "
                     "(SELECT tm.user_id FROM app.team_members tm WHERE tm.team_id = w.team_id "
-                    " ORDER BY tm.is_lead DESC, tm.joined_at ASC LIMIT 1) AS actor_id "
+                    " ORDER BY tm.is_lead DESC, tm.joined_at ASC, tm.id ASC LIMIT 1) AS actor_id "
                     "FROM app.workspace_state w "
                     "JOIN app.events e ON e.id = w.event_id "
                     "JOIN app.stages st ON st.event_id = w.event_id AND st.kind = 'level' "
