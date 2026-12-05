@@ -63,12 +63,10 @@ def _expired_levels(session) -> list[dict]:
     now = session.execute(text("SELECT clock_timestamp()")).scalar_one()
     out = []
     for r in rows:
-        # F-001 / BUG-003: this PREFILTER uses global (user_id IS NULL)
-        # adjustments only. Summing per-user accommodation rows here shifted
-        # every participant's auto-submit deadline whenever any one
-        # participant received an adjustment. Each participant's own window is
-        # re-derived per user inside _auto_submit_one via flow._effective_end,
-        # mirroring the gate the participant actually faces.
+        # F-001 / BUG-003: the global term sums only the stage-wide
+        # (user_id IS NULL) adjustment rows - summing per-user accommodation
+        # rows into one shared deadline shifted every participant's
+        # auto-submit whenever any one participant received an adjustment.
         adj = session.execute(
             text(
                 "SELECT COALESCE(SUM(delta_seconds), 0) FROM app.time_adjustments "
@@ -76,6 +74,29 @@ def _expired_levels(session) -> list[dict]:
             ),
             {"s": str(r["id"])},
         ).scalar_one()
+        # Review round 2 (H1): a personal REDUCTION (negative delta_seconds;
+        # only the absolute value is capped by the admin validator) closes
+        # that participant's own window EARLIER than the global close. The
+        # prefilter must therefore trigger the stage scan at the EARLIEST
+        # per-user effective close - the global term plus the most negative
+        # personal total on the stage - not at the global close alone;
+        # otherwise a participant whose own window closed is left
+        # un-auto-submitted until the global deadline passes, long after
+        # their access was cut. Selecting a stage early is safe: each
+        # participant's exact window is re-derived per user inside
+        # _auto_submit_one via flow._effective_end, and an open window is a
+        # silent no-op there (never an error), so over-selection cannot
+        # mis-submit anyone.
+        most_negative_user_total = session.execute(
+            text(
+                "SELECT MIN(per_user.total) FROM ("
+                "SELECT SUM(delta_seconds) AS total FROM app.time_adjustments "
+                "WHERE stage_id = CAST(:s AS uuid) AND user_id IS NOT NULL "
+                "GROUP BY user_id) per_user"
+            ),
+            {"s": str(r["id"])},
+        ).scalar_one()
+        adj_user = min(0, int(most_negative_user_total or 0))
         # The effective close is the scheduled deadline, or the actual end
         # time when an organizer closed the stage early. A stage that was
         # ended before the scanner ever saw it must not strand in-flight
@@ -83,7 +104,7 @@ def _expired_levels(session) -> list[dict]:
         eff_close = r["ends_at"]
         if r["ended_at"] is not None and r["ended_at"] < eff_close:
             eff_close = r["ended_at"]
-        eff_end = eff_close + timedelta(seconds=int(adj or 0) + int(r["grace_seconds"] or 0))
+        eff_end = eff_close + timedelta(seconds=int(adj or 0) + adj_user + int(r["grace_seconds"] or 0))
         if now > eff_end:
             out.append(dict(r))
     return out
@@ -290,10 +311,13 @@ def _auto_submit_one(member: dict, user_id: str, level_no: int, stage: dict) -> 
         # 'active') plus the global adjustment rows plus their personal rows,
         # plus grace - for scheduled closes, exactly the window compute_gate
         # applies via flow._effective_end on the participant-facing paths.
-        # The scan prefilter is global-only, so a user whose personal
-        # accommodation keeps their window open must not be auto-submitted
-        # (or marked missed) by this scan; a later scan owns them once their
-        # own window closes.
+        # The prefilter selects the stage at the EARLIEST per-user close
+        # (global plus the most negative personal total; see _expired_levels),
+        # so a user whose personal accommodation keeps their window open is
+        # still re-checked here and left alone until their own window closes
+        # (a later scan owns them); and a user whose personal reduction
+        # closed their window early is owned by the scan that first sees it,
+        # not stranded until the global close.
         eff_close = stage["ends_at"]
         if stage["ended_at"] is not None and stage["ended_at"] < eff_close:
             eff_close = stage["ended_at"]
@@ -512,6 +536,26 @@ def auto_submit_levels(payload: dict) -> None:
     if not acquired:
         conn.close()
         log.info("admin-triggered auto-submit scan skipped: the scheduler leader holds the scan lock")
+        # Review round 2 (M7): the organizer who triggered this job gets
+        # "ok" back at enqueue time and the job completes green, so a log
+        # line alone is invisible to them. Record the skip as an audit row
+        # (system actor, same convention as the missed-level audit below) so
+        # the admin audit feed shows WHY nothing was scanned: the live
+        # leader's next cycle is the executor of record.
+        with contextlib.suppress(Exception), app_session() as audit_s:
+            audit_write(
+                audit_s,
+                actor_id=None,
+                actor_role="system",
+                action="auto_submit.scan_skipped",
+                entity_type="job",
+                entity_id=None,
+                request_id="auto-submit",
+                details={
+                    "reason": "scheduler-leader-holds-scan-lock",
+                    "trigger": payload.get("trigger") if isinstance(payload, dict) else None,
+                },
+            )
         return
     try:
         scan_and_submit()

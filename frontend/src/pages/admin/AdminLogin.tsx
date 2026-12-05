@@ -74,7 +74,7 @@ export default function AdminLogin() {
               <input id="admin-login-password" className="input mono" type="password" autoComplete="current-password" required value={password} onChange={(e) => setPassword(e.target.value)} />
             </Field>
             <Field label="Organization" htmlFor="admin-login-organization" hint="Optional. Fill it in if your email is registered with more than one organization.">
-              <input id="admin-login-organization" className="input mono" type="text" autoComplete="off" maxLength={80} value={organization} onChange={(e) => setOrganization(e.target.value)} placeholder="sdc-vitb" />
+              <input id="admin-login-organization" className="input mono" type="text" autoComplete="off" maxLength={80} value={organization} onChange={(e) => setOrganization(e.target.value)} placeholder="your-organization-slug" />
             </Field>
             <Button type="submit" variant="primary" disabled={busy || !email || !password}>{busy ? 'Signing in' : 'Sign in'}</Button>
           </form>
