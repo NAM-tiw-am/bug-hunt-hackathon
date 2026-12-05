@@ -146,9 +146,7 @@ def _insert_draft(event_id: str, user_id: str, level_no: int, payload: dict) -> 
         )
 
 
-_STAGE_COLUMNS = frozenset(
-    {"status", "starts_at", "ends_at", "ended_at", "results_published_at"}
-)
+_STAGE_COLUMNS = frozenset({"status", "starts_at", "ends_at", "ended_at", "results_published_at"})
 # Values are SQL *expressions* by design (deadline shifts need now()), so they
 # cannot be bound parameters. Instead of interpolating arbitrary strings, each
 # value must match this strict grammar: a NULL, a single-quoted word literal,
@@ -166,9 +164,7 @@ def _set_stage(event_id: str, ordinal: int, **columns: str) -> None:
     unknown = set(columns) - _STAGE_COLUMNS
     if unknown:
         raise ValueError(f"unknown stage columns: {sorted(unknown)}")
-    assignments = ", ".join(
-        f"{name} = {value.strip()}" for name, value in columns.items()
-    )
+    assignments = ", ".join(f"{name} = {value.strip()}" for name, value in columns.items())
     for name, value in columns.items():
         if not _STAGE_EXPR.match(value.strip()):
             raise ValueError(f"unsupported expression for {name}: {value!r}")
