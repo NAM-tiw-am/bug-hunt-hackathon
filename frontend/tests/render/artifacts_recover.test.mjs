@@ -8,7 +8,11 @@
 //     the workspace's pinned load contract (exactly the three session GETs
 //     asserted by level_workspace.test.mjs) unchanged;
 //   - Dashboard: a level whose participant_status is 'missed' renders the
-//     Recover action that calls POST /v1/levels/{n}/recover.
+//     Recover action that calls POST /v1/levels/{n}/recover, but only while
+//     the client-side ROUND_ENDED mirror says the window is plausibly open
+//     (stage not past its window); a missed level whose stage has ended
+//     renders a muted "window closed" chip instead of a button the server
+//     would reject with ROUND_ENDED.
 //
 // SSR tier: prefetch is test-owned; the query-contract test below pins the
 // real queryKey literals and call sites in the sources so key/URL drift fails
@@ -55,7 +59,7 @@ function artifactsPayload() {
   }
 }
 
-function levelSummary(levelNo, participantStatus, stageStatus) {
+function levelSummary(levelNo, participantStatus, stageStatus, endsAtEffective = null) {
   return {
     level_no: levelNo,
     name: `Level ${levelNo}`,
@@ -63,7 +67,7 @@ function levelSummary(levelNo, participantStatus, stageStatus) {
     status: stageStatus,
     starts_at: null,
     ends_at: null,
-    ends_at_effective: null,
+    ends_at_effective: endsAtEffective,
     grace_seconds: 3,
     max_points: 100,
     gate_allowed: levelNo <= 2,
@@ -75,10 +79,16 @@ function levelSummary(levelNo, participantStatus, stageStatus) {
 function missedLevelsPayload() {
   return {
     levels: [
-      levelSummary(1, 'missed', 'ended'),
+      // Missed while its stage window is still open: the Recover action is
+      // offered (the SSR clock is unknown, so the client-side gate defers to
+      // server truth for the window check; the stage status passes it).
+      levelSummary(1, 'missed', 'active', '2099-01-01T00:00:00'),
       levelSummary(2, 'available', 'active'),
       levelSummary(3, 'locked', 'draft'),
-      levelSummary(4, 'locked', 'draft'),
+      // Missed after the stage ended: the server gate would answer
+      // ROUND_ENDED, so the dashboard renders a muted "window closed" chip
+      // instead of an always-failing Recover button.
+      levelSummary(4, 'missed', 'ended'),
     ],
     pointer: { level_no: 2, node: 'explain' },
   }
@@ -92,9 +102,9 @@ function missedProgressPayload() {
       { level_no: 1, status: 'missed', gate: gate(true) },
       { level_no: 2, status: 'available', gate: gate(true) },
       { level_no: 3, status: 'locked', gate: gate(false) },
-      { level_no: 4, status: 'locked', gate: gate(false) },
+      { level_no: 4, status: 'missed', gate: gate(false) },
     ],
-    teammates: [{ name: 'Asha', levels: { 1: 'missed', 2: 'available', 3: 'locked', 4: 'locked' } }],
+    teammates: [{ name: 'Asha', levels: { 1: 'missed', 2: 'available', 3: 'locked', 4: 'missed' } }],
     repo_option: null,
   }
 }
@@ -201,8 +211,16 @@ test('Dashboard renders the Recover action on a missed level row', async () => {
     )
     const text = plainText(html)
     assert.ok(text.includes('Level status'), 'the level status card renders')
-    assert.ok(text.includes('missed'), 'the missed participant status renders on the level row')
-    assert.ok(html.includes('Recover</button>'), 'the missed level row renders the Recover action')
+    assert.ok(text.includes('missed'), 'the missed participant status renders on the level rows')
+    // Level 1 (missed, stage still active) offers the Recover action exactly
+    // once; level 4 (missed after its stage ended) renders the muted chip the
+    // client-side ROUND_ENDED mirror substitutes for an always-failing button.
+    assert.equal(
+      (html.match(/Recover<\/button>/g) ?? []).length,
+      1,
+      'only the recoverable missed level renders the Recover action',
+    )
+    assert.ok(text.includes('window closed'), 'the window-closed missed level renders the muted chip instead')
     // The level the participant controls follow (level 2) keeps its normal
     // primary action and no recover control, exactly as the server state says.
     assert.ok(!html.includes('Recover...'), 'no phantom recovering state renders')
