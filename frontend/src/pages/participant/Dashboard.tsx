@@ -26,6 +26,7 @@ import {
   useLevelsQuery,
   useProgressQuery,
   useServerNow,
+  useStateQuery,
   useTeamQuery,
   useTeamPointsQuery,
 } from '../../lib/event-session'
@@ -33,7 +34,7 @@ import { EventProgressBar } from '../../components/event/ProgressBar'
 import { EventWarnings } from '../../components/event/Warnings'
 import { PreFlightCheckCard } from './PreFlightCheck'
 import { api, ApiRequestError } from '../../lib/api'
-import type { LeaderboardResponse, StateResponse } from '../../lib/types'
+import type { LeaderboardResponse } from '../../lib/types'
 import { useAuth } from '../../lib/auth'
 import { fmtDateTime, fmtPoints } from '../../lib/format'
 import { Button, Chip, EmptyState, ErrorBanner, LoadingShell, Panel, SectionHeading, StatusChip } from '../../ui/components'
@@ -48,15 +49,10 @@ export default function Dashboard() {
   const pointsQ = useTeamPointsQuery()
 
   // Clock-skew source for the pre-event system check (REM-073); the shared
-  // ['state'] query also feeds the leaderboard version marker below.
-  const stateQ = useQuery({
-    queryKey: ['state'],
-    queryFn: () => api<StateResponse>('/v1/state'),
-    // Backs off while hidden (react-query skips background refetches) and
-    // serves a 304-tolerant cached payload while unchanged.
-    refetchInterval: (query) => ((query.state.data as StateResponse | undefined)?.round?.status === 'active' ? 10_000 : 60_000),
-    staleTime: 5_000,
-  })
+  // ['state'] query (now centralized in event-session.useStateQuery, also
+  // feeding the console shell countdown) backs the leaderboard version
+  // marker below.
+  const stateQ = useStateQuery()
 
   // REM-055: /v1/state exposes a leaderboard_version marker. It is fed into
   // the leaderboard query key below, so a version bump re-arms that poll
