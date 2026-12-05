@@ -205,7 +205,26 @@ def login(body: LoginIn, request: Request, response: Response):
             # generic error itself never reveals which tenants hold the email;
             # the login page ships an optional organization field (AEB §5.5)
             # a user can fill to disambiguate on the next attempt.
-            candidates = (
+            # Lock narrowing (review P3): the count runs WITHOUT row locks
+            # (served by 0032's ix_app_users_lower_email), so an ambiguous-email
+            # login no longer holds FOR UPDATE row locks on OTHER tenants'
+            # accounts until the transaction ends. The row lock is taken only
+            # after the count proves at most one candidate - i.e. only for the
+            # row that will actually be authenticated. Race note: a same-email
+            # row committed between the count and the lock fetch can only make
+            # the world MORE ambiguous than the count saw, never less, and the
+            # fetch authenticates only a row whose password_hash verifies - so
+            # no cross-tenant path is opened by the narrowed window.
+            match_count = s.execute(
+                text("SELECT count(*) FROM app.users WHERE lower(email) = :e"),
+                {"e": body.email.lower()},
+            ).scalar_one()
+            if match_count > 1:
+                # Ambiguous email: same dummy-Argon2 path and same generic error
+                # as a wrong password (non-enumerating), with no row locks held.
+                security.verify_password(body.password, None)
+                raise ApiError("AUTH_INVALID_CREDENTIALS")
+            user = (
                 s.execute(
                     text(
                         "SELECT id, tenant_id, email, name, role, password_hash, token_version "
@@ -214,14 +233,8 @@ def login(body: LoginIn, request: Request, response: Response):
                     {"e": body.email.lower()},
                 )
                 .mappings()
-                .all()
+                .first()
             )
-            if len(candidates) > 1:
-                # Ambiguous email: same dummy-Argon2 path and same generic error
-                # as a wrong password (non-enumerating).
-                security.verify_password(body.password, None)
-                raise ApiError("AUTH_INVALID_CREDENTIALS")
-            user = candidates[0] if candidates else None
         # Participant first-claim is allowed only for an account that is already
         # attached to a team. Staff credentials are always assigned by an admin.
         # (REM-004's stricter no-self-service-claim proposal was superseded by
