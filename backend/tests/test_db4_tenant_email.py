@@ -564,3 +564,65 @@ def test_login_rate_limit_bucket_is_tenant_invariant(client):
         "split the brute-force budget per named tenant (DECISIONS.md D-6 forbids exactly that)"
     )
     assert len(deps._bucket[f"login-u:{email}"]) == 10
+
+
+def test_tenantless_login_resolves_ambiguity_in_a_single_statement(client, monkeypatch):
+    """Review round 3 (M2): the tenant-less ambiguity decision is ONE SQL
+    statement, so it reads ONE READ-COMMITTED snapshot.
+
+    The pre-fix code COUNTed the matches and then FETCHed the candidate in a
+    second statement: a second tenant registering the same email between the
+    two snapshots made the fetch see two rows where the count saw one, and
+    the un-scoped .first() could authenticate an arbitrary matching account.
+    A single LIMIT-2 statement cannot split its decision across snapshots:
+    two rows -> reject, exactly one -> authenticate. This pin instruments the
+    session so the tenant-less login path is observed executing EXACTLY ONE
+    app.users SELECT — the structural property that closes the race — while
+    the duplicate world keeps the ambiguity rejection above covered."""
+    _two_tenant_duplicate_world("wave3-single-stmt")
+
+    import app.routers.auth as auth_mod
+
+    class _CountingSession:
+        def __init__(self, real):
+            self._real = real
+            self.user_selects = 0
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+        def execute(self, stmt, *args, **kwargs):
+            rendered = str(stmt)
+            if "FROM app.users" in rendered:
+                self.user_selects += 1
+            return self._real.execute(stmt, *args, **kwargs)
+
+    observed = []
+    real_app_session = auth_mod.app_session
+
+    from contextlib import contextmanager as _cm
+
+    @_cm
+    def _counting_app_session():
+        with real_app_session() as real_session:
+            counting = _CountingSession(real_session)
+            observed.append(counting)
+            yield counting
+
+    monkeypatch.setattr(auth_mod, "app_session", _counting_app_session)
+    try:
+        ambiguous = client.post(
+            "/v1/auth/login",
+            json={"email": DUP_EMAIL, "password": PW},
+        )
+        assert ambiguous.status_code == 401
+        assert ambiguous.json()["error"]["code"] == "AUTH_INVALID_CREDENTIALS"
+    finally:
+        monkeypatch.setattr(auth_mod, "app_session", real_app_session)
+
+    assert observed, "the login route must open an app_session"
+    # Exactly one app.users read on the tenant-less path: the one LIMIT-2
+    # resolution statement (a count-then-fetch pair would read two).
+    assert observed[0].user_selects == 1, (
+        f"the tenant-less ambiguity decision must be a single statement; saw {observed[0].user_selects}"
+    )
