@@ -5,7 +5,7 @@ import { fetchLevels } from '../../lib/api-levels'
 import { nodePath } from '../../lib/guards'
 import type { SubmissionRow } from '../../lib/types'
 import { fmtDateTime } from '../../lib/format'
-import { Chip, EmptyState, ErrorBanner, LoadingShell, Panel } from '../../ui/components'
+import { Chip, EmptyState, ErrorBanner, LoadingShell, PageHeader, Panel } from '../../ui/components'
 import { FlagIcon } from '../../ui/icons'
 
 export default function Submissions() {
@@ -37,20 +37,19 @@ export default function Submissions() {
   const showWorkspaceCta = !levelsQ.isPending && !levelsQ.isError
 
   return (
-    <div className="stack-lg">
-      <header style={{ display: 'grid', gap: 8 }}>
-        <span className="exhibit-num">EX-SUBS</span>
-        <h1 className="display" style={{ margin: 0, fontSize: 'clamp(1.6rem, 4vw, 2.4rem)' }}>Submission history</h1>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <Chip tone="muted">{rows.length} total</Chip>
-          <Chip tone="muted">{bugReports} bug reports</Chip>
-          <Chip tone="muted">{flags} flags</Chip>
-        </div>
-        <p className="muted small" style={{ maxWidth: '74ch' }}>
-          Every accepted submission carries an immutable receipt code. Before results are released the platform
-          keeps verdict details hidden and shows the coarse receipt status only.
-        </p>
-      </header>
+    <div className="console-page stack-lg">
+      <PageHeader
+        eyebrow="Participant console / Records"
+        title="Submission history"
+        lede="Every accepted submission carries an immutable receipt code. Before results are released the platform keeps verdict details hidden and shows the coarse receipt status only."
+        chips={
+          <>
+            <Chip tone="muted">{rows.length} total</Chip>
+            <Chip tone="muted">{bugReports} bug reports</Chip>
+            <Chip tone="muted">{flags} flags</Chip>
+          </>
+        }
+      />
 
       {q.isLoading && <LoadingShell label="Loading submissions" />}
       {q.isError && <ErrorBanner error={q.error} onRetry={() => void q.refetch()} />}
@@ -73,7 +72,7 @@ export default function Submissions() {
 
       {q.data && rows.length > 0 && (
         <Panel exhibit="EX-01" title="All submissions, newest first">
-          <div className="table-scroll">
+          <div className="table-scroll table-dense">
             <table className="table">
               <caption className="sr-only">Submission history with receipt codes and status</caption>
               <thead>

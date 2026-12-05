@@ -1,21 +1,20 @@
 import { useQuery } from '@tanstack/react-query'
 import { api, ApiRequestError } from '../../lib/api'
-import type { LeaderboardResponse, StateResponse } from '../../lib/types'
+import type { LeaderboardResponse } from '../../lib/types'
 import { fmtDateTime, fmtPoints } from '../../lib/format'
-import { Chip, EmptyState, ErrorBanner, LoadingShell, Panel, StatusChip } from '../../ui/components'
+import { useStateQuery, useTeamQuery } from '../../lib/event-session'
+import { Chip, EmptyState, ErrorBanner, LoadingShell, PageHeader, Panel, Podium, StatusChip } from '../../ui/components'
 
 const PENDING_RELEASE = 'Results pending release'
 
 export default function Leaderboard() {
-  const stateQ = useQuery({
-    queryKey: ['state'],
-    queryFn: () => api<StateResponse>('/v1/state'),
-    // REM-055: visibility-aware backoff - 10 s while the round is active,
-    // 60 s otherwise; hidden tabs pause (react-query skips background
-    // refetches) and a 304/empty body keeps the previous cached payload.
-    refetchInterval: (query) => ((query.state.data as StateResponse | undefined)?.round?.status === 'active' ? 10_000 : 60_000),
-    staleTime: 5_000,
-  })
+  // REM-055: the shared ['state'] subscription (10 s active, 60 s otherwise)
+  // lives in event-session.useStateQuery; the shell and this page share one
+  // cache entry.
+  const stateQ = useStateQuery()
+  // Own-team marking for the podium; shared ['team'] cache with the shell.
+  const teamQ = useTeamQuery()
+  const myTeamId = teamQ.data?.team_id
   const stageId = stateQ.data?.round?.id ?? null
   const visibility = stateQ.data?.leaderboard_visibility ?? 'hidden'
   // REM-055: the state payload carries a leaderboard_version marker; feeding
@@ -54,16 +53,19 @@ export default function Leaderboard() {
   }
 
   return (
-    <div className="stack-lg">
-      <header style={{ display: 'grid', gap: 8 }}>
-        <span className="exhibit-num">EX-LADDER</span>
-        <h1 className="display" style={{ margin: 0, fontSize: 'clamp(1.6rem, 4vw, 2.4rem)' }}>Leaderboard</h1>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-          <StatusChip value={visibility} />
-          <Chip tone="muted">stage {stageId.slice(0, 8)}</Chip>
-          {lbQ.data?.generated_at && <Chip tone="muted">snapshot {fmtDateTime(lbQ.data.generated_at)}</Chip>}
-        </div>
-      </header>
+    <div className="console-page stack-lg">
+      <PageHeader
+        eyebrow="Participant console / Records"
+        title="Leaderboard"
+        lede="Published standings for the current stage. Tie-break order: total score, then fewer invalid reports, then the earlier last accepted finding."
+        chips={
+          <>
+            <StatusChip value={visibility} />
+            <Chip tone="muted">stage {stageId.slice(0, 8)}</Chip>
+            {lbQ.data?.generated_at && <Chip tone="muted">snapshot {fmtDateTime(lbQ.data.generated_at)}</Chip>}
+          </>
+        }
+      />
 
       {lbQ.isLoading && <LoadingShell label="Loading leaderboard" />}
       {lbQ.isError && !blocked && <ErrorBanner error={lbQ.error} onRetry={() => void lbQ.refetch()} />}
@@ -102,7 +104,12 @@ export default function Leaderboard() {
               Frozen mode: this snapshot is delayed by the configured interval, not live.
             </p>
           )}
-          <div className="table-scroll">
+          {lbQ.data.snapshot.rows.length > 0 && (
+            <div style={{ marginBottom: 14 }}>
+              <Podium rows={lbQ.data.snapshot.rows.slice(0, 3)} myTeamId={myTeamId} />
+            </div>
+          )}
+          <div className="table-scroll table-dense">
             <table className="table">
               <caption className="sr-only">Team ranking by score</caption>
               <thead>

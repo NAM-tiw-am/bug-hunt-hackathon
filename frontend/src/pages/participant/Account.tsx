@@ -4,7 +4,7 @@ import { api, ApiRequestError } from '../../lib/api'
 import type { SessionInfo } from '../../lib/types'
 import { fmtDate, fmtDateTime } from '../../lib/format'
 import { useAuth } from '../../lib/auth'
-import { Chip, ConfirmButton, EmptyState, ErrorBanner, KVRow, LoadingShell, Panel } from '../../ui/components'
+import { Chip, ConfirmButton, EmptyState, ErrorBanner, KVRow, LoadingShell, PageHeader, Panel } from '../../ui/components'
 
 // Account page: profile facts from GET /me and device sessions from
 // GET /v1/me/sessions, each row revocable via DELETE /v1/me/sessions/{id}.
@@ -37,20 +37,23 @@ export default function Account() {
   }
 
   return (
-    <div className="stack-lg">
+    <div className="console-page stack-lg">
       {sessionRevoked && (
         <div className="banner banner-tone-danger" role="alert">
           <span className="banner-title">Your session was revoked on another device - sign in again.</span>
         </div>
       )}
-      <header style={{ display: 'grid', gap: 8 }}>
-        <span className="exhibit-num">EX-ACCOUNT</span>
-        <h1 className="display" style={{ margin: 0, fontSize: 'clamp(1.6rem, 4vw, 2.4rem)' }}>Account</h1>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-          <Chip tone="muted">{user?.email}</Chip>
-          <Chip tone="muted">{currentLabel}</Chip>
-        </div>
-      </header>
+      <PageHeader
+        eyebrow="Participant console / Records"
+        title="Account"
+        lede="Your profile facts and the device sessions holding your sign-in."
+        chips={
+          <>
+            <Chip tone="muted">{user?.email}</Chip>
+            <Chip tone="muted">{currentLabel}</Chip>
+          </>
+        }
+      />
 
       <Panel exhibit="EX-01" title="Profile">
         {user ? (
@@ -91,7 +94,7 @@ export default function Account() {
         )}
 
         {sessionsQ.data && sessions.length > 0 && (
-          <div className="table-scroll">
+          <div className="table-scroll table-dense">
             <table className="table">
               <caption className="sr-only">Device sessions with last-seen time and revocation</caption>
               <thead>

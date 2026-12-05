@@ -25,7 +25,7 @@ import type {
   TeamPointsResponse,
   TeamResponse,
 } from './api-levels'
-import type { Announcement, TimeResponse } from './types'
+import type { Announcement, StateResponse, TimeResponse } from './types'
 import { clockOffset } from './format'
 
 /* ---------- server clock ---------- */
@@ -147,6 +147,21 @@ export function useAnnouncementsQuery() {
     queryFn: () => api<{ announcements: Announcement[] }>('/v1/announcements?limit=50'),
     refetchInterval: 30000,
     staleTime: 10000,
+  })
+}
+
+/**
+ * Shared GET /v1/state subscription (round window, pause flag, version
+ * markers). One cache entry feeds the console shell countdown and the
+ * dashboard pre-flight card; 10s while the round is active, 60s otherwise,
+ * with the ETag-aware api() wrapper serving 304-tolerant cached payloads.
+ */
+export function useStateQuery() {
+  return useQuery({
+    queryKey: ['state'],
+    queryFn: (): Promise<StateResponse> => api<StateResponse>('/v1/state'),
+    refetchInterval: (query) => ((query.state.data as StateResponse | undefined)?.round?.status === 'active' ? 10_000 : 60_000),
+    staleTime: 5_000,
   })
 }
 

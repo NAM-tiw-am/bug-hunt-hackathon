@@ -10,7 +10,7 @@ import { guardRedirect } from '../../lib/guards'
 import { useProgressQuery, useLevelsQuery, useServerNow } from '../../lib/event-session'
 import { api } from '../../lib/api'
 import { EventProgressBar } from '../../components/event/ProgressBar'
-import { ErrorBanner, LoadingShell, Panel, SectionHeading } from '../../ui/components'
+import { ErrorBanner, LoadingShell, PageHeader, Panel, SectionHeading } from '../../ui/components'
 import { PlainMarkdown } from '../../ui/components'
 import type { PublicRules } from '../../lib/types'
 
@@ -43,11 +43,12 @@ export default function LevelRules() {
   return (
     <div>
       <EventProgressBar levels={levelsQ.data} progress={progressQ.data} nowMs={nowMs} />
-      <div className="wrap-wide page">
-        <header style={{ display: 'flex', flexWrap: 'wrap', gap: 14, alignItems: 'baseline', marginBottom: 18 }}>
-          <span className="exhibit-num">{`EX-${n}`}</span>
-          <h1 className="display" style={{ margin: 0 }}>{`Level ${n} rules`}</h1>
-        </header>
+      <div className="console-page stack-lg">
+        <PageHeader
+          eyebrow={`Participant console / Level flow / EX-${n}`}
+          title={`Level ${n} rules`}
+          lede="This level's brief plus the published event rules. The server re-checks eligibility on every page."
+        />
 
         {contentQ.isPending && <LoadingShell label="Loading level brief" />}
         {contentQ.isError && <ErrorBanner error={contentQ.error} onRetry={() => void contentQ.refetch()} />}

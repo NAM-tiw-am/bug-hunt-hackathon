@@ -18,7 +18,7 @@ import { GateButton } from '../../components/lock/GateButton'
 import { RepoLockSection } from '../../components/lock/RepoLockSection'
 import { ApiRequestError } from '../../lib/api'
 import { fmtDateTime } from '../../lib/format'
-import { Button, Chip, ErrorBanner, LoadingShell, Panel, SectionHeading, StatusChip } from '../../ui/components'
+import { Button, Chip, ErrorBanner, LoadingShell, PageHeader, Panel, SectionHeading, StatusChip } from '../../ui/components'
 import { PlainMarkdown } from '../../ui/components'
 import { useQueryClient } from '@tanstack/react-query'
 
@@ -57,20 +57,23 @@ export default function LevelExplain() {
   return (
     <div>
       <EventProgressBar levels={levelsQ.data} progress={progressQ.data} nowMs={nowMs} />
-      <div className="wrap-wide page">
+      <div className="console-page stack-lg">
         <EventWarnings levels={levelsQ.data} progress={progressQ.data} nowMs={nowMs} deadlineModal={false} />
 
-        <header style={{ display: 'flex', flexWrap: 'wrap', gap: 14, alignItems: 'baseline', marginBottom: 14 }}>
-          <span className="exhibit-num">{`EX-${n}`}</span>
-          <h1 className="display" style={{ margin: 0 }}>{content.title}</h1>
-          <StatusChip value={content.stage_status} size="lg" />
-        </header>
-
-        <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginBottom: 18 }}>
-          <span className="overline">Level window</span>
-          <span className="mono small">{content.ends_at_effective ? `closes ${fmtDateTime(content.ends_at_effective)}` : 'no deadline published'}</span>
-          {summary && <Chip tone="info">{`grace ${summary.grace_seconds}s`}</Chip>}
-        </div>
+        <PageHeader
+          eyebrow={`Participant console / Level flow / EX-${n}`}
+          title={content.title}
+          lede="Read the brief, check the window, then start the execution workspace. The server re-checks the gate on every entry."
+          chips={
+            <>
+              <StatusChip value={content.stage_status} size="lg" />
+              <Chip tone="muted">
+                {content.ends_at_effective ? `closes ${fmtDateTime(content.ends_at_effective)}` : 'no deadline published'}
+              </Chip>
+              {summary && <Chip tone="info">{`grace ${summary.grace_seconds}s`}</Chip>}
+            </>
+          }
+        />
 
         <Panel exhibit={`EX-${n}.1`} title="What you are doing">
           <PlainMarkdown text={content.explain_markdown} />

@@ -4,7 +4,8 @@
 
 import type { CSSProperties, ReactNode } from 'react'
 
-interface IconProps {
+/** Shared prop shape for every bespoke icon (size, stroke weight, tone). */
+export interface IconProps {
   size?: number
   strokeWidth?: number
   className?: string
@@ -234,6 +235,52 @@ export function SidequestIcon(props: IconProps) {
       {/* pennant quest flag on a pole with a small base */}
       <path d="M6 3.5v17" />
       <path d="M6 4.5h11.5l-3 4 3 4H6" />
+    </>,
+    props,
+  )
+}
+
+export function DashboardIcon(props: IconProps) {
+  return svg(
+    <>
+      {/* four-pane case board */}
+      <rect x="3.5" y="3.5" width="7.5" height="7.5" />
+      <rect x="13" y="3.5" width="7.5" height="7.5" />
+      <rect x="3.5" y="13" width="7.5" height="7.5" />
+      <rect x="13" y="13" width="7.5" height="7.5" />
+    </>,
+    props,
+  )
+}
+
+export function TrophyIcon(props: IconProps) {
+  return svg(
+    <>
+      {/* three-step podium with a rank marker on the tallest step */}
+      <path d="M3.5 20.5v-6h5v6" />
+      <path d="M8.5 20.5v-10h7v10" />
+      <path d="M15.5 20.5v-8h5v8" />
+      <line x1="2.5" y1="20.5" x2="21.5" y2="20.5" />
+      <line x1="12" y1="6.5" x2="12" y2="8.5" />
+    </>,
+    props,
+  )
+}
+
+export function ChevronLeftIcon(props: IconProps) {
+  return svg(<path d="M14.5 5.5L8 12l6.5 6.5" />, props)
+}
+
+export function ChevronRightIcon(props: IconProps) {
+  return svg(<path d="M9.5 5.5L16 12l-6.5 6.5" />, props)
+}
+
+export function LockIcon(props: IconProps) {
+  return svg(
+    <>
+      <rect x="5" y="10.5" width="14" height="10" />
+      <path d="M8.5 10.5V7a3.5 3.5 0 017 0v3.5" />
+      <line x1="12" y1="14" x2="12" y2="17" />
     </>,
     props,
   )

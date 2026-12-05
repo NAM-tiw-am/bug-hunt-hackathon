@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { ApiRequestError } from '../lib/api'
-import { countdownPhase, fmtCountdown, type CountdownPhase } from '../lib/format'
+import { countdownPhase, fmtCountdown, fmtPoints, type CountdownPhase } from '../lib/format'
 import { AlertTriangleIcon, CheckIcon, ClockIcon, CrossIcon, MagnifierIcon } from './icons'
 
 /* ---------------- chips and stamps ---------------- */
@@ -602,6 +602,135 @@ export function CheckRow({
         </span>
       </span>
       {action && <span style={{ display: 'flex', gap: 8, alignItems: 'center' }}>{action}</span>}
+    </div>
+  )
+}
+
+/* ---------------- arena-shaped primitives (looksWant) ----------------
+   Composition shapes recovered from the pre-101 workspace prototype and
+   re-expressed against real server data and the doctrine tokens. These are
+   layout primitives only: every value a page passes in comes from a
+   server query, never from a fixture. */
+
+/**
+ * Console page header: mono overline eyebrow, display-serif title, one-line
+ * lede, and an optional right-aligned chip/action row (the arena page head
+ * arrangement, restyled on tokens).
+ */
+export function PageHeader({
+  eyebrow,
+  title,
+  lede,
+  chips,
+}: {
+  eyebrow: string
+  title: string
+  lede?: ReactNode
+  chips?: ReactNode
+}) {
+  return (
+    <header className="page-head">
+      <div className="page-head__main">
+        <div className="overline">{eyebrow}</div>
+        <h1 className="display page-head__title">{title}</h1>
+        {lede !== undefined && <p className="page-head__lede">{lede}</p>}
+      </div>
+      {chips !== undefined && <div className="page-head__chips">{chips}</div>}
+    </header>
+  )
+}
+
+/** Label-over-value datum with an optional tone and sub-line (arena Stat). */
+export function Stat({
+  label,
+  value,
+  sub,
+  tone,
+}: {
+  label: string
+  value: ReactNode
+  sub?: ReactNode
+  tone?: Tone
+}) {
+  return (
+    <div className="stat">
+      <span className="stat__label">{label}</span>
+      <span className={`stat__value ${tone ? `stat-tone-${tone}` : ''}`}>{value}</span>
+      {sub !== undefined && <span className="stat__sub">{sub}</span>}
+    </div>
+  )
+}
+
+/** Responsive auto-fit row of Stat datums (arena stat grid). */
+export function StatGrid({ children, ariaLabel }: { children: ReactNode; ariaLabel?: string }) {
+  return (
+    <div className="stat-grid" role="group" aria-label={ariaLabel}>
+      {children}
+    </div>
+  )
+}
+
+/**
+ * Hairline meter for a real value-over-total ratio (arena Progress). The
+ * ratio is computed from props the page derives from server payloads; the
+ * bar pairs its fill with an aria label so the value is never color alone.
+ */
+export function Progress({
+  value,
+  total,
+  tone = 'signal',
+  label,
+}: {
+  value: number
+  total: number
+  tone?: 'signal' | 'ok' | 'warn' | 'info'
+  label?: string
+}) {
+  const pct = total > 0 ? Math.min(100, Math.max(0, Math.round((value / total) * 100))) : 0
+  return (
+    <div
+      className={`progress progress-tone-${tone}`}
+      role="progressbar"
+      aria-valuenow={total > 0 ? value : undefined}
+      aria-valuemin={0}
+      aria-valuemax={total > 0 ? total : undefined}
+      aria-label={label}
+    >
+      <div className="progress__fill" style={{ width: `${pct}%` }} />
+    </div>
+  )
+}
+
+/**
+ * Top-of-board place cards for the leading rows of a published snapshot
+ * (arena podium composition). Pure presentation: rank, team name, and score
+ * render verbatim from the server rows; the own-team card is marked with a
+ * text badge, never color alone.
+ */
+export function Podium({
+  rows,
+  myTeamId,
+}: {
+  rows: Array<{ team_id: string; team_name: string; rank: number; score: number }>
+  myTeamId?: string
+}) {
+  if (rows.length === 0) return null
+  return (
+    <div className="podium">
+      {rows.map((r) => (
+        <div
+          key={r.team_id}
+          className={`podium__card ${r.rank === 1 ? 'is-place-1' : ''} ${r.team_id === myTeamId ? 'is-own' : ''}`}
+        >
+          <span className="podium__rank">RANK {r.rank}</span>
+          <strong>{r.team_name}</strong>
+          <span className="podium__score">
+            {fmtPoints(r.score)}
+            <small>pts</small>
+          </span>
+          {r.team_id === myTeamId && <span className="podium__you">Your team</span>}
+        </div>
+      ))}
     </div>
   )
 }

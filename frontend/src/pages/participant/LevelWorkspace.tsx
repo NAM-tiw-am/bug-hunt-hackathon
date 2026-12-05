@@ -697,20 +697,25 @@ export default function LevelWorkspace() {
         Skip to workspace content
       </a>
       <EventProgressBar levels={levelsQ.data} progress={progressQ.data} nowMs={nowMs} />
-      <div style={{ borderBottom: '1px solid var(--line)', background: 'var(--panel)' }}>
-        <div className="wrap-wide" style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', padding: '10px 0' }}>
-          <span className="exhibit-num">WS-{n}</span>
-          <span style={{ fontWeight: 600 }}>{`Level ${n} workspace`}</span>
-          {ws?.repo_option && <Chip tone="info">{`Option ${ws.repo_option.option_key}`}</Chip>}
-          <StatusChip value={levelsQ.data?.levels.find((l) => l.level_no === n)?.status ?? null} />
-          {ws?.editable && <Chip tone="signal">editable</Chip>}
-          {!ws?.editable && <Chip tone="muted">read only</Chip>}
-          {/* REM-030: connection state chip - online/offline in the header. */}
-          <Chip tone={online ? 'ok' : 'danger'}>{online ? 'online' : 'offline'}</Chip>
-          <span className="countdown" style={{ fontSize: 18 }} aria-live="off">
+      {/* Arena IDE bar composition (looksWant): identity and state on the
+          left, clock in the middle, actions on the right; same content as
+          the previous inline-styled bar, now on tokenized classes. */}
+      <div className="ws-bar">
+        <div className="ws-bar__inner">
+          <div className="ws-bar__id">
+            <span className="exhibit-num">WS-{n}</span>
+            <span className="ws-bar__title">{`Level ${n} workspace`}</span>
+            {ws?.repo_option && <Chip tone="info">{`Option ${ws.repo_option.option_key}`}</Chip>}
+            <StatusChip value={levelsQ.data?.levels.find((l) => l.level_no === n)?.status ?? null} />
+            {ws?.editable && <Chip tone="signal">editable</Chip>}
+            {!ws?.editable && <Chip tone="muted">read only</Chip>}
+            {/* REM-030: connection state chip - online/offline in the header. */}
+            <Chip tone={online ? 'ok' : 'danger'}>{online ? 'online' : 'offline'}</Chip>
+          </div>
+          <span className="countdown ws-bar__clock" aria-live="off">
             {msLeft === null ? '--:--:--' : msLeft <= 0 ? "Time's up" : fmtCountdown(msLeft)}
           </span>
-          <span style={{ marginLeft: 'auto', display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          <div className="ws-bar__actions">
             <Chip tone={chip.tone}>{chip.label}</Chip>
             {/* REM-030: outbox badge with the pending count; expands to the
                 queued list with retry/remove controls. */}
@@ -750,7 +755,7 @@ export default function LevelWorkspace() {
                 </Button>
               </>
             )}
-          </span>
+          </div>
         </div>
       </div>
 

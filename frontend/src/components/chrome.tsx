@@ -1,9 +1,26 @@
-import { NavLink, Link, Outlet, Navigate, useLocation, useNavigationType } from 'react-router-dom'
-import { useEffect, type ReactNode } from 'react'
+import { NavLink, Link, Outlet, Navigate, useLocation, useNavigate, useNavigationType } from 'react-router-dom'
+import { useEffect, useState, type ReactNode } from 'react'
 import { useAuth, homePathFor } from '../lib/auth'
 import { useScrollReveal } from '../lib/useScrollReveal'
-import { Button, LoadingShell, Panel, Chip } from '../ui/components'
-import { ShieldIcon } from '../ui/icons'
+import { Button, Chip, LoadingLine, LoadingShell, Panel } from '../ui/components'
+import {
+  CheckIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  ClockIcon,
+  DashboardIcon,
+  FlagIcon,
+  LockIcon,
+  ReceiptIcon,
+  ShieldIcon,
+  SubmitArrowIcon,
+  TrophyIcon,
+  UserIcon,
+  type IconProps,
+} from '../ui/icons'
+import { isDoneStatus } from '../lib/api-levels'
+import { countdownPhase, fmtCountdown } from '../lib/format'
+import { deriveResume, useLevelsQuery, useProgressQuery, useStateQuery, useServerNow, useTeamQuery } from '../lib/event-session'
 
 // REM-002 Wave 4 (WAVE_PLAN §8 amendment 7 / PLAN_REVIEW M4): this shared
 // chrome ships in the PUBLIC participant artifact, so it carries
@@ -130,48 +147,286 @@ export function SiteFooter() {
 // markers included). Participants land on the server-driven dashboard; the
 // demo arena prototype was removed from the module graph entirely (v3.6
 // component 3), so no build path can route participants into sample data.
-const NAV: Record<string, { to: string; label: string; roles: string[] }[]> = {
+//
+// looksWant restyle (docs/design/PARTICIPANT_CONSOLE_LOOKSWANT.md): the
+// single topnav row becomes the arena-shaped application shell: a compact
+// top bar (brand, event status, team identity, level chip, server-derived
+// countdown, account avatar), a persistent sidebar (navigation, server
+// progression list, event footnote), and an independently scrolled content
+// region. NAV keeps the same five standing destinations and routes; the
+// "Current level" entry above them navigates to the server-derived resume
+// target (deriveResume over /v1/progress + /v1/levels), never to a
+// hard-coded level. Every value the shell renders comes from a server
+// query; the countdown derives from useServerNow plus /v1/state's
+// ends_at_effective and never reads Date.now() bare.
+
+type IconComponent = (props: IconProps) => ReactNode
+
+const NAV: Record<string, Array<{ to: string; label: string; icon: IconComponent; roles: string[] }>> = {
   '/app': [
-    { to: '/dashboard', label: 'Dashboard', roles: ['participant'] },
-    { to: '/app/submissions', label: 'Submissions', roles: ['participant'] },
-    { to: '/app/results', label: 'Results', roles: ['participant'] },
-    { to: '/app/leaderboard', label: 'Leaderboard', roles: ['participant'] },
-    { to: '/app/account', label: 'Account', roles: ['participant'] },
+    { to: '/dashboard', label: 'Dashboard', icon: DashboardIcon, roles: ['participant'] },
+    { to: '/app/submissions', label: 'Submissions', icon: SubmitArrowIcon, roles: ['participant'] },
+    { to: '/app/results', label: 'Results', icon: ReceiptIcon, roles: ['participant'] },
+    { to: '/app/leaderboard', label: 'Leaderboard', icon: TrophyIcon, roles: ['participant'] },
+    { to: '/app/account', label: 'Account', icon: UserIcon, roles: ['participant'] },
   ],
 }
 
-export function ConsoleShell({ area, children, aside }: { area: '/app'; children: ReactNode; aside?: ReactNode }) {
+function initialsOf(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean)
+  if (parts.length === 0) return '?'
+  const letters = parts.slice(0, 2).map((p) => p[0]?.toUpperCase() ?? '')
+  return letters.join('') || '?'
+}
+
+/** Event status affordance in the top bar: text plus tone, never color alone. */
+function EventStatusChip() {
+  const stateQ = useStateQuery()
+  const round = stateQ.data?.round ?? null
+  if (round === null) return null
+  if (round.paused) return <Chip tone="warn">Paused</Chip>
+  if (round.status === 'active') {
+    return (
+      <span className="shell-live" title="The event round is running">
+        <i />
+        Live
+      </span>
+    )
+  }
+  return <Chip tone="muted">{round.status.replaceAll('_', ' ')}</Chip>
+}
+
+/** Compact level marker from the server pointer (null hides the chip). */
+function LevelChip() {
+  const progressQ = useProgressQuery()
+  const pointer = progressQ.data?.pointer ?? null
+  if (pointer === null) return null
+  return <Chip tone="signal">Level {pointer.level_no}</Chip>
+}
+
+/**
+ * Round countdown anchored to the server clock: useServerNow (a
+ * /v1/time-derived offset estimate) minus /v1/state's ends_at_effective.
+ * Never a bare Date.now() read; without a server estimate or a round window
+ * it renders an explicit waiting state instead of guessing.
+ */
+function ShellCountdown() {
+  const stateQ = useStateQuery()
+  const nowMs = useServerNow()
+  const round = stateQ.data?.round ?? null
+
+  if (round === null) {
+    return (
+      <span className="shell-countdown shell-countdown--idle" title="The event schedule has not been published yet">
+        Schedule pending
+      </span>
+    )
+  }
+  if (round.paused) {
+    return (
+      <span className="shell-countdown shell-countdown--paused" title="The event clock is paused by the organizers">
+        Paused
+      </span>
+    )
+  }
+  const endMs = round.ends_at_effective === null ? null : new Date(round.ends_at_effective).getTime()
+  // Two distinct idle causes get two distinct labels: without a deadline the
+  // schedule is the missing fact; with one, the server-clock offset estimate
+  // is still arriving. Never render a guessed time for either.
+  if (endMs === null) {
+    return (
+      <span className="shell-countdown shell-countdown--idle" title="The server has not published a deadline for this round">
+        No deadline published
+      </span>
+    )
+  }
+  if (nowMs === null) {
+    return (
+      <span className="shell-countdown shell-countdown--idle" title="Waiting for the server clock estimate">
+        Syncing clock
+      </span>
+    )
+  }
+  const msLeft = endMs - nowMs
+  const phase = countdownPhase(msLeft)
+  const text = phase === 'expired' ? '00:00:00' : fmtCountdown(msLeft)
+  const phaseLabel =
+    phase === 'critical' ? 'final minutes' : phase === 'warning' ? 'closing soon' : phase === 'expired' ? 'time is up' : 'remaining'
+  return (
+    <span className={`shell-countdown shell-countdown--${phase}`} role="timer" title={`Round time ${phaseLabel}`} aria-label={`${text} ${phaseLabel}`}>
+      <ClockIcon size={13} />
+      {text}
+      <small>{phaseLabel}</small>
+    </span>
+  )
+}
+
+function ShellTopbar({ user, onSignOut }: { user: ReturnType<typeof useAuth>['user']; onSignOut: () => void }) {
+  const teamQ = useTeamQuery()
+  const navigate = useNavigate()
+  return (
+    <header className="shell-topbar">
+      <div className="shell-topbar__brand">
+        <Wordmark to="/dashboard" />
+        <EventStatusChip />
+      </div>
+      <div className="shell-topbar__meta">
+        <span className="shell-meta-team" title={user ? `Signed in as ${user.email}` : undefined}>
+          <strong>{teamQ.data?.team_name ?? 'Team pending'}</strong>
+          <small>{user ? `${user.name} · ${roleLabel(user.role)}` : '\u00a0'}</small>
+        </span>
+        <LevelChip />
+        <ShellCountdown />
+        <button
+          className="shell-avatar"
+          aria-label="Open account page"
+          title="Account"
+          onClick={() => navigate('/app/account')}
+        >
+          {user ? initialsOf(user.name) : '?'}
+        </button>
+        <Button size="sm" onClick={onSignOut}>
+          Sign out
+        </Button>
+      </div>
+    </header>
+  )
+}
+
+function ShellSidebar({
+  navItems,
+  collapsed,
+  onToggle,
+}: {
+  navItems: Array<{ to: string; label: string; icon: IconComponent }>
+  collapsed: boolean
+  onToggle: () => void
+}) {
+  const levelsQ = useLevelsQuery()
+  const progressQ = useProgressQuery()
+  const navigate = useNavigate()
+  const location = useLocation()
+  const resume = deriveResume(progressQ.data, levelsQ.data)
+  const pointer = progressQ.data?.pointer ?? null
+  const levelActive = location.pathname.startsWith('/level/')
+  // One source of truth for the five standing destinations; the special
+  // "Current level" entry is spliced after the dashboard, mirroring the
+  // arena's Overview/Current Level ordering.
+  const [dashboardItem, ...restItems] = navItems
+  return (
+    <aside className={`shell-sidebar ${collapsed ? 'is-collapsed' : ''}`}>
+      <div className="shell-sidebar__top">
+        <span className="overline">Console</span>
+        <button
+          className="shell-icon-btn"
+          aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          aria-expanded={!collapsed}
+          onClick={onToggle}
+        >
+          {collapsed ? <ChevronRightIcon size={14} /> : <ChevronLeftIcon size={14} />}
+        </button>
+      </div>
+
+      <nav className="shell-nav" aria-label="Participant console">
+        {dashboardItem !== undefined && (
+          <NavLink
+            to={dashboardItem.to}
+            end
+            className={({ isActive }) => `shell-nav__item ${isActive ? 'is-active' : ''}`}
+            aria-label={dashboardItem.label}
+            title={dashboardItem.label}
+          >
+            <dashboardItem.icon size={15} />
+            <span>{dashboardItem.label}</span>
+          </NavLink>
+        )}
+        {resume.target !== null ? (
+          <NavLink
+            to={resume.target}
+            className={() => `shell-nav__item ${levelActive ? 'is-active' : ''}`}
+            aria-label="Current level"
+            title="Current level"
+          >
+            <FlagIcon size={15} />
+            <span>Current level</span>
+          </NavLink>
+        ) : (
+          <span
+            className="shell-nav__item is-disabled"
+            aria-disabled="true"
+            title={resume.note ?? resume.label}
+          >
+            <FlagIcon size={15} />
+            <span>Current level</span>
+            <small>{resume.kind === 'completed' ? 'done' : resume.kind === 'pre_event' ? 'soon' : 'wait'}</small>
+          </span>
+        )}
+        {restItems.map((item) => (
+          <NavLink
+            key={item.to}
+            to={item.to}
+            className={({ isActive }) => `shell-nav__item ${isActive ? 'is-active' : ''}`}
+            aria-label={item.label}
+            title={item.label}
+          >
+            <item.icon size={15} />
+            <span>{item.label}</span>
+          </NavLink>
+        ))}
+      </nav>
+
+      <div className="shell-sidebar__levels">
+        <div className="overline">Progression</div>
+        {levelsQ.data === undefined && <LoadingLine label="Loading levels" />}
+        {(levelsQ.data?.levels ?? []).map((level) => {
+          const open = level.gate_allowed
+          const done = isDoneStatus(level.participant_status)
+          const current = pointer !== null && pointer.level_no === level.level_no && pointer.node !== 'done'
+          return (
+            <button
+              key={level.level_no}
+              className={`shell-level-link ${current ? 'is-current' : ''} ${done ? 'is-completed' : ''} ${open ? '' : 'is-locked'}`}
+              disabled={!open}
+              title={open ? level.name : level.gate_reason}
+              onClick={() => navigate(`/level/${level.level_no}/explain`)}
+            >
+              <span className="shell-level-link__no">{String(level.level_no).padStart(2, '0')}</span>
+              <span className="shell-level-link__name">{level.name}</span>
+              {done ? <CheckIcon size={12} className="is-done" /> : !open ? <LockIcon size={12} /> : null}
+            </button>
+          )
+        })}
+      </div>
+
+      <div className="shell-sidebar__foot">
+        <div className="overline">Event</div>
+        <div className="shell-policy-mini">
+          <ShieldIcon size={13} />
+          Offline · 6 December 2026
+        </div>
+      </div>
+    </aside>
+  )
+}
+
+export function ConsoleShell({ area, children }: { area: '/app'; children: ReactNode }) {
   const { user, logout } = useAuth()
+  // Seed from the viewport: below 1080px the CSS forces the icon rail, so the
+  // toggle must announce collapsed at load or its state contradicts the view.
+  const [collapsed, setCollapsed] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 1080px)').matches : false,
+  )
   const items = NAV[area] ?? []
   return (
-    <div>
+    <div className="shell">
       <a className="skip-link" href="#main">Skip to content</a>
-      <header className="topbar">
-        <div className="wrap-wide topbar-inner">
-          <Wordmark />
-          <nav className="topnav" aria-label="Participant console">
-            {items.map((i) => (
-              <NavLink key={i.to} to={i.to} end={i.to === area}>
-                {i.label}
-              </NavLink>
-            ))}
-            {user && (
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, marginLeft: 8 }}>
-                <Chip tone="muted" title={`Signed in as ${user.email}`}>
-                  {roleLabel(user.role)}
-                </Chip>
-                <Button size="sm" onClick={() => void logout()}>
-                  Sign out
-                </Button>
-              </span>
-            )}
-          </nav>
-        </div>
-      </header>
-      <main id="main" className="wrap-wide page" tabIndex={-1}>
-        {aside}
-        {children}
-      </main>
+      <ShellTopbar user={user} onSignOut={() => void logout()} />
+      <div className="shell-body">
+        <ShellSidebar navItems={items} collapsed={collapsed} onToggle={() => setCollapsed(!collapsed)} />
+        <main id="main" className="shell-main" tabIndex={-1}>
+          {children}
+        </main>
+      </div>
     </div>
   )
 }
