@@ -551,7 +551,15 @@ jobs:
   # participant-only (or non-existent) endpoint fails CI instead of 404ing at
   # runtime.
   frontend-quality:
-    name: Frontend quality (audit, both builds, artifact scans)
+    # Required-check contract (root cause of PR #134 sitting BLOCKED while
+    # every check was green): main's branch protection requires the
+    # status-check context "Frontend quality (audit, build, placeholder
+    # gate)". This slice renamed the job, so the required context never
+    # reported and the PR waited on "Expected - Waiting for status to be
+    # reported" indefinitely. Keep the display name pinned to the required
+    # context; if it must ever change, update branch protection in the same
+    # coordinated change.
+    name: Frontend quality (audit, build, placeholder gate)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
