@@ -16,12 +16,6 @@
 # secret, with plaintexts generated at packaging time and kept untracked. The
 # path scope (anchored to the single tracked file at the repo root) is
 # intentional; a real key in any other file, or under any other rule, still fails.
-#
-# Slice-order note (review-audit round 1): the fixture files these entries
-# cover (backend/tests/test_process_isolation.py, test_portal_isolation.py)
-# land with the isolation-test-suites slice (slice 5 of the PR #117 split,
-# PR #129) - the entries are INERT until then, by design: the config must
-# land here so slice 5's secret scan is green the moment it arrives.
 # The prod-secret filler literal is a synthetic value inside the REM-002
 # process-isolation test fixture (backend/tests/test_process_isolation.py,
 # test_participant_app_boots_in_production_config): dummy filler env assigned
@@ -85,3 +79,17 @@ condition = "AND"
 regexTarget = "match"
 regexes = ['verification-plane-root-0123456789abcdef', 'verification-plane-root-2-0123456789abcdef']
 paths = ['^backend/tests/']
+
+# Path-scoped (REM-002 split slice): the WAVE0_RECON.md recon dossier quotes
+# the pre-fix compose env wiring in its findings table, including the
+# "EVALUATOR_SPLIT=1" feature-toggle literal (docker-compose.yml:86 of the
+# pre-split stack). It is a boolean feature toggle documented while scoping
+# REM-002, not a credential; no secret material exists on that line.
+# Tolerated ONLY inside the recon dossier (condition AND, same discipline as
+# the test-fixture allowlists above): the literal appearing in any other
+# file still fails the scan.
+[[rules.allowlists]]
+condition = "AND"
+regexTarget = "match"
+regexes = ['EVALUATOR_SPLIT=1']
+paths = ['^docs/implementation/REM-002/WAVE0_RECON\.md$']
