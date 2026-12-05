@@ -117,8 +117,10 @@ participant write contract still keyed on the author alone after 0025, so a mult
 account reusing a client key across events was answered with the OTHER event's receipt. 0033
 replaces the key with `ux_submissions_event_author_idempotency UNIQUE
 (event_id, author_id, idempotency_key)` (strictly weaker than 0001's per-author key, so no
-existing row violates it). The delivered tree's migration chain is therefore 33 files,
-`0001`-`0033` (MIGRATION_RUNBOOK §2 item 9 carries the provenance).
+existing row violates it). Review round 2 (M1) then split the Q6 challenge_commands
+created_by FK out of 0031 into `0034_challenge_commands_created_by_fk.sql`
+(one-concern-per-migration), so the delivered tree's migration chain is 34 files,
+`0001`-`0034` (MIGRATION_RUNBOOK §2 items 9-10 carry the provenance).
 
 ## Wave 3 activation addendum (2026-12-04, session wave3-activation)
 
