@@ -1,8 +1,12 @@
 name: Deploy frontend to Cloudflare Pages
 
 on:
-  push:
-    branches: [main]
+  # OWNER DECISION (post-slice-7 review round): production deployments are
+  # MANUAL ONLY. The push-to-main auto-deploy is removed - nothing publishes
+  # to Cloudflare Pages unless an operator explicitly runs this workflow from
+  # the Actions tab (Run workflow). Every merge/push stays CI-only (tests,
+  # scans, container smoke); shipping to production is a deliberate,
+  # separately-timed act during the event window.
   workflow_dispatch:
 
 permissions:
@@ -30,11 +34,12 @@ jobs:
       # production deployment target — a production pipeline must not publish
       # unmerged code. GITHUB_REF is set by the runner before any step runs,
       # so fail fast here (before checkout/build) on anything but
-      # refs/heads/main; the push trigger remains the only path to prod.
+      # refs/heads/main. (The push auto-deploy trigger was removed by owner
+      # decision; dispatch on main is now the only path to prod.)
       - name: Guard production deployment to the main branch
         run: |
           if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
-            echo "::error::Production deployment is restricted to refs/heads/main (this run is ${GITHUB_REF}). A workflow_dispatch from a non-main branch would build that branch and publish it as the production 'main' environment. Merge the change into main and let the push trigger deploy it."
+            echo "::error::Production deployment is restricted to refs/heads/main (this run is ${GITHUB_REF}). A workflow_dispatch from a non-main branch would build that branch and publish it as the production 'main' environment. Merge the change into main first, then dispatch this workflow from main."
             exit 1
           fi
 
