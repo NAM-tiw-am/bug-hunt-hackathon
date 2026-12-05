@@ -58,7 +58,7 @@ def test_confirm_flag_required(client):
 
 
 def test_concurrent_locks_create_exactly_one_choice(client):
-    go_live(client)
+    event_id = go_live(client)
     lead = flow_client(client, TEAM1[0])
     results: list = []
 
@@ -92,13 +92,15 @@ def test_concurrent_locks_create_exactly_one_choice(client):
             )
         ).scalar_one()
         assert int(rows) == 4
-        # every member's Level 1 opened
+        # every member's Level 1 opened (event-keyed, mirroring the production
+        # repo-lock UPDATE in levels.py)
         st = s.execute(
             text(
                 "SELECT DISTINCT status FROM app.participant_progress WHERE level_no = 1 "
                 "AND user_id IN (SELECT user_id FROM app.team_members tm JOIN app.teams t ON t.id = tm.team_id "
-                "WHERE t.name = 'Team Lambda')"
-            )
+                "WHERE t.name = 'Team Lambda') AND event_id = CAST(:event AS uuid)"
+            ),
+            {"event": event_id},
         ).scalar_one()
         assert st == "available"
 

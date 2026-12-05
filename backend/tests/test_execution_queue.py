@@ -974,6 +974,15 @@ def test_submit_paths_lock_stage_before_pointer():
     reviewer found the follow-up inversion (auto_submit locked pointer first)
     recreated the deadline-rush AB-BA M-7 was filed against; this pins the
     order so any future flip fails CI instead of deadlocking in production.
+
+    PR #72 merge resolution (2026-12-04): the fence is pinned too. A merge
+    once left the fence locking member pointers BEFORE the stage row while
+    both sibling paths locked stage first — re-creating the AB-BA window
+    across the two families. submit_workspace_level must contain NO
+    participant_pointers FOR UPDATE of its own (the member pointer locks all
+    live in _close_team_level, which runs after the stage and workspace
+    locks), and _close_team_level must keep locking the member pointers in
+    sorted order with the DB-4 event-scoped predicate.
     """
     import ast as _ast
     import pathlib as _pl
@@ -1008,6 +1017,42 @@ def test_submit_paths_lock_stage_before_pointer():
     assert stage < pointer, (
         f"auto_submit._auto_submit_one locks pointer (line {pointer}) before stage (line {stage}) — AB-BA vs the fence"
     )
+
+    def _func_def(module_path: str, func_name: str):
+        src = _pl.Path(module_path).read_text(encoding="utf-8")
+        tree = _ast.parse(src)
+        return next(n for n in _ast.walk(tree) if isinstance(n, _ast.FunctionDef) and n.name == func_name)
+
+    ws_mod = "app/workspace_submissions.py"
+    fence = _func_def(ws_mod, "submit_workspace_level")
+    fence_ptr_locks = [
+        node
+        for node in _ast.walk(fence)
+        if isinstance(node, _ast.Constant)
+        and isinstance(node.value, str)
+        and "FROM app.participant_pointers" in node.value
+        and "FOR UPDATE" in node.value
+    ]
+    assert not fence_ptr_locks, (
+        "submit_workspace_level locks participant_pointers FOR UPDATE itself "
+        f"(first at line {fence_ptr_locks[0].lineno}) — the fence must lock the stage row "
+        "first and the member pointers only inside _close_team_level, or it re-creates "
+        "the deadline-rush AB-BA deadlock against levels.py submit and the auto-submit scanner"
+    )
+    closer = _func_def(ws_mod, "_close_team_level")
+    closer_ptr_locks = [
+        node
+        for node in _ast.walk(closer)
+        if isinstance(node, _ast.Constant)
+        and isinstance(node.value, str)
+        and "FROM app.participant_pointers" in node.value
+        and "FOR UPDATE" in node.value
+    ]
+    assert closer_ptr_locks, "_close_team_level lost its member pointer locks"
+    for node in closer_ptr_locks:
+        assert "event_id = CAST(:e AS uuid)" in node.value or "event_id = CAST(:ev AS uuid)" in node.value, (
+            f"_close_team_level pointer lock at line {node.lineno} lost the DB-4 event scope"
+        )
 
 
 def test_lease_ttl_derives_from_wall_limit():

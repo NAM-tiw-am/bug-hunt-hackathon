@@ -361,10 +361,22 @@ def _workspace_deadline(session: Session, stage: dict) -> datetime | None:
 
     Per-participant accommodations stay out of the shared workspace deadline;
     they widen the individual submission window handled by the flow layer.
+
+    PR #72 fix (R5-3 unambiguous legs): the base is EARLY-CLOSE aware — an
+    admin end (ended_at earlier than the scheduled ends_at) tightens the
+    deadline exactly like every participant-facing path (the levels submit
+    gate refuses ended stages; the legacy auto-submit scanner fires at
+    ended_at). Callers that hold the acceptance clock apply the stage's
+    grace_seconds on top; the deadline itself stays grace-free (displays and
+    the frozen workspace_state.deadline snapshot must not show a padded
+    window).
     """
     base = stage.get("ends_at")
     if base is None:
         return None
+    ended = stage.get("ended_at")
+    if ended is not None and ended < base:
+        base = ended
     adj = session.execute(
         text(
             "SELECT COALESCE(SUM(delta_seconds), 0) FROM app.time_adjustments "
@@ -532,13 +544,15 @@ def issue_workspace_lease(*, principal_id: str, tenant_id: str, level_no: int, r
         # forged lease request can never open one (or fence one) here.
         raise ApiError("AUTH_FORBIDDEN", message="This level has no editable workspace.")
     with app_session() as s:
+        # DECISIONS.md D-2: deterministic interim pending owner Q3; upgrade path = explicit active-event selection contract.
         member = (
             s.execute(
                 text(
                     "SELECT tm.team_id, t.event_id, e.tenant_id, e.status AS event_status "
                     "FROM app.team_members tm JOIN app.teams t ON t.id = tm.team_id "
                     "JOIN app.events e ON e.id = t.event_id "
-                    "WHERE tm.user_id = CAST(:u AS uuid) AND e.tenant_id = CAST(:tid AS uuid) LIMIT 1"
+                    "WHERE tm.user_id = CAST(:u AS uuid) AND e.tenant_id = CAST(:tid AS uuid) "
+                    "ORDER BY (e.status = 'live') DESC, e.created_at DESC, t.event_id, tm.team_id LIMIT 1"
                 ),
                 {"u": principal_id, "tid": tenant_id},
             )
@@ -604,12 +618,14 @@ def renew_workspace_lease(*, principal_id: str, tenant_id: str, lease_token: str
         exp = claims.get("exp")
         if exp is not None and now.timestamp() >= float(exp):
             raise ApiError("AUTH_FORBIDDEN", message="Workspace lease expired; issue a new lease.")
+        # DECISIONS.md D-2: deterministic interim pending owner Q3; upgrade path = explicit active-event selection contract.
         member = (
             s.execute(
                 text(
                     "SELECT tm.team_id, t.event_id, e.tenant_id FROM app.team_members tm "
                     "JOIN app.teams t ON t.id = tm.team_id JOIN app.events e ON e.id = t.event_id "
-                    "WHERE tm.user_id = CAST(:u AS uuid) AND e.tenant_id = CAST(:tid AS uuid) LIMIT 1"
+                    "WHERE tm.user_id = CAST(:u AS uuid) AND e.tenant_id = CAST(:tid AS uuid) "
+                    "ORDER BY (e.status = 'live') DESC, e.created_at DESC, t.event_id, tm.team_id LIMIT 1"
                 ),
                 {"u": principal_id, "tid": tenant_id},
             )
@@ -962,7 +978,13 @@ def accept_change(
         _check_lease_against_row(s, claims, ws, member_user_id=actor_id)
         live_deadline = live_stage_deadline(s, stage)
         deadline = live_deadline if live_deadline is not None else ws["deadline"]
-        if deadline is not None and now >= deadline:
+        # PR #72 fix (R5-3): the same grace window every acceptance path applies
+        # (levels.py submit accepts until eff_end + grace; the fence's manual
+        # trigger matches below). The workspace is fenced only once the grace
+        # window has closed, so a grace-window edit and a grace-window levels
+        # submit no longer disagree for the same user at the same instant.
+        grace_s = int(stage.get("grace_seconds") or 0) if stage else 0
+        if deadline is not None and now > deadline + timedelta(seconds=grace_s):
             raise ApiError("LEVEL_ALREADY_SUBMITTED", message="The deadline passed; the workspace is fenced.")
         if now >= datetime.fromtimestamp(int(claims["exp"]), tz=UTC):
             # expired lease rejected even if its notification socket is open (§6.2)
@@ -1227,7 +1249,7 @@ def _initialize_level4_from_frozen(s, *, event_id: str, team_id: str, level_no: 
     stage = (
         s.execute(
             text(
-                "SELECT id, ends_at FROM app.stages WHERE event_id = CAST(:e AS uuid) AND kind = 'level' AND ordinal = 4"
+                "SELECT id, ends_at, ended_at FROM app.stages WHERE event_id = CAST(:e AS uuid) AND kind = 'level' AND ordinal = 4"
             ),
             {"e": event_id},
         )

@@ -286,3 +286,128 @@ def test_expired_lease_dead_letters_at_max_attempts(client):
     assert row.status == "dead"
     assert row.attempts == 2
     assert row.last_error == "lease expired"
+
+
+def test_complete_requires_the_lease_and_ignores_a_stale_holder(seeded_db, frozen_job_clock):
+    """F-008 / BUG-026: only the worker holding the lease may mark a job done.
+
+    A stale lease-holder whose job was requeued and re-claimed by another
+    worker must not mark the re-claimed (re-running) job done while that
+    worker executes it: complete() flips nothing on a lost lease, and the
+    legitimate holder's complete() still lands the 'done' transition.
+    """
+    with app_session() as session:
+        job_id = jobs.enqueue(session, "complete-guard", {}, max_attempts=3)
+        session.execute(
+            text("UPDATE app.jobs SET run_after = :time WHERE id = CAST(:id AS uuid)"),
+            {"id": job_id, "time": frozen_job_clock - timedelta(seconds=1)},
+        )
+
+    # this process claims the job: lease_owner becomes WORKER_ID, status 'running'
+    with app_session() as session:
+        claimed = jobs.claim_next(session, kinds=["complete-guard"])
+        assert claimed is not None
+    stored = _job(job_id)
+    assert stored["status"] == "running"
+    assert stored["lease_owner"] == jobs.WORKER_ID
+
+    # the lease is lost mid-run: the job was re-claimed by ANOTHER worker
+    # (simulated directly, the same shape requeue_expired_leases + claim_next
+    # produce: lease_owner turns over, status stays 'running')
+    with app_session() as session:
+        session.execute(
+            text("UPDATE app.jobs SET lease_owner = :other, status = 'running' WHERE id = CAST(:id AS uuid)"),
+            {"id": job_id, "other": "other-host:999"},
+        )
+
+    # the stale holder's complete() must be a no-op: the job is NOT done
+    with app_session() as session:
+        jobs.complete(session, job_id)
+    still_running = _job(job_id)
+    assert still_running["status"] == "running", "a lost lease must not mark the job done"
+    assert still_running["lease_owner"] == "other-host:999"
+
+    # the worker that actually holds the lease completes the job normally
+    with app_session() as session:
+        session.execute(
+            text("UPDATE app.jobs SET lease_owner = :me WHERE id = CAST(:id AS uuid)"),
+            {"id": job_id, "me": jobs.WORKER_ID},
+        )
+        jobs.complete(session, job_id)
+    done = _job(job_id)
+    assert done["status"] == "done"
+    assert done["lease_until"] is None
+    assert done["lease_owner"] is None
+    assert done["updated_at"] == frozen_job_clock
+
+
+def test_fail_requires_the_lease_and_ignores_a_stale_holder(seeded_db, frozen_job_clock):
+    """PR #72 fix (R5-5): only the worker holding the lease may fail a job.
+
+    A stale lease-holder whose handler outlived the lease (the job was
+    re-claimed by another worker while it was still executing) must not flip
+    the new owner's live lease to 'queued'/'dead' and schedule a re-delivery
+    under that owner's feet. fail() flips nothing on a lost lease; the
+    legitimate holder's fail() still lands the retry (and the dead-letter at
+    max attempts).
+    """
+    with app_session() as session:
+        job_id = jobs.enqueue(session, "fail-guard", {}, max_attempts=3)
+        session.execute(
+            text("UPDATE app.jobs SET run_after = :time WHERE id = CAST(:id AS uuid)"),
+            {"id": job_id, "time": frozen_job_clock - timedelta(seconds=1)},
+        )
+        claimed = jobs.claim_next(session, kinds=["fail-guard"])
+        assert claimed is not None
+
+    # the lease is lost mid-run: re-claimed by ANOTHER worker (same shape
+    # requeue_expired_leases + claim_next produce: owner turns over, running)
+    with app_session() as session:
+        session.execute(
+            text("UPDATE app.jobs SET lease_owner = :other, status = 'running' WHERE id = CAST(:id AS uuid)"),
+            {"id": job_id, "other": "other-host:999"},
+        )
+
+    # the stale holder's fail() must be a no-op: still running under the new owner
+    before = _job(job_id)
+    with app_session() as session:
+        jobs.fail(session, job_id, "stale-holder error")
+    still_running = _job(job_id)
+    assert still_running["status"] == "running", "a lost lease must not requeue the new owner's live job"
+    assert still_running["lease_owner"] == "other-host:999"
+    assert still_running["run_after"] == before["run_after"], "no backoff re-delivery was scheduled"
+
+    # the worker that actually holds the lease fails the job: retry leg
+    with app_session() as session:
+        session.execute(
+            text("UPDATE app.jobs SET lease_owner = :me, status = 'running' WHERE id = CAST(:id AS uuid)"),
+            {"id": job_id, "me": jobs.WORKER_ID},
+        )
+        jobs.fail(session, job_id, "holder error")
+    queued = _job(job_id)
+    assert queued["status"] == "queued", "the lease holder's fail() must land the retry"
+    assert queued["lease_until"] is None and queued["lease_owner"] is None
+    assert queued["last_error"] == "holder error"
+    assert queued["run_after"] > frozen_job_clock, "a backoff was scheduled from the database clock"
+
+    # ... and the dead-letter leg at max attempts, also ownership-gated
+    with app_session() as session:
+        session.execute(
+            text(
+                "UPDATE app.jobs SET lease_owner = :other, status = 'running', attempts = 3 WHERE id = CAST(:id AS uuid)"
+            ),
+            {"id": job_id, "other": "other-host:999"},
+        )
+        jobs.fail(session, job_id, "stale-holder final error")
+    not_dead = _job(job_id)
+    assert not_dead["status"] == "running", "the stale holder must not dead-letter the new owner's live job either"
+    assert not_dead["lease_owner"] == "other-host:999"
+    with app_session() as session:
+        session.execute(
+            text("UPDATE app.jobs SET lease_owner = :me, status = 'running' WHERE id = CAST(:id AS uuid)"),
+            {"id": job_id, "me": jobs.WORKER_ID},
+        )
+        jobs.fail(session, job_id, "holder final error")
+    dead = _job(job_id)
+    assert dead["status"] == "dead", "the lease holder's fail() dead-letters at max attempts"
+    assert dead["last_error"] == "holder final error"

@@ -805,6 +805,13 @@ def main(
         # operator action, never a participant-code path, so the owner
         # connection is the honest credential for it (same reasoning as the
         # TRUNCATEs above).
+        # DB-4 (migration 0030, constraint hardening): gt.gt_revisions carries
+        # an ON DELETE RESTRICT FK to app.challenge_versions, so the gt rows
+        # MUST clear before the app rows they reference — which this order
+        # guarantees, because the privileged gt DELETEs commit in the first
+        # transaction while app.challenge_versions is deleted in the second.
+        # Deleting gt first is also safe in the other direction: no app table
+        # carries an FK into gt.*.
         with _admin_session(effective_admin_url) as s:
             for stmt in (
                 "DELETE FROM app.execution_workers",

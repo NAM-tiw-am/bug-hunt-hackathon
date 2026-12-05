@@ -716,7 +716,11 @@ def me(p: Principal = Depends(get_principal)):
                     "SELECT t.id, t.name, t.join_code, e.id AS event_id, e.slug, e.status AS event_status "
                     "FROM app.team_members tm JOIN app.teams t ON t.id = tm.team_id "
                     "JOIN app.events e ON e.id = t.event_id "
-                    "WHERE tm.user_id = CAST(:u AS uuid) AND e.tenant_id = CAST(:tid AS uuid) LIMIT 1"
+                    "WHERE tm.user_id = CAST(:u AS uuid) AND e.tenant_id = CAST(:tid AS uuid) "
+                    # DECISIONS.md D-2: deterministic interim pending owner Q3;
+                    # upgrade path = explicit active-event selection contract.
+                    "ORDER BY (e.status = 'live') DESC, e.created_at DESC, t.event_id, tm.team_id "
+                    "LIMIT 1"
                 ),
                 {"u": p.id, "tid": p.tenant_id},
             )
