@@ -27,6 +27,19 @@ interface StaffUser {
 
 type StaffRole = 'reviewer' | 'organizer' | 'admin'
 
+/** Shown inside admin dialogs when the five-minute step-up window lapsed while
+ * the dialog was open: the confirm button is disabled until the admin closes
+ * the dialog and re-confirms their password, which is not obvious from the
+ * disabled button alone. */
+function StepUpLapsedHint() {
+  return (
+    <p className="muted small" style={{ margin: 0, marginTop: 10 }}>
+      Your identity confirmation lapsed while this dialog was open. Close it, confirm your password again, then retry
+      the action.
+    </p>
+  )
+}
+
 /**
  * Staff directory on the real GET /v1/admin/users endpoint. Staff registration
  * moved here from the Participants page (it is staff administration, not
@@ -110,7 +123,7 @@ export default function AdminAccounts() {
   }
 
   async function resetPassword() {
-    if (!resetFor || resetPasswordValue.length < 12) return
+    if (!isAdmin || !elevated || busy || !resetFor || resetPasswordValue.length < 12) return
     setBusy(true)
     clearMessages()
     try {
@@ -129,7 +142,13 @@ export default function AdminAccounts() {
   }
 
   async function revoke() {
-    if (!revokeSession) return
+    // Same live re-check as the other privileged handlers on this page: the
+    // five-minute step-up window can lapse while the confirmation dialog is
+    // open, and a second click while the request is in flight must not
+    // re-send. The dialog's confirm button disables on the same terms; this
+    // guard keeps the wire silent if a click slips through a stale render
+    // (the API still enforces authorization independently).
+    if (!isAdmin || !elevated || busy || !revokeSession) return
     setBusy(true)
     clearMessages()
     try {
@@ -289,10 +308,12 @@ export default function AdminAccounts() {
           title={`Reset password for ${resetFor.email}`}
           danger
           confirmLabel="Apply reset"
+          confirmDisabled={!isAdmin || !elevated || resetPasswordValue.length < 12 || busy}
           message="Set a new password now. All of the account's sessions and refresh tokens are revoked immediately."
           onCancel={() => setResetFor(null)}
           onConfirm={() => void resetPassword()}
         >
+          {isAdmin && !elevated && <StepUpLapsedHint />}
           <div className="field" style={{ marginTop: 10 }}>
             <label className="field-label" htmlFor="staff-reset-pw">New password (12+ characters)</label>
             <input
@@ -305,6 +326,9 @@ export default function AdminAccounts() {
               value={resetPasswordValue}
               onChange={(e) => setResetPasswordValue(e.target.value)}
             />
+            {resetPasswordValue.length > 0 && resetPasswordValue.length < 12 && (
+              <p className="muted small" style={{ margin: 0 }}>Enter at least 12 characters to apply the reset.</p>
+            )}
           </div>
         </ConfirmDialog>
       )}
@@ -314,10 +338,13 @@ export default function AdminAccounts() {
           title="Revoke staff session"
           danger
           confirmLabel="Revoke session"
+          confirmDisabled={!isAdmin || !elevated || busy}
           message={`Revoke the session last seen ${fmtDateTime(revokeSession.last_seen_at)} (${revokeSession.device || 'unknown device'})? The holder must sign in again.`}
           onCancel={() => setRevokeSession(null)}
           onConfirm={() => void revoke()}
-        />
+        >
+          {isAdmin && !elevated && <StepUpLapsedHint />}
+        </ConfirmDialog>
       )}
     </div>
   )
