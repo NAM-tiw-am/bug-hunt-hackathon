@@ -22,9 +22,11 @@ chunks; spec REM-002 section 4.8).
 | Output | `dist/participant` (sourcemaps OFF) | `dist/staff` (sourcemaps ON) |
 | Dev server | `npm run dev` (5173; staff /v1 families proxied to :8101, rest to :8100) | `npm run dev:staff` (5174; ALL /v1 proxied to the staff API on :8101) |
 
-> Split-order note: slices 1-6 are merged on the base this branch updates,
-> so `dist/participant`, the ParticipantApp extraction and the staff-family
-> dev proxy are all present here. What THIS slice (10) adds is the artifact
+> Split-order note: the frontend split slices are merged on the base this
+> branch updates (including the participant-extraction slice that restored
+> the full participant sidebar navigation), so `dist/participant`, the
+> ParticipantApp extraction and the staff-family dev proxy are all present
+> here. What THIS slice (10) adds is the artifact
 > scan `scripts/check_participant_bundle.sh`; the marker list below documents
 > the same contract the scan enforces.
 
