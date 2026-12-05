@@ -72,6 +72,25 @@ console page, so records pages now share the same polls the dashboard
 already ran; the shared react-query cache keys keep this to one request
 per interval, not one per surface.
 
+## The codespace IDE composition
+
+The level workspace at `/level/:levelNo/run` keeps its own full-bleed chrome,
+and it is the one surface that needed the arena's purpose-built-tool feel most.
+Its earlier arrangement was a page bar plus three panels in a wrapped grid,
+which read as documents on a page rather than as an editor. It has been
+rebuilt from scratch on the arena's IDE composition (visual shape only, from
+the same recovered reference): a title bar carrying the exhibit number, level
+title, option and state chips, the server-derived countdown and the actions;
+an activity rail that toggles the regions; a primary sidebar holding the
+repository explorer with a file filter and the open-editor list; an editor
+group with open-file tabs (dirty markers, close buttons), a breadcrumb row
+with the edited state and the diff export, and the editor surface; a
+resizable, collapsible right dock (submission summary and workspace details
+for editable levels, the flag report for read-only levels); a collapsible
+bottom panel (build and run, my artifacts, the offline outbox); and a mono
+status bar. Every value stays on the existing server queries and the
+persistence, lease, autosave, outbox and submission flows are unchanged.
+
 ## Token translation
 
 The arena stylesheet hardcoded a cool blue-grey palette (`#14191f`,
