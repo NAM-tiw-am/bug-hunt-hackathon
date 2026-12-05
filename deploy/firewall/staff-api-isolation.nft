@@ -1,0 +1,38 @@
+#!/usr/sbin/nft -f
+# staff-api-isolation.nft: close decision D-003 on the systemd host (PR #71
+# review finding 1, companion control).
+#
+# The problem: the staff/admin API listens on 127.0.0.1:8101, which every
+# process on the same VM could reach over loopback. A compromised public-
+# facing participant API process (or the evaluator) could call staff
+# endpoints directly from the same host, bypassing the admin-origin gateway
+# and its Cloudflare Access protection (owner decision D-001).
+#
+# The fix: locally generated packets cross the inet filter output chain
+# before they are delivered on loopback, and meta skuid is the unix identity
+# of the sending socket. This ruleset DROPs any connection to the staff API
+# listener when it originates from the participant or evaluator service
+# users. The reverse proxy serving the admin origin (cloudflared, caddy or
+# nginx, running as root or www-data) is deliberately NOT matched and keeps
+# working. The staff API already binds 127.0.0.1 only (bughunt-staff-api.service),
+# so no off-host path exists; this closes the remaining same-VM path.
+#
+# Prerequisite: deploy/systemd/setup-service-users.sh must have run first,
+# because the usernames below resolve to UIDs when the ruleset is loaded.
+# Install, persistence and verification steps: deploy/firewall/README.md.
+
+table inet filter {
+
+    chain output {
+        type filter hook output priority filter; policy accept;
+
+        # D-003: the participant and evaluator identities may not reach the
+        # staff API's loopback listener. The counter makes hits observable
+        # via `sudo nft list ruleset`.
+        meta skuid { "bughunt-api", "bughunt-worker" } ip daddr 127.0.0.1 tcp dport 8101 counter drop comment "bughunt D-003: staff API closed to participant and evaluator identities"
+
+        # Everything else is unaffected (policy accept): the root/www-data
+        # reverse proxy reaching 127.0.0.1:8101, the APIs' postgres
+        # connections, the outbound Cloudflare tunnel, and operator probes.
+    }
+}

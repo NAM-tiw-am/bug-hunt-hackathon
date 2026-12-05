@@ -11,14 +11,14 @@ from http.cookies import SimpleCookie
 
 import pytest
 from app import security
-from app.config import settings
+from app.config import cors_origins, settings
 from app.db import app_session
 from app.routers import auth as auth_router
-from conftest import STAFF_PW
+from conftest import STAFF_PW, login_response
 from sqlalchemy import text
 
 REFRESH_COOKIE = "bhctf_refresh"
-CSRF_HEADERS = {"Origin": settings.frontend_origin, "X-BHCTF-Client": "web"}
+CSRF_HEADERS = {"Origin": cors_origins()[0], "X-BHCTF-Client": "web"}
 NEW_PASSWORD = "New-Password-For-Coverage-123!"
 
 
@@ -55,10 +55,14 @@ def _login(
     user_agent: str | None = None,
     request_id: str | None = None,
 ):
+    # PR-71 review F4: the shared login is served by the portal that owns the
+    # account (conftest.login_response routes staff accounts to the staff
+    # app; participants stay on the public origin), preserving this helper's
+    # X-Request-Id / User-Agent headers on whichever portal serves the call.
     headers = {"X-Request-Id": request_id or f"login-{uuid.uuid4().hex[:12]}"}
     if user_agent is not None:
         headers["User-Agent"] = user_agent
-    response = client.post("/v1/auth/login", json={"email": email, "password": password}, headers=headers)
+    response = login_response(client, email, password=password, headers=headers)
     assert response.status_code == 200, response.text
     return response
 
@@ -134,7 +138,7 @@ def test_login_success_persists_hashed_refresh_state_and_a_scoped_cookie(client)
     body = response.json()
     assert body["user"]["email"] == "p1.team1@example.com"
     assert body["user"]["role"] == "participant"
-    claims = security.decode_access_token(body["access_token"])
+    claims = security.decode_access_token(body["access_token"], expected_audience=security.AUD_PARTICIPANT)
     assert claims["sub"] == body["user"]["id"]
     assert claims["role"] == "participant"
     assert claims["tv"] == 1
@@ -214,7 +218,10 @@ def test_login_failures_are_generic_and_have_no_persistent_side_effects(client):
 
 
 @pytest.mark.parametrize("role", ["reviewer", "organizer", "admin"])
-def test_admin_registration_creates_staff_accounts_with_assigned_passwords(client, role):
+def test_admin_registration_creates_staff_accounts_with_assigned_passwords(client, role, staff_identity_app_session):
+    # staff_identity_app_session: the register route INSERTs app.users, which
+    # is admin_api's surface in production (PR #71 review finding 2) — the
+    # shared pytest engine runs as the narrowed app_api role.
     admin = _login(client, "admin@example.com").json()["access_token"]
     email = f"New.{role}.{uuid.uuid4().hex[:8]}@Example.com"
     password = "Registered-Password-123!"
@@ -280,7 +287,8 @@ def test_admin_registration_creates_staff_accounts_with_assigned_passwords(clien
 
 @pytest.mark.parametrize("email", ["p1.team1@example.com", "reviewer1@example.com", "organizer@example.com"])
 def test_non_admin_registration_is_denied_without_creating_an_account(client, email):
-    token = _login(client, email).json()["access_token"]
+    login = _login(client, email).json()
+    token = login["access_token"]
     target = f"blocked-{uuid.uuid4().hex[:8]}@example.com"
     before = _state_counts()
 
@@ -295,7 +303,14 @@ def test_non_admin_registration_is_denied_without_creating_an_account(client, em
         },
     )
 
-    _assert_error(response, 403, "AUTH_FORBIDDEN")
+    # PR-71 review F2: /v1/auth/register is a STAFF-app route. A participant
+    # token cannot even authenticate on the staff portal (its signature is
+    # participant-chain material, 401 AUTH_SESSION_REVOKED); staff tokens
+    # authenticate and are then refused by the admin role gate (403).
+    if login["user"]["role"] == "participant":
+        _assert_error(response, 401, "AUTH_SESSION_REVOKED")
+    else:
+        _assert_error(response, 403, "AUTH_FORBIDDEN")
     assert _state_counts() == before
     with app_session() as session:
         assert (
@@ -307,7 +322,10 @@ def test_non_admin_registration_is_denied_without_creating_an_account(client, em
         )
 
 
-def test_duplicate_registration_is_generic_and_does_not_change_the_existing_account(client):
+def test_duplicate_registration_is_generic_and_does_not_change_the_existing_account(client, staff_identity_app_session):
+    # staff_identity_app_session: the duplicate INSERT still executes (and
+    # fails on the unique constraint, not on privileges) as the staff
+    # identity — app_api can no longer INSERT app.users (PR #71 finding 2).
     admin = _login(client, "admin@example.com").json()["access_token"]
     step_up = client.post("/v1/auth/step-up", headers=_auth(admin), json={"password": STAFF_PW})
     assert step_up.status_code == 200, step_up.text
@@ -342,7 +360,7 @@ def test_duplicate_registration_is_generic_and_does_not_change_the_existing_acco
 def test_refresh_normal_rotation_persists_the_successor_family(client):
     login = _login(client, "p1.team1@example.com")
     old_access = login.json()["access_token"]
-    old_claims = security.decode_access_token(old_access)
+    old_claims = security.decode_access_token(old_access, expected_audience=security.AUD_PARTICIPANT)
     old_raw = _refresh_cookie(login).value
     with app_session() as session:
         last_seen_before = session.execute(
@@ -356,7 +374,9 @@ def test_refresh_normal_rotation_persists_the_successor_family(client):
     new_raw = _refresh_cookie(response).value
     assert new_raw != old_raw
     _assert_refresh_cookie(response, new_raw)
-    new_claims = security.decode_access_token(response.json()["access_token"])
+    new_claims = security.decode_access_token(
+        response.json()["access_token"], expected_audience=security.AUD_PARTICIPANT
+    )
     assert new_claims["sub"] == old_claims["sub"]
     assert new_claims["sid"] == old_claims["sid"]
     assert new_claims["role"] == old_claims["role"]
@@ -396,7 +416,9 @@ def test_refresh_retry_inside_grace_returns_the_same_successor_without_a_new_row
 ):
     login = _login(client, "p1.team1@example.com")
     old_raw = _refresh_cookie(login).value
-    session_id = security.decode_access_token(login.json()["access_token"])["sid"]
+    session_id = security.decode_access_token(login.json()["access_token"], expected_audience=security.AUD_PARTICIPANT)[
+        "sid"
+    ]
     first_rotation = client.post("/v1/auth/refresh", headers=CSRF_HEADERS)
     assert first_rotation.status_code == 200, first_rotation.text
     successor_raw = _refresh_cookie(first_rotation).value
@@ -419,7 +441,7 @@ def test_refresh_reuse_outside_grace_revokes_the_whole_family(client, monkeypatc
     login = _login(client, "p1.team1@example.com")
     old_access = login.json()["access_token"]
     old_raw = _refresh_cookie(login).value
-    session_id = security.decode_access_token(old_access)["sid"]
+    session_id = security.decode_access_token(old_access, expected_audience=security.AUD_PARTICIPANT)["sid"]
     rotation = client.post("/v1/auth/refresh", headers=CSRF_HEADERS)
     assert rotation.status_code == 200, rotation.text
     successor_raw = _refresh_cookie(rotation).value
@@ -450,7 +472,7 @@ def test_refresh_reuse_outside_grace_revokes_the_whole_family(client, monkeypatc
 def test_expired_refresh_token_is_denied_without_revoking_the_live_session(client):
     login = _login(client, "p1.team1@example.com")
     access = login.json()["access_token"]
-    session_id = security.decode_access_token(access)["sid"]
+    session_id = security.decode_access_token(access, expected_audience=security.AUD_PARTICIPANT)["sid"]
     raw = _refresh_cookie(login).value
     with app_session() as session:
         session.execute(
@@ -482,9 +504,15 @@ def test_logout_revokes_only_the_current_session_and_clears_the_cookie(client):
     first = _login(client, email)
     second = _login(client, email)
     other = _login(client, "p1.team2@example.com")
-    first_claims = security.decode_access_token(first.json()["access_token"])
-    second_claims = security.decode_access_token(second.json()["access_token"])
-    other_claims = security.decode_access_token(other.json()["access_token"])
+    first_claims = security.decode_access_token(
+        first.json()["access_token"], expected_audience=security.AUD_PARTICIPANT
+    )
+    second_claims = security.decode_access_token(
+        second.json()["access_token"], expected_audience=security.AUD_PARTICIPANT
+    )
+    other_claims = security.decode_access_token(
+        other.json()["access_token"], expected_audience=security.AUD_PARTICIPANT
+    )
     second_raw = _refresh_cookie(second).value
     client.cookies.clear()
     client.cookies.set(REFRESH_COOKIE, second_raw)
@@ -564,7 +592,7 @@ def test_legacy_activation_route_is_not_registered(client):
 
 def test_step_up_wrong_password_is_generic_and_records_no_success(client):
     login = _login(client, "organizer@example.com")
-    session_id = security.decode_access_token(login.json()["access_token"])["sid"]
+    session_id = security.decode_access_token(login.json()["access_token"], expected_audience=security.AUD_STAFF)["sid"]
     before = _state_counts()
 
     response = client.post(
@@ -589,8 +617,8 @@ def test_step_up_wrong_password_is_generic_and_records_no_success(client):
 def test_step_up_for_passwordless_participant_returns_generic_401_without_raising(client):
     login = _login(client, "p1.team1@example.com")
     token = login.json()["access_token"]
-    user_id = security.decode_access_token(token)["sub"]
-    session_id = security.decode_access_token(token)["sid"]
+    user_id = security.decode_access_token(token, expected_audience=security.AUD_PARTICIPANT)["sub"]
+    session_id = security.decode_access_token(token, expected_audience=security.AUD_PARTICIPANT)["sid"]
 
     with app_session() as session:
         session.execute(
@@ -628,7 +656,7 @@ def test_step_up_for_passwordless_participant_returns_generic_401_without_raisin
 def test_step_up_success_updates_the_session_audit_and_unlocks_a_sensitive_route(client):
     login = _login(client, "organizer@example.com")
     token = login.json()["access_token"]
-    session_id = security.decode_access_token(token)["sid"]
+    session_id = security.decode_access_token(token, expected_audience=security.AUD_STAFF)["sid"]
     event_id, _ = _event_and_team()
     before = datetime.now(UTC)
 
@@ -662,9 +690,9 @@ def test_step_up_success_updates_the_session_audit_and_unlocks_a_sensitive_route
         )
     assert step_up_at is not None
     assert before <= step_up_at <= datetime.now(UTC)
-    assert str(audit["actor_id"]) == security.decode_access_token(token)["sub"]
+    assert str(audit["actor_id"]) == security.decode_access_token(token, expected_audience=security.AUD_STAFF)["sub"]
     assert audit["actor_role"] == "organizer"
-    assert audit["entity_id"] == security.decode_access_token(token)["sub"]
+    assert audit["entity_id"] == security.decode_access_token(token, expected_audience=security.AUD_STAFF)["sub"]
 
     created = client.post(
         f"/v1/admin/events/{event_id}/challenges",
@@ -713,9 +741,13 @@ def test_profile_and_session_listing_are_scoped_to_the_token_owner(client):
     second = _login(client, email, user_agent="Secondary coverage device")
     other = _login(client, "p1.team2@example.com", user_agent="Other participant device")
     token = second.json()["access_token"]
-    claims = security.decode_access_token(token)
-    first_session = security.decode_access_token(first.json()["access_token"])["sid"]
-    other_session = security.decode_access_token(other.json()["access_token"])["sid"]
+    claims = security.decode_access_token(token, expected_audience=security.AUD_PARTICIPANT)
+    first_session = security.decode_access_token(
+        first.json()["access_token"], expected_audience=security.AUD_PARTICIPANT
+    )["sid"]
+    other_session = security.decode_access_token(
+        other.json()["access_token"], expected_audience=security.AUD_PARTICIPANT
+    )["sid"]
 
     profile = client.get("/v1/me", headers=_auth(token))
     sessions = client.get("/v1/me/sessions", headers=_auth(token))
@@ -742,9 +774,15 @@ def test_owned_session_revocation_revokes_only_the_target_refresh_family(client)
     first = _login(client, email)
     second = _login(client, email)
     other = _login(client, "p1.team2@example.com")
-    first_claims = security.decode_access_token(first.json()["access_token"])
-    second_claims = security.decode_access_token(second.json()["access_token"])
-    other_claims = security.decode_access_token(other.json()["access_token"])
+    first_claims = security.decode_access_token(
+        first.json()["access_token"], expected_audience=security.AUD_PARTICIPANT
+    )
+    second_claims = security.decode_access_token(
+        second.json()["access_token"], expected_audience=security.AUD_PARTICIPANT
+    )
+    other_claims = security.decode_access_token(
+        other.json()["access_token"], expected_audience=security.AUD_PARTICIPANT
+    )
 
     response = client.delete(f"/v1/me/sessions/{first_claims['sid']}", headers=_auth(second.json()["access_token"]))
 
@@ -778,7 +816,9 @@ def test_owned_session_revocation_revokes_only_the_target_refresh_family(client)
 def test_revoking_foreign_session_returns_404_and_leaves_refresh_family_active(client):
     mine = _login(client, "p4.team1@example.com")
     other = _login(client, "p1.team2@example.com")
-    other_claims = security.decode_access_token(other.json()["access_token"])
+    other_claims = security.decode_access_token(
+        other.json()["access_token"], expected_audience=security.AUD_PARTICIPANT
+    )
     assert [row["status"] for row in _refresh_rows(other_claims["sid"])] == ["active"]
 
     response = client.delete(f"/v1/me/sessions/{other_claims['sid']}", headers=_auth(mine.json()["access_token"]))
@@ -801,7 +841,7 @@ def test_acceptance_records_the_current_version_once_and_opens_the_rules_gate(cl
         session.execute(text("UPDATE app.events SET status = 'ready', rules_version = 2"))
     login = _login(client, "p1.team1@example.com")
     token = login.json()["access_token"]
-    user_id = security.decode_access_token(token)["sub"]
+    user_id = security.decode_access_token(token, expected_audience=security.AUD_PARTICIPANT)["sub"]
     request_id = f"current-rules-{uuid.uuid4().hex[:8]}"
 
     response = client.post(
@@ -872,7 +912,9 @@ def test_refresh_grace_path_rejects_an_absent_user(client, monkeypatch):
 
     login = _login(client, "p1.team1@example.com")
     old_raw = _refresh_cookie(login).value
-    session_id = security.decode_access_token(login.json()["access_token"])["sid"]
+    session_id = security.decode_access_token(login.json()["access_token"], expected_audience=security.AUD_PARTICIPANT)[
+        "sid"
+    ]
     rotation = client.post("/v1/auth/refresh", headers=CSRF_HEADERS)
     assert rotation.status_code == 200, rotation.text
     old_row = next(row for row in _refresh_rows(session_id) if row["token_hash"] == security.token_hash(old_raw))
@@ -895,7 +937,9 @@ def test_refresh_reuse_revocation_is_audited(client, monkeypatch):
     """F-A-12: reuse outside grace revokes the family AND writes an audit row."""
     login = _login(client, "p1.team1@example.com")
     old_raw = _refresh_cookie(login).value
-    session_id = security.decode_access_token(login.json()["access_token"])["sid"]
+    session_id = security.decode_access_token(login.json()["access_token"], expected_audience=security.AUD_PARTICIPANT)[
+        "sid"
+    ]
     rotation = client.post("/v1/auth/refresh", headers=CSRF_HEADERS)
     assert rotation.status_code == 200, rotation.text
     old_row = next(row for row in _refresh_rows(session_id) if row["token_hash"] == security.token_hash(old_raw))
@@ -920,7 +964,7 @@ def test_acceptance_rejects_version_that_does_not_match_server(client, version):
     with app_session() as session:
         session.execute(text("UPDATE app.events SET status = 'ready', rules_version = 2"))
     token = _login(client, "p1.team1@example.com").json()["access_token"]
-    user_id = security.decode_access_token(token)["sub"]
+    user_id = security.decode_access_token(token, expected_audience=security.AUD_PARTICIPANT)["sub"]
 
     response = client.post("/v1/me/acceptances", headers=_auth(token), json={"version": version})
 
@@ -938,7 +982,7 @@ def test_acceptance_rejects_stale_version_when_rules_change_concurrently(client)
         session.execute(text("UPDATE app.events SET status = 'ready', rules_version = 1"))
         event_id = str(session.execute(text("SELECT id FROM app.events ORDER BY created_at DESC LIMIT 1")).scalar_one())
     token = _login(client, "p1.team1@example.com").json()["access_token"]
-    user_id = security.decode_access_token(token)["sub"]
+    user_id = security.decode_access_token(token, expected_audience=security.AUD_PARTICIPANT)["sub"]
     started = threading.Event()
     result = {}
 
