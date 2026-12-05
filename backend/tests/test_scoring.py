@@ -160,7 +160,8 @@ def test_award_claim_uniqueness_blocks_double_award(seeded_db):
 @pytest.fixture()
 def ctf_flag_scenario(seeded_db, request):
     """Queue unique flags for real teams against a dynamically selected challenge version."""
-    from app.db import app_session, gt_session
+    from app.db import app_session
+    from app.db_gt import gt_session
     from app.jobs import enqueue
     from app.security import flag_code_hash
 
@@ -540,7 +541,12 @@ def test_leaderboard_since_returns_304_when_unchanged(client, seeded_db):
 
 
 def test_scoring_pipeline_schema_grants_and_tables(seeded_db):
-    from app.db import app_session, gt_session
+    # W23-R1-b B2: submission_flag_results is an APP table. The old assertion
+    # read it through gt_session, which only worked because the legacy
+    # gt_admin role held broad app-schema privileges; under the Wave 3 gt_author
+    # identity (GT tables only) that read is correctly denied. App tables are
+    # read on the app session.
+    from app.db import app_session
 
     with app_session() as s:
         for tbl in ("submission_flag_results", "submission_scores", "runner_evaluations"):
@@ -549,8 +555,6 @@ def test_scoring_pipeline_schema_grants_and_tables(seeded_db):
         state = s.execute(text("SELECT evaluation_state FROM app.submissions LIMIT 1")).first()
         if state is not None:
             assert state[0] in ("RECEIVED", "QUEUED", "EVALUATING", "SCORED", "NEEDS_REVIEW", "FAILED")
-    with gt_session() as gts:
-        assert gts.execute(text("SELECT count(*) FROM app.submission_flag_results")).scalar_one() == 0
 
 
 def test_double_reversal_skips_already_reversed_entries(seeded_db):
@@ -986,7 +990,8 @@ def test_seeded_sidequests_include_round3_for_both_options(client):
     import json
     from pathlib import Path
 
-    from app.db import app_session, gt_session
+    from app.db import app_session
+    from app.db_gt import gt_session
     from conftest import participant_client
 
     repo = Path(__file__).resolve().parents[2]

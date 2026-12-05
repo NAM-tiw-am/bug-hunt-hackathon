@@ -622,8 +622,11 @@ def test_participant_cannot_access_review_routes(client):
     ]
     for method, path, body in requests:
         response = participant.request(method, path, json=body)
-        assert response.status_code == 403
-        assert response.json()["error"]["code"] == "AUTH_FORBIDDEN"
+        # PR #71 review F2: participant tokens cannot authenticate on the
+        # staff portal at all (per-portal key chains + audiences) — 401 at
+        # the auth layer, strictly stronger than the old role-check 403.
+        assert response.status_code == 401
+        assert response.json()["error"]["code"] == "AUTH_SESSION_REVOKED"
 
 
 def test_announcements_require_authentication(client):
@@ -706,11 +709,13 @@ def test_admin_announcement_audience_is_persisted_and_gates_read_visibility(clie
         )
 
     # Authorization is unchanged: a participant may not author announcements.
+    # PR #71 review F2: the refusal now happens at the staff portal's AUTH
+    # layer (401, per-portal key chains) before the role check.
     denied = participant.post(
         f"/v1/admin/events/{event_id}/announcements", json={"audience": "staff", "body": "Participant-penned notice"}
     )
-    assert denied.status_code == 403, denied.text
-    assert denied.json()["error"]["code"] == "AUTH_FORBIDDEN"
+    assert denied.status_code == 401, denied.text
+    assert denied.json()["error"]["code"] == "AUTH_SESSION_REVOKED"
 
     # An unknown audience is a 422 VALIDATION_ERROR before any write.
     rejected = organizer.post(
@@ -778,7 +783,9 @@ def test_state_announcements_version_is_audience_scoped(client):
     """Review cycle 1 (wave 3): a staff-only announcement must not bump the
     PARTICIPANT-visible announcements_version on /v1/state (a count of all rows
     would leak the existence of staff-only notices as a version bump with no
-    visible row); staff see the bump."""
+    visible row); staff see the row through their own announcements surface
+    (PR #71 review F2: /v1/state is participant-router-only, so the staff leg
+    asserts via /v1/announcements — role-branched, mounted on both portals)."""
     organizer = _authenticated_client(client, "organizer@example.com")
     reviewer = _authenticated_client(client, "reviewer1@example.com")
     participant = _authenticated_client(client, "p1.team1@example.com")
@@ -792,8 +799,13 @@ def test_state_announcements_version_is_audience_scoped(client):
         assert r.status_code == 200, r.text
         return int(r.json()["announcements_version"])
 
+    def staff_notice_bodies(cli):
+        r = cli.get("/v1/announcements")
+        assert r.status_code == 200, r.text
+        return [row["body"] for row in r.json()["announcements"]]
+
     participant_before = version_for(participant)
-    staff_before = version_for(reviewer)
+    staff_before = set(staff_notice_bodies(reviewer))
 
     r = organizer.post(
         f"/v1/admin/events/{event_id}/announcements", json={"audience": "staff", "body": "Staff-only briefing."}
@@ -802,11 +814,16 @@ def test_state_announcements_version_is_audience_scoped(client):
 
     # The participant's version is unchanged: no side channel on staff notices.
     assert version_for(participant) == participant_before
-    # The staff caller's version counts the new staff-only row.
-    assert version_for(reviewer) == staff_before + 1
+    # The staff caller sees the new staff-only row through the STAFF surface
+    # (PR #71 review F2: /v1/state is participant-only now, so the staff leg
+    # asserts row visibility through /v1/announcements instead).
+    assert "Staff-only briefing." in set(staff_notice_bodies(reviewer)) - staff_before
+    assert "Staff-only briefing." not in staff_notice_bodies(participant)
 
-    # A visible ('all') announcement bumps both.
+    # A visible ('all') announcement bumps the participant version and is
+    # visible to both audiences.
     r = organizer.post(f"/v1/admin/events/{event_id}/announcements", json={"body": "Public notice."})
     assert r.status_code == 201, r.text
     assert version_for(participant) == participant_before + 1
-    assert version_for(reviewer) == staff_before + 2
+    assert "Public notice." in staff_notice_bodies(reviewer)
+    assert "Public notice." in staff_notice_bodies(participant)

@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 import psycopg
 import pytest
 from app.db import app_engine
-from conftest import GT_URL, PGPORT, STAFF_PW, TEST_DB, participant_client
+from conftest import GT_URL, PGPORT, STAFF_PW, TEST_DB, login, participant_client
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
@@ -29,7 +29,10 @@ PGADMIN_DSN = f"host=127.0.0.1 port={PGPORT} dbname={TEST_DB} user=pgadmin"
 
 
 def _login(client: TestClient, email: str) -> TestClient:
-    token = client.post("/v1/auth/login", json={"email": email, "password": STAFF_PW}).json()["access_token"]
+    # PR-71 review F4: staff credentials are served by the STAFF portal, so
+    # the sign-in goes through conftest.login() (staff-app-backed); the
+    # returned client keeps riding the composite gateway.
+    token = login(client, email)["access_token"]
     c = TestClient(client.app)
     c.headers.update({"Authorization": f"Bearer {token}"})
     return c
@@ -1000,7 +1003,11 @@ class TestF_C_15_ReleaseActions:
         stage = _ended_stage_id(client)
         pc = participant_client(client, "p2.team1@example.com")
         r = pc.post(f"/v1/admin/stages/{stage}/release", json={"action": "release", "reason": "hijack"})
-        assert r.status_code == 403
+        # PR #71 review F2: a participant token is rejected at the staff
+        # portal's AUTH layer (per-portal key chains and audiences) before
+        # the role check can run — 401, strictly stronger than the old 403.
+        assert r.status_code == 401
+        assert r.json()["error"]["code"] == "AUTH_SESSION_REVOKED"
 
     def test_valid_action_from_wrong_state_is_still_guarded(self, client):
         oc = _stepped_up(client)
@@ -1063,7 +1070,10 @@ class TestF_C_16_Readiness:
         r = pc.post(
             f"/v1/admin/events/{ev}/readiness/{key}", json={"state": "checked", "reason": "F-C-16 readiness coverage"}
         )
-        assert r.status_code == 403
+        # PR #71 review F2: participant tokens die at the staff portal's auth
+        # layer (401) before the role check — see the F-C-15 twin above.
+        assert r.status_code == 401
+        assert r.json()["error"]["code"] == "AUTH_SESSION_REVOKED"
 
     def test_concurrent_updates_are_safe(self, client):
         oc = _stepped_up(client)
@@ -1527,6 +1537,8 @@ class TestF_C_23_DisputesPagination:
 
     def test_unauthorized_access_is_rejected(self, client):
         pc = participant_client(client, "p4.team1@example.com")
-        assert pc.get("/v1/admin/disputes").status_code == 403
+        # PR #71 review F2: participant token on a staff-only route is
+        # refused at the staff portal's auth layer (401 AUTH_SESSION_REVOKED).
+        assert pc.get("/v1/admin/disputes").status_code == 401
         anon = TestClient(client.app)
         assert anon.get("/v1/admin/disputes").status_code in (401, 403)

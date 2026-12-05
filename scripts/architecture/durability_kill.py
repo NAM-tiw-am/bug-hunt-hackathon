@@ -159,9 +159,15 @@ class WorkspaceClient:
     def _auth_header(self, path: str) -> dict[str, str]:
         """Bearer header for one request path (F1a: the backend rejects every
         unauthenticated call with 401 - GET /state, PATCH /changes and the
-        /v1/testing/* drill surfaces all require a signed principal)."""
+        /v1/testing/* drill surfaces all require a signed principal).
+
+        PR #71 review F2 (split-world drill contract): the lease is minted by
+        the ORGANIZER on behalf of the workspace principal (participant tokens
+        can no longer authenticate on the staff-app /v1/testing surface), so
+        the lease call rides the organizer token and names the principal
+        explicitly — see acquire_lease."""
         token = self.bearer_token or self.organizer_token
-        if path.startswith(ORGANIZER_ONLY_PATH_PREFIXES):
+        if path.startswith(ORGANIZER_ONLY_PATH_PREFIXES) or path == "/v1/testing/lease":
             token = self.organizer_token or self.bearer_token
         return {"Authorization": f"Bearer {token}"} if token else {}
 
@@ -241,13 +247,38 @@ class WorkspaceClient:
         return self.request("POST", f"/v1/workspaces/{self.workspace_id}/resolve-conflict", body)
 
     def acquire_lease(self, ttl_s: float) -> str:
-        """POST /v1/testing/lease -> {"lease_token", ...}; installs the token."""
-        resp = self.request("POST", "/v1/testing/lease", {"workspace_id": self.workspace_id, "ttl_s": ttl_s})
+        """POST /v1/testing/lease -> {"lease_token", ...}; installs the token.
+
+        PR #71 review F2: organizer-driven on-behalf-of minting — the lease
+        must be bound to the WORKSPACE PRINCIPAL (the participant whose
+        autosave legs use it), so the organizer names them via ``principal``.
+        The principal user id is resolved once from the workspace principal's
+        own /v1/me via the bearer token when available."""
+        principal = self._workspace_principal_id()
+        body = {"workspace_id": self.workspace_id, "ttl_s": ttl_s}
+        if principal:
+            body["principal"] = principal
+        resp = self.request("POST", "/v1/testing/lease", body)
         resp.raise_for_status()
         token = str(resp.json().get("lease_token", ""))
         if token:
             self.lease_token = token
         return token
+
+    def _workspace_principal_id(self) -> str:
+        """The workspace principal's user id (cached), resolved through their
+        own /v1/me with the bearer token. Empty when no bearer token is
+        configured (the organizer-only flows do not need it)."""
+        cached = getattr(self, "_principal_id", None)
+        if cached is not None:
+            return cached
+        if not self.bearer_token:
+            self._principal_id = ""
+            return ""
+        resp = self.http.get(self.api_url + "/v1/me", headers={"Authorization": f"Bearer {self.bearer_token}"})
+        resp.raise_for_status()
+        self._principal_id = str(resp.json()["id"])
+        return self._principal_id
 
     def arm_lease(self, ttl_s: float) -> None:
         self.acquire_lease(ttl_s)

@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#101418" />
+    <meta name="robots" content="noindex, nofollow" />
+    <meta
+      name="description"
+      content="Bug Hunt CTF staff console (admin + reviewer). Served on the admin origin only (REM-002)."
+    />
+    <title>Bug Hunt CTF | Staff Console</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <!-- REM-002 Wave 4: staff/admin+reviewer entry. Built by
+         vite.config.staff.ts into dist/staff; NEVER referenced from the
+         public participant artifact (index.html → dist/participant). -->
+    <script type="module" src="/src/staff-main.tsx"></script>
+  </body>
+</html>

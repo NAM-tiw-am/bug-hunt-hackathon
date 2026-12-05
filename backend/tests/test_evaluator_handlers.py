@@ -9,7 +9,8 @@ from threading import Barrier
 
 import pytest
 from app import evaluator, evaluator_level, security
-from app.db import app_session, gt_session
+from app.db import app_session
+from app.db_gt import gt_session
 from app.scoring import add_ledger_entry, claim_award_unit
 from flow_helpers import gt_bug
 from sqlalchemy import text

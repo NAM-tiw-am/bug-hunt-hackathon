@@ -331,8 +331,12 @@ def test_participant_still_forbidden_on_review_actions(client, action):
     participant = _authenticated_client(client, "p1.team1@example.com")
 
     response = _act(participant, action, fixture["item_id"])
-    assert response.status_code == 403, response.text
-    assert response.json()["error"]["code"] == "AUTH_FORBIDDEN"
+    # PR #71 review F2: participant tokens cannot authenticate on the staff
+    # portal (per-portal key chains + audiences) — 401 at the auth layer,
+    # strictly stronger than the old role-check 403. The no-side-effects
+    # assertion below still proves the refusal left the claim untouched.
+    assert response.status_code == 401, response.text
+    assert response.json()["error"]["code"] == "AUTH_SESSION_REVOKED"
     _assert_no_side_effects(fixture, str(context["reviewer_id"]))
 
 

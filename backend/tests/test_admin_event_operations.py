@@ -599,7 +599,7 @@ def test_team_creation_enforces_event_cap_and_audits_only_created_teams(client):
     assert all(_audit_count("team.created", body["team_id"]) == 1 for body in created)
 
 
-def test_organizer_participant_listing_supports_search_team_filter_and_pagination(client):
+def test_organizer_participant_listing_supports_search_team_filter_and_pagination(client, staff_identity_app_session):
     admin = _staff(client, "admin@example.com", step_up=True)
     event_id = _create_event(admin, max_participants=8)
     teams = [
@@ -652,7 +652,7 @@ def test_organizer_participant_listing_supports_search_team_filter_and_paginatio
     assert nul_search.json()["error"]["code"] == "VALIDATION_ERROR"
 
 
-def test_admin_managed_participant_registration_replaces_invites(client):
+def test_admin_managed_participant_registration_replaces_invites(client, staff_identity_app_session):
     from app.db import app_session
 
     admin = _staff(client, "admin@example.com", step_up=True)
@@ -1135,10 +1135,19 @@ def test_non_organizers_cannot_read_or_mutate_admin_event_operations(client, ema
             {"action": "seal", "reason": "ADM-DENIED"},
         ),
     )
+    # PR-71 review F2: a participant token cannot even authenticate on the
+    # staff portal (participant-chain signature vs the staff audience), so the
+    # participant param is refused at the signature layer (401
+    # AUTH_SESSION_REVOKED) while the reviewer param reaches the role gate
+    # (403 AUTH_FORBIDDEN). Either way the routes stay closed and no state
+    # changes (the counts below).
+    expected_status, expected_code = (
+        (401, "AUTH_SESSION_REVOKED") if email == "p1.team1@example.com" else (403, "AUTH_FORBIDDEN")
+    )
     for method, path, body in requests:
         response = denied.request(method, path, json=body)
-        assert response.status_code == 403, f"{method} {path}: {response.status_code} {response.text}"
-        assert response.json()["error"]["code"] == "AUTH_FORBIDDEN"
+        assert response.status_code == expected_status, f"{method} {path}: {response.status_code} {response.text}"
+        assert response.json()["error"]["code"] == expected_code
 
     with app_session() as session:
         after = {
@@ -1412,7 +1421,7 @@ def test_audit_list_blank_action_prefix_is_422(client):
     assert response.json()["error"]["details"]["action_prefix"] == "Must not be blank."
 
 
-def test_roster_cursor_emitted_on_first_page(client):
+def test_roster_cursor_emitted_on_first_page(client, staff_identity_app_session):
     admin = _staff(client, "admin@example.com", step_up=True)
     event_id = _create_event(admin, max_participants=8)
     team_id = admin.post(f"/v1/admin/events/{event_id}/teams", json={"name": "Cursor Team"}).json()["team_id"]

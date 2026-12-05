@@ -13,7 +13,7 @@ from app.config import settings
 from app.db import app_session
 from app.execution import control
 from app.workspace import encode_document, reset_admission_state
-from conftest import STAFF_PW
+from conftest import login
 from fastapi.testclient import TestClient
 from flow_helpers import TEAM1, advance_team, flow_client, go_live, open_level_window
 from sqlalchemy import text
@@ -100,7 +100,7 @@ def _register_command(
     command_key: str = "run-public-suite",
     template: str = "python3 -c \"print('public suite ok')\"",
 ) -> str:
-    oc = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": STAFF_PW}).json()
+    oc = login(client, "organizer@example.com")
     with app_session() as s:
         challenge_version_id = str(
             s.execute(
@@ -382,7 +382,7 @@ def test_practice_wall_limit_produces_failed_status(client, practice_env):
 def test_testing_endpoints_double_gated(client):
     """The harness endpoints share the testing_faults double gate: 403 unless
     allow_fault_injection AND environment != production."""
-    oc = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": STAFF_PW}).json()
+    oc = login(client, "organizer@example.com")
     organizer = TestClient(client.app)
     organizer.headers.update({"Authorization": f"Bearer {oc['access_token']}"})
     assert organizer.get("/v1/testing/official-jobs").status_code == 403
@@ -402,7 +402,7 @@ def test_testing_official_jobs_and_queue_state_contract(client, practice_env, mo
         judging.ensure_official_judging_jobs(
             s, submission_id=ctx["submission_id"], artifact_digest=ctx["artifact_sha256"], toolchain_profile_id="node20"
         )
-    oc = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": STAFF_PW}).json()
+    oc = login(client, "organizer@example.com")
     organizer = TestClient(client.app)
     organizer.headers.update({"Authorization": f"Bearer {oc['access_token']}"})
     r = organizer.get("/v1/testing/official-jobs")
