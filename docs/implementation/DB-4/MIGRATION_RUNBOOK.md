@@ -5,13 +5,14 @@ Operational runbook for the DB-4 migrations (Devansh-owned `0030_db4_constraint_
 this against production or user data without explicit owner authorization.**
 
 > **Renumber addendum (2026-12-04, PR #72 merge).** Merging current main consumed the
-> 0029-0031 slots (main's `0029_level_ticket_results.sql` rename chain), so the DB-4 pair
+> 0029 slot (main's `0029_level_ticket_results.sql` rename chain), so the DB-4 pair
 > + the probe index took the next free slots: constraint hardening `0030`, tenant-scoped
 > email `0031`, probe index `0032`. The tree's live chain tail is
 > `0025_event_scoped_flow_uniqueness` -> `0026_level_artifact_scoring` ->
 > `0027_submission_ticket_result_bounds` -> `0028_audit_action_prefix_index` ->
 > `0029_level_ticket_results` -> `0030_db4_constraint_hardening` ->
-> `0031_db4_tenant_scoped_email` -> `0032_users_login_email_probe_index`. Earlier
+> `0031_db4_tenant_scoped_email` -> `0032_users_login_email_probe_index` ->
+> `0033_submissions_idempotency_event_scope`. Earlier
 > sections below that quote 0029/0030/0031/0026_level_ticket_results pre-renumber slots
 > are historical record (DECISIONS D-3 and the WAVE_LOG entries carry the full lineage);
 > the current filenames are the ones in this box.
@@ -73,6 +74,13 @@ DO-block pre-check refuses to run over dirty data (0004/0005 convention).
      NON-UNIQUE functional index `ix_app_users_lower_email` on (lower(email)) serving
      the tenant-less login ambiguity probe in routers/auth.py (the 0031 unique's leading
      tenant_id column cannot serve it); index-only, no preflight, no constraints touched.
+  9. `0033_submissions_idempotency_event_scope.sql` (Devansh's; DB-4 completion, PR-75
+     fresh-context review F-5) - event-scopes the submission idempotency replay key to
+     `ux_submissions_event_author_idempotency UNIQUE (event_id, author_id, idempotency_key)`:
+     the 0001 key scoped replay per author alone, so a multi-membership account reusing a
+     client key across events was answered with the OTHER event's receipt. The replacement
+     key is strictly weaker than 0001's, so no existing row can violate it (no data
+     removal); the duplicate pre-check refuses to hide pre-existing bad data, like 0025's.
   - Renumber note: `0025_event_scoped_flow_uniqueness.sql` (Archit's) is never renumbered.
 - Deploy order constraint (code ↔ schema):
   - Wave 2 query predicates are event-scoped in code FIRST - they are correct under both
