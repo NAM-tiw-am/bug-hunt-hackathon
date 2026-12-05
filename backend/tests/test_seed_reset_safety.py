@@ -27,14 +27,34 @@ from __future__ import annotations
 
 import psycopg
 import pytest
-from conftest import ADMIN_URL, APP_URL, GT_URL
+from conftest import ADMIN_URL, APP_URL, GT_URL, PGPORT, TEST_DB
 
 # Same DSNs as conftest (PGPORT-aware), in plain libpq form for psycopg.
 APP_DSN = APP_URL.replace("+psycopg", "")
 GT_DSN = GT_URL.replace("+psycopg", "")
 ADMIN_DSN = ADMIN_URL.replace("+psycopg", "")
+# REM-002 Wave 3: conftest's GT_URL is the gt_author authoring identity now,
+# but the truncate-guard probe below is explicitly about the FROZEN legacy
+# gt_admin role (it still holds the TRUNCATE grant for scheduler-family
+# compatibility until the Wave 5 revocation), so it connects as gt_admin.
+GT_ADMIN_DSN = f"postgresql://gt_admin:gt_admin_dev@127.0.0.1:{PGPORT}/{TEST_DB}"
 
 APP_API_DML = ("SELECT", "INSERT", "UPDATE", "DELETE")
+
+# PR #71 review finding 2 (P1): the authorization-sensitive tables where the
+# participant runtime role (app_api) is deliberately NARROWER than the general
+# DML quartet. The narrowing lives in scripts/dev_db.sh + scripts/
+# ci_bootstrap_db.sh (REVOKE after the general grant, re-runnable) and is
+# asserted behaviorally in tests/test_db_role_grants.py; this file keeps the
+# catalog view. app.users UPDATE survives only on the password_hash column
+# (a column-level grant is invisible to role_table_grants by design).
+APP_API_NARROWED_TABLE_PRIVS = {
+    "users": {"SELECT"},
+    "sessions": {"SELECT", "INSERT", "UPDATE"},
+    "refresh_tokens": {"SELECT", "INSERT", "UPDATE"},
+    "feature_flags": {"SELECT"},
+    "schema_migrations": {"SELECT"},
+}
 
 
 # --- grants: the runtime role holds DML only (F-D-06/07) ----------------------
@@ -42,7 +62,12 @@ APP_API_DML = ("SELECT", "INSERT", "UPDATE", "DELETE")
 
 def test_app_api_grants_are_dml_only_on_every_app_table(_test_db):
     """No TRUNCATE/REFERENCES/TRIGGER anywhere in schema app for app_api, and
-    every app table carries the full DML quartet so normal operation works."""
+    every app table carries the DML quartet so normal operation works — except
+    the authorization-sensitive tables narrowed by PR #71 review finding 2:
+    app.users backs authorization (a participant-process role flip must die at
+    the privilege layer, not only at the JWT layer), sessions/refresh_tokens
+    are never DELETEd by the participant code, and runtime flags plus the
+    migration ledger are read-only for the runtime role."""
     with psycopg.connect(ADMIN_DSN) as conn, conn.cursor() as cur:
         cur.execute(
             "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'app' AND table_type = 'BASE TABLE'"
@@ -50,11 +75,18 @@ def test_app_api_grants_are_dml_only_on_every_app_table(_test_db):
         table_count = cur.fetchone()[0]
         assert table_count > 0
         cur.execute(
-            "SELECT privilege_type, count(*) FROM information_schema.role_table_grants "
-            "WHERE grantee = 'app_api' AND table_schema = 'app' GROUP BY privilege_type"
+            "SELECT table_name, privilege_type FROM information_schema.role_table_grants "
+            "WHERE grantee = 'app_api' AND table_schema = 'app'"
         )
-        grants = dict(cur.fetchall())
-        assert grants == dict.fromkeys(APP_API_DML, table_count)
+        grants: dict[str, set[str]] = {}
+        for table, priv in cur.fetchall():
+            grants.setdefault(table, set()).add(priv)
+        # every app table appears (a table without any grant would be missing)
+        assert len(grants) == table_count
+        quartet = set(APP_API_DML)
+        for table, privs in grants.items():
+            expected = APP_API_NARROWED_TABLE_PRIVS.get(table, quartet)
+            assert privs == expected, (table, sorted(privs), sorted(expected))
 
 
 def test_app_api_holds_no_sequence_grants_beyond_usage_select_update(_test_db):
@@ -143,7 +175,7 @@ def test_truncate_guard_blocks_privileged_non_superuser_roles(_test_db):
     """0023: gt_admin still holds the TRUNCATE grant (kept for scheduler-family
     compatibility), but the statement-level trigger rejects the statement - and
     the bypass parameter is superuser-only, so the role cannot escape it."""
-    with psycopg.connect(GT_DSN) as conn, conn.cursor() as cur:
+    with psycopg.connect(GT_ADMIN_DSN) as conn, conn.cursor() as cur:
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             cur.execute("SET session_replication_role = replica")
         conn.rollback()  # the failed SET aborted the transaction

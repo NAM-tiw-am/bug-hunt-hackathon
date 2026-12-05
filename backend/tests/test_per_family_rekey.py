@@ -145,7 +145,7 @@ def test_rotating_one_family_leaves_every_other_family_byte_identical(monkeypatc
     assert security.ip_hash("192.0.2.10") == ip_before
     assert security.audit_chain_hash("GENESIS|material") == audit_before
     assert security.decrypt_successor(blob_before) == raw
-    assert security.decode_access_token(token_before)["sid"] == "session"
+    assert security.decode_access_token(token_before, expected_audience=security.AUD_PARTICIPANT)["sid"] == "session"
 
     # rotating a second family (receipts) moves receipts but not flags or the rest
     monkeypatch.setattr(settings, "security_receipt_key_version", 1)
@@ -154,7 +154,7 @@ def test_rotating_one_family_leaves_every_other_family_byte_identical(monkeypatc
     assert security.ip_hash("192.0.2.10") == ip_before
     assert security.audit_chain_hash("GENESIS|material") == audit_before
     assert security.decrypt_successor(blob_before) == raw
-    assert security.decode_access_token(token_before)["sid"] == "session"
+    assert security.decode_access_token(token_before, expected_audience=security.AUD_PARTICIPANT)["sid"] == "session"
 
 
 def test_root_rotation_with_a_version_bump_keeps_old_rows_verifiable(monkeypatch):
@@ -179,7 +179,7 @@ def test_root_rotation_with_a_version_bump_keeps_old_rows_verifiable(monkeypatch
 
     assert security.flag_code_hash(code) != old_flag_hash
     assert old_flag_hash in security.flag_code_hash_candidates(code)
-    assert security.decode_access_token(old_token)["sid"] == "session"
+    assert security.decode_access_token(old_token, expected_audience=security.AUD_PARTICIPANT)["sid"] == "session"
     assert security.decrypt_successor(old_blob) == "successor-before-root-rotation"
     assert old_link_hash in security.audit_chain_hash_candidates(old_material)
 
@@ -246,7 +246,33 @@ def test_decode_still_rejects_tokens_signed_under_unknown_keys(monkeypatch):
     monkeypatch.setattr(settings, "security_jwt_key_version", 2)
     monkeypatch.setattr(settings, "jwt_secret_rotated", "one-retired,two-retired")
     with pytest.raises(jwt.InvalidSignatureError):
-        security.decode_access_token(stranger)
+        security.decode_access_token(stranger, expected_audience=security.AUD_PARTICIPANT)
+
+
+def test_staff_portal_chain_is_derived_and_rotated_independently(monkeypatch):
+    """PR-71 review F2: the staff jwt chain has the same version/rotation
+    semantics as the participant chain but never shares its material."""
+    _defaults(monkeypatch)
+    monkeypatch.setattr(settings, "jwt_secret_staff_rotated", "staff-retired-secret")
+    monkeypatch.setattr(settings, "jwt_secret_staff", "staff-current-secret-for-tests-0123456789")
+    monkeypatch.setattr(settings, "security_jwt_key_version", 1)
+
+    # v1 HKDF over the CURRENT staff secret (no retired position consumed yet)
+    assert security.key_material("jwt", portal="staff") == security._derive_versioned(
+        "jwt", 1, tuple(security._staff_chain())
+    )
+    # version 2 reaches into the retired staff secret; version 0 is the raw staff secret
+    monkeypatch.setattr(settings, "security_jwt_key_version", 2)
+    assert security.key_material("jwt", portal="staff", version=2) == security._derive_versioned(
+        "jwt", 2, tuple(security._staff_chain())
+    )
+    assert security.key_material("jwt", portal="staff", version=0) == b"staff-current-secret-for-tests-0123456789"
+    # domain separation: same family+version, different roots, never equal
+    assert security.key_material("jwt", portal="staff") != security.key_material("jwt", portal="participant")
+    # candidate lists stay per portal (the other portal's material is absent)
+    staff_candidates = security.key_candidates("jwt", portal="staff")
+    assert b"staff-retired-secret" in staff_candidates
+    assert settings.jwt_secret.encode() not in staff_candidates
 
 
 def test_unknown_families_are_rejected():

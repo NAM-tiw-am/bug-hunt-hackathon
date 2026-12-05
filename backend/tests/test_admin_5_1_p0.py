@@ -14,7 +14,7 @@ from __future__ import annotations
 import threading
 
 from app.db import app_engine
-from conftest import STAFF_PW, participant_client
+from conftest import STAFF_PW, login, participant_client
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
@@ -25,7 +25,10 @@ ORG_EMAIL = "organizer@example.com"
 
 
 def _organizer_client(client: TestClient) -> TestClient:
-    org = client.post("/v1/auth/login", json={"email": ORG_EMAIL, "password": STAFF_PW}).json()
+    # PR-71 review F4: the organizer credential is served by the STAFF portal;
+    # login() signs it in against the staff app (the participant origin
+    # refuses staff credentials with AUTH_WRONG_PORTAL).
+    org = login(client, ORG_EMAIL)
     oc = TestClient(client.app)
     oc.headers.update({"Authorization": f"Bearer {org['access_token']}"})
     oc._token = org["access_token"]  # type: ignore[attr-defined]
@@ -261,8 +264,12 @@ def test_participant_cannot_pause_or_resume(client):
     _, stage_id, _ = _active_main_stage(client)
     pc = participant_client(client, "p1.team1@example.com")
 
+    # PR-71 review F2: the stage controls live on the staff app, where a
+    # participant token cannot even authenticate (participant-chain signature
+    # vs the staff audience) — 401 AUTH_SESSION_REVOKED, role gate unreached.
     r = pc.post(f"/v1/admin/stages/{stage_id}/control", json={"action": "pause", "reason": "takeover"})
-    assert r.status_code == 403
+    assert r.status_code == 401
+    assert r.json()["error"]["code"] == "AUTH_SESSION_REVOKED"
     assert _stage_row(stage_id)["status"] == "active"
 
     oc = _organizer_client(client)
@@ -270,7 +277,8 @@ def test_participant_cannot_pause_or_resume(client):
     assert _stage_row(stage_id)["status"] == "paused"
 
     r = pc.post(f"/v1/admin/stages/{stage_id}/control", json={"action": "resume", "reason": "takeover"})
-    assert r.status_code == 403
+    assert r.status_code == 401
+    assert r.json()["error"]["code"] == "AUTH_SESSION_REVOKED"
     assert _stage_row(stage_id)["status"] == "paused"
 
 
