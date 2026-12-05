@@ -1,27 +1,81 @@
 [Unit]
-Description=Bug Hunt CTF evaluator/GT worker
+Description=Bug Hunt CTF evaluator worker (evaluator_worker.py)
 Documentation=file:///opt/bughunt/docs/DEPLOYMENT_RUNBOOK.md
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=bughunt
-Group=bughunt
+# PR #71 review finding 1 (P1): OWN OS identity for the evaluator, matching
+# its narrow DB identities (evaluator_app + gt_reader). It shares only the
+# bughunt-data group so it can read and clean up the artifacts the
+# participant API writes into the shared data directory.
+User=bughunt-worker
+Group=bughunt-worker
+SupplementaryGroups=bughunt-data
 WorkingDirectory=/opt/bughunt/backend
-EnvironmentFile=/etc/bughunt/bughunt.env
+# REM-002 Wave 4 + D-005 (resolved): the evaluator entrypoint is
+# evaluator_worker.py (NOT the legacy worker.py). /etc/bughunt/bughunt-worker.env
+# is its OWN env file (not shared with any API): DATABASE_URL_APP
+# (evaluator_app) + DATABASE_URL_GT (gt_reader) + VERIFICATION_SECRET (the
+# receipt/flag/audit-chain key root: the worker MINTS verifiable receipts, so
+# it carries the verification root and no token-signing root of any portal,
+# D-005) + ENVIRONMENT. Identity pinning inside evaluator_worker.py refuses
+# any other role pair at boot, so a stale env file carrying app_api/gt_admin
+# credentials makes this unit exit nonzero.
 # SIGTERM triggers the graceful drain (REM-070); the stop timeout must exceed
 # the longest job.
-ExecStart=/opt/bughunt/backend/.venv/bin/python worker.py
+EnvironmentFile=/etc/bughunt/bughunt-worker.env
+ExecStart=/opt/bughunt/backend/.venv/bin/python evaluator_worker.py
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=300
 KillSignal=SIGTERM
+# Hardening: identical directive baseline to bughunt-api.service (review
+# finding 1 applies to all three units).
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/opt/bughunt/data
+# Review finding 1: hide other users' processes, including their
+# /proc/<pid>/environ (neither API's environment may be readable here).
+ProtectProc=invisible
+# Only the socket families the worker needs: postgres over IPv4/IPv6 plus
+# local unix sockets; no netlink, no raw packet sockets.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# No Linux capabilities of any kind; nothing to inherit, nothing to regain.
+CapabilityBoundingSet=
+AmbientCapabilities=
+# Block personality() ABI switches. NOTE: the (default-off) execution plane
+# runs participant commands under podman on this host; if execution_enabled
+# is ever switched on, revisit this directive and PrivateDevices below, as
+# container runtimes may need mappings the current settings deny.
+LockPersonality=true
+MemoryDenyWriteExecute=true
+# Allowlisted service syscall set; no 32-bit/x32 compat entry points.
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+# Kernel surface closed off: read-only /proc/sys, no module loading, no
+# kernel log access, read-only cgroupfs, no clock changes.
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+# No realtime scheduling (host DoS), no setuid/setgid file creation, and the
+# user's SysV/POSIX IPC objects are removed when the unit stops.
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RemoveIPC=true
+# New files and directories are readable by bughunt-data (the artifact
+# lifecycle hands files over from the APIs to the worker) and by no one else.
+UMask=0027
+# /dev is replaced by the pseudo-devices (null/zero/random/urandom): no raw
+# or character devices. See the execution-plane note at
+# MemoryDenyWriteExecute above before enabling execution_enabled.
+PrivateDevices=true
+DevicePolicy=closed
 
 [Install]
 WantedBy=multi-user.target

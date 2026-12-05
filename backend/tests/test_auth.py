@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from conftest import STAFF_PW, login
 from fastapi.testclient import TestClient
 
 
@@ -18,17 +19,19 @@ def test_login_rejects_wrong_password_generically(client):
     assert r2.json()["error"]["message"] == body["message"]
 
 
-def test_admin_registration_sets_staff_password_and_requires_step_up(client):
+def test_admin_registration_sets_staff_password_and_requires_step_up(client, staff_identity_app_session):
+    # staff_identity_app_session: the register route writes app.users, which
+    # is admin_api's surface in production (PR #71 review finding 2) — the
+    # shared pytest engine runs as the narrowed app_api role.
     from app.db import app_engine
     from sqlalchemy import text
 
-    admin_login = client.post(
-        "/v1/auth/login",
-        json={"email": "admin@example.com", "password": "Dev-only!Passw0rd!"},
-    )
-    assert admin_login.status_code == 200, admin_login.text
+    # PR-71 review F4: admin is a STAFF account; login() signs it in against
+    # the staff app (the participant origin now refuses staff credentials
+    # with AUTH_WRONG_PORTAL — see tests/test_auth_portal_gate.py).
+    admin_login = login(client, "admin@example.com")
     admin = TestClient(client.app)
-    admin.headers.update({"Authorization": f"Bearer {admin_login.json()['access_token']}"})
+    admin.headers.update({"Authorization": f"Bearer {admin_login['access_token']}"})
 
     email = f"staff-{__import__('uuid').uuid4().hex[:8]}@example.com"
     assigned_password = "Admin-Assigned-Staff-Password-123"
@@ -38,7 +41,7 @@ def test_admin_registration_sets_staff_password_and_requires_step_up(client):
     assert required.status_code == 403
     assert required.json()["error"]["code"] == "ADMIN_STEP_UP_REQUIRED"
 
-    admin.post("/v1/auth/step-up", json={"password": "Dev-only!Passw0rd!"}).raise_for_status()
+    admin.post("/v1/auth/step-up", json={"password": STAFF_PW}).raise_for_status()
     registration = admin.post("/v1/auth/register", json=registration_body)
     assert registration.status_code == 201, registration.text
     assert registration.json()["password_setup_required"] is False
@@ -51,8 +54,9 @@ def test_admin_registration_sets_staff_password_and_requires_step_up(client):
         ).scalar_one()
     assert saved_hash is not None
 
-    staff_login = client.post("/v1/auth/login", json={"email": email, "password": assigned_password})
-    assert staff_login.status_code == 200, staff_login.text
+    # The freshly registered reviewer signs in on the staff portal (its role
+    # is staff-only since the portal gate).
+    login(client, email, password=assigned_password)
     attempted_claim = client.post(
         "/v1/auth/login",
         json={"email": email, "password": "Attacker-Chosen-Password-123"},
@@ -77,10 +81,7 @@ def test_admin_registration_sets_staff_password_and_requires_step_up(client):
     assert client.post("/v1/auth/password/reset-request", json={"email": email}).status_code == 404
     assert client.post("/v1/auth/password/reset", json={"password": "Another-Password-123"}).status_code == 404
 
-    organizer_login = client.post(
-        "/v1/auth/login",
-        json={"email": "organizer@example.com", "password": "Dev-only!Passw0rd!"},
-    ).json()
+    organizer_login = login(client, "organizer@example.com")
     organizer = TestClient(client.app)
     organizer.headers.update({"Authorization": f"Bearer {organizer_login['access_token']}"})
     forbidden = organizer.post(
@@ -96,14 +97,19 @@ def test_admin_registration_sets_staff_password_and_requires_step_up(client):
     assert forbidden.json()["error"]["code"] == "AUTH_FORBIDDEN"
 
 
-def test_passwordless_staff_account_cannot_claim_initial_password(client):
-    from app.db import app_engine
+def test_passwordless_staff_account_cannot_claim_initial_password(client, staff_identity_app_session):
+    from app.db import app_engine, app_session
     from sqlalchemy import text
 
     email = f"passwordless-staff-{__import__('uuid').uuid4().hex[:8]}@example.com"
-    with app_engine.begin() as conn:
-        tenant_id = conn.execute(text("SELECT tenant_id FROM app.events ORDER BY created_at DESC LIMIT 1")).scalar_one()
-        conn.execute(
+    # PR #71 review finding 2 (P1): provisioning a user row is a privileged
+    # write now (app_api cannot INSERT INTO app.users), so the fixture
+    # account is created on the staff identity exactly like an operator
+    # would provision it; the claim attempt below stays on the participant
+    # path and the stored-hash read stays on the app_api engine.
+    with app_session() as s:
+        tenant_id = s.execute(text("SELECT tenant_id FROM app.events ORDER BY created_at DESC LIMIT 1")).scalar_one()
+        s.execute(
             text(
                 "INSERT INTO app.users (id, tenant_id, email, name, role, password_hash) "
                 "VALUES (gen_random_uuid(), :tenant, :email, 'Passwordless Staff', 'reviewer', NULL)"
@@ -126,9 +132,7 @@ def test_passwordless_staff_account_cannot_claim_initial_password(client):
 
 
 def test_step_up_required_for_sensitive_admin_routes_and_safe_flag_crud(client):
-    org = client.post(
-        "/v1/auth/login", json={"email": "organizer@example.com", "password": "Dev-only!Passw0rd!"}
-    ).json()
+    org = login(client, "organizer@example.com")
     oc = TestClient(client.app)
     oc.headers.update({"Authorization": f"Bearer {org['access_token']}"})
     seeded_challenge_id = _any_challenge_id(oc)
@@ -141,7 +145,7 @@ def test_step_up_required_for_sensitive_admin_routes_and_safe_flag_crud(client):
     assert denied.json()["error"]["code"] == "ADMIN_STEP_UP_REQUIRED"
     assert oc.get(f"/v1/admin/challenges/{seeded_challenge_id}/ground-truth/flags").status_code == 403
 
-    oc.post("/v1/auth/step-up", json={"password": "Dev-only!Passw0rd!"}).raise_for_status()
+    oc.post("/v1/auth/step-up", json={"password": STAFF_PW}).raise_for_status()
     event_id = oc.get("/v1/admin/events").json()["events"][0]["id"]
     challenge_response = oc.post(
         f"/v1/admin/events/{event_id}/challenges",
@@ -229,9 +233,9 @@ def test_refresh_rotation_and_reuse_detection(client):
     from app.db import app_session
     from sqlalchemy import text
 
-    login = client.post("/v1/auth/login", json={"email": "p3.team2@example.com", "password": "Dev-only!Passw0rd!"})
+    login = client.post("/v1/auth/login", json={"email": "p3.team2@example.com", "password": STAFF_PW})
     access_token = login.json()["access_token"]
-    session_id = security.decode_access_token(access_token)["sid"]
+    session_id = security.decode_access_token(access_token, expected_audience=security.AUD_PARTICIPANT)["sid"]
     old_cookie = login.cookies.get("bhctf_refresh")
     assert old_cookie
 
@@ -284,7 +288,7 @@ def test_refresh_rotation_and_reuse_detection(client):
 
 
 def _login(client, email):
-    r = client.post("/v1/auth/login", json={"email": email, "password": "Dev-only!Passw0rd!"})
+    r = client.post("/v1/auth/login", json={"email": email, "password": STAFF_PW})
     r.raise_for_status()
     return r.json()["access_token"]
 
@@ -347,19 +351,19 @@ def test_zombie_sessions_do_not_hold_slots(client):
     assert client.get("/v1/me", headers=_auth(t2)).status_code == 200
 
 
-def test_team_member_cap_is_enforced_for_registration_and_reassignment(client, monkeypatch):
+def test_team_member_cap_is_enforced_for_registration_and_reassignment(client, staff_identity_app_session, monkeypatch):
+    # staff_identity_app_session: the admin participant-registration route
+    # INSERTs app.users, which is admin_api's surface in production (PR #71
+    # review finding 2) — the shared pytest engine runs as the narrowed
+    # app_api role.
     from app.config import settings
     from app.db import app_engine
     from sqlalchemy import text
 
-    admin_login = client.post(
-        "/v1/auth/login",
-        json={"email": "admin@example.com", "password": "Dev-only!Passw0rd!"},
-    )
-    assert admin_login.status_code == 200, admin_login.text
+    admin_login = login(client, "admin@example.com")
     admin = TestClient(client.app)
-    admin.headers.update({"Authorization": f"Bearer {admin_login.json()['access_token']}"})
-    admin.post("/v1/auth/step-up", json={"password": "Dev-only!Passw0rd!"}).raise_for_status()
+    admin.headers.update({"Authorization": f"Bearer {admin_login['access_token']}"})
+    admin.post("/v1/auth/step-up", json={"password": STAFF_PW}).raise_for_status()
 
     with app_engine.connect() as conn:
         target = (

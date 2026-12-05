@@ -15,7 +15,11 @@ def _staff(client, email: str) -> TestClient:
     return staff
 
 
-def test_admin_only_participant_registration_move_remove_and_password_reset(client):
+def test_admin_only_participant_registration_move_remove_and_password_reset(client, staff_identity_app_session):
+    # staff_identity_app_session: the participant registration, removal and
+    # password-reset routes write app.users (INSERT, token_version), which is
+    # admin_api's surface in production (PR #71 review finding 2) — the shared
+    # pytest engine runs as the narrowed app_api role.
     admin = _staff(client, "admin@example.com")
     admin_without_step_up = _staff(client, "admin@example.com")
     event = admin.get("/v1/admin/events").json()["events"][0]
@@ -116,14 +120,19 @@ def test_admin_only_participant_registration_move_remove_and_password_reset(clie
     participant_client = TestClient(client.app)
     participant_client.headers.update({"Authorization": f"Bearer {first_login.json()['access_token']}"})
 
-    # A participant cannot mutate even their own membership after a step-up attempt.
+    # A participant cannot mutate even their own membership after a step-up
+    # attempt. PR-71 review F2: the admin participants route lives on the
+    # staff app, where a participant token cannot authenticate at all
+    # (participant-chain signature vs the staff audience): 401
+    # AUTH_SESSION_REVOKED, the role gate never runs.
     participant_step_up = participant_client.post("/v1/auth/step-up", json={"password": initial_password})
     assert participant_step_up.status_code == 200
     denied_move = participant_client.patch(
         f"/v1/admin/events/{event_id}/participants/{participant_id}/team",
         json={"team_id": team_b},
     )
-    assert denied_move.status_code == 403
+    assert denied_move.status_code == 401
+    assert denied_move.json()["error"]["code"] == "AUTH_SESSION_REVOKED"
 
     # Organizers can inspect the roster but cannot create, move, remove or reset participants.
     organizer = _staff(client, "organizer@example.com")
@@ -231,10 +240,16 @@ def test_unregistered_participant_cannot_be_created_without_admin(client):
             "team_id": participant.get("/v1/me").json()["team"]["id"],
         },
     )
-    assert response.status_code == 403
+    # PR-71 review F2: the staff-app route refuses the participant token at
+    # the signature layer (401 AUTH_SESSION_REVOKED), before any role gate.
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "AUTH_SESSION_REVOKED"
 
 
-def test_staff_directory_ledger_read_and_admin_session_revocation(client):
+def test_staff_directory_ledger_read_and_admin_session_revocation(client, staff_identity_app_session):
+    # staff_identity_app_session: /v1/auth/register INSERTs app.users, which is
+    # admin_api's surface in production (PR #71 review finding 2) — the shared
+    # pytest engine runs as the narrowed app_api role.
     from conftest import participant_client
 
     admin = _staff(client, "admin@example.com")
@@ -323,13 +338,18 @@ def test_staff_directory_ledger_read_and_admin_session_revocation(client):
     team_id = teams[0]["id"]
 
     participant = participant_client(client, "p1.team1@example.com")
+    # PR-71 review F2: both admin reads live on the staff app; a participant
+    # token cannot authenticate there (401 AUTH_SESSION_REVOKED, role gate
+    # unreached) — the surfaces stay closed to participants, one layer earlier
+    # than the old 403.
     forbidden_ledger = participant.get(f"/v1/admin/events/{event_id}/ledger")
-    assert forbidden_ledger.status_code == 403
+    assert forbidden_ledger.status_code == 401
+    assert forbidden_ledger.json()["error"]["code"] == "AUTH_SESSION_REVOKED"
 
     # the directory stays closed to participants: organizer-only opening
     forbidden_directory = participant.get("/v1/admin/users?role=staff")
-    assert forbidden_directory.status_code == 403
-    assert forbidden_directory.json()["error"]["code"] == "AUTH_FORBIDDEN"
+    assert forbidden_directory.status_code == 401
+    assert forbidden_directory.json()["error"]["code"] == "AUTH_SESSION_REVOKED"
 
     adjustment = admin.post(
         "/v1/admin/adjustments",

@@ -2,7 +2,8 @@
 #
 # Runtime verification: NOT built or started in this environment. Validate with
 # `docker compose config` (no daemon needed) or scripts/check_no_evaluator_split.sh
-# --compose-check (YAML assertions, no docker required). Images are pinned by
+# --compose-check (YAML assertions, no docker required; that script lands with
+# the isolation-test-suites slice, slice 5 / PR #129). Images are pinned by
 # multi-arch digest, never "latest". Secrets come from the environment; the
 # defaults below are dev-only placeholders, override them for any real deployment.
 #

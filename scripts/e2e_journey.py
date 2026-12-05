@@ -4,9 +4,43 @@
 Exercises the P0 journeys from ONE_SHOT_ACCEPTANCE_CRITERIA.md:
 organizer lifecycle, participant activation->lobby->report submission with
 idempotency, reviewer decision, scoring ledger, CTF flags, release, results,
-dispute. Prints PASS/FAIL per step and exits nonzero on any failure.
+dispute, plus the four-level flow (repo lock, level gates, L1-L4 submissions,
+artifacts, publication). Prints PASS/FAIL per step and exits nonzero on any
+failure; each script summary states its own checks-passed count (the count
+grows with each wave's coverage — trust the summary, not a fixed number).
 
-Usage: python scripts/e2e_journey.py [--base http://127.0.0.1:8100]
+REM-002 Wave 4 process split: --staff-base selects where organizer/admin and
+reviewer journey steps are sent. Against the FINAL split stack
+(scripts/run_dev.sh, docker-compose api+staff-api+worker, the systemd units)
+--staff-base MUST differ from --base, and the journey then asserts the split
+is real, not just configured:
+
+- staff/admin/review steps (login, step-up, admin routes, review routes) go
+  to the STAFF base — staff authenticate on their own origin (WAVE_PLAN
+  section 4.2), never on the participant origin;
+- every staff route family 404s on the PARTICIPANT base (/v1/admin sample,
+  /v1/review sample, /v1/ops/flags, /v1/testing sample, the staff-owned
+  POST /v1/execution/jobs/{id}/cancel inside an otherwise participant family,
+  and — PR final R3 relocations — POST /v1/execution/submissions/{id}/
+  official-run-signature and POST /v1/auth/register, both staff-app-only
+  routes outside the family prefixes) — 404 by construction, never 401/403
+  which would prove the route exists;
+- the participant /health?detail=full carries no staff-only worker/queue
+  signals, while the STAFF base serves that branch (401 without a staff
+  token).
+
+Omitting --staff-base keeps every step on --base: that is the single-origin
+gateway shape (one gateway routing both families), still supported for
+rehearsment topologies.
+
+Worker drains are condition-based (PR #67): drain_jobs polls GET
+/v1/admin/system/health on the STAFF base (organizer auth) until no jobs are
+queued or running, bounded by a monotonic deadline, and fails loud with the
+dead-letter jobs on timeout or on quiet-with-dead-letters — the journey never
+continues on top of a stuck worker.
+
+Usage: python scripts/e2e_journey.py --base http://127.0.0.1:8100 \
+                                   [--staff-base http://127.0.0.1:8101]
 Run scripts/run_dev.sh first.
 """
 
@@ -22,6 +56,10 @@ from pathlib import Path
 import httpx
 
 BASE = "http://127.0.0.1:8100"
+# Staff/admin origin for the organizer/admin + reviewer journey steps; set
+# from --staff-base (defaults to --base for backward compatibility with the
+# combined transitional app and single-origin gateways).
+STAFF_BASE = "http://127.0.0.1:8100"
 PARTICIPANT_PW = "Dev-only!Passw0rd!"
 STAFF_PW = "Dev-only!Passw0rd!"
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -48,11 +86,18 @@ def check(name: str, ok: bool, detail: str = "") -> None:
     print(f"  {'PASS' if ok else 'FAIL'}: {name}" + (f" ({detail})" if detail and not ok else ""))
 
 
-def login(client: httpx.Client, email: str, password: str) -> str:
-    """Log in, retrying briefly while the per-IP login limiter is saturated."""
+def login(client: httpx.Client, email: str, password: str, base: str | None = None) -> str:
+    """Log in (retrying while the per-IP login limiter is saturated).
+
+    ``base`` selects the origin: participant accounts use the public origin
+    (default BASE); staff accounts pass STAFF_BASE so they authenticate on
+    their own origin (REM-002 Wave 4). The retry deadline is monotonic so a
+    wall-clock jump cannot stretch the 60s window.
+    """
+    target = base or BASE
     deadline = time.monotonic() + 60
     while True:
-        r = client.post(f"{BASE}/v1/auth/login", json={"email": email, "password": password})
+        r = client.post(f"{target}/v1/auth/login", json={"email": email, "password": password})
         if r.status_code != 429 or time.monotonic() > deadline:
             r.raise_for_status()
             return r.json()["access_token"]
@@ -74,7 +119,10 @@ def _global_dead_count(staff: httpx.Client) -> int:
     would zero the baseline and re-introduce the stale-dead-letter first-drain
     failure this snapshot exists to prevent (R4-M9; same contract as
     four_level_journey._global_dead_count)."""
-    r = staff.get(f"{BASE}/v1/admin/system/health")
+    # REM-002 split: /v1/admin/* is STAFF-only; the participant base 404s
+    # admin routes by construction (merge regression from main's single-origin
+    # form - caught by the CI backend-e2e journey on the split stack).
+    r = staff.get(f"{STAFF_BASE}/v1/admin/system/health")
     if r.status_code != 200:
         raise RuntimeError(f"system health unavailable for dead-letter baseline: [{r.status_code}] {r.text[:160]}")
     try:
@@ -108,7 +156,10 @@ def _queue_explicitly_empty(oc: httpx.Client) -> bool:
         # live_ops is scripted and no client exists, so the explicit read is
         # unavailable and the age-0 streak alone is the drain predicate there.
         return True
-    r = oc.get(f"{BASE}/v1/admin/system/health")
+    # REM-002 split: /v1/admin/* lives on the staff origin; the participant
+    # base 404s the read under the split and a 404 counts as "not empty"
+    # (R4-M8a), which would hold every drain to its own timeout.
+    r = oc.get(f"{STAFF_BASE}/v1/admin/system/health")
     if r.status_code != 200:
         return False
     try:
@@ -135,7 +186,9 @@ _last_step_up_monotonic: float = 0.0
 def confirm_step_up(oc: httpx.Client) -> None:
     """One organizer step-up confirmation; raises if the endpoint fails."""
     global _last_step_up_monotonic
-    oc.post(f"{BASE}/v1/auth/step-up", json={"password": STAFF_PW}).raise_for_status()
+    # REM-002 split: step-up is a staff-app route; the organizer confirms
+    # elevation on the staff origin (identical to BASE single-origin).
+    oc.post(f"{STAFF_BASE}/v1/auth/step-up", json={"password": STAFF_PW}).raise_for_status()
     _last_step_up_monotonic = time.monotonic()
 
 
@@ -149,7 +202,8 @@ def live_ops(oc: httpx.Client, event_id: str) -> dict:
     """The admin control-room view: the organizer-observable state the drain
     polls (submission counts, job queue with queue age and dead letters,
     review backlog)."""
-    r = oc.get(f"{BASE}/v1/admin/events/{event_id}/live")
+    # REM-002 split delta: /v1/admin/* lives on the staff origin.
+    r = oc.get(f"{STAFF_BASE}/v1/admin/events/{event_id}/live")
     r.raise_for_status()
     return r.json()
 
@@ -168,6 +222,10 @@ def drain_jobs(oc: httpx.Client, event_id: str, *, label: str = "worker drain", 
     runs) the gate is absolute. Failures raise AssertionError with the same
     expected-vs-observed diagnostics as the other wait helpers, so the
     journey exits nonzero without masking the cause.
+
+    REM-002 split delta: the control-room endpoints the drain polls
+    (live_ops) live on the STAFF origin (admin route family), so the
+    organizer client addresses STAFF_BASE.
     """
     streak = {"drained": 0}
     deadline = time.monotonic() + timeout_s
@@ -220,7 +278,8 @@ def _drain_diagnostics(oc: httpx.Client | None, event_id: str, jobs: dict) -> st
     dead: list[dict] = []
     if oc is not None:
         try:
-            live = oc.get(f"{BASE}/v1/admin/events/{event_id}/live")
+            # REM-002 split delta: /v1/admin/* lives on the staff origin.
+            live = oc.get(f"{STAFF_BASE}/v1/admin/events/{event_id}/live")
             if live.status_code == 200:
                 dead = (live.json().get("job_queue") or {}).get("dead_letter_jobs") or []
         except (httpx.HTTPError, ValueError, AttributeError):
@@ -228,6 +287,12 @@ def _drain_diagnostics(oc: httpx.Client | None, event_id: str, jobs: dict) -> st
     parts = (f"{j.get('kind')} {str(j.get('id'))[:8]} err={str(j.get('last_error'))[:120]}" for j in dead)
     dead_desc = "; ".join(parts) or "none"
     return f"jobs={jobs} dead_letter_jobs={dead_desc} (worker log: run scripts/run_dev.sh and check the worker output)"
+
+
+def login_staff(client: httpx.Client, email: str) -> str:
+    """Staff login on the STAFF origin (REM-002 Wave 4: staff log in and
+    refresh on their own origin — no cross-origin cookies)."""
+    return login(client, email, STAFF_PW, base=STAFF_BASE)
 
 
 TEAM1 = ["p1.team1@example.com", "p2.team1@example.com", "p3.team1@example.com", "p4.team1@example.com"]
@@ -279,7 +344,7 @@ def ensure_level_active(oc: httpx.Client, level_no: int) -> bool:
     The organizer control route is step-up gated, so confirm identity first;
     the gate ignores ``starts_at`` once the stage is active.
     """
-    oc.post(f"{BASE}/v1/auth/step-up", json={"password": STAFF_PW})
+    oc.post(f"{STAFF_BASE}/v1/auth/step-up", json={"password": STAFF_PW})
     lead = participant(TEAM1[0])
     status = level_catalog(lead).get(level_no, {}).get("status")
     for action, required in (("seal", "draft"), ("arm", "sealed"), ("start", "armed")):
@@ -289,7 +354,7 @@ def ensure_level_active(oc: httpx.Client, level_no: int) -> bool:
             continue
         stage_id = level_catalog(lead)[level_no]["stage_id"]
         oc.post(
-            f"{BASE}/v1/admin/stages/{stage_id}/control",
+            f"{STAFF_BASE}/v1/admin/stages/{stage_id}/control",
             json={"action": action, "reason": "e2e four-level rehearsal"},
         )
         status = level_catalog(lead).get(level_no, {}).get("status")
@@ -303,6 +368,8 @@ def four_level_journey(oc: httpx.Client, event_id: str) -> None:
     long-lived client would be evicted by its own later logins.
     """
     print("== four-level journey ==")
+    # R4-M8c: confirm_step_up raises on failure and stamps the monotonic
+    # clock the late blocks re-confirm from (replaces the raw split-origin post).
     confirm_step_up(oc)
 
     lead = participant(TEAM1[0])
@@ -431,17 +498,17 @@ def four_level_journey(oc: httpx.Client, event_id: str) -> None:
     # preflight blocks on any open item in the event, so clear the queue first.
     rev = httpx.Client(
         timeout=15,
-        headers={"Authorization": f"Bearer {login(c, 'reviewer1@example.com', STAFF_PW)}"},
+        headers={"Authorization": f"Bearer {login_staff(c, 'reviewer1@example.com')}"},
     )
     for _ in range(10):
-        items = rev.get(f"{BASE}/v1/review/queue").json()["items"]
+        items = rev.get(f"{STAFF_BASE}/v1/review/queue").json()["items"]
         if not items:
             break
         for item in items:
-            if rev.post(f"{BASE}/v1/review/items/{item['review_item_id']}/claim").status_code != 200:
+            if rev.post(f"{STAFF_BASE}/v1/review/items/{item['review_item_id']}/claim").status_code != 200:
                 continue
             rev.post(
-                f"{BASE}/v1/review/items/{item['review_item_id']}/decision",
+                f"{STAFF_BASE}/v1/review/items/{item['review_item_id']}/decision",
                 json={
                     "decision": "accept_full",
                     "rubric": {
@@ -458,12 +525,18 @@ def four_level_journey(oc: httpx.Client, event_id: str) -> None:
     # R4-M8c: the queue clears and drains above can outlive the 300s step-up
     # window; re-confirm the organizer elevation before the late release block.
     ensure_step_up(oc)
-    r = oc.post(f"{BASE}/v1/admin/stages/{l1_stage}/control", json={"action": "end", "reason": "e2e four-level end"})
+    r = oc.post(
+        f"{STAFF_BASE}/v1/admin/stages/{l1_stage}/control", json={"action": "end", "reason": "e2e four-level end"}
+    )
     check("four-level: level 1 ended", r.status_code == 200, r.text[:150])
-    r = oc.post(f"{BASE}/v1/admin/stages/{l1_stage}/release", json={"action": "evaluate", "reason": "e2e four-level"})
+    r = oc.post(
+        f"{STAFF_BASE}/v1/admin/stages/{l1_stage}/release", json={"action": "evaluate", "reason": "e2e four-level"}
+    )
     check("four-level: level 1 evaluating", r.status_code == 200, r.text[:150])
     drain_jobs(oc, event_id, label="L1 evaluation")
-    r = oc.post(f"{BASE}/v1/admin/stages/{l1_stage}/release", json={"action": "release", "reason": "e2e four-level"})
+    r = oc.post(
+        f"{STAFF_BASE}/v1/admin/stages/{l1_stage}/release", json={"action": "release", "reason": "e2e four-level"}
+    )
     check("four-level: level 1 released", r.status_code == 200, r.text[:200])
     drain_jobs(oc, event_id, label="L1 release")
 
@@ -493,26 +566,80 @@ def four_level_journey(oc: httpx.Client, event_id: str) -> None:
 
 
 def main() -> int:
-    global BASE, c
+    global BASE, STAFF_BASE, c
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default=BASE)
+    ap.add_argument(
+        "--staff-base",
+        default=None,
+        help="base URL for organizer/admin and reviewer steps (default: same as --base)",
+    )
     args = ap.parse_args()
     BASE = args.base
+    STAFF_BASE = args.staff_base or args.base
 
     c = httpx.Client(timeout=15)
     print("== journey start ==")
+    if STAFF_BASE != BASE:
+        print(f"== participant base {BASE} / staff base {STAFF_BASE} (REM-002 split) ==")
+        # With a split stack the participant origin must NOT serve staff
+        # route families at all (spec REM-002 4.3: 404 by construction, not
+        # 401/403 which would prove the route exists). One representative
+        # probe per family, plus the sneaky ones: POST
+        # /v1/execution/jobs/{id}/cancel is a STAFF route living inside an
+        # otherwise-participant family (WAVE_PLAN amendment 1), and the two
+        # PR-final-R3 relocations (official-run-signature, admin-only
+        # register) are staff-app-only routes outside the family prefixes.
+        for method, path in (
+            ("GET", "/v1/admin/events"),
+            ("GET", "/v1/review/queue"),
+            ("GET", "/v1/ops/flags"),
+            ("GET", "/v1/testing/health"),
+            ("POST", f"/v1/execution/jobs/{uuid.uuid4()}/cancel"),
+            ("POST", f"/v1/execution/submissions/{uuid.uuid4()}/official-run-signature"),
+            ("POST", "/v1/auth/register"),
+        ):
+            probe = c.request(method, f"{BASE}{path}")
+            check(
+                f"participant base 404s {method} {path.split('?')[0]} (no staff routes)",
+                probe.status_code == 404,
+                str(probe.status_code),
+            )
+        # The staff-only /health?detail=full branch (worker/queue signals,
+        # REM-056) must not exist on the participant surface at all: the
+        # participant probe ignores the detail parameter.
+        probe = c.get(f"{BASE}/health", params={"detail": "full"})
+        check(
+            "participant /health?detail=full carries no staff worker/queue signals",
+            probe.status_code in (200, 503)
+            and not any(k in probe.json() for k in ("jobs", "worker_lease_owners", "scheduler_leader_lock")),
+            f"{probe.status_code} {probe.text[:150]}",
+        )
+        # The staff base, conversely, must actually BE the staff app: the
+        # detail branch exists there and is staff-gated (401 without a token).
+        probe = c.get(f"{STAFF_BASE}/health", params={"detail": "full"})
+        check(
+            "staff base serves the staff-only /health?detail=full branch (401 anonymous)",
+            probe.status_code in (401, 403),
+            str(probe.status_code),
+        )
 
     # --- 0. health -----------------------------------------------------------
     h = c.get(f"{BASE}/health").json()
     check("health: app db up", h.get("database_app") == "up", str(h))
     check("health: gt owned by evaluator", h.get("database_gt") == "owned-by-evaluator", str(h))
+    if STAFF_BASE != BASE:
+        hs = c.get(f"{STAFF_BASE}/health").json()
+        check("staff base health: app db up", hs.get("database_app") == "up", str(hs))
 
     # --- 1. organizer: stage lifecycle ---------------------------------------
-    org_token = login(c, "organizer@example.com", STAFF_PW)
+    # Staff authenticate on the STAFF origin (REM-002 Wave 4): login and
+    # step-up both go to STAFF_BASE (identical to BASE in single-origin mode).
+    org_token = login_staff(c, "organizer@example.com")
     oc = httpx.Client(timeout=15, headers={"Authorization": f"Bearer {org_token}"})
     # REM-003/005: lifecycle routes are step-up gated and require an audited reason.
     confirm_step_up(oc)
-    events = oc.get(f"{BASE}/v1/admin/events").json()["events"]
+    events = oc.get(f"{STAFF_BASE}/v1/admin/events").json()["events"]
     event_id = events[0]["id"]
     # Snapshot pre-existing (stale, other-session) dead letters BEFORE journey
     # work starts, so drains fail only on dead letters THIS run creates (nit 16).
@@ -520,26 +647,28 @@ def main() -> int:
     _DEAD_BASELINE = _global_dead_count(oc)
     # event lifecycle: configured -> ready (readiness gate) -> live
     r = oc.post(
-        f"{BASE}/v1/admin/events/{event_id}/status", json={"status": "ready", "reason": "e2e rehearsal: event to ready"}
+        f"{STAFF_BASE}/v1/admin/events/{event_id}/status",
+        json={"status": "ready", "reason": "e2e rehearsal: event to ready"},
     )
     check("event configured -> ready", r.status_code == 200, r.text[:200])
-    for item in oc.get(f"{BASE}/v1/admin/events/{event_id}/readiness").json()["items"]:
+    for item in oc.get(f"{STAFF_BASE}/v1/admin/events/{event_id}/readiness").json()["items"]:
         oc.post(
-            f"{BASE}/v1/admin/events/{event_id}/readiness/{item['key']}",
+            f"{STAFF_BASE}/v1/admin/events/{event_id}/readiness/{item['key']}",
             json={"state": "checked", "reason": "e2e rehearsal: readiness checked"},
         )
     r = oc.post(
-        f"{BASE}/v1/admin/events/{event_id}/status", json={"status": "live", "reason": "e2e rehearsal: event live"}
+        f"{STAFF_BASE}/v1/admin/events/{event_id}/status",
+        json={"status": "live", "reason": "e2e rehearsal: event live"},
     )
     check("readiness gate blocks/permits live transition", r.status_code == 200, r.text[:200])
     # stage id from a staff state read (staff see configured+ stages too)
-    stages = oc.get(f"{BASE}/v1/admin/events/{event_id}/live").json()["stages"]
+    stages = oc.get(f"{STAFF_BASE}/v1/admin/events/{event_id}/live").json()["stages"]
     stage_id = stages[0]["id"]
-    r = oc.post(f"{BASE}/v1/admin/stages/{stage_id}/control", json={"action": "seal", "reason": "e2e rehearsal"})
+    r = oc.post(f"{STAFF_BASE}/v1/admin/stages/{stage_id}/control", json={"action": "seal", "reason": "e2e rehearsal"})
     check("organizer seals the stage", r.status_code == 200, r.text[:200])
-    r = oc.post(f"{BASE}/v1/admin/stages/{stage_id}/control", json={"action": "arm", "reason": "e2e rehearsal"})
+    r = oc.post(f"{STAFF_BASE}/v1/admin/stages/{stage_id}/control", json={"action": "arm", "reason": "e2e rehearsal"})
     check("organizer arms the stage", r.status_code == 200, r.text[:200])
-    r = oc.post(f"{BASE}/v1/admin/stages/{stage_id}/control", json={"action": "start", "reason": "e2e rehearsal"})
+    r = oc.post(f"{STAFF_BASE}/v1/admin/stages/{stage_id}/control", json={"action": "start", "reason": "e2e rehearsal"})
     check("organizer starts the stage", r.status_code == 200, r.text[:200])
 
     # --- 2. participant: login, rules, lobby ---------------------------------
@@ -650,7 +779,7 @@ def main() -> int:
     )
 
     # --- 6. reviewer flow ------------------------------------------------------
-    rev_token = login(c, "reviewer1@example.com", STAFF_PW)
+    rev_token = login_staff(c, "reviewer1@example.com")
     rc = httpx.Client(timeout=15, headers={"Authorization": f"Bearer {rev_token}"})
     # Both reports can produce review work. Release must not proceed while
     # either submission has an unresolved review item.
@@ -659,7 +788,7 @@ def main() -> int:
     queue = []
     review_items = []
     while time.monotonic() < deadline:
-        queue = rc.get(f"{BASE}/v1/review/queue").json()["items"]
+        queue = rc.get(f"{STAFF_BASE}/v1/review/queue").json()["items"]
         review_items = [q for q in queue if q["submission_id"] in expected_review_submissions]
         if any(q["submission_id"] == receipt1["submission_id"] for q in review_items):
             break
@@ -671,14 +800,14 @@ def main() -> int:
     )
     decisions = []
     for item in review_items:
-        claimed = rc.post(f"{BASE}/v1/review/items/{item['review_item_id']}/claim")
+        claimed = rc.post(f"{STAFF_BASE}/v1/review/items/{item['review_item_id']}/claim")
         if claimed.status_code == 404:
             continue  # another queue refresh removed a stale item
         if claimed.status_code != 200:
             decisions.append((item["review_item_id"], claimed.status_code, claimed.text[:160]))
             continue
         response = rc.post(
-            f"{BASE}/v1/review/items/{item['review_item_id']}/decision",
+            f"{STAFF_BASE}/v1/review/items/{item['review_item_id']}/decision",
             json={
                 "decision": "accept_full",
                 "rubric": {
@@ -703,7 +832,7 @@ def main() -> int:
     # replaces) and stamps the monotonic clock the late blocks re-confirm from.
     confirm_step_up(oc)
     r = oc.post(
-        f"{BASE}/v1/admin/challenges/{fid}/ground-truth/test-results",
+        f"{STAFF_BASE}/v1/admin/challenges/{fid}/ground-truth/test-results",
         json={"submission_id": receipt1["submission_id"], "tests_passed": 1, "tests_total": 1},
     )
     check("functional test results recorded", r.status_code == 200, r.text[:200])
@@ -737,16 +866,16 @@ def main() -> int:
     # REM-006: the release readiness gate blocks while review items are open,
     # so clear the remaining queue first (accept the residual work).
     for _ in range(10):
-        items = rc.get(f"{BASE}/v1/review/queue").json()["items"]
+        items = rc.get(f"{STAFF_BASE}/v1/review/queue").json()["items"]
         if not items:
             break
         for item in items:
-            claimed = rc.post(f"{BASE}/v1/review/items/{item['review_item_id']}/claim")
+            claimed = rc.post(f"{STAFF_BASE}/v1/review/items/{item['review_item_id']}/claim")
             if claimed.status_code == 404:
                 continue  # another queue refresh removed a stale item (same skip as the section 6 sibling)
             claimed.raise_for_status()
             rc.post(
-                f"{BASE}/v1/review/items/{item['review_item_id']}/decision",
+                f"{STAFF_BASE}/v1/review/items/{item['review_item_id']}/decision",
                 json={
                     "decision": "accept_full",
                     "rubric": {
@@ -762,12 +891,14 @@ def main() -> int:
     # R4-M8c: the review queue clear above can take minutes; re-confirm the
     # organizer elevation before the late release block.
     ensure_step_up(oc)
-    r = oc.post(f"{BASE}/v1/admin/stages/{stage_id}/control", json={"action": "end", "reason": "e2e rehearsal end"})
+    r = oc.post(
+        f"{STAFF_BASE}/v1/admin/stages/{stage_id}/control", json={"action": "end", "reason": "e2e rehearsal end"}
+    )
     check("stage ended", r.status_code == 200, r.text[:150])
-    r = oc.post(f"{BASE}/v1/admin/stages/{stage_id}/release", json={"action": "evaluate", "reason": "e2e"})
+    r = oc.post(f"{STAFF_BASE}/v1/admin/stages/{stage_id}/release", json={"action": "evaluate", "reason": "e2e"})
     check("stage evaluating", r.status_code == 200, r.text[:150])
     drain_jobs(oc, event_id, label="stage evaluation")
-    r = oc.post(f"{BASE}/v1/admin/stages/{stage_id}/release", json={"action": "release", "reason": "e2e"})
+    r = oc.post(f"{STAFF_BASE}/v1/admin/stages/{stage_id}/release", json={"action": "release", "reason": "e2e"})
     check("results released", r.status_code == 200, r.text[:150])
     drain_jobs(oc, event_id, label="results release")
 
@@ -790,11 +921,11 @@ def main() -> int:
     check("leaderboard visible after release", lb.get("visible") is True and lb.get("snapshot"), str(lb)[:200])
 
     # ledger audit chain intact
-    av = oc.get(f"{BASE}/v1/admin/audit/verify").json()
+    av = oc.get(f"{STAFF_BASE}/v1/admin/audit/verify").json()
     check("audit hash chain intact", av.get("intact") is True, str(av)[:200])
 
     # exports
-    ex = oc.get(f"{BASE}/v1/admin/events/{event_id}/export/results")
+    ex = oc.get(f"{STAFF_BASE}/v1/admin/events/{event_id}/export/results")
     check("results CSV export", ex.status_code == 200 and "team" in ex.text.lower()[:200], ex.text[:120])
 
     # dispute (the organizer resolve below is step-up gated; R4-M8c)
@@ -804,11 +935,11 @@ def main() -> int:
         json={"statement": "This duplicate of the delete-bug report was scored as needs_review; please confirm."},
     )
     check("dispute filed", r.status_code == 201, r.text[:200])
-    disputes = oc.get(f"{BASE}/v1/admin/disputes").json()["disputes"]
+    disputes = oc.get(f"{STAFF_BASE}/v1/admin/disputes").json()["disputes"]
     check("organizer sees dispute", len(disputes) >= 1)
     d = disputes[0]
     r = oc.post(
-        f"{BASE}/v1/admin/disputes/{d['id']}/resolve",
+        f"{STAFF_BASE}/v1/admin/disputes/{d['id']}/resolve",
         json={
             "outcome": "rejected",
             "resolution": "Report overlaps the already-awarded unit; original decision stands.",

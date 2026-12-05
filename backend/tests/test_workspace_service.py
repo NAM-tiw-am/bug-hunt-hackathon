@@ -15,7 +15,7 @@ from app.config import settings
 from app.errors import ApiError
 from app.security import sha256_hex
 from app.workspace import _TokenBucket, create_workspace, encode_document, reset_admission_state
-from conftest import STAFF_PW
+from conftest import login
 from fastapi.testclient import TestClient
 from flow_helpers import TEAM1, TEAM2, advance_team, db_exec, enter_workspace, flow_client, go_live, open_level_window
 from sqlalchemy import text
@@ -195,7 +195,7 @@ def test_membership_revocation_bumps_auth_version_and_rejects_stale_lease(client
     immediately, and reconnects require a new lease."""
     reset_admission_state()
     pc, data = _ready_level3_workspace(client)
-    org = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": STAFF_PW}).json()
+    org = login(client, "organizer@example.com")
     oc = TestClient(client.app)
     oc.headers.update({"Authorization": f"Bearer {org['access_token']}"})
     revoked = oc.post(f"/v1/admin/workspaces/{data['workspace_id']}/revoke", json={})
@@ -456,7 +456,7 @@ def test_compaction_gated_and_never_deletes_above_boundary(client):
         == 200
     )
 
-    org = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": STAFF_PW}).json()
+    org = login(client, "organizer@example.com")
     oc = TestClient(client.app)
     oc.headers.update({"Authorization": f"Bearer {org['access_token']}"})
 
@@ -484,13 +484,18 @@ def test_compaction_gated_and_never_deletes_above_boundary(client):
     assert r.status_code == 409
 
     # enable the runtime flag; the environment ceiling must also be lifted for
-    # the flip to take effect (fail-closed ceiling, same contract as REM-036)
-    from app import feature_flags
+    # the flip to take effect (fail-closed ceiling, same contract as REM-036).
+    # PR #71 review finding 2: set_runtime_flag writes app.feature_flags, an
+    # admin-plane table the narrowed app_api role can no longer write — the
+    # setup flip runs under the staff identity for exactly this call.
+    from app.routers.admin import set_runtime_flag
+    from staff_identity import admin_write_session_scope
 
     settings.workspace_compaction_enabled = True
-    feature_flags.set_flag(
-        "flag_workspace_compaction_enabled", True, "test: post-event compaction", uuid.uuid4().__str__()
-    )
+    with admin_write_session_scope():
+        set_runtime_flag(
+            "flag_workspace_compaction_enabled", True, "test: post-event compaction", uuid.uuid4().__str__()
+        )
     r = oc.post(f"/v1/admin/workspaces/{data['workspace_id']}/compact", json={})
     assert r.status_code == 200, r.text
     body = r.json()
@@ -540,7 +545,9 @@ def test_compaction_gated_and_never_deletes_above_boundary(client):
 
         state2 = reconstruct_workspace_state(s, data["workspace_id"])
         assert state2["state_hash"] == state["state_hash"] and state2["revision"] == 2
-    feature_flags.invalidate_cache()
+    from app.feature_flags import invalidate_cache as _invalidate_flags
+
+    _invalidate_flags()
     settings.workspace_compaction_enabled = False
 
 
@@ -853,12 +860,15 @@ def test_drill_endpoints_double_gated_and_contracts(client, monkeypatch):
 
     reset_admission_state()
     pc, data = _ready_level3_workspace(client)
-    org = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": STAFF_PW}).json()
+    org = login(client, "organizer@example.com")
     oc = TestClient(client.app)
     oc.headers.update({"Authorization": f"Bearer {org['access_token']}"})
 
-    # gated off -> 403 for every drill surface (default)
-    assert pc.post("/v1/testing/lease", json={"workspace_id": data["workspace_id"], "ttl_s": 60}).status_code == 403
+    # gated off -> 403 for every drill surface (default). The participant
+    # token is refused at the staff portal's AUTH layer (PR #71 review F2:
+    # per-portal key chains — 401, stronger than the old 403), while the
+    # organizer reaches the role/gate check and gets the drill 403.
+    assert pc.post("/v1/testing/lease", json={"workspace_id": data["workspace_id"], "ttl_s": 60}).status_code == 401
     assert oc.post("/v1/testing/lease", json={"workspace_id": data["workspace_id"], "ttl_s": 60}).status_code == 403
     assert oc.post("/v1/testing/revoke-membership", json={"workspace_id": data["workspace_id"]}).status_code == 403
     assert oc.get("/v1/testing/compaction/status").status_code == 403
@@ -870,17 +880,32 @@ def test_drill_endpoints_double_gated_and_contracts(client, monkeypatch):
     )
 
     monkeypatch.setattr(settings, "allow_fault_injection", True)
-    # drill lease: a real workspace lease the autosave accepts
-    r = pc.post("/v1/testing/lease", json={"workspace_id": data["workspace_id"], "ttl_s": 60})
+    # drill lease (PR #71 review F2, split-world contract): /v1/testing/* is a
+    # staff-app surface and a participant token can no longer authenticate
+    # there, so the ORGANIZER mints the lease ON BEHALF OF the workspace team
+    # member (principal = the participant driving the autosave legs below) —
+    # the same contract scripts/architecture/durability_kill.py documents.
+    from app.db import app_session as _app_session
+
+    with _app_session() as s:
+        principal_id = str(
+            s.execute(text("SELECT id FROM app.users WHERE lower(email) = :e"), {"e": TEAM1[0].lower()}).scalar_one()
+        )
+    r = oc.post(
+        "/v1/testing/lease", json={"workspace_id": data["workspace_id"], "ttl_s": 60, "principal": principal_id}
+    )
     assert r.status_code == 200, r.text
     lease = r.json()
     assert lease["lease_token"] and lease["workspace_id"] == data["workspace_id"]
+    assert lease["principal"] == principal_id
     claims = decode_lease(lease["lease_token"])
     assert claims["wid"] == data["workspace_id"]
     changed = _send_change(pc, {**data, "lease_token": lease["lease_token"]}, {"docs/drill.md": "drill lease write"})
     assert changed.status_code == 200, changed.text
     # the stale-lease scenario: a 0.5 s drill lease expires and the next write is refused
-    short = pc.post("/v1/testing/lease", json={"workspace_id": data["workspace_id"], "ttl_s": 0.5}).json()
+    short = oc.post(
+        "/v1/testing/lease", json={"workspace_id": data["workspace_id"], "ttl_s": 0.5, "principal": principal_id}
+    ).json()
     import time as _time
 
     _time.sleep(1.1)
@@ -907,7 +932,15 @@ def test_drill_endpoints_double_gated_and_contracts(client, monkeypatch):
     dead = _send_change(pc, data, {"docs/after-revoke.md": "rejected"})
     assert dead.status_code == 401 and dead.json()["error"]["code"] == "WORKSPACE_LEASE_EXPIRED", dead.text
     monkeypatch.setattr(settings, "allow_fault_injection", False)
-    assert pc.post("/v1/testing/lease", json={"workspace_id": data["workspace_id"], "ttl_s": 60}).status_code == 403
+    # gate-closed check via the ORGANIZER (PR #71 review F2: participant
+    # tokens cannot reach the staff-app drill surface at all — the gate is
+    # what this leg exercises, so it uses the route's real caller).
+    assert (
+        oc.post(
+            "/v1/testing/lease", json={"workspace_id": data["workspace_id"], "ttl_s": 60, "principal": principal_id}
+        ).status_code
+        == 403
+    )
 
     # revisions audit list + team-join discovery alias (no fault gate)
     revs = pc.get(f"/v1/workspaces/{data['workspace_id']}/revisions")
@@ -1016,10 +1049,19 @@ def test_initial_document_invalid_decode_rejected(client):
 
 def test_drill_endpoints_reject_non_uuid_workspace_id(client, monkeypatch):
     """NIT: a non-UUID workspace_id on the drill surfaces returns the stable
-    422 VALIDATION_ERROR envelope instead of a CAST uuid 500."""
+    422 VALIDATION_ERROR envelope instead of a CAST uuid 500.
+
+    PR #71 review F2: the drill surfaces are staff-portal routes, and a
+    participant token is refused at the staff portal's auth layer before any
+    handler validation runs — so the malformed-UUID leg drives an ORGANIZER
+    client (the role the drills are for); the validation robustness under
+    test is role-independent."""
     monkeypatch.setattr(settings, "allow_fault_injection", True)
-    pc, _data = _ready_level3_workspace(client)
-    r = pc.post("/v1/testing/lease", json={"workspace_id": "not-a-uuid", "ttl_s": 60})
+    _ready_level3_workspace(client)
+    org = login(client, "organizer@example.com")
+    oc = TestClient(client.app)
+    oc.headers.update({"Authorization": f"Bearer {org['access_token']}"})
+    r = oc.post("/v1/testing/lease", json={"workspace_id": "not-a-uuid", "ttl_s": 60})
     assert r.status_code == 422 and r.json()["error"]["code"] == "VALIDATION_ERROR", r.text
 
 

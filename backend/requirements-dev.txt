@@ -5,3 +5,5 @@ bandit[toml]==1.9.4
 pip-audit==2.10.1
 pytest-cov==7.1.0
 pytest-timeout==2.4.0
+# REM-002 Wave 4: YAML assertions in scripts/check_no_evaluator_split.sh
+pyyaml>=6.0
