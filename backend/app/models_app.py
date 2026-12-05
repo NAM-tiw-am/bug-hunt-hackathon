@@ -61,7 +61,11 @@ class User(AppBase):
 
     id: Mapped[uuid.UUID] = pk()
     tenant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("app.tenants.id"), nullable=False, index=True)
-    email: Mapped[str] = mapped_column(String(320), unique=True, nullable=False, index=True)
+    # No ORM-level unique on email: since migration 0031_db4_tenant_scoped_email.sql
+    # uniqueness is tenant-local and case-normalized — the unique index is
+    # ix_app_users_tenant_email ON app.users (tenant_id, lower(email)) — and the
+    # global ix_app_users_email this declaration once mirrored is dropped.
+    email: Mapped[str] = mapped_column(String(320), nullable=False)
     name: Mapped[str] = mapped_column(String(160), nullable=False)
     # participant | reviewer | organizer | admin  (integrity_officer folded into reviewer for v1, documented)
     role: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
@@ -70,6 +74,21 @@ class User(AppBase):
     registration_id: Mapped[str | None] = mapped_column(String(64))
     accommodation_note: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = ts()
+
+
+class ParticipantEventSelection(AppBase):
+    """DB-4 Q3 resolution (0035_user_active_event.sql): the caller's explicit
+    active-event selection. Participant-writable state in its own table — the
+    app_api role holds no UPDATE on app.users, so the selection cannot live
+    there. One row per user (PK); no row keeps the D-2 fallback resolution.
+    Metadata-only mirror of the migrated table (no create_all exists)."""
+
+    __tablename__ = "participant_event_selections"
+    __table_args__ = {"schema": "app"}
+
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("app.users.id", ondelete="CASCADE"), primary_key=True)
+    event_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("app.events.id", ondelete="CASCADE"), nullable=False)
+    selected_at: Mapped[datetime] = ts()
 
 
 class SessionRow(AppBase):

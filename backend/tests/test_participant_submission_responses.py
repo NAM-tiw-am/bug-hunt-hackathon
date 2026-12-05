@@ -492,8 +492,11 @@ def test_staff_cannot_use_participant_submission_list_or_detail(client):
     reviewer = _authenticated_client(client, "reviewer1@example.com")
     for path in ("/v1/submissions", f"/v1/submissions/{fixture['id']}"):
         response = reviewer.get(path)
-        assert response.status_code == 403
-        assert response.json()["error"]["code"] == "AUTH_FORBIDDEN"
+        # PR #71 review F2 (mirror case): a STAFF token cannot authenticate on
+        # the PARTICIPANT portal either (per-portal key chains + audiences) —
+        # 401 at the auth layer, strictly stronger than the old role-check 403.
+        assert response.status_code == 401
+        assert response.json()["error"]["code"] == "AUTH_SESSION_REVOKED"
 
 
 def test_dispute_requires_release_then_persists_team_scoped_effect(client):

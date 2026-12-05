@@ -1,5 +1,5 @@
 import { useEffect } from 'react'
-import { Route, Routes, Navigate, Outlet } from 'react-router-dom'
+import { Route, Routes, Navigate } from 'react-router-dom'
 import { PublicLayout, RequireRole, ConsoleShell } from './components/chrome'
 import ErrorBoundary from './components/ErrorBoundary'
 import { submitFromOutbox } from './lib/api-levels'
@@ -21,24 +21,16 @@ import SubmissionDetail from './pages/participant/SubmissionDetail'
 import Results from './pages/participant/Results'
 import Leaderboard from './pages/participant/Leaderboard'
 import Account from './pages/participant/Account'
-import ReviewQueue from './pages/review/Queue'
-import ReviewItem from './pages/review/ItemDetail'
-import AdminDashboard from './pages/admin/Dashboard'
-import { AdminShell } from './admin/AdminShell'
-import AdminOverview from './pages/admin/Overview'
-import AdminParticipants from './pages/admin/Participants'
-import AdminEvaluations from './pages/admin/Evaluations'
-import AdminScoreboard from './pages/admin/Scoreboard'
-import AdminMalpractice from './pages/admin/Malpractice'
-import AdminInfrastructure from './pages/admin/Infrastructure'
-import AdminSetup from './pages/admin/Setup'
-import AdminAccounts from './pages/admin/AdminAccounts'
-import AdminNotificationCentre from './pages/admin/NotificationCentre'
-import AdminChallengeTools from './pages/admin/ChallengesTabs'
-import AdminLogin from './pages/admin/AdminLogin'
 import Dashboard from './pages/participant/Dashboard'
 
-export default function App() {
+// REM-002 Wave 4 (spec §4.8): the PUBLIC participant artifact. This entry
+// statically imports ONLY participant surfaces: no admin/reviewer page, no
+// staff shell, no GT-authoring string may be reachable from this module (the
+// import graph IS the boundary; no lazy chunks). The staff counterpart lives
+// in src/StaffApp.tsx behind the admin.html entry (dist/staff), and
+// scripts/check_participant_bundle.sh scans the built bytes of THIS artifact
+// in CI.
+export default function ParticipantApp() {
   // REM-030: drain the offline submission outbox when the connection returns
   // (and once at startup if already online); replays keep their idempotency
   // keys so the server records each submission at most once.
@@ -92,7 +84,7 @@ export default function App() {
       {/* Level routes: guards inside each page redirect to the server's
           current node; guards are UX only, the backend re-checks everything. */}
       <Route
-        path="/level/:levelNo"
+        path="/level/:levelNo/*"
         element={
           <RequireRole roles={['participant']}>
             <ConsoleShell area="/app">
@@ -111,7 +103,7 @@ export default function App() {
           single-round workspace are superseded by the four-level flow; their
           URLs redirect to the dashboard. */}
       <Route
-        path="/app"
+        path="/app/*"
         element={
           <RequireRole roles={['participant']}>
             <ConsoleShell area="/app">
@@ -128,53 +120,6 @@ export default function App() {
           </RequireRole>
         }
       />
-
-      {/* Reviewer console */}
-      <Route
-        path="/review"
-        element={
-          <RequireRole roles={['reviewer']}>
-            <ConsoleShell area="/review">
-              <Routes>
-                <Route index element={<ReviewQueue />} />
-                <Route path="items/:itemId" element={<ReviewItem />} />
-              </Routes>
-            </ConsoleShell>
-          </RequireRole>
-        }
-      />
-
-      {/* Admin authentication: single shared admin login entry point */}
-      <Route path="/admin/login" element={<AdminLogin />} />
-
-      {/* Organizer / admin console with persistent sidebar */}
-      <Route
-        path="/admin"
-        element={
-          <RequireRole roles={['organizer', 'admin']}>
-            <AdminShell>
-              <Outlet />
-            </AdminShell>
-          </RequireRole>
-        }
-      >
-        <Route index element={<AdminOverview />} />
-        {/* Route paths are stable so existing bookmarks/links keep resolving:
-            /admin/participants serves the real roster page and /admin/event-config
-            the real setup page. */}
-        <Route path="participants" element={<AdminParticipants />} />
-        {/* PR #97 keeps the real-API evaluations console as its own page; the
-            route path is stable so existing deep links keep working. */}
-        <Route path="evaluations" element={<AdminEvaluations />} />
-        <Route path="scoreboard" element={<AdminScoreboard />} />
-        <Route path="malpractice" element={<AdminMalpractice />} />
-        <Route path="infrastructure" element={<AdminInfrastructure />} />
-        <Route path="event-config" element={<AdminSetup />} />
-        <Route path="admins" element={<AdminAccounts />} />
-        <Route path="notifications" element={<AdminNotificationCentre />} />
-        <Route path="operations" element={<AdminDashboard />} />
-        <Route path="challenges" element={<AdminChallengeTools />} />
-      </Route>
 
       <Route path="*" element={<NotFound />} />
     </Routes>

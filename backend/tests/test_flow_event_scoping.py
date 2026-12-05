@@ -156,8 +156,8 @@ def test_teammate_view_and_compute_gate_joins_are_event_keyed(flow_case):
         flow.set_level_status(s, event_a, user, 1, "submitted")
 
     with app_session() as s:
-        view_a = flow.teammate_view(s, team_a)
-        view_b = flow.teammate_view(s, team_b)
+        view_a = flow.teammate_view(s, event_a, team_a)
+        view_b = flow.teammate_view(s, event_b, team_b)
         row_a = next(r for r in view_a if str(r["id"]) == user)
         row_b = next(r for r in view_b if str(r["id"]) == user)
         assert row_a["l1"] == "submitted"

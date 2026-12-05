@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 
-from app.main import data_error_handler
+from app.http_stack import data_error_handler
 from conftest import STAFF_PW, login, participant_client
 from fastapi import Request
 from fastapi.testclient import TestClient

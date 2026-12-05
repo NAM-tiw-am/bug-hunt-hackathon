@@ -1,0 +1,36 @@
+{
+  // Stack review P2 (PR #127): the Pages Functions under frontend/functions/
+  // run in production but were invisible to the quality gate - `npm run
+  // build` (tsc -b && vite build) only checks the SPA project. This project
+  // brings functions/ into `npm run typecheck:functions` (wired into the CI
+  // frontend-quality job) using @cloudflare/workers-types for the
+  // PagesFunction/Request/Response/fetch runtime globals. It deliberately
+  // mirrors tsconfig.app.json's linting flags and stays OUT of the root
+  // tsconfig.json references so `tsc -b` (the SPA build) and the Functions
+  // check remain independent gates.
+  "compilerOptions": {
+    "tsBuildInfoFile": "./node_modules/.tmp/tsconfig.functions.tsbuildinfo",
+    "target": "es2023",
+    "lib": ["ES2023"],
+    "module": "esnext",
+    // workers-types provides the Workers runtime globals (Request, Response,
+    // fetch, URL, PagesFunction). No DOM lib: it would collide with them.
+    "types": ["@cloudflare/workers-types"],
+    "skipLibCheck": true,
+
+    /* Bundler mode (mirrors tsconfig.app.json) */
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "moduleDetection": "force",
+    "noEmit": true,
+
+    /* Linting (mirrors tsconfig.app.json) */
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "erasableSyntaxOnly": true,
+    "noFallthroughCasesInSwitch": true
+  },
+  "include": ["functions"]
+}

@@ -31,10 +31,24 @@ def auto_case(seeded_db):
 
 def _prepare_level(case: dict, level_no: int, *, lock: bool, draft: dict | None = None) -> dict:
     with app_session() as session:
+        # The stage is expired (and its status activated) BEFORE the handcrafted
+        # dict is captured: since the F-001 per-user-window fix,
+        # _auto_submit_one honors the stage's own deadline (early-close aware,
+        # plus grace), so the deadline auto-submit harness must feed it a stage
+        # whose window has closed. ended_at is part of the same stage contract
+        # (it feeds the early-close-aware effective deadline).
+        session.execute(
+            text(
+                "UPDATE app.stages SET status = 'active', results_published_at = NULL, "
+                "ends_at = now() - interval '1 hour' "
+                "WHERE event_id = CAST(:event AS uuid) AND kind = 'level' AND ordinal = :level"
+            ),
+            {"event": case["event_id"], "level": level_no},
+        )
         stage = dict(
             session.execute(
                 text(
-                    "SELECT id, event_id, ordinal, ends_at, grace_seconds, config, status "
+                    "SELECT id, event_id, ordinal, ends_at, ended_at, grace_seconds, config, status "
                     "FROM app.stages WHERE event_id = CAST(:event AS uuid) AND kind = 'level' AND ordinal = :level"
                 ),
                 {"event": case["event_id"], "level": level_no},
@@ -43,29 +57,24 @@ def _prepare_level(case: dict, level_no: int, *, lock: bool, draft: dict | None 
             .one()
         )
         session.execute(
-            text(
-                "UPDATE app.stages SET status = 'active', results_published_at = NULL WHERE id = CAST(:stage AS uuid)"
-            ),
-            {"stage": str(stage["id"])},
-        )
-        session.execute(
             text("UPDATE app.events SET status = 'live' WHERE id = CAST(:event AS uuid)"), {"event": case["event_id"]}
         )
         session.execute(
             text(
                 "UPDATE app.participant_pointers SET level_no = :level, node = 'explain' "
-                "WHERE user_id = CAST(:user AS uuid)"
+                "WHERE user_id = CAST(:user AS uuid) AND event_id = CAST(:event AS uuid)"
             ),
-            {"level": level_no, "user": case["user_id"]},
+            {"level": level_no, "user": case["user_id"], "event": case["event_id"]},
         )
         session.execute(
             text(
                 "UPDATE app.participant_progress SET status = CASE "
                 "WHEN level_no = :level THEN 'in_progress' "
                 "WHEN level_no < :level THEN 'submitted' ELSE 'locked' END, "
-                "submission_id = NULL, submitted_at = NULL WHERE user_id = CAST(:user AS uuid)"
+                "submission_id = NULL, submitted_at = NULL WHERE user_id = CAST(:user AS uuid) "
+                "AND event_id = CAST(:event AS uuid)"
             ),
-            {"level": level_no, "user": case["user_id"]},
+            {"level": level_no, "user": case["user_id"], "event": case["event_id"]},
         )
         if lock:
             session.execute(
@@ -134,17 +143,20 @@ def test_auto_submit_persists_valid_report_and_is_idempotent(auto_case, level_no
             session.execute(
                 text(
                     "SELECT level_no, status, submission_id, submitted_at FROM app.participant_progress "
-                    "WHERE user_id = CAST(:user AS uuid) ORDER BY level_no"
+                    "WHERE user_id = CAST(:user AS uuid) AND event_id = CAST(:event AS uuid) ORDER BY level_no"
                 ),
-                {"user": auto_case["user_id"]},
+                {"user": auto_case["user_id"], "event": auto_case["event_id"]},
             )
             .mappings()
             .all()
         )
         pointer = (
             session.execute(
-                text("SELECT level_no, node FROM app.participant_pointers WHERE user_id = CAST(:user AS uuid)"),
-                {"user": auto_case["user_id"]},
+                text(
+                    "SELECT level_no, node FROM app.participant_pointers "
+                    "WHERE user_id = CAST(:user AS uuid) AND event_id = CAST(:event AS uuid)"
+                ),
+                {"user": auto_case["user_id"], "event": auto_case["event_id"]},
             )
             .mappings()
             .one()
@@ -235,24 +247,30 @@ def test_auto_submit_without_repo_lock_records_miss_without_partial_submission(a
             session.execute(
                 text(
                     "SELECT status, submission_id, submitted_at FROM app.participant_progress "
-                    "WHERE user_id = CAST(:user AS uuid) AND level_no = 1"
+                    "WHERE user_id = CAST(:user AS uuid) AND level_no = 1 AND event_id = CAST(:event AS uuid)"
                 ),
-                {"user": auto_case["user_id"]},
+                {"user": auto_case["user_id"], "event": auto_case["event_id"]},
             )
             .mappings()
             .one()
         )
         pointer = (
             session.execute(
-                text("SELECT level_no, node FROM app.participant_pointers WHERE user_id = CAST(:user AS uuid)"),
-                {"user": auto_case["user_id"]},
+                text(
+                    "SELECT level_no, node FROM app.participant_pointers "
+                    "WHERE user_id = CAST(:user AS uuid) AND event_id = CAST(:event AS uuid)"
+                ),
+                {"user": auto_case["user_id"], "event": auto_case["event_id"]},
             )
             .mappings()
             .one()
         )
         next_status = session.execute(
-            text("SELECT status FROM app.participant_progress WHERE user_id = CAST(:user AS uuid) AND level_no = 2"),
-            {"user": auto_case["user_id"]},
+            text(
+                "SELECT status FROM app.participant_progress "
+                "WHERE user_id = CAST(:user AS uuid) AND level_no = 2 AND event_id = CAST(:event AS uuid)"
+            ),
+            {"user": auto_case["user_id"], "event": auto_case["event_id"]},
         ).scalar_one()
         audit = (
             session.execute(
@@ -331,8 +349,11 @@ def test_auto_submit_skips_published_stage_without_side_effects(auto_case):
         ).scalar_one()
         jobs = session.execute(text("SELECT count(*) FROM app.jobs")).scalar_one()
         progress = session.execute(
-            text("SELECT status FROM app.participant_progress WHERE user_id = CAST(:user AS uuid) AND level_no = 1"),
-            {"user": auto_case["user_id"]},
+            text(
+                "SELECT status FROM app.participant_progress "
+                "WHERE user_id = CAST(:user AS uuid) AND level_no = 1 AND event_id = CAST(:event AS uuid)"
+            ),
+            {"user": auto_case["user_id"], "event": auto_case["event_id"]},
         ).scalar_one()
     assert submissions == 0
     assert jobs == 0
@@ -362,9 +383,10 @@ def test_auto_submit_covers_late_transitioned_stages(auto_case, level_no, status
     with app_session() as session:
         progress = session.execute(
             text(
-                "SELECT status FROM app.participant_progress WHERE user_id = CAST(:user AS uuid) AND level_no = :level"
+                "SELECT status FROM app.participant_progress "
+                "WHERE user_id = CAST(:user AS uuid) AND level_no = :level AND event_id = CAST(:event AS uuid)"
             ),
-            {"user": auto_case["user_id"], "level": level_no},
+            {"user": auto_case["user_id"], "level": level_no, "event": auto_case["event_id"]},
         ).scalar_one()
     assert progress == "auto_submitted"
 
@@ -393,8 +415,11 @@ def test_scan_picks_up_stage_ended_before_the_scan(auto_case):
             {"user": auto_case["user_id"]},
         ).scalar_one()
         progress = session.execute(
-            text("SELECT status FROM app.participant_progress WHERE user_id = CAST(:user AS uuid) AND level_no = 1"),
-            {"user": auto_case["user_id"]},
+            text(
+                "SELECT status FROM app.participant_progress "
+                "WHERE user_id = CAST(:user AS uuid) AND level_no = 1 AND event_id = CAST(:event AS uuid)"
+            ),
+            {"user": auto_case["user_id"], "event": auto_case["event_id"]},
         ).scalar_one()
     assert submissions == 1
     assert progress == "auto_submitted"
@@ -429,8 +454,79 @@ def test_scan_picks_up_released_but_unpublished_stage(auto_case):
             {"user": auto_case["user_id"]},
         ).scalar_one()
         progress = session.execute(
-            text("SELECT status FROM app.participant_progress WHERE user_id = CAST(:user AS uuid) AND level_no = 1"),
-            {"user": auto_case["user_id"]},
+            text(
+                "SELECT status FROM app.participant_progress "
+                "WHERE user_id = CAST(:user AS uuid) AND level_no = 1 AND event_id = CAST(:event AS uuid)"
+            ),
+            {"user": auto_case["user_id"], "event": auto_case["event_id"]},
         ).scalar_one()
     assert submissions == 1
     assert progress == "auto_submitted"
+
+
+def test_admin_triggered_auto_submit_job_honors_leader_discipline(seeded_db):
+    """PR #72 fix (R5-4): the auto_submit_levels job handler (claimed by
+    whichever worker drains the queue after POST /v1/admin/jobs/auto-submit)
+    honors the REM-021 singleton-scan contract.
+
+    Three legs, each with the REAL scan_and_submit wired through a counting
+    spy (the scan's own behavior is covered by the rest of this module):
+
+    1. a live foreign leader holds the advisory lock: the handler skips the
+       scan entirely (the leader's next cycle is the executor of record).
+    2. this process holds the leader state: the handler runs the scan
+       directly (the worker loop is single-threaded; this process IS the
+       singleton scanner).
+    3. nobody holds the lock: the handler acquires it for one scan on a
+       dedicated connection and RELEASES it afterwards.
+    """
+    from app import db
+
+    calls = []
+    real_scan = auto_submit.scan_and_submit
+
+    def counting_scan() -> int:
+        calls.append(1)
+        return real_scan()
+
+    auto_submit.scan_and_submit = counting_scan
+    auto_submit.set_leader_lock_state(False)
+    try:
+        # leg 1: a foreign leader holds the scheduler advisory lock
+        conn = db.app_engine.connect().execution_options(isolation_level="AUTOCOMMIT")
+        try:
+            taken = conn.execute(
+                text("SELECT pg_try_advisory_lock(:k)"), {"k": auto_submit.AUTO_SUBMIT_LEADER_LOCK_KEY}
+            ).scalar_one()
+            assert taken, "test setup: the advisory lock must be taken"
+            auto_submit.auto_submit_levels({"trigger": "manual"})
+        finally:
+            conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": auto_submit.AUTO_SUBMIT_LEADER_LOCK_KEY})
+            conn.close()
+        assert calls == [], "a foreign leader holding the lock must make the handler skip the scan"
+
+        # leg 2: this process is the leader
+        auto_submit.set_leader_lock_state(True)
+        try:
+            auto_submit.auto_submit_levels({"trigger": "manual"})
+        finally:
+            auto_submit.set_leader_lock_state(False)
+        assert len(calls) == 1, "the leader process runs the scan directly"
+
+        # leg 3: nobody holds the lock; the handler must acquire AND release
+        auto_submit.auto_submit_levels({"trigger": "manual"})
+        assert len(calls) == 2, "with no holder the handler acquires the lock and runs one scan"
+        probe = db.app_engine.connect().execution_options(isolation_level="AUTOCOMMIT")
+        released = False
+        try:
+            released = probe.execute(
+                text("SELECT pg_try_advisory_lock(:k)"), {"k": auto_submit.AUTO_SUBMIT_LEADER_LOCK_KEY}
+            ).scalar_one()
+        finally:
+            if released:
+                probe.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": auto_submit.AUTO_SUBMIT_LEADER_LOCK_KEY})
+            probe.close()
+        assert released, "the handler must release the dedicated lock after its one scan"
+    finally:
+        auto_submit.scan_and_submit = real_scan
+        auto_submit.set_leader_lock_state(False)

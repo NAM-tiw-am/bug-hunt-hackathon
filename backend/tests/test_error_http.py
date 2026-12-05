@@ -7,10 +7,10 @@ import json
 from datetime import datetime
 
 from app import db
-from app.config import settings
+from app.config import cors_origins
 from app.db import app_session
 from app.errors import ApiError, api_error_handler
-from app.main import create_app
+from app.participant_app import create_participant_app as create_app
 from conftest import organizer_client
 from fastapi.testclient import TestClient
 from sqlalchemy import text
@@ -58,14 +58,19 @@ def test_api_error_handler_interpolates_internal_reference_without_leaking_excep
 
 
 def test_registered_api_error_uses_middleware_request_id_and_private_cache_policy():
+    # W4-R1-b BLOCKER: entering `with TestClient(app)` would run the
+    # participant lifespan, whose fail-closed module check legitimately raises
+    # in the shared pytest process (staff modules are loaded for other test
+    # files). Middleware/exception wiring happens at FACTORY time, so a plain
+    # TestClient (no lifespan) exercises exactly the behavior under test.
     app = create_app()
 
     @app.get("/_test/api-error")
     def fail_with_catalog_error():
         raise ApiError("SUBMISSION_COOLDOWN", details={"n": 12})
 
-    with TestClient(app) as client:
-        response = client.get("/_test/api-error", headers={"X-Request-Id": "cooldown-request"})
+    client = TestClient(app)
+    response = client.get("/_test/api-error", headers={"X-Request-Id": "cooldown-request"})
 
     assert response.status_code == 429
     assert response.headers["X-Request-Id"] == "cooldown-request"
@@ -133,8 +138,15 @@ def test_health_detail_full_is_not_publicly_cached(client):
     assert response.headers["Cache-Control"] == "private, no-store"
 
 
-def test_health_detail_full_requires_staff(client):
-    response = client.get("/health?detail=full")
+def test_health_detail_full_requires_staff(staff_client):
+    """Unauthenticated callers cannot read the detailed health.
+
+    PR-71 review F2: the detailed branch is a STAFF-surface feature (the
+    participant app serves only the public probe shape, W1), and the
+    composite gateway routes the shared /health by caller portal — so the
+    401 is asserted on the staff app itself, while the unauthenticated
+    composite client gets the participant app's public probe."""
+    response = staff_client.get("/health?detail=full")
 
     assert response.status_code == 401
     assert response.headers["Cache-Control"] == "private, no-store"
@@ -186,14 +198,14 @@ def test_cors_preflight_allows_only_the_configured_exact_origin(client):
     response = client.options(
         "/v1/public/event",
         headers={
-            "Origin": settings.frontend_origin,
+            "Origin": cors_origins()[0],
             "Access-Control-Request-Method": "GET",
             "Access-Control-Request-Headers": "Content-Type",
         },
     )
 
     assert response.status_code == 200
-    assert response.headers["Access-Control-Allow-Origin"] == settings.frontend_origin
+    assert response.headers["Access-Control-Allow-Origin"] == cors_origins()[0]
     assert response.headers["Access-Control-Allow-Credentials"] == "true"
     assert response.headers["Access-Control-Max-Age"] == "600"
     assert "Content-Type" in response.headers["Access-Control-Allow-Headers"]

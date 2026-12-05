@@ -213,9 +213,13 @@ def test_malpractice_admin_routes_reject_anonymous_and_participant_callers(clien
         # Anonymous callers are unauthenticated (401) on every admin route.
         anonymous = client.request(method, url, json=body)
         assert anonymous.status_code == 401, (method, url, anonymous.status_code)
-        # Participants are forbidden (403) even with a fully valid token.
+        # PR-71 review F2: a participant token cannot even authenticate on the
+        # staff portal (participant-chain signature vs the staff audience), so
+        # these admin routes refuse it at the signature layer (401
+        # AUTH_SESSION_REVOKED) — closed one layer earlier than the old 403.
         as_participant = participant.request(method, url, json=body)
-        assert as_participant.status_code == 403, (method, url, as_participant.status_code)
+        assert as_participant.status_code == 401, (method, url, as_participant.status_code)
+        assert as_participant.json()["error"]["code"] == "AUTH_SESSION_REVOKED"
 
 
 def test_penalty_route_rejects_organizers_and_requires_step_up(client: TestClient):
@@ -680,7 +684,10 @@ def test_malformed_uuid_path_params_are_rejected_not_500(client: TestClient):
         assert response.json()["error"]["code"] == "VALIDATION_ERROR"
 
 
-def test_incident_routes_are_tenant_scoped(client: TestClient):
+def test_incident_routes_are_tenant_scoped(client: TestClient, staff_identity_app_session):
+    # staff_identity_app_session: the second tenant's users are provisioned
+    # through app.users, admin_api's surface in production (PR #71 review
+    # finding 2); the shared pytest engine runs as the narrowed app_api role.
     # Create a real incident in the seeded tenant.
     participant = participant_client(client, "p1.team1@example.com")
     assert participant.post("/v1/malpractice/events", json={"type": "ctrl_c"}).status_code == 200

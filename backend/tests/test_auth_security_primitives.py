@@ -126,7 +126,7 @@ def test_access_token_creation_and_decode_preserve_claims(role, audience):
     )
 
     after = datetime.now(UTC)
-    claims = security.decode_access_token(token)
+    claims = security.decode_access_token(token, expected_audience=audience)
     assert claims["iss"] == "bughunt-api"
     assert claims["aud"] == audience
     assert claims["sub"] == user_id
@@ -150,7 +150,7 @@ def test_access_token_omits_event_claim_when_no_event_is_supplied():
         token_version=1,
     )
 
-    assert "evt" not in security.decode_access_token(token)
+    assert "evt" not in security.decode_access_token(token, expected_audience=security.AUD_PARTICIPANT)
 
 
 @pytest.mark.parametrize("claim", ["iss", "aud", "exp", "iat", "nbf", "sub", "sid"])
@@ -159,7 +159,7 @@ def test_access_token_decode_rejects_missing_required_or_verified_claims(claim):
     del claims[claim]
 
     with pytest.raises(jwt.MissingRequiredClaimError):
-        security.decode_access_token(_encode(claims))
+        security.decode_access_token(_encode(claims), expected_audience=security.AUD_PARTICIPANT)
 
 
 @pytest.mark.parametrize(
@@ -205,7 +205,7 @@ def test_access_token_decode_rejection_matrix(case, exception):
         token = "this.is.not-a-jwt"
 
     with pytest.raises(exception):
-        security.decode_access_token(token)
+        security.decode_access_token(token, expected_audience=security.AUD_PARTICIPANT)
 
 
 def test_receipt_codes_are_deterministic_human_readable_and_bound_to_the_receipt():

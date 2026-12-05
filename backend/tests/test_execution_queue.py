@@ -15,7 +15,7 @@ from app.config import settings
 from app.db import app_session, db_now
 from app.execution import control, executors
 from app.execution.executors import AttemptRequest, SubprocessSandboxTestDouble
-from conftest import STAFF_PW
+from conftest import login
 from sqlalchemy import text
 
 EVENT_ID_SQL = "SELECT id FROM app.events LIMIT 1"
@@ -694,7 +694,7 @@ def test_subprocess_double_wall_limit(monkeypatch):
 def test_admin_health_view_fields(exec_env, client):
     """§15.5: the organizer dashboard exposes capacity state, queue age, drain
     estimate, fallback slot status and advisory health."""
-    oc = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": STAFF_PW}).json()
+    oc = login(client, "organizer@example.com")
     organizer = client.app
     from fastapi.testclient import TestClient
 
@@ -947,7 +947,7 @@ def test_cancel_route_refuses_queued_job(exec_env, client, monkeypatch):
     in-process (stale-result rejection enforces cancellation logically)."""
     from fastapi.testclient import TestClient
 
-    oc = client.post("/v1/auth/login", json={"email": "organizer@example.com", "password": STAFF_PW}).json()
+    oc = login(client, "organizer@example.com")
     oclient = TestClient(client.app)
     oclient.headers.update({"Authorization": f"Bearer {oc['access_token']}"})
     # no token -> 401/403
@@ -962,3 +962,119 @@ def test_cancel_route_refuses_queued_job(exec_env, client, monkeypatch):
     # already-terminal cancel is a no-op answer
     r2 = oclient.post(f"/v1/execution/jobs/{job}/cancel", json={})
     assert r2.status_code == 200 and r2.json()["cancelled"] is False
+
+
+# --- REM-002 review M-7/M-8 (+ reviewer follow-ups): lock order + lease TTL ---
+
+
+def test_submit_paths_lock_stage_before_pointer():
+    """M-7 + reviewer follow-up: BOTH submit paths (manual levels submit and
+    the legacy auto-submit scanner) must take the stage row lock BEFORE the
+    participant pointer lock — the same order as the workspace fence. The
+    reviewer found the follow-up inversion (auto_submit locked pointer first)
+    recreated the deadline-rush AB-BA M-7 was filed against; this pins the
+    order so any future flip fails CI instead of deadlocking in production.
+
+    PR #72 merge resolution (2026-12-04): the fence is pinned too. A merge
+    once left the fence locking member pointers BEFORE the stage row while
+    both sibling paths locked stage first — re-creating the AB-BA window
+    across the two families. submit_workspace_level must contain NO
+    participant_pointers FOR UPDATE of its own (the member pointer locks all
+    live in _close_team_level, which runs after the stage and workspace
+    locks), and _close_team_level must keep locking the member pointers in
+    sorted order with the DB-4 event-scoped predicate.
+    """
+    import ast as _ast
+    import pathlib as _pl
+
+    def _order(module_path: str, func_name: str) -> tuple[int, int]:
+        src = _pl.Path(module_path).read_text(encoding="utf-8")
+        tree = _ast.parse(src)
+        func = next(n for n in _ast.walk(tree) if isinstance(n, _ast.FunctionDef) and n.name == func_name)
+        stage_line = pointer_line = -1
+        for node in _ast.walk(func):
+            if (
+                isinstance(node, _ast.Constant)
+                and isinstance(node.value, str)
+                and "FROM app.stages" in node.value
+                and "FOR UPDATE" in node.value
+            ):
+                stage_line = max(stage_line, node.lineno)
+            if (
+                isinstance(node, _ast.Call)
+                and isinstance(node.func, _ast.Attribute)
+                and node.func.attr == "get_pointer_for_update"
+            ):
+                pointer_line = max(pointer_line, node.lineno)
+        assert stage_line > 0 and pointer_line > 0, f"{module_path}:{func_name} lost one of the locks"
+        return stage_line, pointer_line
+
+    stage, pointer = _order("app/routers/levels.py", "submit_level")
+    assert stage < pointer, (
+        f"levels.submit_level locks pointer (line {pointer}) before stage (line {stage}) — AB-BA vs the fence"
+    )
+    stage, pointer = _order("app/auto_submit.py", "_auto_submit_one")
+    assert stage < pointer, (
+        f"auto_submit._auto_submit_one locks pointer (line {pointer}) before stage (line {stage}) — AB-BA vs the fence"
+    )
+
+    def _func_def(module_path: str, func_name: str):
+        src = _pl.Path(module_path).read_text(encoding="utf-8")
+        tree = _ast.parse(src)
+        return next(n for n in _ast.walk(tree) if isinstance(n, _ast.FunctionDef) and n.name == func_name)
+
+    ws_mod = "app/workspace_submissions.py"
+    fence = _func_def(ws_mod, "submit_workspace_level")
+    fence_ptr_locks = [
+        node
+        for node in _ast.walk(fence)
+        if isinstance(node, _ast.Constant)
+        and isinstance(node.value, str)
+        and "FROM app.participant_pointers" in node.value
+        and "FOR UPDATE" in node.value
+    ]
+    assert not fence_ptr_locks, (
+        "submit_workspace_level locks participant_pointers FOR UPDATE itself "
+        f"(first at line {fence_ptr_locks[0].lineno}) — the fence must lock the stage row "
+        "first and the member pointers only inside _close_team_level, or it re-creates "
+        "the deadline-rush AB-BA deadlock against levels.py submit and the auto-submit scanner"
+    )
+    closer = _func_def(ws_mod, "_close_team_level")
+    closer_ptr_locks = [
+        node
+        for node in _ast.walk(closer)
+        if isinstance(node, _ast.Constant)
+        and isinstance(node.value, str)
+        and "FROM app.participant_pointers" in node.value
+        and "FOR UPDATE" in node.value
+    ]
+    assert closer_ptr_locks, "_close_team_level lost its member pointer locks"
+    for node in closer_ptr_locks:
+        assert "event_id = CAST(:e AS uuid)" in node.value or "event_id = CAST(:ev AS uuid)" in node.value, (
+            f"_close_team_level pointer lock at line {node.lineno} lost the DB-4 event scope"
+        )
+
+
+def test_lease_ttl_derives_from_wall_limit():
+    """M-8: the dispatch lease TTL must cover the ATTEMPT — max(base, 3*p95,
+    wall + base) — so a staff-configured 3600 s wall cannot have its attempt
+    recorded stale mid-run and requeued into the attempt ceiling."""
+    from datetime import UTC, datetime
+
+    from app.config import settings
+    from app.execution.control import _lease_ttl
+
+    now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=UTC)
+    base = settings.execution_lease_ttl_s
+
+    ttl = _lease_ttl(now)
+    assert (ttl - now).total_seconds() == base
+
+    ttl = _lease_ttl(now, wall_limit_s=3600)
+    assert (ttl - now).total_seconds() == 3600 + base, "a 3600 s wall must outlive the attempt plus the base margin"
+
+    ttl = _lease_ttl(now, measured_p95_s=100.0)
+    assert (ttl - now).total_seconds() == max(base, 300)
+
+    ttl = _lease_ttl(now, measured_p95_s=100.0, wall_limit_s=60)
+    assert (ttl - now).total_seconds() == max(base, 300, 60 + base)

@@ -1,24 +1,37 @@
-/* Design tokens for "The Case File" system. Depth comes from borders and tone
-   steps only: no drop shadows, no gradients, radius 3px max.
+/* Design tokens for "The Case File" sci-fi pinkish-black obsidian system.
+   Depth comes from crisp borders and tone steps only: no drop shadows,
+   no heavy blur glows, radius 3px max.
 
-   Palette: obsidian surfaces, warm bone text, muted warm grey secondary text
-   and a single electric volt accent. The volt accent is reserved for primary
-   actions, active/selected states, status emphasis, editor highlights and
-   focus rings; every other need stays neutral so the accent stays loud. */
+   Palette: deep pinkish-black obsidian canvas (#08060a), dark rose-plum
+   surfaces (#110c14 / #19111d), starlight rose-alabaster prose (#f4ecf2),
+   sleek rose-pink primary signal (#eb5293), ultraviolet (#9b6dff), and
+   restrained champagne-gold instrumentation accents (#d4ad54). */
 :root {
-  --ink: #0c0d0f;
-  --panel: #141619;
-  --panel-2: #1a1d20;
-  --line: #272b30;
-  --line-strong: #3a4046;
-  --paper: #ede6d8;
-  --muted: #a39c8d;
-  --signal: #c8f231;
-  --signal-dim: #a9cf1e;
-  --ok: #6fae83;
-  --warn: #d9a03c;
-  --danger: #cc5f57;
-  --info: #96a0a8;
+  --ink: #08060a;
+  --panel: #110c14;
+  --panel-2: #19111d;
+  --line: #322038;
+  --line-strong: #53335c;
+  --paper: #f4ecf2;
+  --muted: #b098ae;
+
+  --signal: #eb5293;
+  --signal-dim: #c73875;
+  --signal-soft: rgba(235, 82, 147, 0.11);
+  --signal-soft-strong: rgba(235, 82, 147, 0.21);
+
+  --pink: #eb5293;
+  --pink-deep: #9c1b52;
+  --pink-deep-hover: #b82262;
+  --purple: #9b6dff;
+  --purple-deep: #4e2b9e;
+  --gold: #d4ad54;
+  --gold-dim: #b38e3d;
+
+  --ok: #4ade9a;
+  --warn: #d4ad54;
+  --danger: #ff4d7d;
+  --info: #b18cff;
 
   --font-display: 'Fraunces', Georgia, 'Times New Roman', serif;
   --font-ui: 'Archivo', system-ui, -apple-system, sans-serif;

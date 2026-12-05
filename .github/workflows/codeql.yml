@@ -11,7 +11,6 @@ on:
   push:
     branches: [main, sidequests-wip]
   pull_request:
-    branches: [main]
   schedule:
     - cron: '23 4 * * 1' # weekly, Monday 04:23 UTC
 

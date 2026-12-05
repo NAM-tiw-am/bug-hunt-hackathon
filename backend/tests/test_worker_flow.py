@@ -60,12 +60,16 @@ def test_node_order_and_next_position_cover_the_flow_boundaries():
 def test_init_participant_flow_is_idempotent_and_creates_locked_levels(flow_case):
     with app_session() as session:
         session.execute(
-            text("DELETE FROM app.participant_progress WHERE user_id = CAST(:user AS uuid)"),
-            {"user": flow_case["user_id"]},
+            text(
+                "DELETE FROM app.participant_progress WHERE user_id = CAST(:user AS uuid) AND event_id = CAST(:event AS uuid)"
+            ),
+            {"user": flow_case["user_id"], "event": flow_case["event_id"]},
         )
         session.execute(
-            text("DELETE FROM app.participant_pointers WHERE user_id = CAST(:user AS uuid)"),
-            {"user": flow_case["user_id"]},
+            text(
+                "DELETE FROM app.participant_pointers WHERE user_id = CAST(:user AS uuid) AND event_id = CAST(:event AS uuid)"
+            ),
+            {"user": flow_case["user_id"], "event": flow_case["event_id"]},
         )
 
     with app_session() as session:
@@ -113,8 +117,10 @@ def test_level_status_rejects_unknown_values_and_recreates_missing_progress(flow
     with app_session() as session:
         assert flow.get_all_progress(session, flow_case["event_id"], flow_case["user_id"]) == before
         session.execute(
-            text("DELETE FROM app.participant_progress WHERE user_id = CAST(:user AS uuid) AND level_no = 3"),
-            {"user": flow_case["user_id"]},
+            text(
+                "DELETE FROM app.participant_progress WHERE user_id = CAST(:user AS uuid) AND level_no = 3 AND event_id = CAST(:event AS uuid)"
+            ),
+            {"user": flow_case["user_id"], "event": flow_case["event_id"]},
         )
 
     submitted_at = datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
@@ -219,9 +225,9 @@ def test_team_gate_waits_for_every_teammate_and_does_not_treat_missed_as_done(fl
             session.execute(
                 text(
                     "UPDATE app.participant_progress SET status = :status "
-                    "WHERE user_id = CAST(:user AS uuid) AND level_no = 1"
+                    "WHERE user_id = CAST(:user AS uuid) AND level_no = 1 AND event_id = CAST(:event AS uuid)"
                 ),
-                {"status": status, "user": member["user_id"]},
+                {"status": status, "user": member["user_id"], "event": flow_case["event_id"]},
             )
 
     with app_session() as session:
@@ -233,9 +239,9 @@ def test_team_gate_waits_for_every_teammate_and_does_not_treat_missed_as_done(fl
         session.execute(
             text(
                 "UPDATE app.participant_progress SET status = 'submitted' "
-                "WHERE user_id = CAST(:user AS uuid) AND level_no = 1"
+                "WHERE user_id = CAST(:user AS uuid) AND level_no = 1 AND event_id = CAST(:event AS uuid)"
             ),
-            {"user": members[-1]["user_id"]},
+            {"user": members[-1]["user_id"], "event": flow_case["event_id"]},
         )
     with app_session() as session:
         complete = flow.compute_gate(session, flow_case["event_id"], flow_case["user_id"], flow_case["team_id"], 2, now)
@@ -245,9 +251,9 @@ def test_team_gate_waits_for_every_teammate_and_does_not_treat_missed_as_done(fl
         session.execute(
             text(
                 "UPDATE app.participant_progress SET status = 'missed' "
-                "WHERE user_id = CAST(:user AS uuid) AND level_no = 1"
+                "WHERE user_id = CAST(:user AS uuid) AND level_no = 1 AND event_id = CAST(:event AS uuid)"
             ),
-            {"user": members[-1]["user_id"]},
+            {"user": members[-1]["user_id"], "event": flow_case["event_id"]},
         )
     with app_session() as session:
         missed = flow.compute_gate(session, flow_case["event_id"], flow_case["user_id"], flow_case["team_id"], 2, now)
@@ -259,7 +265,7 @@ def test_teammate_view_and_lead_check_use_persisted_flow_state(flow_case):
     with app_session() as session:
         flow.set_level_status(session, flow_case["event_id"], flow_case["user_id"], 1, "auto_submitted")
         flow.advance_pointer(session, flow_case["event_id"], flow_case["user_id"], 2, "explain")
-        roster = flow.teammate_view(session, flow_case["team_id"])
+        roster = flow.teammate_view(session, flow_case["event_id"], flow_case["team_id"])
         lead = flow.is_team_lead(session, flow_case["team_id"], flow_case["user_id"])
 
     assert lead is True

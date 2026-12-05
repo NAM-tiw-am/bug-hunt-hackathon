@@ -44,8 +44,15 @@ audit log.
 | T-1 day | runbooks | This playbook rehearsed; roles assigned; printer copies at the desk. | event lead |
 
 T-0 morning additions (not platform gated, do them anyway): confirm the worker
-process is running (`python worker.py`), confirm `/health` returns status ok
-with both databases up, confirm the venue LAN serves the platform and blocks
+process is running (`python evaluator_worker.py`; compose:
+`docker compose ps worker`, systemd: `systemctl status bughunt-worker` — the
+legacy `python worker.py` entrypoint is identity-pinned and refuses the
+pre-split credentials), confirm the participant API `/health` reports
+`database_app: up` (GT health is `owned-by-evaluator` by design under the
+REM-002 process split: the participant process holds no GT credential, so its
+health marker is ownership, not a probe — the evaluator's own liveness shows
+in the staff control room `GET /v1/admin/system/health` job counts), confirm
+the venue LAN serves the platform and blocks
 the AI services per the participant AI policy, and print the join codes.
 
 ## 1a. Pre-event system check on participant devices (REM-073)
@@ -192,9 +199,13 @@ walk this list top to bottom:
   Route reviewers to the queue; borderline matches arrive with priority 5 and
   auto-accepted confirmations with priority 7, so a flood of 5s means the
   matcher is finding near misses worth human eyes.
-- Databases. Both app and gt probes must read up. The participant API needs
-  the app database; evaluation needs the gt database; /health reports 503
-  degraded when the app database is down.
+- Databases. The participant API's /health reports 503 degraded when the app
+  database is down (database_app: down). The gt database is NOT probed from
+  the API processes post-split (REM-002): the participant /health carries the
+  marker `database_gt: "owned-by-evaluator"`, and the evaluator's own health
+  shows in the staff control room (GET /v1/admin/system/health) as the job
+  queue draining — a stuck queue (oldest queued age climbing, no dead
+  letters) is the evaluator/gt-side incident signal.
 - Participants estimate. This is the count of accounts in teams, not live
   presence; do not read it as "online now". Real attendance is a proctor
   count.
@@ -273,9 +284,14 @@ Symptoms: received submissions never move to matched_auto, needs_review, or
 rejected_auto; oldest queued job age climbs; System health shows a growing
 queued count.
 Response: jobs are rows in the app database; nothing is lost. Restart the
-worker (bare or `run_dev.sh` setup: `python worker.py`; Compose:
-`docker compose restart worker`; systemd: `systemctl restart bughunt-worker`;
-the process recovers expired leases and resumes). At-least-once
+worker (`run_dev.sh` setup: it launches `evaluator_worker.py`; bare:
+`python evaluator_worker.py` from `backend/` with the worker env file;
+Compose: `docker compose restart worker`; systemd:
+`systemctl restart bughunt-worker`; the process recovers expired leases and
+resumes). Do NOT run `python worker.py`: the legacy combined entrypoint refuses the
+pre-split credentials (it is identity-pinned to the SAME evaluator_app +
+gt_reader pair as evaluator_worker.py, so the staff or pre-split env files
+make it exit nonzero; REM-002 D-004). At-least-once
 delivery plus idempotent handlers (award claim uniqueness, component checks)
 means a restart cannot double-score. If the worker cannot start, keep the
 round running: submissions still land with receipts; evaluation catches up.

@@ -8,7 +8,9 @@ files; then a submission burst measures acknowledgement latency across 10
 reports on distinct files by 5 seeded participants.
 
 Usage: python scripts/load_test.py --base http://127.0.0.1:8100 --users 60
-Results print to stdout only; the operator records them manually (paste the summary into docs/LOAD_TEST_REPORT.md when a run is kept).
+Results print to stdout only; the script does not write any file. To keep the
+evidence, the operator must paste the stdout output into the docs/LOAD_TEST_REPORT.md
+data section manually.
 """
 
 from __future__ import annotations

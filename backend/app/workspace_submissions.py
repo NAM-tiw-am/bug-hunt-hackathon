@@ -7,17 +7,23 @@ NOT a post-commit side effect:
 
     BEGIN
       reserve idempotency key and payload hash
-      [manual path: participant pointer FOR UPDATE - existing order preserved]
       SELECT stage row ... FOR UPDATE        -- stage row BEFORE workspace row
       now = SELECT clock_timestamp()         -- the only acceptance clock read
       validate in order: paused -> not active -> ended -> caps/schema
       SELECT workspace_state ... FOR UPDATE  -- same order for manual and auto
+      lock every team-member pointer row (sorted, inside _close_team_level
+      AFTER the workspace row)               -- stage -> workspace -> pointers:
+                                             -- one lock order across every
+                                             -- submit path (levels.py submit and
+                                             -- auto_submit.py both lock the
+                                             -- stage row before the pointer)
       verify stage/team/level/workspace mapping and expected epoch
       if a final submission already exists for (workspace_id, level_no):
           return that submission + append an attempt audit event
-      if auto-submit and now < deadline:     return NOT_DUE
+      if auto-submit and now < deadline+grace: return NOT_DUE
       require workspace status = open
-      require now < workspace deadline
+      require now <= deadline+grace (manual; the grace window is the
+      participant's, matching levels.py submit and accept_change)
       watermark = revision; write_epoch += 1; status = materializing
       INSERT immutable submission shell (+ evaluation job, attempt audit, outbox)
     COMMIT
@@ -33,6 +39,7 @@ from __future__ import annotations
 
 import json as jsonlib
 import logging
+from datetime import timedelta
 
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
@@ -49,7 +56,7 @@ from .workspace import _workspace_deadline, lock_workspace_mutex, lock_workspace
 FINAL_SUBMISSION_INDEX = "uq_submissions_workspace_final"
 # Finding (IntegrityError convergence): the (author_id, idempotency_key)
 # duplicate (0011 UNIQUE constraint) converges like the final-submission race.
-SUBMISSION_IDEMPOTENCY_KEY_INDEX = "submissions_author_id_idempotency_key_key"
+SUBMISSION_IDEMPOTENCY_KEY_INDEX = "ux_submissions_event_author_idempotency"
 
 logger = logging.getLogger(__name__)
 
@@ -68,18 +75,31 @@ def _team_lead(session: Session, team_id: str) -> str:
     return str(row[0])
 
 
-def _member_context(session: Session, actor_id: str, tenant_id: str | None) -> dict:
+def _member_context(session: Session, actor_id: str, tenant_id: str | None, event_id: str | None = None) -> dict:
+    # DECISIONS.md D-2/Q3 RESOLVED (review round 3, M3): the caller's explicit
+    # active-event selection (app.participant_event_selections, set only through the
+    # validated POST /v1/me/events/{id}/activate route) takes precedence; the
+    # recorded deterministic fallback (live first, then newest) applies when no
+    # selection exists. A NULL selection keeps the fallback ordering
+    # byte-for-byte.
+    # PR #72 fix (R2-2): the deadline auto-scan knows the workspace's event and
+    # passes it here so a lead with a second membership in another event of
+    # the same tenant resolves THIS event's membership, not the live-first
+    # pick — without it the fence for the older event's workspace would raise
+    # NOT_FOUND every scan cycle and never close. The manual router path keeps
+    # the recorded D-2 interim (no event filter) pending the owner's Q3
+    # explicit-selection contract.
     row = (
         session.execute(
             text(
                 "SELECT tm.team_id, t.event_id, e.tenant_id, e.status AS event_status "
-                "FROM app.team_members tm JOIN app.teams t ON t.id = tm.team_id "
+                "FROM app.team_members tm JOIN app.teams t ON t.id = tm.team_id LEFT JOIN app.participant_event_selections sel ON sel.user_id = tm.user_id "
                 "JOIN app.events e ON e.id = t.event_id "
                 "WHERE tm.user_id = CAST(:u AS uuid) AND (CAST(:tid AS uuid) IS NULL OR e.tenant_id = CAST(:tid AS uuid)) "
-                # deterministic membership resolution (not arbitrary LIMIT 1)
-                "ORDER BY (e.status = 'live') DESC, e.created_at DESC, t.event_id, tm.team_id LIMIT 1"
+                "AND (CAST(:eid AS uuid) IS NULL OR t.event_id = CAST(:eid AS uuid)) "
+                "ORDER BY (t.event_id = sel.event_id) DESC NULLS LAST, (e.status = 'live') DESC, e.created_at DESC, t.event_id, tm.team_id LIMIT 1"
             ),
-            {"u": actor_id, "tid": tenant_id},
+            {"u": actor_id, "tid": tenant_id, "eid": event_id},
         )
         .mappings()
         .first()
@@ -105,21 +125,53 @@ def _final_submission(session: Session, workspace_id: str) -> dict | None:
     return dict(row) if row else None
 
 
-def _submission_by_idempotency_key(session: Session, author_id: str, idempotency_key: str) -> dict | None:
-    """Finding (IntegrityError convergence): the winner of an (author_id,
-    idempotency_key) race, read back with the winner-receipt fields."""
+def _submission_by_idempotency_key(
+    session: Session, event_id: str, author_id: str, idempotency_key: str
+) -> dict | None:
+    """Finding (IntegrityError convergence): the winner of an (event_id,
+    author_id, idempotency_key) race (0033), read back with the
+    winner-receipt fields."""
     row = (
         session.execute(
             text(
                 "SELECT id, receipt_code, received_at, status, payload_hash, revision_watermark, freeze_epoch "
-                "FROM app.submissions WHERE author_id = CAST(:u AS uuid) AND idempotency_key = :k LIMIT 1"
+                "FROM app.submissions WHERE event_id = CAST(:e AS uuid) "
+                "AND author_id = CAST(:u AS uuid) AND idempotency_key = :k LIMIT 1"
             ),
-            {"u": author_id, "k": idempotency_key},
+            {"u": author_id, "k": idempotency_key, "e": event_id},
         )
         .mappings()
         .first()
     )
     return dict(row) if row else None
+
+
+def _preseed_team_flow_rows(actor_id: str, tenant_id: str | None, member_event_id: str | None) -> None:
+    """PR #72 fix (R8-1, adversarial review round): commit every team member's
+    flow rows BEFORE the fence transaction opens.
+
+    _close_team_level initializes missing members INSIDE the fence
+    transaction - under the stage and workspace locks. A cold member (no
+    pointer rows; e.g. an admin-added member who never opened the levels
+    page) whose own manual submit inserts those rows pre-stage makes the
+    fence's under-lock INSERT wait on the manual transaction's uncommitted
+    insert, while that transaction waits on the stage row the fence holds:
+    an AB-BA cycle through the INSERT row lock that the stage-first lock
+    restore could not remove by ordering FOR UPDATE alone. Pre-seeding here
+    (idempotent; init_participant_flow takes no FOR UPDATE, so this
+    transaction holds nothing the fence needs) makes the in-transaction init
+    a no-op re-read for every member, so no pointer INSERT ever executes
+    under the stage lock. The two racing-pre-seeds case (an admin trigger
+    and a manual submit seeding the same cold member) serializes on the
+    ON CONFLICT row briefly with no other locks held - no cycle possible."""
+    with app_session() as s:
+        member = _member_context(s, actor_id, tenant_id, event_id=member_event_id)
+        event_id = str(member["event_id"])
+        for (member_user_id,) in s.execute(
+            text("SELECT user_id FROM app.team_members WHERE team_id = CAST(:t AS uuid)"),
+            {"t": str(member["team_id"])},
+        ).all():
+            flow.init_participant_flow(s, event_id, str(member_user_id))
 
 
 def submit_workspace_level(
@@ -131,6 +183,7 @@ def submit_workspace_level(
     idempotency_key: str,
     request_id: str = "-",
     tenant_id: str | None = None,
+    member_event_id: str | None = None,
     payload_hash: str | None = None,
     expected_epoch: int | None = None,
 ) -> dict:
@@ -139,12 +192,21 @@ def submit_workspace_level(
     ``trigger`` is ``manual`` (explicit participant confirmation; final for the
     level) or ``auto`` (deadline scanner). Both paths run the identical lock
     order and the identical single-clock-read validation sequence.
+
+    ``member_event_id`` scopes the actor's membership resolution to one event.
+    The deadline auto-scan always passes it (the workspace's event), so a
+    lead holding a membership in a second event of the same tenant fences
+    THIS event's workspace instead of failing NOT_FOUND on the D-2 live-first
+    pick. The manual router path keeps the recorded D-2 interim.
     """
     if trigger not in ("manual", "auto"):
         raise ApiError("VALIDATION_ERROR", details={"trigger": "manual|auto"})
+    # R8-1: flow-row pre-seed in its OWN committed transaction, before any
+    # stage/workspace lock is taken (see _preseed_team_flow_rows).
+    _preseed_team_flow_rows(actor_id, tenant_id, member_event_id)
     with app_session() as s:
         # --- actor context (server-derived; never from the body) ---------------
-        member = _member_context(s, actor_id, tenant_id)
+        member = _member_context(s, actor_id, tenant_id, event_id=member_event_id)
         event_id = str(member["event_id"])
         team_id = str(member["team_id"])
 
@@ -186,9 +248,9 @@ def submit_workspace_level(
             s.execute(
                 text(
                     "SELECT id, receipt_code, received_at, status, payload_hash FROM app.submissions "
-                    "WHERE author_id = CAST(:u AS uuid) AND idempotency_key = :k"
+                    "WHERE event_id = CAST(:e AS uuid) AND author_id = CAST(:u AS uuid) AND idempotency_key = :k"
                 ),
-                {"u": author_id, "k": idempotency_key},
+                {"u": author_id, "k": idempotency_key, "e": event_id},
             )
             .mappings()
             .first()
@@ -209,11 +271,23 @@ def submit_workspace_level(
         # Finding 14: no pointer lock before the stage row any more; the
         # per-member pointer rows are locked once, in sorted order, inside
         # _close_team_level AFTER the workspace row (deterministic order).
+        # PR #72 merge resolution (2026-12-04): an earlier branch fix (F-007)
+        # hoisted this loop BEFORE the stage lock because the branch's
+        # levels.py/auto_submit.py then locked pointer-first. Merging current
+        # main brought those two paths back to the stage-first M-7 order, so
+        # the fence must use the same order again — stage BEFORE pointers —
+        # or the two families re-create the deadline-rush AB-BA deadlock
+        # (a manual levels submit racing this fence deadlocks; PostgreSQL
+        # aborts one side and the participant gets a 500). The DB-4
+        # event-scoped pointer predicates inside _close_team_level are kept.
         if trigger == "manual":
             flow.init_participant_flow(s, event_id, actor_id)
         stage_row = (
             s.execute(
-                text("SELECT id, status, ends_at FROM app.stages WHERE id = CAST(:s AS uuid) FOR UPDATE"),
+                text(
+                    "SELECT id, status, ends_at, ended_at, grace_seconds FROM app.stages "
+                    "WHERE id = CAST(:s AS uuid) FOR UPDATE"
+                ),
                 {"s": str(stage["id"])},
             )
             .mappings()
@@ -284,20 +358,47 @@ def submit_workspace_level(
             raise ApiError("WORKSPACE_NOT_OPEN", message="The workspace epoch advanced; the level was fenced.")
 
         # Deadline authority (finding: deadline live-read): the acceptance
-        # deadline is the LIVE stage row (ends_at + event-wide adjustments,
-        # identical semantics to _workspace_deadline) re-read under the stage
-        # lock; the frozen ws.deadline stays only as a display snapshot and as
-        # the fallback for a stage without a window.
-        effective_deadline = _workspace_deadline(s, {"id": str(stage_row["id"]), "ends_at": stage_row["ends_at"]})
+        # deadline is the LIVE stage row (ends_at — early-close tightened by
+        # ended_at — plus event-wide adjustments, identical semantics to
+        # _workspace_deadline) re-read under the stage lock; the frozen
+        # ws.deadline stays only as a display snapshot and as the fallback
+        # for a stage without a window.
+        effective_deadline = _workspace_deadline(
+            s,
+            {
+                "id": str(stage_row["id"]),
+                "ends_at": stage_row["ends_at"],
+                "ended_at": stage_row["ended_at"],
+            },
+        )
         if effective_deadline is None:
             effective_deadline = ws["deadline"]
+        # PR #72 fix (R5-3): ONE deadline contract across the acceptance paths.
+        # The fence now applies the stage's grace window on both triggers —
+        # exactly like levels.py submit (acceptance until eff_end + grace) and
+        # accept_change — so a manual workspace submit and a manual levels
+        # submit in the same grace instant no longer disagree (409 vs 202),
+        # and the auto fence fires only after the grace window has closed
+        # (manual grace-window submissions converge on the receipt the fence
+        # would otherwise have raced). Early close (ended_at) tightening the
+        # base matches the legacy scanner and the participant-facing gates.
+        grace_s = int(stage_row["grace_seconds"] or 0)
 
-        # Deadline auto-submit only fires at/after the deadline (§7.2).
-        if trigger == "auto" and effective_deadline is not None and now < effective_deadline:
+        # Deadline auto-submit only fires after the deadline + grace window
+        # (§7.2; the grace window belongs to the participant, not the fence).
+        if (
+            trigger == "auto"
+            and effective_deadline is not None
+            and now < effective_deadline + timedelta(seconds=grace_s)
+        ):
             raise ApiError("NOT_DUE", details={"deadline": effective_deadline.isoformat()})
 
         require_workspace_open(s, ws)
-        if effective_deadline is not None and now >= effective_deadline and trigger == "manual":
+        if (
+            effective_deadline is not None
+            and now > effective_deadline + timedelta(seconds=grace_s)
+            and trigger == "manual"
+        ):
             raise ApiError("ROUND_ENDED")
 
         # --- fence advance + immutable shell -----------------------------------
@@ -371,7 +472,7 @@ def submit_workspace_level(
             if FINAL_SUBMISSION_INDEX in err:
                 raced = _final_submission(s, str(workspace_id))
             elif SUBMISSION_IDEMPOTENCY_KEY_INDEX in err:
-                raced = _submission_by_idempotency_key(s, author_id, idempotency_key)
+                raced = _submission_by_idempotency_key(s, event_id, author_id, idempotency_key)
                 if raced is not None and str(raced.get("payload_hash")) != str(payload_hash):
                     # same contract as the reservation check: a reused key with
                     # a different payload is a conflict, never a replay
@@ -483,8 +584,10 @@ def _close_team_level(
     submission. Unacknowledged local-only edits stay excluded (§6.4).
 
     Finding 14: pointer rows are locked in deterministic sorted order (by
-    user_id) AFTER the workspace row; the lock order is now
-    stage -> workspace -> participant_pointers (sorted)."""
+    user_id) AFTER the workspace row; the lock order across all submit paths
+    is stage -> workspace -> participant_pointers (sorted). The pointer
+    predicates are event-scoped (DB-4): a member's rows in another event are
+    never locked or written here."""
     status = "auto_submitted" if trigger == "auto" else "submitted"
     members = s.execute(
         text("SELECT user_id FROM app.team_members WHERE team_id = CAST(:t AS uuid) ORDER BY user_id"),
@@ -493,8 +596,6 @@ def _close_team_level(
     nxt = flow.next_position(level_no, "exec")
     assert nxt is not None
     for (member_user_id,) in members:
-        # Event-scoped pointer lock (migration 0025): lock ONLY this event's
-        # (event_id, user_id) row; a member's flow in another event is untouched.
         ptr = s.execute(
             text(
                 "SELECT level_no, node FROM app.participant_pointers "
@@ -512,8 +613,10 @@ def _close_team_level(
                 {"u": str(member_user_id), "e": str(event_id)},
             ).first()
         if ptr is None:
-            # Non-enumerating NOT_FOUND; never assert on a missing pointer.
-            raise ApiError("NOT_FOUND", message="No progress record for this participant.")
+            # DB-4 §5 mitigation 1 (sibling of flow.init_participant_flow's
+            # re-read): never a bare assert — a pointer still missing after
+            # init is a 4xx, not a server error.
+            raise ApiError("NOT_FOUND", message="Participant flow pointer is missing after initialization.")
         current_status = flow.get_level_status(s, event_id, str(member_user_id), level_no)
         if current_status in flow.DONE_STATUSES:
             continue
@@ -666,23 +769,44 @@ def scan_and_submit_fenced() -> int:
     count = 0
     with app_session() as session:
         # Deadline authority (finding: deadline live-read): candidates qualify
-        # on EITHER the frozen display deadline OR the live stage ends_at plus
-        # event-wide adjustments, so an operator shift of stages.ends_at is
-        # honored by the scanner the same way the fence honors it.
+        # on EITHER the frozen display deadline (only for stages without a
+        # live window) OR the live stage ends_at plus event-wide adjustments
+        # and grace, so an operator shift of stages.ends_at is honored by the
+        # scanner the same way the fence honors it. Residual (R8-2): for a
+        # window-less stage whose frozen deadline passed while the fence
+        # defers (a rare mismatch), one bounded NOT_DUE error line can surface
+        # per cycle until the window closes - accepted, logged, converging.
         rows = (
             session.execute(
                 text(
                     "SELECT w.workspace_id, w.team_id, w.event_id, e.tenant_id, "
                     "(SELECT tm.user_id FROM app.team_members tm WHERE tm.team_id = w.team_id "
-                    " ORDER BY tm.is_lead DESC, tm.joined_at ASC LIMIT 1) AS actor_id "
+                    " ORDER BY tm.is_lead DESC, tm.joined_at ASC, tm.id ASC LIMIT 1) AS actor_id "
                     "FROM app.workspace_state w "
                     "JOIN app.events e ON e.id = w.event_id "
                     "JOIN app.stages st ON st.event_id = w.event_id AND st.kind = 'level' "
                     "AND st.ordinal = w.level_no "
-                    "WHERE w.status = 'open' AND e.status IN ('live', 'closed') AND ("
-                    "(w.deadline IS NOT NULL AND w.deadline <= clock_timestamp()) OR "
-                    "(st.ends_at IS NOT NULL AND st.ends_at + make_interval(secs => ("
-                    "  SELECT COALESCE(SUM(ta.delta_seconds), 0) FROM app.time_adjustments ta "
+                    "WHERE w.status = 'open' AND e.status IN ('live', 'closed') "
+                    # R8-2: only stage statuses the fence would accept for the AUTO
+                    # trigger (armed/active, or an ended-family stage - the fence's
+                    # ended-stage semantics). A PAUSED stage raises ROUND_PAUSED and a
+                    # DRAFT stage LEVEL_NOT_OPEN, so selecting them made the scan log an
+                    # ERROR and re-take the stage row + workspace mutex every 10 s cycle
+                    # until the operator flips the stage back.
+                    "AND st.status IN ('armed', 'active', 'ended', 'evaluating', 'released', 'final') AND ("
+                    # R8-2: the frozen display snapshot arm selects ONLY stages without
+                    # a live window (ends_at NULL) - with a live window the LIVE arm is
+                    # the sole authority. Otherwise an operator extension (ends_at moved
+                    # out, the frozen w.deadline stale) selected the workspace into a
+                    # bounded NOT_DUE ERROR loop for the whole extended window.
+                    "(st.ends_at IS NULL AND w.deadline IS NOT NULL AND w.deadline <= clock_timestamp()) OR "
+                    # PR #72 fix (R5-3): the LIVE arm qualifies at the early-close-tightened
+                    # base plus adjustments plus the grace window — exactly the due
+                    # condition the fence's NOT_DUE gate applies (LEAST ignores a NULL
+                    # ended_at) — so a candidate is never selected into a NOT_DUE
+                    # error loop while its grace window is still open.
+                    "(LEAST(st.ends_at, st.ended_at) + make_interval(secs => ("
+                    "  SELECT COALESCE(SUM(ta.delta_seconds), 0) + st.grace_seconds FROM app.time_adjustments ta "
                     "  WHERE ta.stage_id = st.id AND ta.user_id IS NULL)) <= clock_timestamp())) "
                     "AND NOT EXISTS ("
                     "  SELECT 1 FROM app.submissions sub WHERE sub.workspace_id = w.workspace_id)"
@@ -704,6 +828,7 @@ def scan_and_submit_fenced() -> int:
                 idempotency_key=f"auto-ws-{target['workspace_id']}",
                 request_id="auto-submit",
                 tenant_id=str(target["tenant_id"]),
+                member_event_id=str(target["event_id"]),
             )
             if not result.get("replay"):
                 count += 1

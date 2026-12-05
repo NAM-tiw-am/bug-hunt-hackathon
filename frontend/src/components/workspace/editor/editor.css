@@ -33,14 +33,14 @@
   border-right: 1px solid var(--line);
 }
 
-/* Active-line and selection-match accents reuse the single volt signal. */
+/* Active-line and selection-match accents reuse the solar signal. */
 .cme .cm-activeLine,
 .cme .cm-activeLineGutter {
-  background: rgba(200, 242, 49, 0.08);
+  background: var(--signal-soft);
 }
 
 .cme .cm-selectionMatch {
-  background: rgba(200, 242, 49, 0.16);
+  background: var(--signal-soft-strong);
 }
 
 /* Bounded command panel output: plain text nodes, capped height, no HTML. */

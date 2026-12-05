@@ -22,9 +22,20 @@ function deferred() {
 }
 
 async function waitFor(predicate, message) {
-  for (let i = 0; i < 100; i++) {
+  // PR #72 fix (merge-audit round): the old loop bounded waiting to 100
+  // act() flushes - microtask work only. act() never yields to the macrotask
+  // queue, so any transition scheduled through a timer (React Query retry
+  // backoff, fetch-stub scheduling) could starve the loop under load, which
+  // is exactly the non-deterministic failure both main and this branch
+  // showed (0-5 of 15 tests failing per run, a different set each time).
+  // The budget is wall-clock with a timer yield each round, so scheduled
+  // timers advance while the predicate is still checked between microtask
+  // flushes.
+  const deadline = Date.now() + 4000
+  while (Date.now() < deadline) {
     await flush()
     if (predicate()) return
+    await new Promise((r) => setTimeout(r, 5))
   }
   assert.fail(message)
 }

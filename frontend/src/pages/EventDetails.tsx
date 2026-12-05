@@ -96,7 +96,7 @@ export default function EventDetails() {
 
   return (
     <div className="wrap page stack-lg">
-      <header style={{ display: 'grid', gap: 10, paddingTop: 10 }}>
+      <header className="scroll-reveal" style={{ display: 'grid', gap: 10, paddingTop: 10 }}>
         <span className="exhibit-num">EX-EVENT</span>
         <h1 className="display" style={{ margin: 0 }}>
           Event details
@@ -116,7 +116,7 @@ export default function EventDetails() {
       {!loading && loadError === null && (
         <>
           {/* 01 - Overview */}
-          <section style={{ display: 'grid', gap: 18 }}>
+          <section className="scroll-reveal" style={{ display: 'grid', gap: 18 }}>
             <SectionHeading num="01" title="Overview" note="from the published event record" />
             {event === null ? (
               <EmptyState title="Event details are not published yet" />
@@ -152,7 +152,7 @@ export default function EventDetails() {
           </section>
 
           {/* 02 - How the event works */}
-          <section style={{ display: 'grid', gap: 18 }}>
+          <section className="scroll-reveal" style={{ display: 'grid', gap: 18 }}>
             <SectionHeading num="02" title="How the event works" note="four levels, server-owned timers" />
             <Panel exhibit="EX-02" ariaLabel="How the event works">
               <p>
@@ -180,7 +180,7 @@ export default function EventDetails() {
           </section>
 
           {/* 03 - How to take part */}
-          <section style={{ display: 'grid', gap: 18 }}>
+          <section className="scroll-reveal" style={{ display: 'grid', gap: 18 }}>
             <SectionHeading num="03" title="How to take part" note="organizer-issued accounts" />
             <Panel exhibit="EX-03" ariaLabel="How to take part">
               <div className="ed-steps">
@@ -219,7 +219,7 @@ export default function EventDetails() {
           </section>
 
           {/* 04 - Scoring */}
-          <section style={{ display: 'grid', gap: 18 }}>
+          <section className="scroll-reveal" style={{ display: 'grid', gap: 18 }}>
             <SectionHeading num="04" title="Scoring" note="configured by the organizers" />
             <Panel exhibit="EX-04" ariaLabel="Scoring">
               <p>
@@ -237,7 +237,7 @@ export default function EventDetails() {
           </section>
 
           {/* 05 - How to win */}
-          <section style={{ display: 'grid', gap: 18 }}>
+          <section className="scroll-reveal" style={{ display: 'grid', gap: 18 }}>
             <SectionHeading num="05" title="How to win" note="rankings" />
             <Panel exhibit="EX-05" ariaLabel="How to win">
               <p>
@@ -248,7 +248,7 @@ export default function EventDetails() {
           </section>
 
           {/* 06 - Roadmap */}
-          <section style={{ display: 'grid', gap: 18 }}>
+          <section className="scroll-reveal" style={{ display: 'grid', gap: 18 }}>
             <SectionHeading num="06" title="Roadmap" note="event window" />
             {event !== null && event.starts_at !== null && event.ends_at !== null ? (
               <Panel exhibit="EX-06" ariaLabel="Event window">
@@ -263,7 +263,7 @@ export default function EventDetails() {
           </section>
 
           {/* 07 - Rules */}
-          <section style={{ display: 'grid', gap: 18 }}>
+          <section className="scroll-reveal" style={{ display: 'grid', gap: 18 }}>
             <SectionHeading num="07" title="Rules" note="frozen before the event" />
             <div style={{ display: 'grid', gap: 14 }}>
               <p style={{ margin: 0 }}>
@@ -303,7 +303,7 @@ export default function EventDetails() {
           </section>
 
           {/* 08 - FAQ and support */}
-          <section style={{ display: 'grid', gap: 18 }}>
+          <section className="scroll-reveal" style={{ display: 'grid', gap: 18 }}>
             <SectionHeading num="08" title="FAQ and support" note="published closer to the event" />
             <EmptyState
               title="Support details are published closer to the event"
