@@ -7,6 +7,7 @@
     "dev": "vite",
     "dev:staff": "vite --config vite.config.staff.ts",
     "typecheck": "tsc -b",
+    "typecheck:functions": "tsc --noEmit -p tsconfig.functions.json",
     "build": "npm run build:participant && npm run build:staff",
     "build:participant": "tsc -b && vite build",
     "build:staff": "vite build --config vite.config.staff.ts",
