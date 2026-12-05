@@ -3,7 +3,9 @@
 // render-untested. The states pinned here are the page's own query-driven
 // branches for the level-3 editable workspace:
 //   - LOADED: server workspace data renders the header chips, the repository
-//     file tree, the editor area (no file open) and the build/submit panel;
+//     file tree in the explorer sidebar, the editor area (no file open), the
+//     submission dock and the bottom panel tab row (VS Code-shaped IDE
+//     composition on doctrine tokens);
 //   - LOADING: the workspace query has no data yet, so the "Opening
 //     workspace" shell renders and no repository content leaks;
 //   - GATE ERROR: the workspace fetch answers the LEVEL_NOT_OPEN envelope
@@ -184,8 +186,10 @@ test('LevelWorkspace renders the loaded editable workspace from server data', as
     assert.ok(html.includes('http/routes/notes.js'), 'the third server file renders in the tree')
     // Editor area with no file open yet (activePath starts null).
     assert.ok(html.includes('No file open'), 'the editor area states no file is open')
-    // Build/submit panel for the editable level.
-    assert.ok(html.includes('Build output and submission'), 'the build and submission panel renders')
+    // Bottom panel tab row for the editable level (the panel body stays
+    // collapsed until opened, so its tab label is the pinned surface).
+    assert.ok(html.includes('Build and run'), 'the build and run bottom panel tab renders')
+    assert.ok(html.includes('>Submission<'), 'the submission dock tab renders')
     assert.ok(html.includes('Submit level'), 'the submit control renders')
     assert.ok(html.includes('Upload artifact'), 'the artifact upload control renders')
     assert.ok(

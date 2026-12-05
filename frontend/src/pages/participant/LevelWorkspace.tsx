@@ -27,8 +27,18 @@
 // (the server locks the pointer + stage row, reads clock_timestamp() once and
 // validates in order), and the offline outbox replays those SAME bytes under
 // the SAME key so the server records each submission at most once (REM-030).
+//
+// Layout: the page keeps its own full-bleed chrome and now carries the
+// purpose-built IDE composition recovered from the pre-101 workspace
+// prototype (visual shape only, no demo data): title bar, activity rail,
+// primary sidebar (repository explorer), editor group (file tabs,
+// breadcrumb, editor surface), resizable right dock, collapsible bottom
+// panel (build, artifacts, outbox) and a mono status bar. Every rendered
+// value comes from the same server queries as before; only the arrangement
+// changed.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import { Navigate, useNavigate, useParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -63,7 +73,7 @@ import { EventWarnings } from '../../components/event/Warnings'
 import { ConfirmModal } from '../../components/event/ConfirmModal'
 import { FlagPanel } from '../../components/workspace/FlagPanel'
 import type { FlagSelection } from '../../components/workspace/FlagPanel'
-import { CodeViewer, FileTree } from '../../components/workspace/CodeViewer'
+import { CodeViewer } from '../../components/workspace/CodeViewer'
 import { WorkspaceEditor } from '../../components/workspace/editor/WorkspaceEditor'
 import { resolveClipboardPolicy, restrictiveClipboardPolicy } from '../../lib/workspace-sync/clipboard-policy'
 import type { LeaseSnapshot } from '../../lib/workspace-sync/clipboard-policy'
@@ -78,10 +88,23 @@ import { BuildPanel } from '../../components/workspace/BuildPanel'
 import { ArtifactsPanel } from '../../components/workspace/ArtifactsPanel'
 import { UploadDialog } from '../../components/workspace/UploadDialog'
 import type { StagedArtifact } from '../../components/workspace/UploadDialog'
-import { Button, Chip, ErrorBanner, EmptyState, LoadingShell, Panel, StatusChip } from '../../ui/components'
+import { Button, Chip, ErrorBanner, EmptyState, LoadingShell, StatusChip } from '../../ui/components'
+import { FolderIcon, FlagIcon, ReceiptIcon, TerminalCaretIcon } from '../../ui/icons'
+import {
+  ActivityRail,
+  BottomPanel,
+  CodespaceStatusBar,
+  EditorFileTabs,
+  ExplorerSidebar,
+  WorkspaceDock,
+} from '../../components/workspace/codespace/Codespace'
+import type { RailItem } from '../../components/workspace/codespace/Codespace'
 
 /** Autosave statuses come from the draft controller; submission states from doSubmit. */
 type SaveStatus = DraftAutosaveStatus | 'submit-queued' | 'queued-offline' | 'accepted'
+
+type DockTabId = 'report' | 'submission' | 'details'
+type BottomTabId = 'build' | 'artifacts' | 'outbox'
 
 const SAVE_CHIP: Record<SaveStatus, { label: string; tone: 'muted' | 'info' | 'ok' | 'warn' | 'signal' | 'danger' }> = {
   idle: { label: 'Draft empty', tone: 'muted' },
@@ -135,9 +158,7 @@ export default function LevelWorkspace() {
   const [selection, setSelection] = useState<FlagSelection | null>(null)
   const [editedFiles, setEditedFiles] = useState<Record<string, string>>({})
   const [baseFiles, setBaseFiles] = useState<Record<string, string>>({})
-  const [flagPanelOpen, setFlagPanelOpen] = useState(false)
   const [artifact, setArtifact] = useState<StagedArtifact | null>(null)
-  const [artifactsOpen, setArtifactsOpen] = useState(false)
   const [artifactsTick, setArtifactsTick] = useState(0)
   const [uploadOpen, setUploadOpen] = useState(false)
   const [submitOpen, setSubmitOpen] = useState(false)
@@ -148,10 +169,22 @@ export default function LevelWorkspace() {
   const [saveStatus, setSaveStatus] = useState<SaveStatus>('idle')
   const [restoreNotice, setRestoreNotice] = useState<string | null>(null)
   const [outbox, setOutbox] = useState<OutboxEntry[]>([])
-  const [outboxOpen, setOutboxOpen] = useState(false)
   const [draining, setDraining] = useState(false)
   const [online, setOnline] = useState<boolean>(() => (typeof navigator === 'undefined' ? true : navigator.onLine))
   const [conflict, setConflict] = useState<{ local: WorkspacePersistedState; serverState: WorkspacePersistedState } | null>(null)
+  /* Codespace chrome state: sidebar visibility, right dock and bottom panel. */
+  const [sidebarOpen, setSidebarOpen] = useState(true)
+  const [dockCollapsed, setDockCollapsed] = useState(false)
+  const [dockTab, setDockTab] = useState<DockTabId>(editable ? 'submission' : 'report')
+  const [dockWidth, setDockWidth] = useState(340)
+  const [bottomOpen, setBottomOpen] = useState(false)
+  const [bottomTab, setBottomTab] = useState<BottomTabId>('build')
+
+  // The route reuses the component across /level/:n/run navigations, so the
+  // dock follows the level kind whenever it changes.
+  useEffect(() => {
+    setDockTab(editable ? 'submission' : 'report')
+  }, [editable])
 
   const draftVersionRef = useRef<number>(0)
   const restoredRef = useRef<number>(0)
@@ -580,6 +613,7 @@ export default function LevelWorkspace() {
 
   const wsLease = ws?.lease ?? null
   const fullFileMap = useMemo(() => ({ ...baseFiles, ...editedFiles }), [baseFiles, editedFiles])
+  const editedPaths = useMemo(() => Object.keys(editedFiles), [editedFiles])
 
   /* ---------- workspace lease lifecycle (v3.6 section 6.2) ---------- */
 
@@ -685,9 +719,92 @@ export default function LevelWorkspace() {
   const deadlineMs = ws?.ends_at_effective ? new Date(ws.ends_at_effective).getTime() : null
   const msLeft = deadlineMs !== null && nowMs !== null ? deadlineMs - nowMs : null
   const chip = SAVE_CHIP[saveStatusFrozen]
+  const outboxPanelOpen = bottomOpen && bottomTab === 'outbox'
+
+  /* Codespace rail: the explorer toggles the primary sidebar; editable
+     levels surface build and artifacts on the bottom panel, read-only
+     levels surface the flag report on the right dock. */
+  const railItems: RailItem[] = [
+    {
+      id: 'explorer',
+      label: sidebarOpen ? 'Close the file explorer' : 'Open the file explorer',
+      icon: FolderIcon,
+      active: sidebarOpen,
+      onSelect: () => setSidebarOpen((open) => !open),
+    },
+  ]
+  if (editable) {
+    railItems.push(
+      {
+        id: 'build',
+        label: 'Build and run',
+        icon: TerminalCaretIcon,
+        active: bottomOpen && bottomTab === 'build',
+        onSelect: () => {
+          setBottomTab('build')
+          setBottomOpen(true)
+        },
+      },
+      {
+        id: 'artifacts',
+        label: 'My artifacts',
+        icon: ReceiptIcon,
+        active: bottomOpen && bottomTab === 'artifacts',
+        onSelect: () => {
+          setBottomTab('artifacts')
+          setBottomOpen(true)
+        },
+      },
+    )
+  } else {
+    railItems.push({
+      id: 'report',
+      label: 'Bug report flags',
+      icon: FlagIcon,
+      active: !dockCollapsed && dockTab === 'report',
+      onSelect: () => {
+        setDockTab('report')
+        setDockCollapsed(false)
+      },
+    })
+  }
+
+  const dockTabs = editable
+    ? [
+        { id: 'submission' as const, label: 'Submission' },
+        { id: 'details' as const, label: 'Details' },
+      ]
+    : [{ id: 'report' as const, label: 'Bug report' }]
+
+  const bottomTabs = editable
+    ? [
+        { id: 'build' as const, label: 'Build and run' },
+        { id: 'artifacts' as const, label: 'My artifacts' },
+        { id: 'outbox' as const, label: 'Outbox' },
+      ]
+    : [{ id: 'outbox' as const, label: 'Outbox' }]
+
+  const detailRows: Array<{ label: string; value: ReactNode }> = [
+    { label: 'Option', value: ws?.repo_option ? `Option ${ws.repo_option.option_key}` : 'unassigned' },
+    { label: 'Status', value: <StatusChip value={levelsQ.data?.levels.find((l) => l.level_no === n)?.status ?? null} /> },
+    { label: 'Mode', value: ws?.editable ? 'editable' : 'read only' },
+    { label: 'Deadline', value: ws?.ends_at_effective ? fmtDateTime(ws.ends_at_effective) : 'no deadline set' },
+    { label: 'Max flags', value: String(limits.maxFlags) },
+    { label: 'Max line span', value: String(limits.maxSpan) },
+    { label: 'Max locations', value: String(limits.maxLocations) },
+    {
+      label: 'Allowed commands',
+      value: editable ? String(ws?.allowed_commands?.length ?? 0) : 'not applicable',
+    },
+    { label: 'Workspace', value: syncWorkspaceId ?? 'lease pending' },
+    { label: 'Revision', value: editable ? String(syncRevision ?? '-') : 'local only' },
+  ]
+
+  const crumbs = activePath ? activePath.split('/') : []
+  const hasNotices = Boolean(restoreNotice || conflict || gateBlocked || wsError) || workspaceQ.isPending
 
   return (
-    <div style={{ minHeight: '100vh', display: 'flex', flexDirection: 'column' }}>
+    <div className={dockCollapsed ? 'cs-root is-dock-collapsed' : 'cs-root'}>
       {/* REM-031: skip link so keyboard users bypass the header chrome. */}
       <a
         href="#ws-main"
@@ -697,205 +814,190 @@ export default function LevelWorkspace() {
         Skip to workspace content
       </a>
       <EventProgressBar levels={levelsQ.data} progress={progressQ.data} nowMs={nowMs} />
-      {/* Arena IDE bar composition (looksWant): identity and state on the
-          left, clock in the middle, actions on the right; same content as
-          the previous inline-styled bar, now on tokenized classes. */}
-      <div className="ws-bar">
-        <div className="ws-bar__inner">
-          <div className="ws-bar__id">
-            <span className="exhibit-num">WS-{n}</span>
-            <span className="ws-bar__title">{`Level ${n} workspace`}</span>
-            {ws?.repo_option && <Chip tone="info">{`Option ${ws.repo_option.option_key}`}</Chip>}
-            <StatusChip value={levelsQ.data?.levels.find((l) => l.level_no === n)?.status ?? null} />
-            {ws?.editable && <Chip tone="signal">editable</Chip>}
-            {!ws?.editable && <Chip tone="muted">read only</Chip>}
-            {/* REM-030: connection state chip - online/offline in the header. */}
-            <Chip tone={online ? 'ok' : 'danger'}>{online ? 'online' : 'offline'}</Chip>
-          </div>
-          <span className="countdown ws-bar__clock" aria-live="off">
-            {msLeft === null ? '--:--:--' : msLeft <= 0 ? "Time's up" : fmtCountdown(msLeft)}
-          </span>
-          <div className="ws-bar__actions">
-            <Chip tone={chip.tone}>{chip.label}</Chip>
-            {/* REM-030: outbox badge with the pending count; expands to the
-                queued list with retry/remove controls. */}
-            {outbox.length > 0 && (
-              <Button size="sm" variant={outboxOpen ? 'primary' : 'ghost'} onClick={() => setOutboxOpen((o) => !o)} aria-expanded={outboxOpen}>
-                Outbox ({outbox.length}) pending
-              </Button>
-            )}
-            <Button size="sm" onClick={() => navigate(`/level/${n}/explain`)}>Explain</Button>
-            <Button size="sm" onClick={() => navigate(`/level/${n}/rules`)}>Rules</Button>
+      {/* Title bar: identity and state on the left, the server-derived clock
+          in the middle, durability chip and actions on the right. */}
+      <header className="cs-bar">
+        <div className="cs-bar__id">
+          <span className="exhibit-num">{`WS-${n}`}</span>
+          <span className="cs-bar__title">{`Level ${n} workspace`}</span>
+          {ws?.repo_option && <Chip tone="info">{`Option ${ws.repo_option.option_key}`}</Chip>}
+          <StatusChip value={levelsQ.data?.levels.find((l) => l.level_no === n)?.status ?? null} />
+          {ws?.editable && <Chip tone="signal">editable</Chip>}
+          {ws && !ws.editable && <Chip tone="muted">read only</Chip>}
+          {/* REM-030: connection state chip - online/offline in the header. */}
+          <Chip tone={online ? 'ok' : 'danger'}>{online ? 'online' : 'offline'}</Chip>
+        </div>
+        <span className="countdown cs-bar__clock" aria-live="off">
+          {msLeft === null ? '--:--:--' : msLeft <= 0 ? "Time's up" : fmtCountdown(msLeft)}
+        </span>
+        <div className="cs-bar__actions">
+          <Chip tone={chip.tone}>{chip.label}</Chip>
+          {/* REM-030: outbox badge with the pending count; opens the bottom
+              panel outbox tab with retry/remove controls. */}
+          {outbox.length > 0 && (
             <Button
               size="sm"
+              variant={outboxPanelOpen ? 'primary' : 'ghost'}
               onClick={() => {
-                void flushNow()
-                navigate('/dashboard')
+                setBottomTab('outbox')
+                setBottomOpen(true)
               }}
+              aria-expanded={outboxPanelOpen}
             >
-              Dashboard
+              {`Outbox (${outbox.length}) pending`}
             </Button>
-            {!editable && (
-              <Button size="sm" variant={flagPanelOpen ? 'primary' : 'ghost'} onClick={() => { setFlagPanelOpen((o) => !o); void flushNow() }}>
-                Flag {flagPanelOpen ? '▼' : '▲'}
+          )}
+          <Button size="sm" onClick={() => navigate(`/level/${n}/explain`)}>Explain</Button>
+          <Button size="sm" onClick={() => navigate(`/level/${n}/rules`)}>Rules</Button>
+          <Button
+            size="sm"
+            onClick={() => {
+              void flushNow()
+              navigate('/dashboard')
+            }}
+          >
+            Dashboard
+          </Button>
+          {editable && (
+            <>
+              <Button size="sm" onClick={() => setUploadOpen(true)} disabled={wsFrozen}>Upload artifact</Button>
+              <Button
+                size="sm"
+                variant="primary"
+                onClick={() => requestSubmit(false)}
+                disabled={wsFrozen}
+                aria-keyshortcuts="Control+Enter"
+                title={wsFrozen ? 'The level is frozen; the server has fenced this workspace.' : undefined}
+              >
+                Submit level
               </Button>
-            )}
-            {editable && (
-              <>
-                <Button size="sm" onClick={() => setUploadOpen(true)} disabled={wsFrozen}>Upload artifact</Button>
-                <Button
-                  size="sm"
-                  variant="primary"
-                  onClick={() => requestSubmit(false)}
-                  disabled={wsFrozen}
-                  aria-keyshortcuts="Control+Enter"
-                  title={wsFrozen ? 'The level is frozen; the server has fenced this workspace.' : 'Ctrl/Cmd+Enter also opens this from the editor area'}
-                >
-                  Submit level
-                </Button>
-              </>
-            )}
-          </div>
+            </>
+          )}
         </div>
-      </div>
+      </header>
 
       <EventWarnings levels={levelsQ.data} progress={progressQ.data} nowMs={nowMs} onFinalMinute={onFinalMinute} onDeadline={onDeadline} />
 
-      <div className="wrap-wide" style={{ flex: 1, padding: '14px 0 24px' }} id="ws-main" tabIndex={-1}>
-        {restoreNotice && (
-          <div className="banner banner-tone-info" role="status">
-            <span className="banner-title">{restoreNotice}</span>
-          </div>
-        )}
-        {/* REM-030: the queued-submission surface. Entries persist across
-            reloads with their idempotency key; retry drains in order and
-            remove discards one entry explicitly. */}
-        {outboxOpen && outbox.length > 0 && (
-          <div className="banner banner-tone-warn" role="region" aria-label="Offline submission outbox">
-            <span className="banner-title">{`Saved offline - ${outbox.length} submission${outbox.length === 1 ? '' : 's'} waiting for a connection`}</span>
-            <ul style={{ margin: '6px 0', paddingLeft: 18 }}>
-              {outbox.map((entry) => (
-                <li key={entry.idempotencyKey} className="small">
-                  {`Level ${entry.levelNo} queued ${fmtDateTime(entry.queuedAt)}`}
-                </li>
-              ))}
-            </ul>
-            <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
-              <Button size="sm" variant="primary" disabled={draining || !online} onClick={() => void retryQueued()}>
-                {draining ? 'Submitting...' : 'Retry now'}
-              </Button>
-              {outbox.map((entry) => (
-                <Button key={entry.idempotencyKey} size="sm" onClick={() => void removeQueued(entry)} aria-label={`Discard queued level ${entry.levelNo} submission`}>
-                  Discard L{entry.levelNo}
-                </Button>
-              ))}
-              <span className="muted small" style={{ alignSelf: 'center' }}>
-                {online ? 'Connection is back; retry submits with the same attempt id.' : 'Retries start automatically when the connection returns.'}
-              </span>
+      {hasNotices && (
+        <div className="cs-notices">
+          {restoreNotice && (
+            <div className="banner banner-tone-info" role="status">
+              <span className="banner-title">{restoreNotice}</span>
             </div>
-          </div>
-        )}
-        {conflict && (
-          <div className="banner banner-tone-warn" role="alert">
-            <span className="banner-title">Two versions of your work</span>
-            <div className="small">Your browser and the server hold different drafts. Pick which one to continue with; nothing is deleted.</div>
-            <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
-              <Button size="sm" onClick={() => { hydrateFrom(conflict.local); setConflict(null) }}>Use this browser's draft</Button>
-              <Button size="sm" onClick={() => { hydrateFrom(conflict.serverState); setConflict(null) }}>Use the server draft</Button>
-            </div>
-          </div>
-        )}
-
-        {gateBlocked && wsError && (
-          <div className="stack">
+          )}
+          {/* F-F-07/F-G-02: the two actions must offer genuinely different
+              states; nothing is deleted until the user picks one. */}
+          {conflict && (
             <div className="banner banner-tone-warn" role="alert">
-              <span className="banner-title">{wsError.serverMessage}</span>
-              <div className="small">The server re-checks the gate on every entry. This page will work once the gate opens.</div>
-              <div style={{ marginTop: 8, display: 'flex', gap: 8 }}>
-                <Button size="sm" onClick={() => void workspaceQ.refetch()}>Check again</Button>
-                <Button size="sm" onClick={() => navigate('/dashboard')}>Dashboard</Button>
+              <span className="banner-title">Two versions of your work</span>
+              <div className="small">Your browser and the server hold different drafts. Pick which one to continue with; nothing is deleted.</div>
+              <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+                <Button size="sm" onClick={() => { hydrateFrom(conflict.local); setConflict(null) }}>Use this browser's draft</Button>
+                <Button size="sm" onClick={() => { hydrateFrom(conflict.serverState); setConflict(null) }}>Use the server draft</Button>
               </div>
             </div>
-            {wsError.code === 'REPO_NOT_LOCKED' && (
-              <div className="small muted">Your team lead locks the repository on the Level 1 explanation page.</div>
+          )}
+          {gateBlocked && wsError && (
+            <div className="stack">
+              <div className="banner banner-tone-warn" role="alert">
+                <span className="banner-title">{wsError.serverMessage}</span>
+                <div className="small">The server re-checks the gate on every entry. This page will work once the gate opens.</div>
+                <div style={{ marginTop: 8, display: 'flex', gap: 8 }}>
+                  <Button size="sm" onClick={() => void workspaceQ.refetch()}>Check again</Button>
+                  <Button size="sm" onClick={() => navigate('/dashboard')}>Dashboard</Button>
+                </div>
+              </div>
+              {wsError.code === 'REPO_NOT_LOCKED' && (
+                <div className="small muted">Your team lead locks the repository on the Level 1 explanation page.</div>
+              )}
+            </div>
+          )}
+          {wsError && !gateBlocked && (
+            <ErrorBanner error={wsError} title="Could not open the workspace" onRetry={() => void workspaceQ.refetch()} />
+          )}
+          {!workspaceQ.isError && !ws && workspaceQ.isPending && <LoadingShell label="Opening workspace" />}
+        </div>
+      )}
+
+      {ws && (
+        <>
+          <div className="cs-body">
+            <ActivityRail items={railItems} />
+            {sidebarOpen && (
+              <ExplorerSidebar
+                files={files}
+                activePath={activePath}
+                editedPaths={editable ? editedPaths : []}
+                openEditors={tabs}
+                onSelect={openFile}
+              />
             )}
-          </div>
-        )}
-
-        {wsError && !gateBlocked && (
-          <ErrorBanner error={wsError} title="Could not open the workspace" onRetry={() => void workspaceQ.refetch()} />
-        )}
-
-        {!workspaceQ.isError && !ws && workspaceQ.isPending && <LoadingShell label="Opening workspace" />}
-
-        {ws && (
-          <div className="workspace" style={{ marginTop: 12 }}>
-            <Panel exhibit="EX-F" title="Repository files" className="ws-files" ariaLabel="File explorer">
-              <FileTree files={files} activePath={activePath} onSelect={openFile} />
-            </Panel>
-
-            <Panel
-              exhibit="EX-C"
-              title={activePath ?? 'Code'}
-              actions={
-                <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                  {tabs.length > 0 && (
-                    <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-                      {tabs.map((t) => (
-                        <span key={t} style={{ display: 'inline-flex', gap: 4, alignItems: 'center' }}>
-                          <button
-                            type="button"
-                            className={`report-tab ${t === activePath ? 'report-tab-active' : ''}`}
-                            onClick={() => openFile(t)}
-                            aria-current={t === activePath || undefined}
-                          >
-                            {t.split('/').pop()}
-                          </button>
-                          <button type="button" className="btn btn-sm" aria-label={`Close tab ${t}`} onClick={() => closeTab(t)}>
-                            ×
-                          </button>
-                        </span>
-                      ))}
-                    </div>
+            <div className="cs-main">
+              <EditorFileTabs
+                tabs={tabs}
+                activePath={activePath}
+                editedPaths={editable ? editedPaths : []}
+                onSelect={openFile}
+                onClose={closeTab}
+              />
+              <div className="cs-crumbs">
+                <span className="cs-crumbs__path">
+                  {crumbs.length === 0 && <span>No file open</span>}
+                  {crumbs.map((part, index) =>
+                    index === crumbs.length - 1 ? (
+                      <strong key={`${part}-${index}`}>{part}</strong>
+                    ) : (
+                      <span key={`${part}-${index}`}>{`${part}/`}</span>
+                    ),
+                  )}
+                </span>
+                <span className="cs-crumbs__spacer" />
+                <div className="cs-crumbs__actions">
+                  {selection && (
+                    <Chip tone="info">{`selected lines ${selection.start}-${selection.end}`}</Chip>
+                  )}
+                  {editable && activePath && (
+                    <>
+                      <Chip tone={activePath in editedFiles ? 'signal' : 'muted'}>
+                        {activePath in editedFiles ? 'edited' : 'unmodified'}
+                      </Chip>
+                      <Button size="sm" onClick={() => void exportDiff()} disabled={editedPaths.length === 0}>
+                        Export my changes as .diff
+                      </Button>
+                    </>
                   )}
                 </div>
-              }
-              ariaLabel="Code editor"
-            >
-              {!activePath && <EmptyState title="No file open" note="Choose a file from the repository tree." />}
-              {activePath && !editable && (
-                <CodeViewer
-                  path={activePath}
-                  content={displayContent}
-                  lang={fileQ.data?.lang}
-                  selection={selection}
-                  onSelectionChange={setSelection}
-                  clipboardPolicy={policy}
-                />
-              )}
-              {activePath && editable && (
-                <div style={{ display: 'grid', gap: 8 }}>
-                  {fileLoadBlocked && (
-                    <div className="banner banner-tone-warn" role="status">
-                      <div className="small">
-                        {fileQ.isError
-                          ? 'Could not load this file. It stays read-only until it loads.'
-                          : 'Loading this file. Editing is paused until it arrives.'}
-                      </div>
-                    </div>
-                  )}
-                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                    <Chip tone={activePath in editedFiles ? 'signal' : 'muted'}>
-                      {activePath in editedFiles ? 'edited' : 'unmodified'}
-                    </Chip>
-                    <Button size="sm" onClick={() => void exportDiff()} disabled={Object.keys(editedFiles).length === 0}>
-                      Export my changes as .diff
-                    </Button>
+              </div>
+              {fileLoadBlocked && (
+                <div className="banner banner-tone-warn" role="status" style={{ margin: '0 12px', flex: '0 0 auto' }}>
+                  <div className="small">
+                    {fileQ.isError
+                      ? 'Could not load this file. It stays read-only until it loads.'
+                      : 'Loading this file. Editing is paused until it arrives.'}
                   </div>
-                  {/* v3.6 component 3: CodeMirror lifecycle editor + durable
-                      revision autosave + level clipboard policy + bounded
-                      command runner. doc state lives in CodeMirror; the page
-                      keeps its diff/submit flow through onDocChange. */}
+                </div>
+              )}
+              <div className="cs-surface" id="ws-main" tabIndex={-1}>
+                {!activePath && (
+                  <div className="cs-empty">
+                    <EmptyState title="No file open" note="Choose a file from the repository tree." />
+                  </div>
+                )}
+                {activePath && !editable && (
+                  <CodeViewer
+                    path={activePath}
+                    content={displayContent}
+                    lang={fileQ.data?.lang}
+                    selection={selection}
+                    onSelectionChange={setSelection}
+                    clipboardPolicy={policy}
+                  />
+                )}
+                {activePath && editable && (
+                  /* v3.6 component 3: CodeMirror lifecycle editor + durable
+                     revision autosave + level clipboard policy + bounded
+                     command runner. doc state lives in CodeMirror; the page
+                     keeps its diff/submit flow through onDocChange. */
                   <WorkspaceEditor
                     serverLevel={ws.level_no}
                     workspaceId={syncWorkspaceId}
@@ -922,12 +1024,57 @@ export default function LevelWorkspace() {
                     }
                     onRetryDeadline={() => window.location.reload()}
                   />
+                )}
+              </div>
+            </div>
+            <WorkspaceDock
+              tabs={dockTabs}
+              activeTab={dockTab}
+              onTab={(id) => setDockTab(id as DockTabId)}
+              collapsed={dockCollapsed}
+              onCollapsed={setDockCollapsed}
+              width={dockWidth}
+              onWidth={setDockWidth}
+            >
+              {editable && dockTab === 'submission' && (
+                <div style={{ display: 'grid', gap: 10 }}>
+                  {artifact ? (
+                    <Chip tone="ok">{`staged: ${artifact.filename} (${artifact.kind})`}</Chip>
+                  ) : (
+                    <span className="small muted">No artifact staged yet. Submitting uses the computed draft diff. My artifacts reuses one staged earlier.</span>
+                  )}
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      onClick={() => requestSubmit(false)}
+                      disabled={wsFrozen}
+                      title={wsFrozen ? 'The level is frozen; the server has fenced this workspace.' : undefined}
+                    >
+                      Submit level
+                    </Button>
+                    <Button size="sm" onClick={() => setUploadOpen(true)} disabled={wsFrozen}>Upload artifact</Button>
+                  </div>
+                  <Button size="sm" variant="ghost" onClick={() => { setBottomTab('artifacts'); setBottomOpen(true) }}>
+                    Open my artifacts
+                  </Button>
+                  <div className="notice-inline small">
+                    Submitting locks this level: the server takes the latest saved draft or your staged artifact and you
+                    cannot return to this level afterwards.
+                  </div>
                 </div>
               )}
-            </Panel>
-
-            {!editable && flagPanelOpen && (
-              <Panel exhibit="EX-R" title="Bug report flags" className="ws-report" ariaLabel="Flag panel">
+              {editable && dockTab === 'details' && (
+                <div className="cs-facts">
+                  {detailRows.map((row) => (
+                    <div key={row.label} className="cs-facts__row">
+                      <span>{row.label}</span>
+                      <strong>{row.value}</strong>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {!editable && dockTab === 'report' && (
                 <FlagPanel
                   levelNo={n === 2 ? 2 : 1}
                   files={files}
@@ -940,47 +1087,88 @@ export default function LevelWorkspace() {
                   submitting={submitting}
                   submitError={submitError}
                 />
-              </Panel>
-            )}
-
-            {editable && (
-              <Panel exhibit="EX-B" title="Build output and submission" className="ws-report" ariaLabel="Build panel">
-                <div className="stack">
-                  <BuildPanel runnerEnabled={configQ.data ? configQ.data.runner_enabled : null} />
-                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                    {artifact ? (
-                      <Chip tone="ok">{`staged: ${artifact.filename} (${artifact.kind})`}</Chip>
-                    ) : (
-                      <span className="small muted">No artifact staged yet. Submitting uses the computed draft diff. Open My artifacts to reuse one staged earlier.</span>
-                    )}
-                    <Button size="sm" onClick={() => requestSubmit(false)} disabled={wsFrozen}>Submit level</Button>
-                    <Button
-                      size="sm"
-                      variant={artifactsOpen ? 'primary' : 'ghost'}
-                      onClick={() => setArtifactsOpen((o) => !o)}
-                      ariaPressed={artifactsOpen}
-                    >
-                      My artifacts
-                    </Button>
-                  </div>
-                  <ArtifactsPanel
-                    open={artifactsOpen}
-                    levelNo={n}
-                    refreshTick={artifactsTick}
-                    submitTargetId={artifact?.artifact_id ?? null}
-                    onUseForSubmission={useArtifactRow}
-                    onDeleted={onArtifactDeleted}
-                  />
-                  <div className="notice-inline small">
-                    Submitting locks this level: the server takes the latest saved draft or your staged artifact and you
-                    cannot return to this level afterwards.
-                  </div>
-                </div>
-              </Panel>
-            )}
+              )}
+            </WorkspaceDock>
           </div>
-        )}
-      </div>
+
+          <BottomPanel
+            open={bottomOpen}
+            onOpen={setBottomOpen}
+            tabs={bottomTabs}
+            activeTab={bottomTab}
+            onTab={(id) => setBottomTab(id as BottomTabId)}
+          >
+            {editable && bottomTab === 'build' && (
+              <BuildPanel runnerEnabled={configQ.data ? configQ.data.runner_enabled : null} />
+            )}
+            {editable && bottomTab === 'artifacts' && (
+              <ArtifactsPanel
+                open={true}
+                levelNo={n}
+                refreshTick={artifactsTick}
+                submitTargetId={artifact?.artifact_id ?? null}
+                onUseForSubmission={useArtifactRow}
+                onDeleted={onArtifactDeleted}
+              />
+            )}
+            {bottomTab === 'outbox' && (
+              <div role="region" aria-label="Offline submission outbox" style={{ display: 'grid', gap: 8 }}>
+                <span className="banner-title">{`Saved offline - ${outbox.length} submission${outbox.length === 1 ? '' : 's'} waiting for a connection`}</span>
+                {outbox.length === 0 && (
+                  <span className="small muted">No queued submissions. A submission that loses its connection while sending lands here with its attempt id.</span>
+                )}
+                <ul style={{ margin: 0, paddingLeft: 18 }}>
+                  {outbox.map((entry) => (
+                    <li key={entry.idempotencyKey} className="small">
+                      {`Level ${entry.levelNo} queued ${fmtDateTime(entry.queuedAt)}`}
+                    </li>
+                  ))}
+                </ul>
+                {outbox.length > 0 && (
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                    <Button size="sm" variant="primary" disabled={draining || !online} onClick={() => void retryQueued()}>
+                      {draining ? 'Submitting...' : 'Retry now'}
+                    </Button>
+                    {outbox.map((entry) => (
+                      <Button key={entry.idempotencyKey} size="sm" onClick={() => void removeQueued(entry)} aria-label={`Discard queued level ${entry.levelNo} submission`}>
+                        {`Discard L${entry.levelNo}`}
+                      </Button>
+                    ))}
+                    <span className="muted small">
+                      {online ? 'Connection is back; retry submits with the same attempt id.' : 'Retries start automatically when the connection returns.'}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+          </BottomPanel>
+
+          <CodespaceStatusBar
+            left={
+              <>
+                <span className="cs-status__item"><strong>{`WS-${n}`}</strong></span>
+                {ws?.repo_option && (
+                  <span className="cs-status__item">{`option ${ws.repo_option.option_key}`}</span>
+                )}
+                {editable && (
+                  <span className="cs-status__item">{`revision ${syncRevision ?? 'lease pending'}`}</span>
+                )}
+                {!editable && (
+                  <span className="cs-status__item">{`max flags ${limits.maxFlags}`}</span>
+                )}
+                <span className={`cs-status__item ${online ? 'is-online' : 'is-offline'}`}>
+                  {online ? 'online' : 'offline'}
+                </span>
+              </>
+            }
+            right={
+              <span className="cs-status__item cs-status__aux">
+                {ws?.ends_at_effective ? `level closes ${fmtDateTime(ws.ends_at_effective)}` : 'no deadline set'}
+              </span>
+            }
+          />
+        </>
+      )}
 
       <UploadDialog open={uploadOpen} levelNo={n} onClose={() => setUploadOpen(false)} onStaged={onArtifactStaged} />
 
