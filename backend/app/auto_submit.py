@@ -18,6 +18,7 @@ participants. Once the publication marker commits, the scan is a no-op.
 from __future__ import annotations
 
 import json as jsonlib
+import logging
 from datetime import timedelta
 
 from sqlalchemy import text
@@ -27,7 +28,15 @@ from .audit import audit_write
 from .db import app_session, uuid7
 from .errors import ApiError
 from .jobs import handler
+
+# PR #67 (AUD-017/REM-050) owns the shared contract under the historical
+# underscore names in app.level_submission (upstream renamed the module from
+# level_submissions.py); REM-002 Wave 1's extraction intent (worker must not
+# import a router module) is preserved — both importers draw from this
+# non-router domain module.
 from .level_submission import MAX_LOCATIONS, FlagIn, _compute_diff_from_draft, _stage_computed_diff, _validate_flag
+
+log = logging.getLogger("bughunt")
 
 # REM-021: fixed key for the singleton-scheduler pg advisory lock. Every
 # worker uses the same constant so exactly one of them holds the scheduler
@@ -227,12 +236,14 @@ def _auto_submit_one(member: dict, user_id: str, level_no: int, stage: dict) -> 
         with app_session() as s:
             payload, artifact_meta, note = _auto_payload_for(s, member, user_id, level_no, challenge_version_id, cfg)
     with app_session() as s:
-        ptr = flow.get_pointer_for_update(s, user_id)
-        if ptr is None or int(ptr["level_no"]) != level_no or str(ptr["node"]) not in ("explain", "exec"):
-            return None  # already advanced elsewhere; idempotent no-op
-        st = flow.get_level_status(s, user_id, level_no)
-        if st in flow.DONE_STATUSES:
-            return None
+        # REM-002 review M-7 (reviewer follow-up): the STAGE row is locked
+        # BEFORE the participant pointer — the same stage -> pointer order as
+        # the manual submit path (routers/levels.py) and the workspace fence.
+        # The old pointer-first order here inverted against both and re-created
+        # the exact deadline-rush AB-BA M-7 was filed against: a participant's
+        # manual submit (stage -> pointer) racing this scan for the SAME
+        # participant deadlocked, PostgreSQL aborted the manual submit, and
+        # the participant got a 500.
         stage_state = (
             s.execute(
                 text("SELECT status, results_published_at FROM app.stages WHERE id = CAST(:s AS uuid) FOR UPDATE"),
@@ -241,6 +252,12 @@ def _auto_submit_one(member: dict, user_id: str, level_no: int, stage: dict) -> 
             .mappings()
             .first()
         )
+        ptr = flow.get_pointer_for_update(s, user_id)
+        if ptr is None or int(ptr["level_no"]) != level_no or str(ptr["node"]) not in ("explain", "exec"):
+            return None  # already advanced elsewhere; idempotent no-op
+        st = flow.get_level_status(s, user_id, level_no)
+        if st in flow.DONE_STATUSES:
+            return None
         if stage_state is None or stage_state["results_published_at"] is not None:
             # The publication marker, not the bare stage status, closes the
             # auto-submit window: a released-but-unpublished stage still owes
@@ -369,7 +386,22 @@ def scan_and_submit() -> int:
                 if member is not None:
                     pending.append((dict(member), user_id, int(stage["ordinal"]), stage_info))
     for member, user_id, level_no, stage in pending:
-        result = _auto_submit_one(member, user_id, level_no, stage)
+        # REM-002 review M-10: one participant's failure must not abort the
+        # whole deadline scan (nor, via the leader-cycle exception, every
+        # later scan): a deterministic error (e.g. OSError staging an
+        # artifact on a full disk) would otherwise stall auto-submit for
+        # EVERYONE at the deadline rush. Mirrors the per-target isolation of
+        # artifacts.scan_unjudged_artifacts: log with the full traceback and
+        # continue with the remaining participants.
+        try:
+            result = _auto_submit_one(member, user_id, level_no, stage)
+        except Exception:
+            log.exception(
+                "auto-submit failed for user %s (level %s); continuing with the remaining participants",
+                user_id,
+                level_no,
+            )
+            continue
         if result is not None:
             count += 1
     return count

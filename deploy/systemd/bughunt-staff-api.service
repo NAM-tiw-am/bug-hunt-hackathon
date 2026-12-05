@@ -1,0 +1,83 @@
+[Unit]
+Description=Bug Hunt CTF staff/admin API (uvicorn app.staff_app:app)
+Documentation=file:///opt/bughunt/docs/DEPLOYMENT_RUNBOOK.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# PR #71 review finding 1 (P1): OWN OS identity for the staff API. It holds
+# the strongest credentials of the three services (admin_api + gt_author and
+# the staff token-signing root), so it must never share an account with the
+# public-facing participant process: separate user/group, plus only the
+# shared bughunt-data group for artifact downloads.
+User=bughunt-staff
+Group=bughunt-staff
+SupplementaryGroups=bughunt-data
+WorkingDirectory=/opt/bughunt/backend
+# REM-002 Wave 4 + PR #71 review F2/D-005 (resolved): the staff/admin API is
+# a SEPARATELY SUPERVISED service (never mounted inside the participant API).
+# /etc/bughunt/bughunt-staff.env holds its own credentials: DATABASE_URL_APP
+# (admin_api) + DATABASE_URL_GT (gt_author) + JWT_SECRET_STAFF (the
+# STAFF-portal token root; staff signs with this root ONLY, and the
+# participant-portal token root is deliberately absent from this unit and its
+# env file) + VERIFICATION_SECRET (the receipt/flag/audit-chain key root,
+# D-005) + ENVIRONMENT + PROFILE + FRONTEND_ORIGIN (the ADMIN origin, not the
+# participant origin) + PARTICIPANT_PORTAL_URL (cross-portal link target).
+# Loopback binding: the admin-origin gateway (Cloudflare Access tunnel /
+# reverse proxy, owner decision D-001) is the only intended route in. The
+# same-VM loopback reachability from the participant process is CLOSED by the
+# per-service users + ProtectProc=invisible here plus the owner-matching
+# ruleset deploy/firewall/staff-api-isolation.nft (D-003 resolved; see
+# deploy/firewall/README.md for install and verification steps).
+EnvironmentFile=/etc/bughunt/bughunt-staff.env
+ExecStart=/opt/bughunt/backend/.venv/bin/python -m uvicorn app.staff_app:app --host 127.0.0.1 --port 8101
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=60
+# Hardening: identical directive baseline to bughunt-api.service (review
+# finding 1 applies to all three units).
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/bughunt/data
+# Review finding 1: hide other users' processes, including their
+# /proc/<pid>/environ (this unit's env file holds the staff signing root and
+# the gt_author DSN; the participant process must not be able to read them).
+ProtectProc=invisible
+# Only the socket families the app needs: postgres over IPv4/IPv6 plus local
+# unix sockets; no netlink, no raw packet sockets.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# No Linux capabilities of any kind; nothing to inherit, nothing to regain.
+CapabilityBoundingSet=
+AmbientCapabilities=
+# Block personality() ABI switches and any writable-plus-executable page
+# (ROP/JIT hardening for a pure-CPython service).
+LockPersonality=true
+MemoryDenyWriteExecute=true
+# Allowlisted service syscall set; no 32-bit/x32 compat entry points.
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+# Kernel surface closed off: read-only /proc/sys, no module loading, no
+# kernel log access, read-only cgroupfs, no clock changes.
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+# No realtime scheduling (host DoS), no setuid/setgid file creation, and the
+# user's SysV/POSIX IPC objects are removed when the unit stops.
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RemoveIPC=true
+# New files and directories are readable by bughunt-data (artifact downloads
+# land here) and by no one else.
+UMask=0027
+# /dev is replaced by the pseudo-devices (null/zero/random/urandom): no raw
+# or character devices.
+PrivateDevices=true
+DevicePolicy=closed
+
+[Install]
+WantedBy=multi-user.target

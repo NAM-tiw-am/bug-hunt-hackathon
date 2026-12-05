@@ -470,13 +470,23 @@ def check_practice_bounds(session: Session, team_id: str) -> None:
 # --- lease creation / dispatch (§10.4, §12.5) -----------------------------------
 
 
-def _lease_ttl(now: datetime, measured_p95_s: float | None = None) -> datetime:
+def _lease_ttl(now: datetime, measured_p95_s: float | None = None, wall_limit_s: int | None = None) -> datetime:
     # §12.5: default max(120 s, 3 * measured p95 job seconds).
     ttl = (
         max(settings.execution_lease_ttl_s, int(3 * measured_p95_s))
         if measured_p95_s
         else settings.execution_lease_ttl_s
     )
+    # REM-002 review M-8: the lease must outlive the ATTEMPT, not the
+    # average. A staff-configurable wall limit reaches 3600 s while the flat
+    # TTL default is 120 s: every long attempt was recorded stale mid-run,
+    # requeued, and after the attempt ceiling dead-lettered — a deterministic
+    # self-DDoS of long official jobs. Derive the TTL from the dispatched
+    # profile's wall limit plus the full base TTL as the safety margin (the
+    # executor enforces the wall itself; the margin covers result writes and
+    # clock skew).
+    if wall_limit_s:
+        ttl = max(ttl, int(wall_limit_s) + settings.execution_lease_ttl_s)
     return now + timedelta(seconds=ttl)
 
 
@@ -611,7 +621,20 @@ def dispatch_one(session: Session, *, now: datetime | None = None) -> dict | Non
                 _judging.handle_pass_terminal_failure(session, str(row["job_id"]), "UNRESOLVABLE_INPUT")
             continue
         lease_id, nonce = str(uuid7()), uuid7().hex[:NONCE_BYTES]
-        expires = _lease_ttl(now)
+        # REM-002 review M-8: pick the wall limit that matches the attempt's
+        # task type (practice jobs run under the practice wall, everything
+        # else under the official wall).
+        wall_limit_s = None
+        if profile is not None:
+            if str(row["task_type"]).startswith("practice"):
+                wall_limit_s = profile.get("wall_limit_practice_s")
+            if wall_limit_s is None:
+                # `is not None`, not truthiness: a wall of 0 is not a
+                # legitimate value (the admin route validates ge=1) but a
+                # falsy-check would silently fall through to the official
+                # wall and mis-derive the lease TTL.
+                wall_limit_s = profile.get("wall_limit_official_s")
+        expires = _lease_ttl(now, wall_limit_s=wall_limit_s)
         try:
             session.execute(
                 text(

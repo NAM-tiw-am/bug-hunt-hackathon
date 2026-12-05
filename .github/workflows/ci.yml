@@ -144,14 +144,20 @@ jobs:
             tests: >-
               tests/test_admin_5_1_followups.py
               tests/test_feature_flags.py tests/test_penalty_snapshot_refresh.py
+          # Stack review P1 (PR #128): the auth shard also carries the
+          # subprocess process-identity pin tests, which extend the
+          # config-validation coverage (test_config.py); they boot each
+          # entrypoint in its own interpreter and need no database.
           - group: auth
             tests: >-
               tests/test_auth.py tests/test_auth_http_lifecycle.py
               tests/test_auth_security_primitives.py tests/test_root.py
               tests/test_auth_session_ownership.py tests/test_virtual_paths.py
               tests/test_argon2_bound.py tests/test_config.py
+              tests/test_process_identity.py
               tests/test_flag_hygiene.py tests/test_per_family_rekey.py
               tests/test_packaging_flag_bootstrap.py
+              tests/test_portal_isolation.py tests/test_auth_portal_gate.py
           - group: evaluator
             tests: >-
               tests/test_security_dependencies.py tests/test_evaluator_handlers.py tests/test_evaluator_level_selection.py
@@ -161,6 +167,7 @@ jobs:
           - group: participant
             tests: >-
               tests/test_participant_challenges.py
+              tests/test_participant_surface.py
               tests/test_participant_leaderboard_results.py
               tests/test_participant_public_state.py
               tests/test_participant_review_announcements.py
@@ -178,6 +185,7 @@ jobs:
               tests/test_admin_managed_accounts.py tests/test_storage_adapter.py
               tests/test_storage_sessions.py
               tests/test_rules_version_bump.py
+              tests/test_staff_readiness.py
           - group: flow-and-workers
             tests: >-
               tests/test_flow_uploads.py tests/test_flow_gates.py
@@ -185,7 +193,7 @@ jobs:
               tests/test_level_submission_flag_contract.py
               tests/test_flow_auto_submit.py tests/test_scoring.py
               tests/test_idempotency.py tests/test_gt_isolation.py
-              tests/test_seed_reset_safety.py
+              tests/test_seed_reset_safety.py tests/test_db_role_grants.py
               tests/test_flow_uniqueness_event_scope.py
               tests/test_worker_jobs.py tests/test_worker_flow.py
               tests/test_worker_auto_submit.py
@@ -317,6 +325,57 @@ jobs:
           python -m coverage combine coverage-data
           python -m coverage report --fail-under=80
 
+  # ------------------------------------------------- process isolation -----
+  # REM-002 Wave 1: structural participant/GT process-isolation tests. These
+  # run the participant app in subprocesses and assert the fail-closed
+  # startup, the import-graph and route-registry boundaries, and the gt
+  # import allowlist. NO database is needed (dummy URLs, engines never
+  # connected), so there is no postgres service here.
+  process-isolation:
+    name: Process isolation (participant app GT-free)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (actions/checkout)
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0 (actions/setup-python)
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: backend/requirements*.txt
+      - name: Cache backend virtualenv
+        id: backend-venv
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0 (actions/cache)
+        with:
+          path: backend/.venv
+          key: backend-venv-${{ runner.os }}-py3.12-v2-${{ hashFiles('backend/requirements.txt', 'backend/requirements-dev.txt') }}
+      - name: Create backend virtualenv
+        if: steps.backend-venv.outputs.cache-hit != 'true'
+        run: |
+          python -m venv backend/.venv
+          backend/.venv/bin/pip install --upgrade 'pip>=26.2.0'
+          backend/.venv/bin/pip install -r backend/requirements.txt -r backend/requirements-dev.txt
+      - name: Activate backend virtualenv
+        run: echo "$PWD/backend/.venv/bin" >> "$GITHUB_PATH"
+      - name: Run process-isolation tests (no database required)
+        run: |
+          cd backend
+          # -rs surfaces every skip reason in the log (review-audit round 1):
+          # the artifact-probe gates in these suites defer loudly while the
+          # split lands, and the report must show WHICH tests deferred and
+          # WHY - a silently-ignored skip must never read as coverage.
+          python -m pytest tests/test_process_isolation.py tests/test_adversarial_isolation.py tests/test_deploy_hardening.py -q -rs --timeout=120
+          # Live deploy-time evidence run (non-DB checks; artifact scan skips
+          # without a build; DB probes skip without PostgreSQL):
+          python3 ../scripts/verify_split.py --no-write
+      # REM-002 Wave 4: compose manifest assertion — the split stack must be
+      # wired in the manifest itself (api = participant app with no GT env,
+      # staff-api with no published port, EVALUATOR_SPLIT dead).
+      # scripts/check_no_evaluator_split.sh --compose-check YAML-parses
+      # docker-compose.yml + Dockerfile directly (assertions on the service
+      # env/entrypoints; no docker daemon or containers involved).
+      - name: Compose manifest assertion (REM-002 split stack)
+        run: bash scripts/check_no_evaluator_split.sh --compose-check
+
   # ------------------------------------------------------------- backend e2e ---
   # NOTE: this job's name is the branch-protection required check
   # "Backend e2e journey (live stack)" on main, and required checks are
@@ -349,11 +408,15 @@ jobs:
     env:
       CI_DB: bughunt
       PGPORT: 5433
+      # Seed/operator defaults. The three runtime processes below each get
+      # their OWN role DSN inline (app_api / admin_api+gt_author /
+      # evaluator_app+gt_reader); DATABASE_URL_GT is deliberately NOT set at
+      # job level — seed derives the gt_author DSN itself, and the
+      # participant process must never see a GT variable (fail-closed boot).
       DATABASE_URL_APP: postgresql+psycopg://app_api:app_api_dev@127.0.0.1:5433/bughunt
-      DATABASE_URL_GT: postgresql+psycopg://gt_admin:gt_admin_dev@127.0.0.1:5433/bughunt
       # F-D-06/07 (DB-5): seed.py --reset runs its TRUNCATE statements on the
       # privileged owner connection (pgadmin, trust auth in the service
-      # container); the app_api runtime role no longer holds TRUNCATE.
+      # container); no runtime role holds TRUNCATE.
       DATABASE_URL_ADMIN: postgresql+psycopg://pgadmin@127.0.0.1:5433/bughunt
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (actions/checkout)
@@ -392,22 +455,56 @@ jobs:
         run: |
           cd backend
           python seed.py --reset
-      - name: Start API and worker
+      - name: Start the split stack (participant :8100, staff :8101, evaluator worker)
         run: |
           cd backend
-          python -m uvicorn app.main:app --host 127.0.0.1 --port 8100 > /tmp/api.log 2>&1 &
-          python worker.py > /tmp/worker.log 2>&1 &
-      - name: Wait for API health
+          # Participant API — its startup validation fails closed if ANY GT/
+          # admin env name reaches it, so those are stripped (env -u) exactly
+          # like scripts/run_dev.sh does. VERIFICATION_SECRET (PR #71 review /
+          # D-005) is set on ALL THREE processes — the audit-chain family keys
+          # off it, and a worker-only setting would mint chain links the APIs
+          # cannot verify (mixed roots break release-time chain verification).
+          nohup env -u DATABASE_URL_GT -u DATABASE_URL_ADMIN \
+            -u JWT_SECRET_STAFF -u JWT_SECRET_STAFF_ROTATED \
+            DATABASE_URL_APP="postgresql+psycopg://app_api:app_api_dev@127.0.0.1:5433/bughunt" \
+            VERIFICATION_SECRET="dev-verification-secret-not-for-production-0123456789abcdef" \
+            python -m uvicorn app.participant_app:app --host 127.0.0.1 --port 8100 > /tmp/participant-api.log 2>&1 &
+          # Staff/admin API — app side on admin_api, GT authoring on gt_author
+          # (REM-002 Wave 3 role matrix; passwords are the ci_bootstrap_db.sh
+          # dev defaults, re-synced from the *_PASSWORD envs when set).
+          nohup env -u DATABASE_URL_ADMIN \
+            DATABASE_URL_APP="postgresql+psycopg://admin_api:admin_api_dev@127.0.0.1:5433/bughunt" \
+            DATABASE_URL_GT="postgresql+psycopg://gt_author:gt_author_dev@127.0.0.1:5433/bughunt" \
+            VERIFICATION_SECRET="dev-verification-secret-not-for-production-0123456789abcdef" \
+            python -m uvicorn app.staff_app:app --host 127.0.0.1 --port 8101 > /tmp/staff-api.log 2>&1 &
+          # Evaluator worker — app side on evaluator_app, GT read-only on
+          # gt_reader (identity pinning refuses any other pair).
+          # VERIFICATION_SECRET (PR #71 review / D-005): the worker's keyed
+          # outputs (receipt codes, flag hashes, audit-chain links) derive
+          # from the verification root, and its boot gate requires the
+          # variable in every environment — the dev-marked default matches
+          # scripts/run_dev.sh (the production gate refuses this spelling).
+          nohup env -u DATABASE_URL_ADMIN \
+            DATABASE_URL_APP="postgresql+psycopg://evaluator_app:evaluator_app_dev@127.0.0.1:5433/bughunt" \
+            DATABASE_URL_GT="postgresql+psycopg://gt_reader:gt_reader_dev@127.0.0.1:5433/bughunt" \
+            VERIFICATION_SECRET="dev-verification-secret-not-for-production-0123456789abcdef" \
+            python evaluator_worker.py > /tmp/worker.log 2>&1 &
+      - name: Wait for API health (both origins)
         run: |
-          for i in $(seq 1 30); do
-            curl -f http://127.0.0.1:8100/health >/dev/null 2>&1 && exit 0
-            sleep 1
-          done
-          echo "API did not become healthy" >&2
-          tail -n 50 /tmp/api.log
-          exit 1
+          wait_for() {
+            local port="$1" log="$2"
+            for i in $(seq 1 30); do
+              curl -f "http://127.0.0.1:$port/health" >/dev/null 2>&1 && return 0
+              sleep 1
+            done
+            echo "API on port $port did not become healthy" >&2
+            tail -n 50 "$log" >&2
+            exit 1
+          }
+          wait_for 8100 /tmp/participant-api.log
+          wait_for 8101 /tmp/staff-api.log
       - name: Run e2e journey (exits nonzero on any failure, see docstring in scripts/e2e_journey.py)
-        run: python scripts/e2e_journey.py
+        run: python scripts/e2e_journey.py --base http://127.0.0.1:8100 --staff-base http://127.0.0.1:8101
         # the journey script itself exits nonzero on failure
       # The four-level journey (scripts/four_level_journey.py) is contracted to
       # run against a freshly seeded database: it drives event -> ready -> live
@@ -421,13 +518,18 @@ jobs:
           cd backend
           python seed.py --reset
       - name: Run four-level journey with per-ticket L3/L4 scoring assertions
-        run: python scripts/four_level_journey.py
+        run: python scripts/four_level_journey.py --base http://127.0.0.1:8100 --staff-base http://127.0.0.1:8101
       # PDF-NIT-35: a hung or failing journey used to leave no server-side
-      # diagnostics (the health step above tails /tmp/api.log only on the boot
-      # path). Dump the last 100 log lines whenever any earlier step failed.
-      - name: Dump API log tail (on failure)
+      # diagnostics (the health step above tails the split-stack API logs only
+      # on the boot path). Dump the last 100 log lines whenever any earlier
+      # step failed. REM-002 split stack: the participant API (:8100) and the
+      # staff API (:8101) each keep their own log, so both are tailed here,
+      # alongside the evaluator worker's log.
+      - name: Dump API log tails (on failure)
         if: failure()
-        run: tail -n 100 /tmp/api.log 2>/dev/null || true
+        run: |
+          tail -n 100 /tmp/participant-api.log 2>/dev/null || true
+          tail -n 100 /tmp/staff-api.log 2>/dev/null || true
       - name: Dump worker log tail (on failure)
         if: failure()
         run: tail -n 100 /tmp/worker.log 2>/dev/null || true
@@ -592,24 +694,18 @@ jobs:
       GT_ADMIN_PASSWORD: smoke-gt-admin-password
       SCHEDULER_PASSWORD: smoke-scheduler-password
       JWT_SECRET: smoke-jwt-secret-0123456789abcdef0123456789abcdef
-      # Split-stack compose requirements, carried from slice 4 (the backend
-      # split, PR #128) so the two slices never drift: docker-compose.yml on
-      # THIS branch already marks these required via ${VAR:?} interpolation
-      # (api + staff-api + worker), so this job must provide dev-marked
-      # values or every compose subcommand fails at interpolation time.
-      # Values are character-for-character identical to PR #128's
-      # container-smoke env block.
-      # VERIFICATION_SECRET (PR #71 review / D-005): the receipt/flag/
-      # audit-chain key root shared by all three runtime services; same dev
-      # marker the e2e job uses, and the production gate refuses this
+      # VERIFICATION_SECRET (PR #71 review / D-005): docker-compose.yml marks
+      # it required on all three services (${VAR:?} interpolation), so this
+      # job must provide a dev-marked value too or every compose subcommand
+      # (build/up/logs/down) fails at interpolation time. Same dev marker the
+      # e2e job and scripts/run_dev.sh use; the production gate refuses this
       # spelling by rule.
       VERIFICATION_SECRET: smoke-verification-secret-not-for-production-0123456789abcdef
       # JWT_SECRET_STAFF (REM-002): the staff-api service requires its own
       # signing root (${VAR:?}); dev-marked like the participant root above.
       JWT_SECRET_STAFF: smoke-jwt-secret-staff-not-for-production-0123456789abcdef
-      # STAFF_FRONTEND_ORIGIN (REM-002 Wave 4): the staff-api's CORS origin
-      # for the staff SPA; the compose staff-frontend service serves it on
-      # :5174.
+      # STAFF_FRONTEND_ORIGIN (REM-002 Wave 4): the staff-api's CORS origin for
+      # the staff SPA; the compose staff-frontend service serves it on :5174.
       STAFF_FRONTEND_ORIGIN: http://localhost:5174
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (actions/checkout)

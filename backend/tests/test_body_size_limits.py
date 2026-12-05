@@ -7,7 +7,7 @@ import json
 
 import pytest
 from app.config import settings
-from app.main import BodySizeLimitMiddleware
+from app.http_stack import BodyLimitMiddleware
 
 
 def _run_middleware(headers, chunks, *, path: str = "/v1/auth/login"):
@@ -47,7 +47,7 @@ def _run_middleware(headers, chunks, *, path: str = "/v1/auth/login"):
         "client": ("testclient", 1234),
         "server": ("testserver", 80),
     }
-    asyncio.run(BodySizeLimitMiddleware(inner)(scope, receive, send))
+    asyncio.run(BodyLimitMiddleware(inner)(scope, receive, send))
     return messages, captured
 
 
@@ -154,7 +154,7 @@ def test_streamed_over_limit_reuses_outer_request_id():
         "server": ("testserver", 80),
         "state": {"request_id": "outer-middleware-id"},
     }
-    asyncio.run(BodySizeLimitMiddleware(inner)(scope, receive, send))
+    asyncio.run(BodyLimitMiddleware(inner)(scope, receive, send))
     status, headers, body = _response(messages)
     _assert_envelope(status, headers, body, "PAYLOAD_TOO_LARGE")
     # The envelope's request_id (and the x-request-id header the middleware
@@ -166,7 +166,7 @@ def test_response_started_guard_prevents_double_response():
     """If a future route ever starts its response before the body limit fires,
     the guard must not emit a second (illegal) response start; the original
     _BodyTooLarge propagates instead."""
-    from app.main import BodySizeLimitMiddleware, _BodyTooLarge
+    from app.http_stack import BodyLimitMiddleware, _BodyTooLarge
 
     async def receive():
         return {"type": "http.request", "body": b"z" * (settings.max_body_bytes + 1), "more_body": False}
@@ -196,7 +196,7 @@ def test_response_started_guard_prevents_double_response():
         "server": ("testserver", 80),
     }
     with pytest.raises(_BodyTooLarge):
-        asyncio.run(BodySizeLimitMiddleware(inner)(scope, receive, send))
+        asyncio.run(BodyLimitMiddleware(inner)(scope, receive, send))
     # Exactly one response start reached the server, from the app itself.
     starts = [m for m in sent if m["type"] == "http.response.start"]
     assert len(starts) == 1 and starts[0]["status"] == 200
@@ -210,9 +210,12 @@ def test_body_too_large_is_base_exception_on_purpose():
     ``_BodyTooLarge(Exception)`` definition made which class was live depend
     on definition order (review F5); with a single definition left, this pins
     that choice so a reintroduced Exception variant cannot silently win."""
-    import app.main as main_module
+    # REM-002 Wave 4: the guard moved from the retired app/main.py shim into
+    # app.http_stack.py (the split apps share one stack), so the pin targets
+    # the live module.
+    import app.http_stack as http_stack
 
-    assert not issubclass(main_module._BodyTooLarge, Exception)
+    assert not issubclass(http_stack._BodyTooLarge, Exception)
 
 
 def test_normal_request_processing_is_preserved(client):
