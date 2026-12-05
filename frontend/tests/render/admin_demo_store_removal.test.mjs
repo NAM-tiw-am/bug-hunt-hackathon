@@ -12,8 +12,10 @@
 // repo-wide pins:
 //   1. the legacy bhctf.admin.workspace.v1 key survives only inside the
 //      shell's one-time purge (never read, never rendered),
-//   2. every sidebar target in AdminShell.tsx is a route App.tsx actually
-//      mounts, so the organizer sidebar can never link a dead page again.
+//   2. every sidebar target in AdminShell.tsx is a route StaffApp.tsx
+//      actually mounts, so the organizer sidebar can never link a dead page
+//      again (REM-002 Wave 4 split the old App.tsx into ParticipantApp.tsx
+//      + StaffApp.tsx; the admin routes live in StaffApp.tsx).
 //
 // SSR tier: prefetch is test-owned; the query-contract test pins the pages'
 // real queryFn literals AND the shared provider's ['admin-events'] literals
@@ -36,7 +38,9 @@ import {
 } from './harness.mjs'
 
 const SRC_ROOT = fileURLToPath(new URL('../../src', import.meta.url))
-const APP_SRC = join(SRC_ROOT, 'App.tsx')
+// REM-002 Wave 4: the admin route table lives in StaffApp.tsx after the
+// participant/staff app split retired the old App.tsx entry.
+const APP_SRC = join(SRC_ROOT, 'StaffApp.tsx')
 const SHELL_SRC = join(SRC_ROOT, 'admin/AdminShell.tsx')
 const SELECTED_EVENT_SRC = join(SRC_ROOT, 'admin/SelectedEvent.tsx')
 const OVERVIEW_SRC = join(SRC_ROOT, 'pages/admin/Overview.tsx')
@@ -217,7 +221,7 @@ test('the old /admin/event-config route mounts the real Setup page', async () =>
   )
 })
 
-test('every sidebar target in AdminShell is a route App.tsx mounts', async () => {
+test('every sidebar target in AdminShell is a route StaffApp.tsx mounts', async () => {
   const appSrc = await readFile(APP_SRC, 'utf8')
   const shellSrc = await readFile(SHELL_SRC, 'utf8')
   // Collect the sidebar NavItem targets (to: '/admin/...') from the shell.
@@ -231,7 +235,7 @@ test('every sidebar target in AdminShell is a route App.tsx mounts', async () =>
     const suffix = target.replace(/^\//, '')
     assert.ok(
       new RegExp(`path=["']${suffix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}["']`).test(appSrc),
-      `the sidebar link /admin${target} must have a mounted route (path="${suffix}") in App.tsx`,
+      `the sidebar link /admin${target} must have a mounted route (path="${suffix}") in StaffApp.tsx`,
     )
   }
 })

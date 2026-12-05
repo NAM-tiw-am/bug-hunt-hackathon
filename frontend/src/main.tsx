@@ -15,7 +15,9 @@ import '@fontsource/ibm-plex-mono/500.css'
 import '@fontsource/ibm-plex-mono/600.css'
 
 import './styles/app.css'
-import App from './App'
+// REM-002 Wave 4: the participant entry (index.html → dist/participant).
+// The staff entry is src/staff-main.tsx (admin.html → dist/staff).
+import ParticipantApp from './ParticipantApp'
 import { AuthProvider } from './lib/auth'
 
 const queryClient = new QueryClient({
@@ -33,7 +35,7 @@ createRoot(document.getElementById('root')!).render(
     <QueryClientProvider client={queryClient}>
       <BrowserRouter>
         <AuthProvider>
-          <App />
+          <ParticipantApp />
         </AuthProvider>
       </BrowserRouter>
     </QueryClientProvider>

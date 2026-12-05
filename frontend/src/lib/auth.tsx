@@ -8,9 +8,18 @@ export function homePathFor(role: Role): string {
   // Participants land on the server-driven Dashboard; the former demo arena
   // prototype (VITE_ARENA_DEMO) was removed from the module graph entirely,
   // so no build path can route real participants into sample data.
+  //
+  // REM-002 PR final R3 (reviewer 4 F-7): staff console paths ('/review',
+  // '/admin') no longer live in this SHARED module (it ships in the public
+  // participant artifact): the participant SPA has no such routes. Since the
+  // PR #71 review (finding 4) the SERVER also refuses a valid staff
+  // credential at the participant login with 403 AUTH_WRONG_PORTAL (the
+  // portal-handoff UI lands with the wrong-portal-notices slice, which
+  // renders the notice for that code), so the staff-role branch below is unreachable
+  // belt-only: it exists so a future regression still lands somewhere sane
+  // instead of crashing on a missing route.
   if (role === 'participant') return '/dashboard'
-  if (role === 'reviewer') return '/review'
-  return '/admin'
+  return '/'
 }
 
 interface AuthContextValue {
