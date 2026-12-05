@@ -484,6 +484,15 @@ jobs:
       - name: Build frontend (tsc -b + participant and staff artifacts)
         run: npm run build
         working-directory: frontend
+      # Stack review P2 (PR #127): `npm run build` only typechecks the SPA
+      # tsconfig project (tsconfig.app.json includes src/) - the Pages
+      # Functions under frontend/functions/ run in production but were never
+      # compiled by this gate, so a green build proved nothing about them.
+      # Typecheck them as their own gate (tsconfig.functions.json +
+      # @cloudflare/workers-types for the PagesFunction runtime globals).
+      - name: Typecheck Pages Functions (tsc --noEmit -p tsconfig.functions.json)
+        run: npm run typecheck:functions
+        working-directory: frontend
       # Review-audit round 1: the scanners' --self-test modes are cheap and
       # exercise the matcher logic (bundler-style fixtures, allowlist
       # suffix-collision evasion, stale-artifact cases) on every run, so the
