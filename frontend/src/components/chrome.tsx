@@ -4,6 +4,22 @@ import { useAuth, homePathFor } from '../lib/auth'
 import { Button, LoadingShell, Panel, Chip } from '../ui/components'
 import { ShieldIcon } from '../ui/icons'
 
+// REM-002 Wave 4 (WAVE_PLAN §8 amendment 7 / PLAN_REVIEW M4): this shared
+// chrome ships in the PUBLIC participant artifact, so it carries
+// PARTICIPANT-ONLY navigation. The reviewer/admin nav lives in
+// src/staff/chrome.tsx (staff-only import graph) and the admin sidebar in
+// src/admin/AdminShell.tsx.
+//
+// PR final R3 (reviewer 4 F-7) - what the CI participant-artifact scan
+// (scripts/check_participant_bundle.sh) actually enforces on the built
+// bytes: the module markers pages/admin, pages/review, AdminShell,
+// GroundTruth, ground-truth, staff-main, StaffApp, admin.html, the API path
+// markers /v1/review and /v1/admin (allowlist-gated), the SPA route markers
+// /review and /admin, and sourceMappingURL. Do not add any of those here; do
+// not add staff routes or labels - roleLabel's generic role names
+// ('Reviewer'/'Organizer'/'Admin') are display strings, not routes, and stay
+// allowed by policy.
+
 export function Wordmark({ to = '/' }: { to?: string }) {
   return (
     <Link to={to} className="wordmark">
@@ -98,25 +114,30 @@ export function SiteFooter() {
   )
 }
 
+// Participant console navigation (the only nav in the shared chrome).
+// OWNER DECISION (post-slice-7 review round): the FULL participant navigation
+// is RESTORED exactly as it was before the split reduction - Dashboard,
+// Submissions, Results, Leaderboard, Account - so the workspace /
+// submissions / results / leaderboard flows are standing sidebar
+// destinations again. What does NOT come back are the reviewer/admin entries
+// of the pre-split NAV: they live in the staff-only chrome
+// (src/staff/chrome.tsx + src/admin/AdminShell.tsx) because this module
+// ships in the public participant artifact and the CI participant-bundle
+// scan greps the built bytes for staff markers (/review and /admin SPA route
+// markers included). Participants land on the server-driven dashboard; the
+// demo arena prototype was removed from the module graph entirely (v3.6
+// component 3), so no build path can route participants into sample data.
 const NAV: Record<string, { to: string; label: string; roles: string[] }[]> = {
   '/app': [
-    // Participants land on the server-driven dashboard; the demo arena
-    // prototype was removed from the module graph (v3.6 component 3).
     { to: '/dashboard', label: 'Dashboard', roles: ['participant'] },
     { to: '/app/submissions', label: 'Submissions', roles: ['participant'] },
     { to: '/app/results', label: 'Results', roles: ['participant'] },
     { to: '/app/leaderboard', label: 'Leaderboard', roles: ['participant'] },
     { to: '/app/account', label: 'Account', roles: ['participant'] },
   ],
-  '/review': [{ to: '/review', label: 'Review queue', roles: ['reviewer'] }],
-  '/admin': [
-    { to: '/admin', label: 'Operations', roles: ['organizer', 'admin'] },
-    { to: '/admin/challenges', label: 'Challenges', roles: ['organizer', 'admin'] },
-    { to: '/admin/participants', label: 'Participants', roles: ['organizer', 'admin'] },
-  ],
 }
 
-export function ConsoleShell({ area, children, aside }: { area: '/app' | '/review' | '/admin'; children: ReactNode; aside?: ReactNode }) {
+export function ConsoleShell({ area, children, aside }: { area: '/app'; children: ReactNode; aside?: ReactNode }) {
   const { user, logout } = useAuth()
   const items = NAV[area] ?? []
   return (
@@ -125,7 +146,7 @@ export function ConsoleShell({ area, children, aside }: { area: '/app' | '/revie
       <header className="topbar">
         <div className="wrap-wide topbar-inner">
           <Wordmark />
-          <nav className="topnav" aria-label={`${area === '/admin' ? 'Admin' : area === '/review' ? 'Review' : 'Participant'} console`}>
+          <nav className="topnav" aria-label="Participant console">
             {items.map((i) => (
               <NavLink key={i.to} to={i.to} end={i.to === area}>
                 {i.label}
@@ -206,7 +227,7 @@ export function RequireRole({
               {user.role} role.
             </p>
             <p className="muted small">
-              Use the Open console link above to reach the area that matches your role, or sign out and sign in with
+              Use the browser back button or the wordmark to return to the home page; staff consoles live on the separate staff portal, or sign out and sign in with
               the right account.
             </p>
           </Panel>

@@ -26,9 +26,9 @@ export default function AdminLogin() {
       // admins on /admin (staffHomePathFor - staff-only import graph, PR
       // final R3). Participants sign in on the public participant artifact
       // instead; since PR #71 review finding 4 the SERVER refuses a
-      // participant credential here with 403 AUTH_WRONG_PORTAL (rendered as
-      // the handoff notice above), so this client-side role check is a
-      // belt-only fallback.
+      // participant credential here with 403 AUTH_WRONG_PORTAL (the
+      // portal-handoff notice for it lands with the wrong-portal-notices
+      // slice), so this client-side role check is a belt-only fallback.
       if (res.user.role !== 'admin' && res.user.role !== 'organizer' && res.user.role !== 'reviewer') {
         setError(new ApiRequestError({ code: 'AUTH_FORBIDDEN', serverMessage: 'This account does not have staff access.' }))
         return
