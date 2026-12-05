@@ -11,6 +11,18 @@
 
 ---
 
+> **Fourth-renumber addendum (2026-12-05, post-merge delivery pass).** The §3/§5/§8
+> citations of `0029_db4_constraint_hardening.sql` / `0030_db4_tenant_scoped_email.sql`
+> are pre-fourth-renumber historical record: merging current main consumed one more slot
+> (the `0029_level_ticket_results.sql` rename chain), moving the pair one slot each to
+> **`0030_db4_constraint_hardening.sql` / `0031_db4_tenant_scoped_email.sql`**, the probe
+> index to **`0032_users_login_email_probe_index.sql`**, and adding the DB-4 completion
+> migration **`0033_submissions_idempotency_event_scope.sql`** (PR-75 fresh-context review
+> F-5: event-scope the submission idempotency replay key). Full chain tail and the
+> load-bearing glob-order rationale live in STATUS.md's fourth-renumber box and
+> MIGRATION_RUNBOOK.md's renumber addendum; no prose above is rewritten (D-3 keeps the
+> lineage in the files' own headers).
+
 ## 1. Goals & non-goals
 
 **Goals (SP §1, §3.1; TODO.md:127–128):**

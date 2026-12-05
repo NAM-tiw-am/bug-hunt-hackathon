@@ -110,6 +110,16 @@ tree's live chain tail is `0025_event_scoped_flow_uniqueness` → `0026_level_ar
 after `0029_level_ticket_results.sql`). References elsewhere in this file and WAVE_LOG that
 say 0029/0030/0031 or `0026_level_ticket_results` are pre-renumber historical record.
 
+**Post-merge chain completion (2026-12-05, upstream delivery pass):** the live chain tail now
+ends `→ 0033_submissions_idempotency_event_scope` - the DB-4 completion migration recorded by
+the PR-75 fresh-context review (F-5): the submission idempotency replay key was the one
+participant write contract still keyed on the author alone after 0025, so a multi-membership
+account reusing a client key across events was answered with the OTHER event's receipt. 0033
+replaces the key with `ux_submissions_event_author_idempotency UNIQUE
+(event_id, author_id, idempotency_key)` (strictly weaker than 0001's per-author key, so no
+existing row violates it). The delivered tree's migration chain is therefore 33 files,
+`0001`-`0033` (MIGRATION_RUNBOOK §2 item 9 carries the provenance).
+
 ## Wave 3 activation addendum (2026-12-04, session wave3-activation)
 
 - Owner directive received 2026-12-04: "Fix everything in DB-4 scope - find the best fix,
