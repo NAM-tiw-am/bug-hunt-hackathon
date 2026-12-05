@@ -22,7 +22,7 @@ Four levels (find → trace cross-file → repair+side-quests → tests/docs), t
 
 ## F. Local end-to-end run plan (verified this round on this machine)
 
-1. `scripts/dev_db.sh` (PG17, 127.0.0.1:5434) → 2. `scripts/migrate.sh` (33 files, 0001-0033; the legacy duplicate 0005 pair is preserved by design; no 0016) → 3. `cd backend && python3 seed.py --reset` → 4. `uvicorn app.main:app --port 8100` + `python3 worker.py` → 5. `python3 ../scripts/e2e_journey.py` (historical 96/96 at the audited commit — 46 v1-loop plus 50 four-level; today's split stack runs 105 participant + 177 four-level checks) → 6. `cd frontend && npm ci && npm run dev` (5173). Plus this round: `scripts/four_level_journey.py` (new, committed on the audit branch) walks the shipped flow; P0 acceptance: AUD-001..004 fixed with tests; P1: AUD-005..010.
+1. `scripts/dev_db.sh` (PG17, 127.0.0.1:5434) → 2. `scripts/migrate.sh` (34 files, 0001-0034; the legacy duplicate 0005 pair is preserved by design; no 0016) → 3. `cd backend && python3 seed.py --reset` → 4. `uvicorn app.main:app --port 8100` + `python3 worker.py` → 5. `python3 ../scripts/e2e_journey.py` (historical 96/96 at the audited commit — 46 v1-loop plus 50 four-level; today's split stack runs 105 participant + 177 four-level checks) → 6. `cd frontend && npm ci && npm run dev` (5173). Plus this round: `scripts/four_level_journey.py` (new, committed on the audit branch) walks the shipped flow; P0 acceptance: AUD-001..004 fixed with tests; P1: AUD-005..010.
 
 ## G. Human decisions required — `discovery/question-bank.md` (8 questions, DEC-1..8 incl. delete-vs-wire the mock twin, Option B fate, handbook rewrite, coverage 65 vs 85).
 
