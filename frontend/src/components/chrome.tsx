@@ -115,23 +115,31 @@ export function SiteFooter() {
 }
 
 // Participant console navigation (the only nav in the shared chrome).
-// REDUCED SURFACE (split decision, slice 7): the sidebar carries only the
-// Dashboard and Account entries. The workspace / submissions / results /
-// leaderboard flows stay mounted as server-driven routes (deep links and
-// the level flows keep working; nothing was deleted from the router), but
-// they are no longer surfaced as standing sidebar destinations - the
-// in-flow navigations inside pages and the dashboard remain the way in.
-// Participants land on the server-driven dashboard; the demo arena
-// prototype was removed from the module graph entirely (v3.6 component 3),
-// so no build path can route participants into sample data.
-const PARTICIPANT_NAV: { to: string; label: string }[] = [
-  { to: '/dashboard', label: 'Dashboard' },
-  { to: '/app/account', label: 'Account' },
-]
+// OWNER DECISION (post-slice-7 review round): the FULL participant navigation
+// is RESTORED exactly as it was before the split reduction - Dashboard,
+// Submissions, Results, Leaderboard, Account - so the workspace /
+// submissions / results / leaderboard flows are standing sidebar
+// destinations again. What does NOT come back are the reviewer/admin entries
+// of the pre-split NAV: they live in the staff-only chrome
+// (src/staff/chrome.tsx + src/admin/AdminShell.tsx) because this module
+// ships in the public participant artifact and the CI participant-bundle
+// scan greps the built bytes for staff markers (/review and /admin SPA route
+// markers included). Participants land on the server-driven dashboard; the
+// demo arena prototype was removed from the module graph entirely (v3.6
+// component 3), so no build path can route participants into sample data.
+const NAV: Record<string, { to: string; label: string; roles: string[] }[]> = {
+  '/app': [
+    { to: '/dashboard', label: 'Dashboard', roles: ['participant'] },
+    { to: '/app/submissions', label: 'Submissions', roles: ['participant'] },
+    { to: '/app/results', label: 'Results', roles: ['participant'] },
+    { to: '/app/leaderboard', label: 'Leaderboard', roles: ['participant'] },
+    { to: '/app/account', label: 'Account', roles: ['participant'] },
+  ],
+}
 
-export function ConsoleShell({ children, aside }: { children: ReactNode; aside?: ReactNode }) {
+export function ConsoleShell({ area, children, aside }: { area: '/app'; children: ReactNode; aside?: ReactNode }) {
   const { user, logout } = useAuth()
-  const items = PARTICIPANT_NAV
+  const items = NAV[area] ?? []
   return (
     <div>
       <a className="skip-link" href="#main">Skip to content</a>
@@ -140,7 +148,7 @@ export function ConsoleShell({ children, aside }: { children: ReactNode; aside?:
           <Wordmark />
           <nav className="topnav" aria-label="Participant console">
             {items.map((i) => (
-              <NavLink key={i.to} to={i.to}>
+              <NavLink key={i.to} to={i.to} end={i.to === area}>
                 {i.label}
               </NavLink>
             ))}

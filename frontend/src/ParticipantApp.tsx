@@ -63,7 +63,7 @@ export default function ParticipantApp() {
         path="/dashboard"
         element={
           <RequireRole roles={['participant']}>
-            <ConsoleShell>
+            <ConsoleShell area="/app">
               <Dashboard />
             </ConsoleShell>
           </RequireRole>
@@ -87,7 +87,7 @@ export default function ParticipantApp() {
         path="/level/:levelNo"
         element={
           <RequireRole roles={['participant']}>
-            <ConsoleShell>
+            <ConsoleShell area="/app">
               <Routes>
                 <Route path="explain" element={<LevelExplain />} />
                 <Route path="rules" element={<LevelRules />} />
@@ -106,7 +106,7 @@ export default function ParticipantApp() {
         path="/app"
         element={
           <RequireRole roles={['participant']}>
-            <ConsoleShell>
+            <ConsoleShell area="/app">
               <Routes>
                 <Route index element={<Navigate to="/dashboard" replace />} />
                 <Route path="workspace" element={<WorkspaceRedirect />} />
