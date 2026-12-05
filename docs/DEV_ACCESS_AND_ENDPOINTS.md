@@ -216,7 +216,7 @@ docker exec -i bug-hunt-hackathon-staff-api-1 python - --level 4 < scripts/check
 # or: backend/.venv/bin/python scripts/checkout_level4_workspace.py [--email user@example.com] [--dry-run]
 ```
 
-What these do (dev shortcut): lock repo, mark previous levels submitted for selected participants, move pointer to target level `explain`, activate target stage and open a 2-hour window. After that open `/level/{n}/explain` then `/level/{n}/run`.
+What these do (dev shortcut): accept rules for the participant(s), lock repo, mark previous levels submitted, move pointer to target level `exec` (direct workspace) by default, activate target stage and open a 2-hour window. After that open `/level/{n}/run` directly (or `/level/{n}/explain`). Use `--node explain` if you want the explain page first.
 
 ## 9. Quick smoke (example)
 

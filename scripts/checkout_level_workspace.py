@@ -128,10 +128,26 @@ def activate_stage(s, event_id: str, level_no: int) -> str:
     return str(stage["id"])
 
 
-def move_participant_to_level(s, event_id: str, user_id: str, level_no: int) -> None:
+def ensure_rules_accepted(s, event_id: str, user_id: str) -> None:
+    ev = s.execute(text("SELECT rules_version FROM app.events WHERE id=CAST(:e AS uuid)"), {"e": event_id}).mappings().first()
+    if not ev:
+        return
+    rv = int(ev["rules_version"] or 1)
+    exists = s.execute(text(
+        "SELECT 1 FROM app.acceptances WHERE user_id=CAST(:u AS uuid) AND rules_version=:v"
+    ), {"u": user_id, "v": rv}).first()
+    if not exists:
+        s.execute(text(
+            """INSERT INTO app.acceptances (id, user_id, rules_version, accepted_at, ip_hash)
+            VALUES (CAST(:id AS uuid), CAST(:u AS uuid), :v, :now, :ip)"""
+        ), {"id": str(uuid7()), "u": user_id, "v": rv, "now": now_utc(), "ip": "dev-checkout"})
+
+
+def move_participant_to_level(s, event_id: str, user_id: str, level_no: int, *, node: str = "exec") -> None:
     ensure_flow(s, event_id, user_id)
+    ensure_rules_accepted(s, event_id, user_id)
     now = now_utc()
-    # mark previous levels as submitted (dev shortcut) and target as available
+    # mark previous levels as submitted (dev shortcut) and target as available/in_progress
     for n in range(1, 5):
         if n < level_no:
             s.execute(text(
@@ -139,20 +155,21 @@ def move_participant_to_level(s, event_id: str, user_id: str, level_no: int) -> 
                 WHERE user_id=CAST(:u AS uuid) AND event_id=CAST(:e AS uuid) AND level_no=:n AND status NOT IN ('submitted','auto_submitted')"""
             ), {"u": user_id, "e": event_id, "n": n, "now": now})
         elif n == level_no:
+            status = "in_progress" if node == "exec" else "available"
             s.execute(text(
-                """UPDATE app.participant_progress SET status='available', updated_at=:now
+                """UPDATE app.participant_progress SET status=:st, updated_at=:now
                 WHERE user_id=CAST(:u AS uuid) AND event_id=CAST(:e AS uuid) AND level_no=:n"""
-            ), {"u": user_id, "e": event_id, "n": n, "now": now})
+            ), {"u": user_id, "e": event_id, "n": n, "now": now, "st": status})
         else:
             s.execute(text(
                 """UPDATE app.participant_progress SET status='locked', updated_at=:now
                 WHERE user_id=CAST(:u AS uuid) AND event_id=CAST(:e AS uuid) AND level_no=:n"""
             ), {"u": user_id, "e": event_id, "n": n, "now": now})
-    # set pointer to target level explain
+    # set pointer to target level (exec = directly in workspace)
     s.execute(text(
-        """UPDATE app.participant_pointers SET level_no=:n, node='explain', updated_at=:now
+        """UPDATE app.participant_pointers SET level_no=:n, node=:node, updated_at=:now
         WHERE user_id=CAST(:u AS uuid) AND event_id=CAST(:e AS uuid)"""
-    ), {"u": user_id, "e": event_id, "n": level_no, "now": now})
+    ), {"u": user_id, "e": event_id, "n": level_no, "now": now, "node": node})
 
 
 def main() -> None:
@@ -160,6 +177,7 @@ def main() -> None:
     ap.add_argument("--level", type=int, required=True, choices=[1, 2, 3, 4])
     ap.add_argument("--event-id", default=os.environ.get("EVENT_ID"))
     ap.add_argument("--email", help="Only move this participant (default: all participants in event)")
+    ap.add_argument("--node", choices=["explain", "exec"], default="exec", help="Pointer node: exec opens workspace directly, explain opens explain page first")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
@@ -191,8 +209,8 @@ def main() -> None:
             raise SystemExit("no participants found")
 
         for u in users:
-            move_participant_to_level(s, event_id, str(u["id"]), args.level)
-        print(f"moved {len(users)} participant(s) to level {args.level} (explain)")
+            move_participant_to_level(s, event_id, str(u["id"]), args.level, node=args.node)
+        print(f"moved {len(users)} participant(s) to level {args.level} ({args.node})")
 
         if args.dry_run:
             s.rollback()
@@ -200,7 +218,10 @@ def main() -> None:
         else:
             s.commit()
             print("COMMITTED")
-            print(f"Workspace URL: /level/{args.level}/run (after opening /level/{args.level}/explain)")
+            if args.node == "exec":
+                print(f"Workspace URL: /level/{args.level}/run")
+            else:
+                print(f"Explain URL: /level/{args.level}/explain (workspace: /level/{args.level}/run)")
 
 
 if __name__ == "__main__":
