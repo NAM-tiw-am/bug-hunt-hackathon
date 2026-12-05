@@ -10,7 +10,7 @@ import { fetchLevelContent } from '../../lib/api-levels'
 import { guardRedirect } from '../../lib/guards'
 import { useProgressQuery, useLevelsQuery, useServerNow, useTeamQuery } from '../../lib/event-session'
 import { EventProgressBar } from '../../components/event/ProgressBar'
-import { EmptyState, ErrorBanner, LoadingShell, Panel } from '../../ui/components'
+import { EmptyState, ErrorBanner, LoadingShell, PageHeader, Panel } from '../../ui/components'
 import { PlainMarkdown } from '../../ui/components'
 
 export default function LevelGuide() {
@@ -40,16 +40,19 @@ export default function LevelGuide() {
   return (
     <div>
       <EventProgressBar levels={levelsQ.data} progress={progressQ.data} nowMs={nowMs} />
-      <div className="wrap-wide page">
-        <header style={{ display: 'flex', flexWrap: 'wrap', gap: 14, alignItems: 'baseline', marginBottom: 18 }}>
-          <span className="exhibit-num">{`EX-${n}`}</span>
-          <h1 className="display" style={{ margin: 0 }}>{`Level ${n} guide`}</h1>
-          {contentQ.data?.repo_option && (
-            <span className="mono small muted">
-              {contentQ.data.repo_option.title} (Option {contentQ.data.repo_option.option_key})
-            </span>
-          )}
-        </header>
+      <div className="console-page stack-lg">
+        <PageHeader
+          eyebrow={`Participant console / Level flow / EX-${n}`}
+          title={`Level ${n} guide`}
+          lede="The worked example keyed to your team's locked repository, served by the platform."
+          chips={
+            contentQ.data?.repo_option ? (
+              <span className="mono small muted">
+                {contentQ.data.repo_option.title} (Option {contentQ.data.repo_option.option_key})
+              </span>
+            ) : undefined
+          }
+        />
 
         {contentQ.isPending && <LoadingShell label="Loading guide" />}
         {contentQ.isError && <ErrorBanner error={contentQ.error} onRetry={() => void contentQ.refetch()} />}

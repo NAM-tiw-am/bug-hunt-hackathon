@@ -11,7 +11,7 @@ import { fetchLevelContent } from '../../lib/api-levels'
 import { guardRedirect } from '../../lib/guards'
 import { useProgressQuery, useLevelsQuery, useServerNow } from '../../lib/event-session'
 import { EventProgressBar } from '../../components/event/ProgressBar'
-import { Button, Chip, EmptyState, ErrorBanner, LoadingShell, Panel } from '../../ui/components'
+import { Button, Chip, EmptyState, ErrorBanner, LoadingShell, PageHeader, Panel } from '../../ui/components'
 import { PlainMarkdown } from '../../ui/components'
 
 const OPTION_RE = /^[abAB]$/
@@ -56,12 +56,13 @@ export default function LevelKnowMore() {
   return (
     <div>
       <EventProgressBar levels={levelsQ.data} progress={progressQ.data} nowMs={nowMs} />
-      <div className="wrap-wide page">
-        <header style={{ display: 'flex', flexWrap: 'wrap', gap: 14, alignItems: 'baseline', marginBottom: 18 }}>
-          <span className="exhibit-num">EX-{n}</span>
-          <h1 className="display" style={{ margin: 0 }}>Option {key}</h1>
-          {isLockedOption && <Chip tone="ok">your team's repository</Chip>}
-        </header>
+      <div className="console-page stack-lg">
+        <PageHeader
+          eyebrow={`Participant console / Level flow / EX-${n}`}
+          title={`Option ${key}`}
+          lede="Repository option details. The full brief and file tree unlock for the team's locked option."
+          chips={isLockedOption ? <Chip tone="ok">your team's repository</Chip> : undefined}
+        />
 
         {option ? (
           <Panel exhibit={`EX-${n}.O`} title={option.label}>
