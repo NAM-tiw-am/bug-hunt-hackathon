@@ -290,9 +290,15 @@ services:
       timeout: 5s
       retries: 10
     # Hardening parity with the backend services (review R-7): drop every
-    # capability, then re-add exactly the one nginx needs to bind :80.
+    # capability, then re-add exactly the ones the official nginx image needs:
+    # CHOWN for the entrypoint's cache-directory ownership setup, SETUID and
+    # SETGID for the master's worker demotion to the nginx user, and
+    # NET_BIND_SERVICE for :80. NET_BIND_SERVICE alone (the original set)
+    # crash-loops the container at startup: the entrypoint's chown(
+    # /var/cache/nginx/client_temp) fails with EPERM, the master exits
+    # [emerg], and compose up --wait reports the service unhealthy.
     cap_drop: [ALL]
-    cap_add: [NET_BIND_SERVICE]
+    cap_add: [CHOWN, SETUID, SETGID, NET_BIND_SERVICE]
     security_opt: ["no-new-privileges:true"]
 
   # Staff/admin frontend (static SPA). Separate origin from the participant app.
@@ -313,10 +319,11 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
-    # Hardening parity with the backend services (review R-7): drop every
-    # capability, then re-add exactly the one nginx needs to bind :80.
+    # Same capability reasoning as the participant frontend above: CHOWN for
+    # the entrypoint's cache-directory setup, SETUID/SETGID for worker
+    # demotion, NET_BIND_SERVICE for :80.
     cap_drop: [ALL]
-    cap_add: [NET_BIND_SERVICE]
+    cap_add: [CHOWN, SETUID, SETGID, NET_BIND_SERVICE]
     security_opt: ["no-new-privileges:true"]
 
 volumes:
