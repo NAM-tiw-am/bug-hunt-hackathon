@@ -212,6 +212,6 @@ Dead exports sweep (`cleanup/removal-candidates.md` lists all 8 with importers),
 
 1. `pytest backend/tests -q` (must stay 695+ green, plus each new test).
 2. `npm run build && npx oxlint && npm test` in `frontend/`.
-3. `python3 scripts/e2e_journey.py` → 46/46.
+3. `python3 scripts/e2e_journey.py` → 96/96 (96 checks — 46 v1-loop plus 50 four-level; the CI job display name keeps the historical "46" verbatim as the branch-protection required check).
 4. `python3 scripts/four_level_journey.py` → green after AUD-010 completion.
 5. Update `docs/audit/issue-registry.md` status per item (open → fixed → verified) with the evidence line, per master prompt §11.

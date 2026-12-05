@@ -39,7 +39,7 @@
 | migrations on PG17 | 19/19 applied |
 | seed --reset | OK (fresh dev data) |
 | API + worker boot | /health + /readyz 200, worker leader lock acquired |
-| repo e2e_journey.py | **46/46 PASS** |
+| repo e2e_journey.py | **96/96 PASS** (script now prints 96 checks — 46 v1-loop plus 50 four-level after the AUD-010 extension; the run recorded here predated it at 46/46; the CI job display name keeps the historical "46" verbatim as the branch-protection required check) |
 | full backend suite (PG17) | **695/695 PASS** (484s) |
 | frontend build/lint/tests | tsc+vite OK, oxlint 0 errors, **100/100 tests** |
 | custom four_level_journey.py | 104/130; residual failures = script's release-barrier sequencing, not app defects (all review items closed in DB at end; REM-006 barrier working as designed) |

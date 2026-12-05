@@ -1,4 +1,4 @@
-Status: describes the implementation as of 2026-11-30 (migrations 0001 through 0019 included; v3.6 tables added 2026-11-30)
+Status: describes the implementation as of 2026-12-04 (migrations 0001 through 0032 included; v3.6 tables added 2026-11-30, DB-4 hardening Wave 3 - gt constraint hardening and tenant-scoped email - landed through 0031 on 2026-12-04, plus the audit F-027 login-probe index 0032 same day; the DB-4 files were renumbered to 0030/0031/0032 because the origin/main merge consumed the 0026-0029 slots)
 
 # Data Model
 
@@ -8,15 +8,15 @@ Source of truth: the ordered SQL files in `backend/migrations/`, applied by `scr
 
 - Versioned plain SQL files in `backend/migrations/`, applied in filename order by `scripts/migrate.sh`. `app.schema_migrations (filename PRIMARY KEY, applied_at)` records what ran; applied files are skipped, `ON_ERROR_STOP=1` aborts on failure. Rationale recorded in `scripts/gen_initial_migration.py` (ADR-018): transparent, reviewable SQL over an ORM-autogenerate black box, expand/contract style.
 - Migrations always run as `PGUSER=pgadmin` (database owner). Runtime roles (`app_api`, `gt_admin`) never migrate; DDL grants are established by `scripts/dev_db.sh` plus migration ownership.
-- The migration sequence is `0001_init.sql`, `0002_score_ledger_immutable.sql`, `0003_four_level_flow.sql`, `0004_stage_ordinal_unique.sql`, `0005_ground_truth_flag_keys.sql`, `0005_ledger_award_unique.sql`, `0006_remove_legacy_account_tokens.sql`, `0007_remove_account_status.sql`, `0008_drop_team_status.sql`, `0009_scoring_pipeline.sql`, `0010_gt_bug_level.sql`, `0011_stage_results_publication.sql`, `0012_jobs_lease_owner.sql`, `0013_artifact_status_check.sql`, `0014_feature_flags.sql`, `0015_malpractice_and_incidents.sql` (upstream PR #64), and the v3.6 migrations `0017_workspace_tables.sql`, `0018_submission_fence.sql`, `0019_execution_tables.sql`, followed by `0020_artifact_quota_cleanup.sql`, `0021_audit_chain_hash_algo.sql`, `0022_stage_duration_minutes.sql`, `0023_ledger_truncate_guard.sql`, `0024_app_api_grant_normalize.sql`, `0025_event_scoped_flow_uniqueness.sql`, `0026_level_artifact_scoring.sql`, `0027_submission_ticket_result_bounds.sql`, and `0028_audit_action_prefix_index.sql`. The two `0005_*` files are separate, filename-tracked migrations and run in lexicographic filename order; the 0016 slot is deliberately empty because the v3.6 files were renumbered from their authored 0015/0016/0017 numbers after upstream 0015 landed (filename-tracked in `app.schema_migrations`, so the gap is harmless - see `docs/BEYOND_SPEC.md`). The seed script (`backend/seed.py`) is data, not DDL, and is dev/test-only.
+- The migration sequence is `0001_init.sql`, `0002_score_ledger_immutable.sql`, `0003_four_level_flow.sql`, `0004_stage_ordinal_unique.sql`, `0005_ground_truth_flag_keys.sql`, `0005_ledger_award_unique.sql`, `0006_remove_legacy_account_tokens.sql`, `0007_remove_account_status.sql`, `0008_drop_team_status.sql`, `0009_scoring_pipeline.sql`, `0010_gt_bug_level.sql`, `0011_stage_results_publication.sql`, `0012_jobs_lease_owner.sql`, `0013_artifact_status_check.sql`, `0014_feature_flags.sql`, `0015_malpractice_and_incidents.sql` (upstream PR #64), and the v3.6 migrations `0017_workspace_tables.sql`, `0018_submission_fence.sql`, `0019_execution_tables.sql`, followed by `0020_artifact_quota_cleanup.sql`, `0021_audit_chain_hash_algo.sql`, `0022_stage_duration_minutes.sql`, `0023_ledger_truncate_guard.sql`, `0024_app_api_grant_normalize.sql`, `0025_event_scoped_flow_uniqueness.sql` (the event-scoped state keys), then origin/main's `0026_level_artifact_scoring.sql`, `0027_submission_ticket_result_bounds.sql`, `0028_audit_action_prefix_index.sql`, `0029_level_ticket_results.sql`, and finally the DB-4 files `0030_db4_constraint_hardening.sql`, `0031_db4_tenant_scoped_email.sql`, `0032_users_login_email_probe_index.sql` (authored as 0027/0028 on base 9ed58cad, renumbered to 0029/0030 for audit F-003, then to 0030-0032 because the origin/main merge consumed the 0026-0029 slots; never applied under an older name on any shared chain, so no applied history was rewritten - see MIGRATION_RUNBOOK). The two `0005_*` files are separate, filename-tracked migrations and run in lexicographic filename order; the 0016 slot is deliberately empty because the v3.6 files were renumbered from their authored 0015/0016/0017 numbers after upstream 0015 landed (filename-tracked in `app.schema_migrations`, so the gap is harmless - see `docs/BEYOND_SPEC.md`). The seed script (`backend/seed.py`) is data, not DDL, and is dev/test-only.
 
-## 2. Schema `app` (45 tables as of migration 0015; v3.6 migrations 0017/0018/0019 add 4 + 20 more, participant/admin domain)
+## 2. Schema `app` (70 migration-created live tables as of migration 0032, plus the runner's `app.schema_migrations` tracking table (71 rows in pg_tables, catalog-verified) — 44 live at 0015 (46 created minus the two tables dropped by 0006), +4 by 0017 workspace, +20 by 0019 execution, +1 by 0026 `submission_ticket_results`, +1 by 0029 `level_ticket_results`; participant/admin domain)
 
 Readable and writable by `app_api` and `gt_admin`.
 
 ### Identity and access
 
-- `users`: `id UUID PK`, `tenant_id FK`, `email VARCHAR(320)` UNIQUE index (`ix_app_users_email`), `name`, `role VARCHAR(20)` (participant | reviewer | organizer | admin), `password_hash VARCHAR(256)` nullable (registered participants may claim an initial password on first sign-in), `token_version INTEGER DEFAULT 1` (bumped on password reset to kill all access tokens, AUTH-01), `registration_id`, `accommodation_note`. Indexes: role, tenant.
+- `users`: `id UUID PK`, `tenant_id FK`, `email VARCHAR(320)` (since 0031 uniqueness is tenant-scoped: `ix_app_users_tenant_email` UNIQUE `(tenant_id, lower(email))` replaced the global `ix_app_users_email`; the same email may exist per tenant), `name`, `role VARCHAR(20)` (participant | reviewer | organizer | admin), `password_hash VARCHAR(256)` nullable (registered participants may claim an initial password on first sign-in), `token_version INTEGER DEFAULT 1` (bumped on password reset to kill all access tokens, AUTH-01), `registration_id`, `accommodation_note`. Indexes: role, tenant, and the plain `ix_app_users_lower_email` on `(lower(email))` (0032) serving the tenant-less login ambiguity probe.
  No account `status` column: migration `0007_remove_account_status.sql` dropped it; access ends when the team membership is removed (sessions and refresh tokens revoked, token version bumped) or the password hash is cleared, not via a status flag.
 - `sessions`: `id UUID PK`, `user_id FK`, `last_seen_at`, `ip_hash VARCHAR(64)` (HMAC-SHA256, first 32 hex, keyed by JWT_SECRET; raw IPs never stored), `user_agent VARCHAR(300)`, `revoked_at`, `step_up_at` (5-minute elevated window, AUTH-09). Index on user_id.
 - `refresh_tokens`: `id UUID PK`, `session_id FK`, `user_id FK`, `token_hash VARCHAR(64)` UNIQUE (SHA-256 of the opaque token; raw tokens never at rest), `status VARCHAR(12) DEFAULT 'active'` (active | rotated | revoked), `successor_encrypted TEXT` (Fernet-encrypted successor for the 10 s race grace, AUTH-04), `rotated_at`, `replaces_id`, `expires_at`. Indexes: user_id, session_id.
@@ -44,11 +44,25 @@ Readable and writable by `app_api` and `gt_admin`.
 ### Submissions and evaluation
 
 - `submissions`: the central table. `tenant_id`, `event_id`, `stage_id`, `challenge_version_id`, `team_id nullable`, `author_id` FKs; `kind VARCHAR(20)` (bug_report | ctf_flag); `idempotency_key VARCHAR(80)` with `UNIQUE (author_id, idempotency_key)` (DAT-02); `payload JSONB NOT NULL` (canonical client payload); `payload_hash VARCHAR(64)` (canonical JSON hash used for replay detection); `status VARCHAR(24) DEFAULT 'received'` (received | matched_auto | needs_review | in_review | decided | ledgered | rejected_auto | duplicate | disputed); `receipt_code VARCHAR(16) UNIQUE` (HMAC-derived, printed to participants); `title VARCHAR(160)`; `file_path`, `line_start`, `line_end`, `category`, `flag_code VARCHAR(200)` (plaintext at rest in app schema; verification compares HMACs, flags are low-value material); `received_at TIMESTAMPTZ NOT NULL` (the single acceptance clock value, ADR-012); `feedback_released BOOLEAN DEFAULT false` (verdict visibility switch, INT-01); `matched_bug_code VARCHAR(40)`; `points_visible NUMERIC(10,2) DEFAULT 0`; `created_at`. Indexes: stage, tenant, team, event, author, `(stage_id, received_at)`, `(team_id, status)`; the composite indexes serve the cap/cooldown queries in the submission transaction.
-- `review_items`: `submission_id FK`, `status DEFAULT 'open'` (open | claimed | decided), `claimed_by FK`, `claimed_at`, `priority INTEGER DEFAULT 5` (lower = more urgent; unplanned_valid promotion items get 2), `reason VARCHAR(120)`. Index on submission.
+- `review_items`: `submission_id FK`, `status DEFAULT 'open'` (open | claimed | decided), `claimed_by FK`, `claimed_at`, `priority INTEGER DEFAULT 5` (lower = more urgent; unplanned_valid promotion items get 2), `reason VARCHAR(120)`. Indexes: `ix_app_review_items_submission_id` (submission) and the partial `ix_app_review_items_active_queue` `(priority, created_at, id) WHERE status IN ('open','claimed')` (0030, DB-4) — the reviewer queue's default filter + ordering; claimed_by-stacked and explicit-status shapes stay outside/inside the predicate as recorded in docs/implementation/DB-4/SCHEMA_MAP.md §6.
 - `reviews`: `submission_id FK`, `reviewer_id FK`, `decision VARCHAR(30)`, `rubric JSONB` (five 0..1 criteria), `quality NUMERIC(3,2) DEFAULT 1.0`, `notes`, `is_double_review BOOLEAN DEFAULT false` (column exists; double-review flow is not wired in v1, EVA-02 follow-up).
 - `disputes`: `submission_id FK`, `team_id FK`, `statement TEXT`, `status DEFAULT 'open'` (open | upheld | rejected), `resolution`, `resolved_by FK`, `resolved_at`.
 
 ### Scoring
+
+- `submission_ticket_results` (migration 0026): per-ticket functional test outcomes for the
+  CLASSIC submissions path - `submission_id FK`, `ticket VARCHAR(40)`, `tests_passed`,
+  `tests_total`, `recorded_by FK`, `recorded_at`, `source VARCHAR(20) DEFAULT 'manual_recording'`;
+  `UNIQUE (submission_id, ticket)`; index on submission. `app_api` holds the DML quartet.
+- `level_ticket_results` (migration 0029, main's 0025_level_ticket_results rename chain): the
+  L3/L4 sibling - `tenant_id`, `event_id`, `stage_id`, `team_id`, `submission_id` FKs,
+  `level_no INTEGER CHECK (3 or 4)`, `ticket_id VARCHAR(64)`, `tests_passed`/`tests_total`
+  (CHECK bounds, `tests_passed <= tests_total`), `recorded_by FK NOT NULL`, `recorded_at`;
+  `UNIQUE (stage_id, team_id, ticket_id, level_no)`; index on submission. The organizer records
+  one row per (stage, team, ticket, level); the evaluator and the test-results convergence job
+  pay the functional_test component per ticket from these rows, so the table is the
+  queryable source of truth for per-ticket fractions (never client-supplied aggregates);
+  0030 re-narrows the runtime-role grant on it to the DML quartet.
 
 - `award_claims`: `event_id`, `stage_id`, `team_id`, `award_unit_id VARCHAR(80)` (ground-truth bug code or the UUID of the corresponding `gt.gt_flags` row), `submission_id FK`, `UNIQUE (stage_id, team_id, award_unit_id)`. This constraint is the exactly-once guarantee for scoring under at-least-once job delivery (DAT-01). Indexes: stage, team, event.
 - `score_ledger_entries`: append-only, enforced in depth: no UPDATE/DELETE code paths (`test_scoring.py` asserts the convention), 0002 row triggers reject UPDATE/DELETE, 0023 rejects TRUNCATE for every session (row triggers do not fire for TRUNCATE), and the `app_api` runtime role holds DML only (no TRUNCATE; F-D-06/07). The seed reset bypasses the TRUNCATE guard explicitly on the privileged owner connection (`session_replication_role = replica`, superuser-only). `tenant_id`, `event_id`, `stage_id`, `team_id` FKs; `submission_id` nullable FK; `award_unit_id VARCHAR(80)`; `component VARCHAR(30)` (functional_test | code_review | evidence_report | ctf_bonus | penalty | adjustment); `kind VARCHAR(20)` (award | bonus | penalty | adjustment); `points NUMERIC(10,2)` (negative for penalty); `reason_code VARCHAR(60)` (MATCH_FULL, ACCEPT_FULL, ACCEPT_PARTIAL, TEST_RESULTS, RELEASE_DEFAULT, FLAG_VERIFIED, INVALID_REPORT_PENALTY, DISPUTE_UPHELD, MANUAL, MALPRACTICE); `category VARCHAR(40)` nullable (migration 0015: `'malpractice'` on incident penalties, NULL on regular scoring rows); `incident_id` nullable FK to `app.incidents` (migration 0015: set on malpractice penalties so incident-scoped queries see both the deduction and any reversal); `actor_id` nullable; `reverses_entry_id` self-FK for corrections (reversals mirror `category` and `incident_id` from the original row); `note TEXT` (match features L/C/A recorded here for replay, DAT-05). Indexes: stage, reverses, tenant, award_unit, event, team, submission, category, incident_id.
@@ -200,13 +214,18 @@ now but stay dormant behind their feature flags.
   pass_label IS NOT NULL` - exactly one job per judging pass (§9 two-pass
   idempotency).
 - `execution_leases` (§12.5): `lease_id UUID PK`, `job_id` FK,
-  `attempt_number CHECK >= 1`, `nonce TEXT`, `worker_id`, `state` CHECK
+  `attempt_number CHECK >= 1`, `nonce TEXT`, `worker_id` (FK to
+  `execution_workers(worker_id)`, `ON DELETE RESTRICT`, nullable — 0030, DB-4;
+  worker deletion is blocked while lease history references it), `state` CHECK
   `active | expired | revoked | completed`, `lease_expires_at TIMESTAMPTZ NOT
   NULL`, `created_at`, `renewed_at`, `UNIQUE (job_id, attempt_number)`.
   `uq_execution_leases_one_active`: UNIQUE `(job_id) WHERE state='active'` -
   the database permits one valid active lease per job.
 - `execution_results` (§12.6): `result_id UUID PK`, `job_id` FK,
-  `attempt_number`, `lease_id`, `nonce`, `status` CHECK `accepted | stale |
+  `attempt_number`, `lease_id` (FK to `execution_leases(lease_id)`, `ON DELETE
+  RESTRICT`, nullable — 0030, DB-4; lease deletion is blocked while result
+  history references it; stale results are retained evidence by design),
+  `nonce`, `status` CHECK `accepted | stale |
   rejected` (stale results are retained audit evidence and can never overwrite
   an accepted result), `exit_code`, `output_text`, `output_truncated`,
   `output_bytes`, `structured_result JSONB`, `result_hash`,
@@ -326,9 +345,9 @@ No `app_api` grants at all; written/read only via the `gt_admin` engine (`db.gt_
 - `gt_aliases`: `bug_id FK`, `keyword VARCHAR(120)`, `weight NUMERIC(3,2)`; the deterministic matcher's alias-evidence input.
 - `gt_flags`: `challenge_version_id`, `flag_key VARCHAR(40)`, `code_hash VARCHAR(64)` (HMAC of the plaintext flag), `points`, `max_awards INTEGER NOT NULL`, `position_label`, `UNIQUE (challenge_version_id, code_hash)` plus the `0005_ground_truth_flag_keys.sql` unique index on `(challenge_version_id, flag_key)`.
 - `gt_test_cases`: `bug_id FK`, `name`, `description`, `expected_result`, `comparison`. Reserved for the hidden functional-test suite; organizer-recorded results arrive via the admin API in v1 (ADR-019), the table is not yet read by any code path.
-- `gt_revisions`: `challenge_version_id`, `revision_no`, `reason`, `payload JSONB` (the seeded bug/flag codes). Corrections are new revisions, never in-place edits (DAT-04).
+- `gt_revisions`: `challenge_version_id` (FK to `app.challenge_versions(id)`, `ON DELETE RESTRICT` — 0030, DB-4; version deletion is blocked while revision history references it), `revision_no`, `reason`, `payload JSONB` (the seeded bug/flag codes). Corrections are new revisions, never in-place edits (DAT-04). `UNIQUE (challenge_version_id, revision_no)` (0030, DB-4): one revision number per challenge version.
 
-Indexes: challenge_version_id on bugs/flags/revisions, bug_id on aliases/locations/test_cases.
+Indexes: challenge_version_id on bugs/flags (on `gt_revisions` those lookups are served by the `uq_gt_revisions_challenge_version_revision_no` unique index; 0030 dropped the redundant `ix_gt_gt_revisions_challenge_version_id`), bug_id on aliases/locations/test_cases.
 
 ## 4. Schema `audit` (1 table)
 
