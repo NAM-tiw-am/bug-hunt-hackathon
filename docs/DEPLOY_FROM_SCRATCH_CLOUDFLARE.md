@@ -134,7 +134,7 @@ The SPA is a static build plus a Pages Function that proxies `/v1/*` and `/healt
 
 5. Update the backend CORS allow-list to include the Pages origin:
    ```bash
-   export FRONTEND_ORIGIN="http://localhost:5173,https://bughunt-frontend.pages.dev,https://echoflow.in,https://www.echoflow.in"
+   export FRONTEND_ORIGIN="http://localhost:5173,https://bughunt-frontend.pages.dev,https://echoflow.in,https://www.echoflow.in,https://app.echoflow.in"
    docker compose up -d --force-recreate api
    docker exec bug-hunt-hackathon-api-1 env | grep FRONTEND_ORIGIN
    ```
