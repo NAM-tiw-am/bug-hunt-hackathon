@@ -197,6 +197,7 @@ jobs:
               tests/test_worker_jobs.py tests/test_worker_flow.py
               tests/test_worker_auto_submit.py
               tests/test_artifact_quota_cleanup.py
+              tests/test_db4_catalog_integrity.py
               tests/test_db4_multi_event_isolation.py
           - group: v3.6-execution
             tests: >-
