@@ -18,8 +18,13 @@ RUN apt-get update \
 
 WORKDIR /app
 
-COPY backend/requirements.txt backend/requirements-dev.txt /app/backend/
-RUN pip install --no-cache-dir -r backend/requirements.txt
+# The runtime image installs the compiled, hashed lock (--require-hashes)
+# so builds are reproducible from the pinned set; CI's backend venv jobs
+# keep cold-resolving the requirement floors as the upstream-break canary
+# (see the split note in .github/workflows/ci.yml and the lock header).
+# Regenerate the lock per its header after changing requirements.txt.
+COPY backend/requirements.txt backend/requirements.lock /app/backend/
+RUN pip install --no-cache-dir --require-hashes -r backend/requirements.lock
 
 COPY backend /app/backend
 COPY scripts /app/scripts
